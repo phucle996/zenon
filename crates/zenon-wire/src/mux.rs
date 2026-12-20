@@ -1,7 +1,9 @@
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
 
 use hashbrown::HashMap;
 use zenon_core::{TenantId, TxId};
+use zenon_identity::SessionIdentityCache;
 
 use crate::auth::AuthSession;
 use crate::codec::{FormatCode, PrebakedRowDesc, SqlState, TxStatus, encode_error_response};
@@ -46,6 +48,8 @@ pub struct ConnSlot {
     pub cancel_key: CancelKey,
     pub tx_id: TxId,
     pub auth: AuthSession,
+    pub identity: SessionIdentityCache,
+    pub peer_ip: IpAddr,
     pub stmts: HashMap<String, PreparedStmt>,
     pub portals: HashMap<String, Portal>,
     pub read_buf: Vec<u8>,
@@ -71,6 +75,8 @@ impl ConnSlot {
             cancel_key: CancelKey::default(),
             tx_id: TxId(0),
             auth: AuthSession::Done,
+            identity: SessionIdentityCache::root(0),
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             stmts: HashMap::new(),
             portals: HashMap::new(),
             read_buf: Vec::with_capacity(read_buf_cap),
@@ -95,6 +101,8 @@ impl ConnSlot {
         self.cancel_key = CancelKey::default();
         self.tx_id = TxId(0);
         self.auth = AuthSession::Done;
+        self.identity = SessionIdentityCache::root(0);
+        self.peer_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         self.stmts.clear();
         self.portals.clear();
         self.read_buf.clear();
@@ -561,6 +569,10 @@ mod tests {
         );
 
         let slot = slab.get_mut(h1).unwrap();
+        assert_eq!(slot.identity, SessionIdentityCache::root(0));
+        assert_eq!(slot.peer_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        slot.identity.cached_epoch = 99;
+        slot.peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
         slot.tenant_id = t1;
         slot.admitted = true;
         slot.inflight_query = true;
@@ -578,6 +590,8 @@ mod tests {
         assert_eq!(h3.index, h1.index);
         assert_ne!(h3.generation, h1.generation);
         assert!(slab.get(h1).is_none());
-        assert!(slab.get(h3).is_some());
+        let slot3 = slab.get(h3).unwrap();
+        assert_eq!(slot3.identity, SessionIdentityCache::root(0));
+        assert_eq!(slot3.peer_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 }

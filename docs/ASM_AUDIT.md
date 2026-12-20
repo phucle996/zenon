@@ -596,3 +596,70 @@ Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
 
 ### Minor Cold-Path Observation (`encode_l4_req`)
 - **Low (`zenon-transport/src/proto.rs:63-77`)**: No hot-path anomalies. Like `encode_chunk_frame`, the two cold `format!(...)` error arms (`alloc::fmt::format::format_inner`) reserve a 48-byte stack frame (`subq $48, %rsp`) and emit 1 unconditional store on the happy path (`movq %r14, 40(%rsp)`) alongside 10 cold `format!` argument stores (`11W / 3R` total; the `3R` are incoming stack-argument reads at `80/88/96(%rsp)`). Outlining error formatting into `#[cold] #[inline(never)]` helpers would eliminate the stack frame and happy-path store if desired.
+
+---
+
+## Phase 5 — zenon-identity x86-64-v3 Hot-Path ASM Audit
+
+### Reproduction Command & Methodology
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-identity --release --lib -- --emit asm
+```
+Audited artifacts: `target/release/deps/zenon_identity-*.s` (`check_base_perm_asm`, `check_perm_asm`) and an out-of-tree isolated `#[inline(never)]` probe compiled with identical flags (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`) for `#[inline] IdentitySnapshot::effective_mask`.
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-identity` | `store::check_base_perm_asm` | 6 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | Branchless BMI1 `andnq` + `xorq`/`orq`/`sete` | **PASS** (6 insns `< 15`, 0 branches, 0 alloc, 0 lock, 0 bounds) |
+| `zenon-identity` | `store::check_perm_asm` | 124 | 2 *(cold `Err` only)* | 0 | 0 | 0 | 0 / 0 | 0 / 4 *(cold `Err` copy)* | 0 / 0 | 0 | 2x BMI1 `andnq`, `testw %r10w,%r10w; jns` (bit-15), `cmovneq` bsearch | **PASS** (Tier-1 `andnq; je` skips bsearch, 0 `Ok` allocs, 0 spills, 0 `lock`) |
+| `zenon-identity` | `IdentitySnapshot::effective_mask` *(probe)* | 146 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 1 *(SwissTable)* | 0 / 0 | 0 | `andl $32767`, `testw %r9w,%r9w; cmovsl; js` (bit-15), `shll $5`, `mulxq` | **PASS** (bit-15 Global vs Tenant dispatch + O(1) dense indexing, 0 allocs, 0 spills, 0 `lock`) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions across all 3 symbols.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `check_base_perm_asm` (6 instructions total, 100% branchless, BMI1 `andnq`, 0 spills, 0 allocs, 0 locks)
+```asm
+_RNvNtCs23m2oNsKI0v_14zenon_identity5store19check_base_perm_asm:
+	xorq	16(%rdi), %rsi         # cache.cached_epoch ^ snap_epoch
+	movq	24(%rdi), %rax         # cache.base_mask
+	andnq	%rdx, %rax, %rax       # BMI1 ANDN: required & !base_mask
+	orq	%rsi, %rax             # (epoch_diff) | (missing_bits)
+	sete	%al                    # true iff both zero
+	retq
+```
+
+#### `check_perm_asm` — Tier-1 Fast Path Short-Circuit (skips `table_perms` binary search)
+```asm
+	movq	16(%rsi), %rax         # cache.cached_epoch
+	cmpq	336(%rdx), %rax        # == snap.epoch
+	jne	.LBB164_15             # cold Err("identity epoch mismatch")
+	movq	24(%rsi), %rax         # cache.base_mask
+	andnq	%rcx, %rax, %rdi       # BMI1 ANDN: required & !base_mask
+	je	.LBB164_17             # Tier-1 hit -> Ok(()) immediately, skipping binary search!
+```
+
+#### `IdentitySnapshot::effective_mask` — Bit-15 Global vs Tenant Dispatch + O(1) Dense Slot Index
+```asm
+	movl	%esi, %r9d
+	andl	$32767, %esi           # slot_index = role_id & 0x7FFF
+	xorl	%r10d, %r10d           # lookup_tenant = 0 (Global)
+	testw	%r9w, %r9w             # bit-15 sign-flag test (3B compact form of testw $0x8000)
+	cmovsl	%edx, %r10d            # bit-15 == 1 -> lookup_tenant = tenant_id
+	js	.LBB0_14               # bit-15 == 1 -> Tenant path (mulxq foldhash + SIMD SwissTable)
+	cmpq	%rsi, 16(%rdi)         # bit-15 == 0 -> Global dense O(1) slice check
+	jbe	.LBB0_23
+	leaq	8(%rdi), %r12
+	movq	(%r12), %r10           # global_roles.as_ptr()
+	shll	$5, %esi               # idx * 32B (O(1) dense slot address)
+	testb	$1, (%r10,%rsi)        # Option::Some discriminant
+	je	.LBB0_23
+```
+
+### Minor Optimization Observations (`zenon-identity/src/store.rs`)
+1. **Low (`check_perm_asm`) — Unconditional 6-register callee-saved prologue on Tier-1 fast path**: Because the Tier-2 `table_perms` binary search and two cold `Err(ZenonError::AuthFailed(String))` allocs (`17B` + `23B`) live inline in `check_perm_asm`, even a Tier-1 `base_mask` hit executes `pushq`/`popq` of 6 callee-saved registers (`rbp, r15..r12, rbx`). Outlining the Tier-2 lookup / cold error builders as `#[cold] #[inline(never)]` would make the Tier-1 fast path a shrink-wrapped leaf path.
+2. **Low (`IdentitySnapshot::table_mask`, L180)** — Redundant bounds check after `binary_search_by_key`: `self.table_perms[idx].table_mask` emits 1 cold `cmpq; jae panic_bounds_check` in both `check_perm_asm` (`.LBB164_26`) and `effective_mask` (`.LBB0_31`); `self.table_perms.get(idx)?.table_mask` avoids the panic stub.

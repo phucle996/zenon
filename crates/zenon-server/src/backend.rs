@@ -14,7 +14,8 @@ use zenon_core::{
 };
 use zenon_planner::{
     AggFuncAst, BinOpAst, BoundExpr, BoundOnConflict, CatalogProvider, CompiledPlan, DdlPlan,
-    OutputCol, PartitionSpec, PhysicalPlan, PlanCache, TxControlPlan, ZoneOp, plan_sql_cached,
+    OutputCol, PartitionSpec, PhysicalPlan, PlanCache, Statement, TxControlPlan, ZoneOp, parse_sql,
+    plan_sql_cached,
 };
 use zenon_storage::{
     BucketRangeTable, ColdPaxPage, ColdPaxTablet, CowSnapshotManifest, PAX_PAGE_ROWS, PaxColumn,
@@ -1072,6 +1073,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
         Ok((sql, vec![Value::Int64(pk), Value::Int64(delta)]))
     }
 
+    pub(crate) fn table_id_by_name(&self, name: &str) -> Option<u32> {
+        self.catalog.table_by_name(name).map(|s| s.id.0)
+    }
+
     pub(crate) fn classify_sql(&mut self, sql: &str) -> SqlClusterKind {
         let trimmed = strip_trailing_semis(sql);
         if trimmed.is_empty()
@@ -1091,13 +1096,20 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 plan if is_read_only_plan(plan) => SqlClusterKind::ReadOnly,
                 _ => SqlClusterKind::Mutating,
             },
-            Err(_) => {
-                if looks_like_write_sql(trimmed) {
-                    SqlClusterKind::Mutating
-                } else {
-                    SqlClusterKind::ReadOnly
-                }
-            }
+            Err(_) => match parse_sql(trimmed) {
+                Ok(Statement::ShowRoles | Statement::ShowUsers) => SqlClusterKind::ReadOnly,
+                Ok(
+                    Statement::CreateRole(_)
+                    | Statement::DropRole(_)
+                    | Statement::CreateUser(_)
+                    | Statement::DropUser { .. }
+                    | Statement::Grant(_)
+                    | Statement::Revoke(_)
+                    | Statement::ResetPassword { .. },
+                ) => SqlClusterKind::Mutating,
+                _ if looks_like_write_sql(trimmed) => SqlClusterKind::Mutating,
+                _ => SqlClusterKind::ReadOnly,
+            },
         }
     }
 
@@ -2307,6 +2319,73 @@ fn prepare_statement_with_catalog<C: CatalogProvider>(
             output_cols: res.columns,
         });
     }
+    if let Ok(stmt) = parse_sql(trimmed) {
+        match stmt {
+            Statement::ShowRoles => {
+                return Ok(PreparedPlanInfo {
+                    param_oids: Vec::new(),
+                    output_cols: vec![
+                        OutputCol {
+                            name: "role_id".into(),
+                            col_type: ColType::Int64,
+                        },
+                        OutputCol {
+                            name: "scope".into(),
+                            col_type: ColType::Text,
+                        },
+                        OutputCol {
+                            name: "tenant_id".into(),
+                            col_type: ColType::Int64,
+                        },
+                        OutputCol {
+                            name: "role_name".into(),
+                            col_type: ColType::Text,
+                        },
+                        OutputCol {
+                            name: "base_mask_hex".into(),
+                            col_type: ColType::Text,
+                        },
+                    ],
+                });
+            }
+            Statement::ShowUsers => {
+                return Ok(PreparedPlanInfo {
+                    param_oids: Vec::new(),
+                    output_cols: vec![
+                        OutputCol {
+                            name: "user_id".into(),
+                            col_type: ColType::Int64,
+                        },
+                        OutputCol {
+                            name: "tenant_id".into(),
+                            col_type: ColType::Int64,
+                        },
+                        OutputCol {
+                            name: "role_id".into(),
+                            col_type: ColType::Int64,
+                        },
+                        OutputCol {
+                            name: "username".into(),
+                            col_type: ColType::Text,
+                        },
+                    ],
+                });
+            }
+            Statement::CreateRole(_)
+            | Statement::DropRole(_)
+            | Statement::CreateUser(_)
+            | Statement::DropUser { .. }
+            | Statement::Grant(_)
+            | Statement::Revoke(_)
+            | Statement::ResetPassword { .. } => {
+                return Ok(PreparedPlanInfo {
+                    param_oids: Vec::new(),
+                    output_cols: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+    }
     let compiled = plan_sql_cached(catalog, plan_cache, trimmed)?;
     let param_oids = resolve_param_oids(&compiled.plan, client_param_oids);
     let output_cols = match &compiled.plan {
@@ -2463,6 +2542,8 @@ fn looks_like_write_sql(sql: &str) -> bool {
         || first.eq_ignore_ascii_case("create")
         || first.eq_ignore_ascii_case("drop")
         || first.eq_ignore_ascii_case("alter")
+        || first.eq_ignore_ascii_case("grant")
+        || first.eq_ignore_ascii_case("revoke")
 }
 
 #[inline]

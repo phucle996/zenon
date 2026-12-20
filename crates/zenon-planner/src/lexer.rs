@@ -88,6 +88,15 @@ pub enum Keyword {
     To,
     Session,
     Default,
+    Global,
+    Tenant,
+    Role,
+    User,
+    Password,
+    Permissions,
+    Grant,
+    Revoke,
+    Alter,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +230,15 @@ pub fn lookup_keyword(word: &str) -> Option<Keyword> {
         b"TO" => Some(Keyword::To),
         b"SESSION" => Some(Keyword::Session),
         b"DEFAULT" => Some(Keyword::Default),
+        b"GLOBAL" => Some(Keyword::Global),
+        b"TENANT" => Some(Keyword::Tenant),
+        b"ROLE" => Some(Keyword::Role),
+        b"USER" => Some(Keyword::User),
+        b"PASSWORD" => Some(Keyword::Password),
+        b"PERMISSIONS" => Some(Keyword::Permissions),
+        b"GRANT" => Some(Keyword::Grant),
+        b"REVOKE" => Some(Keyword::Revoke),
+        b"ALTER" => Some(Keyword::Alter),
         _ => None,
     }
 }

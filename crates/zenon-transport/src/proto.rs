@@ -19,6 +19,7 @@ pub enum L4ReqOp {
     AggFilteredGtI64 = 5,
     CreditAck = 6,
     Ping = 7,
+    AuthPassword = 8,
 }
 
 impl L4ReqOp {
@@ -32,6 +33,7 @@ impl L4ReqOp {
             5 => Some(Self::AggFilteredGtI64),
             6 => Some(Self::CreditAck),
             7 => Some(Self::Ping),
+            8 => Some(Self::AuthPassword),
             _ => None,
         }
     }
@@ -157,6 +159,43 @@ pub fn decode_l4_req(buf: &[u8]) -> Result<(L4ReqHeader, &[u8])> {
         },
         payload,
     ))
+}
+
+pub fn encode_l4_auth_payload(username: &str, password: &str, out: &mut Vec<u8>) {
+    let user_len = u16::try_from(username.len()).expect("l4 auth username exceeds u16::MAX");
+    let pass_len = u16::try_from(password.len()).expect("l4 auth password exceeds u16::MAX");
+    out.reserve(4 + username.len() + password.len());
+    out.extend_from_slice(&user_len.to_le_bytes());
+    out.extend_from_slice(username.as_bytes());
+    out.extend_from_slice(&pass_len.to_le_bytes());
+    out.extend_from_slice(password.as_bytes());
+}
+
+pub fn decode_l4_auth_payload(payload: &[u8]) -> Result<(&str, &str)> {
+    if payload.len() < 2 {
+        return Err(ZenonError::Corruption(
+            "truncated l4 auth username length".into(),
+        ));
+    }
+    let user_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let user_end = 2 + user_len;
+    if payload.len() < user_end + 2 {
+        return Err(ZenonError::Corruption("truncated l4 auth payload".into()));
+    }
+    let username = std::str::from_utf8(&payload[2..user_end])
+        .map_err(|_| ZenonError::Corruption("invalid UTF-8 l4 auth username".into()))?;
+    let pass_len = u16::from_le_bytes([payload[user_end], payload[user_end + 1]]) as usize;
+    let pass_start = user_end + 2;
+    let pass_end = pass_start + pass_len;
+    if payload.len() != pass_end {
+        return Err(ZenonError::Corruption(format!(
+            "invalid l4 auth payload length: expected {pass_end}, got {}",
+            payload.len()
+        )));
+    }
+    let password = std::str::from_utf8(&payload[pass_start..pass_end])
+        .map_err(|_| ZenonError::Corruption("invalid UTF-8 l4 auth password".into()))?;
+    Ok((username, password))
 }
 
 pub trait ChunkTransport {

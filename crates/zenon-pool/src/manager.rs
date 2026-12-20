@@ -118,6 +118,7 @@ pub struct ZenonPoolManager<R: PoolableResource> {
     config: PoolConfig,
     tenants: TenantQuotaTable,
     last_epoch: AtomicU64,
+    identity_epoch: AtomicU64,
 }
 
 impl<R: PoolableResource> ZenonPoolManager<R> {
@@ -128,6 +129,7 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
             config,
             tenants: TenantQuotaTable::new(),
             last_epoch: AtomicU64::new(0),
+            identity_epoch: AtomicU64::new(0),
         }
     }
 
@@ -149,6 +151,26 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
     #[inline(always)]
     pub fn current_epoch(&self) -> TopologyEpoch {
         TopologyEpoch(self.last_epoch.load(Ordering::Acquire))
+    }
+
+    #[inline(always)]
+    pub fn identity_epoch(&self) -> u64 {
+        self.identity_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn poison_tenant(&self, tenant_id: u32) -> usize {
+        self.core.poison_matching(|k| k.tenant_id == tenant_id)
+    }
+
+    pub fn on_identity_epoch_change(&self, new_epoch: u64, affected_tenant: Option<u32>) -> usize {
+        let prev = self.identity_epoch.fetch_max(new_epoch, Ordering::AcqRel);
+        if new_epoch <= prev {
+            return 0;
+        }
+        match affected_tenant {
+            Some(tenant_id) => self.poison_tenant(tenant_id),
+            None => self.core.poison_matching(|_| true),
+        }
     }
 
     #[inline]

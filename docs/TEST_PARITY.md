@@ -116,3 +116,15 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-transport` unit tests (`proto`/`sock`/`rdma`/`xdp`)** | `4` | 24B `L4ReqHeader` SSE4.2 `crc32q` codec (97 insns, 0 alloc), `SockListener` + `SockChunkLink` (`SO_REUSEPORT`/`TCP_NODELAY`/`QUICKACK`/conditional `BBR`/`PoolableResource`), `RdmaMemoryRegion` + `RdmaQueuePair` + fail-fast device probe, `XdpUmemArena` `8 × 4 KiB` + `XdpBucketSteerer` (31 insns, 0 alloc) | **4/4 PASS** |
 | **`zenon-server` E2E (`e2e_l4_transport`)** | `1` | Live `GET /hardware` Bootstrap SOT verification + `--l4-listen` Uniform `32 KiB` Binary Chunk Server (`Ping`, `PointLookupI64`, `AggFull`, `AggFilteredGtI64`, `UpdateI64`, `SqlQuery`) | **1/1 PASS** |
 | **Workspace Total (11 Crates)** | **`77`** | `zenon-env` retired; **780 DST seeds** + **360 Hot-vs-Cold checks** + **11 Formal Theorems** | **77/77 PASS**, **0 warnings** |
+
+---
+
+## Phase 5 Verification Addendum (`zenon-identity` Flat Strict-Hierarchy RBAC & SCRAM-SHA-256)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-identity` unit tests** | `8` | Bit-packed `RoleId(u16)` Global/Tenant (`bit 15`), strict peer invisibility (`NotFound`), strict `<` subordinate create/mutate & Root indestructibility, 2-tier 64-bit `PermMask` (`andnq` subset conservation), SCRAM-SHA-256 + preemptive `AuthRateLimiter`, binary `ZID1` CRC32C persistence (zero plaintext), `identity_epoch` live revocation | **8/8 PASS** |
+| **`zenon-topology` / `zenon-pool` / `zenon-planner` / `zenon-transport` Phase 5 hooks** | `+5` | `MetaCommand::IdentityOp` Meta-Raft Tablet `0` replication, `ZenonPoolManager::on_identity_epoch_change` idle connection poisoning, 9 RBAC DDL parser forms + `required_permission` O(1) classifier, `L4ReqOp::AuthPassword` payload codec | **5/5 PASS** |
+| **`zenon-server` E2E (`e2e_identity`)** | `3` | Live PGv3 SCRAM-SHA-256 + negative security suite (peer invisibility, equal-rank & bitmask escalation blocked, table-level `GRANT`/`REVOKE`, live `DROP USER` kick, brute-force backoff, zero-plaintext `identity.bin` restart), L4 binary auth + live revocation, **3-Node Quorum Cluster Meta-Raft Tablet `0` replication & live Follower session kick** (5/5 consecutive runs zero flakiness) | **3/3 PASS** |
+| **`zenon-sim` Theorem 12 (`phase5_identity_invariants`)** | `1` | **220 deterministic randomized multi-tenant & global security seeds** verifying zero rank/bitmask escalation, zero peer visibility leaks, Root indestructibility, binary tamper detection, zero plaintext leakage, and `ZenonPoolManager` epoch poisoning | **1/1 PASS** |
+| **Workspace Total (12 Crates)** | **`94`** | **1,000 total DST/security seeds** (256 WAL + 24 2PC + 500 Quorum Raft + 220 RBAC security) + **360 Hot-vs-Cold checks** + **12 Formal Theorems** | **94/94 PASS**, **0 warnings** |

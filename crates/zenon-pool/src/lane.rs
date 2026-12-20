@@ -297,14 +297,14 @@ impl<K: Eq, R: PoolableResource> CoreTable<K, R> {
         evicted
     }
 
-    fn mark_goaway_matching<F>(&mut self, mut predicate: F) -> usize
+    fn drain_matching<F>(&mut self, mut predicate: F, mark_draining: bool) -> usize
     where
         F: FnMut(&K) -> bool,
     {
         let mut drained = 0usize;
         for i in 0..self.keys.len() {
             if predicate(&self.keys.as_slice()[i]) {
-                drained += self.drain_bucket(i, true);
+                drained += self.drain_bucket(i, mark_draining);
             }
         }
         drained
@@ -533,11 +533,29 @@ impl<K: Eq, R: PoolableResource> CorePool<K, R> {
     {
         let mut total = 0usize;
         for core_lane in self.lanes.iter() {
-            let drained = core_lane.lock().mark_goaway_matching(&predicate);
+            let drained = core_lane.lock().drain_matching(&predicate, true);
             if drained > 0 {
                 core_lane
                     .metrics
                     .evictions
+                    .fetch_add(drained as u64, Ordering::Relaxed);
+                total += drained;
+            }
+        }
+        total
+    }
+
+    pub fn poison_matching<F>(&self, predicate: F) -> usize
+    where
+        F: Fn(&K) -> bool,
+    {
+        let mut total = 0usize;
+        for core_lane in self.lanes.iter() {
+            let drained = core_lane.lock().drain_matching(&predicate, false);
+            if drained > 0 {
+                core_lane
+                    .metrics
+                    .poisoned_drops
                     .fetch_add(drained as u64, Ordering::Relaxed);
                 total += drained;
             }

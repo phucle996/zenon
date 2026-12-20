@@ -541,6 +541,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenon-identity"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "base64",
+ "hashbrown",
+ "ring",
+ "zenon-core",
+]
+
+[[package]]
 name = "zenon-planner"
 version = "0.1.0"
 dependencies = [
@@ -549,6 +560,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-core",
+ "zenon-identity",
  "zenon-topology",
 ]
 
@@ -573,6 +585,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-core",
+ "zenon-identity",
  "zenon-planner",
  "zenon-pool",
  "zenon-storage",
@@ -589,6 +602,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "zenon-core",
+ "zenon-identity",
  "zenon-planner",
  "zenon-pool",
  "zenon-server",
@@ -657,6 +671,7 @@ dependencies = [
  "rustls-pemfile",
  "rustls-pki-types",
  "zenon-core",
+ "zenon-identity",
 ]
 
 [[package]]

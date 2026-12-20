@@ -22,6 +22,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
     let mut auth_kind = String::from("trust");
     let mut user = String::from("zenon");
     let mut password = String::new();
+    let mut root_password: Option<String> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -34,9 +35,10 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --l4-listen <addr>       Optional L4 32 KiB binary chunk listen address\n\
                      \x20 --data-dir <path>        Data directory (default ./zenon_data)\n\
                      \x20 --cores <n>              CPU core count (default 1)\n\
-                     \x20 --auth <trust|scram>     Authentication mode (default trust)\n\
+                     \x20 --auth <mode>            Authentication mode: trust|cleartext|scram|identity (default trust)\n\
                      \x20 --user <name>            Username for auth (default zenon)\n\
-                     \x20 --password <pass>        Password for scram/cleartext auth\n\
+                     \x20 --password <pass>        Password for scram/cleartext/identity auth\n\
+                     \x20 --root-password <pass>   Root password for identity auth (defaults to --password or 'zenon')\n\
                      \x20 --admin-addr <addr>      Optional HTTP admin listen address\n\
                      \x20 --seal-threshold <rows>  Hot row count threshold to auto-seal Cold-PAX\n\
                      \x20 --topology <mode>        Topology mode: standalone|quorum|local_async (default standalone)\n\
@@ -75,7 +77,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
             "--auth" => {
                 auth_kind = args
                     .next()
-                    .ok_or("--auth requires trust|scram|cleartext")?
+                    .ok_or("--auth requires trust|cleartext|scram|identity")?
                     .to_ascii_lowercase();
             }
             "--user" => {
@@ -83,6 +85,9 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
             }
             "--password" => {
                 password = args.next().ok_or("--password requires a password")?;
+            }
+            "--root-password" => {
+                root_password = Some(args.next().ok_or("--root-password requires a password")?);
             }
             "--admin-addr" => {
                 let val = args.next().ok_or("--admin-addr requires an address")?;
@@ -147,6 +152,13 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                 ScramCredentials::from_password_random_salt(&password, DEFAULT_SCRAM_ITERATIONS)
                     .map_err(|e| format!("failed to derive SCRAM credentials: {e}"))?;
             AuthMode::ScramSha256 { user, creds }
+        }
+        "identity" => {
+            let pw = root_password
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!password.is_empty()).then_some(password))
+                .unwrap_or_else(|| String::from("zenon"));
+            AuthMode::Identity { root_password: pw }
         }
         other => return Err(format!("unsupported --auth mode '{other}'")),
     };

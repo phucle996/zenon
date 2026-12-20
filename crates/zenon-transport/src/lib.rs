@@ -5,7 +5,7 @@ pub mod xdp;
 
 pub use proto::{
     ChunkTransport, L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqHeader, L4ReqOp,
-    decode_l4_req, encode_l4_req,
+    decode_l4_auth_payload, decode_l4_req, encode_l4_auth_payload, encode_l4_req,
 };
 pub use rdma::{
     QpState, RdmaCompletion, RdmaMemoryRegion, RdmaQueuePair, RdmaWorkReq, open_hardware_device,
@@ -262,5 +262,29 @@ mod tests {
             SteerAction::DropInvalidMagic
         );
         assert_eq!(steerer.classify_packet(&[1, 2]), SteerAction::PassToKernel);
+    }
+
+    #[test]
+    fn l4_auth_payload_roundtrip() {
+        assert_eq!(L4ReqOp::from_u8(8), Some(L4ReqOp::AuthPassword));
+
+        let mut payload = Vec::new();
+        encode_l4_auth_payload("alice", "s3cr3t!pw", &mut payload);
+        assert_eq!(
+            decode_l4_auth_payload(&payload).unwrap(),
+            ("alice", "s3cr3t!pw")
+        );
+
+        let mut frame = [0u8; 128];
+        let n = encode_l4_req(7, 0, 3, L4ReqOp::AuthPassword, &payload, &mut frame).unwrap();
+        let (hdr, body) = decode_l4_req(&frame[..n]).unwrap();
+        assert_eq!(hdr.op, L4ReqOp::AuthPassword as u8);
+        assert_eq!(
+            decode_l4_auth_payload(body).unwrap(),
+            ("alice", "s3cr3t!pw")
+        );
+
+        assert!(decode_l4_auth_payload(&[1]).is_err());
+        assert!(decode_l4_auth_payload(&payload[..payload.len() - 1]).is_err());
     }
 }

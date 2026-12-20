@@ -22,6 +22,7 @@ const OP_UPDATE_I64: u8 = 3;
 const OP_AGG_FULL: u8 = 4;
 const OP_AGG_FILTERED_GT_I64: u8 = 5;
 const OP_PING: u8 = 7;
+const OP_AUTH_PASSWORD: u8 = 8;
 
 const BENCH_TABLE: &[u8] = b"bench_oltp";
 
@@ -163,6 +164,15 @@ impl L4Conn {
 
     fn ping(&mut self) -> std::io::Result<usize> {
         self.roundtrip(OP_PING, &[])
+    }
+
+    fn auth_password(&mut self, user: &str, password: &str) -> std::io::Result<usize> {
+        let mut payload = Vec::with_capacity(4 + user.len() + password.len());
+        payload.extend_from_slice(&(user.len() as u16).to_le_bytes());
+        payload.extend_from_slice(user.as_bytes());
+        payload.extend_from_slice(&(password.len() as u16).to_le_bytes());
+        payload.extend_from_slice(password.as_bytes());
+        self.roundtrip(OP_AUTH_PASSWORD, &payload)
     }
 }
 
@@ -455,6 +465,9 @@ fn main() {
         let t0 = Instant::now();
         if use_l4 {
             let mut conn = L4Conn::connect(&addr).expect("connect l4");
+            if let Some(ref pw) = password {
+                conn.auth_password(&user, pw).expect("l4 auth");
+            }
             let _ = conn.sql_query("DROP TABLE IF EXISTS bench_oltp");
             conn.sql_query(
                 "CREATE TABLE bench_oltp (id BIGINT PRIMARY KEY, bucket INT NOT NULL, val BIGINT NOT NULL, note TEXT NOT NULL)",
@@ -534,7 +547,15 @@ fn main() {
 
             if use_l4 {
                 let mut conn = match L4Conn::connect(&addr) {
-                    Ok(c) => c,
+                    Ok(mut c) => {
+                        if let Some(ref pw) = password
+                            && c.auth_password(&user, pw).is_err()
+                        {
+                            total_errs.fetch_add(1, Ordering::Relaxed);
+                            return (lats, oltp_lats, scan_lats);
+                        }
+                        c
+                    }
                     Err(_) => {
                         total_errs.fetch_add(1, Ordering::Relaxed);
                         return (lats, oltp_lats, scan_lats);

@@ -19,6 +19,15 @@ pub enum Statement {
     Set { key: String, value: String },
     Show { key: String },
     Copy(CopyStmt),
+    CreateRole(CreateRoleStmt),
+    DropRole(DropRoleStmt),
+    CreateUser(CreateUserStmt),
+    DropUser { username: String },
+    Grant(GrantRevokeStmt),
+    Revoke(GrantRevokeStmt),
+    ResetPassword { username: String, password: String },
+    ShowRoles,
+    ShowUsers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +120,40 @@ pub struct CopyStmt {
     pub columns: Vec<String>,
     pub direction: CopyDirection,
     pub options: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRoleStmt {
+    pub name: String,
+    pub is_tenant: bool,
+    pub tenant_id: Option<u32>,
+    pub level: Option<u16>,
+    pub perms: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropRoleStmt {
+    pub name: String,
+    pub is_tenant: bool,
+    pub tenant_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateUserStmt {
+    pub username: String,
+    pub password: String,
+    pub role_name: String,
+    pub is_tenant: bool,
+    pub tenant_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantRevokeStmt {
+    pub perms: Vec<String>,
+    pub table: Option<String>,
+    pub role_name: String,
+    pub is_tenant: bool,
+    pub tenant_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -143,7 +143,13 @@ impl Parser {
                 | Keyword::Default
                 | Keyword::Copy
                 | Keyword::Transaction
-                | Keyword::Isolation => Ok(format!("{kw:?}").to_ascii_lowercase()),
+                | Keyword::Isolation
+                | Keyword::Global
+                | Keyword::Tenant
+                | Keyword::Role
+                | Keyword::User
+                | Keyword::Password
+                | Keyword::Permissions => Ok(format!("{kw:?}").to_ascii_lowercase()),
                 _ => Err(ZenonError::InvalidSql(format!(
                     "expected identifier, got keyword {:?} at offset {}",
                     kw, tok.pos
@@ -164,6 +170,77 @@ impl Parser {
                 "expected non-negative integer, got {:?} at offset {}",
                 other, tok.pos
             ))),
+        }
+    }
+
+    fn expect_u32(&mut self) -> Result<u32> {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::IntLit(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
+            other => Err(ZenonError::InvalidSql(format!(
+                "expected u32 integer, got {:?} at offset {}",
+                other, tok.pos
+            ))),
+        }
+    }
+
+    fn expect_u16(&mut self) -> Result<u16> {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::IntLit(v) if (0..=u16::MAX as i64).contains(&v) => Ok(v as u16),
+            other => Err(ZenonError::InvalidSql(format!(
+                "expected u16 integer, got {:?} at offset {}",
+                other, tok.pos
+            ))),
+        }
+    }
+
+    fn expect_string(&mut self) -> Result<String> {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::StringLit(s) => Ok(s),
+            other => Err(ZenonError::InvalidSql(format!(
+                "expected string literal, got {:?} at offset {}",
+                other, tok.pos
+            ))),
+        }
+    }
+
+    fn expect_perm(&mut self) -> Result<String> {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => Ok(s),
+            TokenKind::Keyword(kw) => Ok(format!("{kw:?}").to_ascii_lowercase()),
+            other => Err(ZenonError::InvalidSql(format!(
+                "expected permission name, got {:?} at offset {}",
+                other, tok.pos
+            ))),
+        }
+    }
+
+    fn parse_perm_list(&mut self) -> Result<Vec<String>> {
+        let mut perms = Vec::new();
+        loop {
+            perms.push(self.expect_perm()?);
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(perms)
+    }
+
+    fn parse_role_scope(&mut self) -> Result<(bool, Option<u32>)> {
+        if self.consume_kw(Keyword::Global) {
+            Ok((false, None))
+        } else if self.consume_kw(Keyword::Tenant) {
+            let tenant_id = if matches!(self.peek_kind(), TokenKind::IntLit(_)) {
+                Some(self.expect_u32()?)
+            } else {
+                None
+            };
+            Ok((true, tenant_id))
+        } else {
+            Ok((false, None))
         }
     }
 
@@ -192,10 +269,27 @@ impl Parser {
             TokenKind::Keyword(Keyword::Set) => self.parse_set(),
             TokenKind::Keyword(Keyword::Show) => {
                 self.advance();
+                if let TokenKind::Ident(s) = self.peek_kind() {
+                    if s.eq_ignore_ascii_case("roles") {
+                        self.advance();
+                        return Ok(Statement::ShowRoles);
+                    }
+                    if s.eq_ignore_ascii_case("users") {
+                        self.advance();
+                        return Ok(Statement::ShowUsers);
+                    }
+                }
                 let key = self.expect_ident()?;
                 Ok(Statement::Show { key })
             }
             TokenKind::Keyword(Keyword::Copy) => Ok(Statement::Copy(self.parse_copy()?)),
+            TokenKind::Keyword(Keyword::Grant) => {
+                Ok(Statement::Grant(self.parse_grant_revoke(true)?))
+            }
+            TokenKind::Keyword(Keyword::Revoke) => {
+                Ok(Statement::Revoke(self.parse_grant_revoke(false)?))
+            }
+            TokenKind::Keyword(Keyword::Alter) => self.parse_alter(),
             other => Err(ZenonError::InvalidSql(format!(
                 "unexpected token {:?} at start of statement (offset {})",
                 other,
@@ -341,6 +435,12 @@ impl Parser {
                 table,
             }));
         }
+        if self.consume_kw(Keyword::User) {
+            return Ok(Statement::CreateUser(self.parse_create_user()?));
+        }
+        if self.is_kw(Keyword::Global) || self.is_kw(Keyword::Tenant) || self.is_kw(Keyword::Role) {
+            return Ok(Statement::CreateRole(self.parse_create_role()?));
+        }
         let unique = self.consume_kw(Keyword::Unique);
         let local = self.consume_kw(Keyword::Local);
         if self.consume_kw(Keyword::Index) {
@@ -352,6 +452,85 @@ impl Parser {
             "unsupported CREATE target {:?}",
             self.peek_kind()
         )))
+    }
+
+    fn parse_create_role(&mut self) -> Result<CreateRoleStmt> {
+        let (is_tenant, tenant_id) = self.parse_role_scope()?;
+        self.expect_kw(Keyword::Role)?;
+        let name = self.expect_ident()?;
+        let level = if self.consume_kw(Keyword::Level) {
+            Some(self.expect_u16()?)
+        } else {
+            None
+        };
+        let perms = if self.consume_kw(Keyword::With) {
+            self.expect_kw(Keyword::Permissions)?;
+            self.parse_perm_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(CreateRoleStmt {
+            name,
+            is_tenant,
+            tenant_id,
+            level,
+            perms,
+        })
+    }
+
+    fn parse_create_user(&mut self) -> Result<CreateUserStmt> {
+        let username = self.expect_ident()?;
+        self.expect_kw(Keyword::Password)?;
+        let password = self.expect_string()?;
+        self.expect_kw(Keyword::Role)?;
+        let (is_tenant, tenant_id) = self.parse_role_scope()?;
+        let role_name = self.expect_ident()?;
+        Ok(CreateUserStmt {
+            username,
+            password,
+            role_name,
+            is_tenant,
+            tenant_id,
+        })
+    }
+
+    fn parse_grant_revoke(&mut self, is_grant: bool) -> Result<GrantRevokeStmt> {
+        if is_grant {
+            self.expect_kw(Keyword::Grant)?;
+        } else {
+            self.expect_kw(Keyword::Revoke)?;
+        }
+        let perms = self.parse_perm_list()?;
+        let table = if self.consume_kw(Keyword::On) {
+            self.expect_kw(Keyword::Table)?;
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        if is_grant {
+            self.expect_kw(Keyword::To)?;
+        } else {
+            self.expect_kw(Keyword::From)?;
+        }
+        let (is_tenant, tenant_id) = self.parse_role_scope()?;
+        self.expect_kw(Keyword::Role)?;
+        let role_name = self.expect_ident()?;
+        Ok(GrantRevokeStmt {
+            perms,
+            table,
+            role_name,
+            is_tenant,
+            tenant_id,
+        })
+    }
+
+    fn parse_alter(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Alter)?;
+        self.expect_kw(Keyword::User)?;
+        let username = self.expect_ident()?;
+        self.expect_kw(Keyword::Password)?;
+        let password = self.expect_string()?;
+        Ok(Statement::ResetPassword { username, password })
     }
 
     fn parse_create_table(&mut self) -> Result<CreateTableStmt> {
@@ -541,9 +720,24 @@ impl Parser {
             };
             let name = self.expect_ident()?;
             Ok(Statement::DropIndex(DropIndexStmt { if_exists, name }))
+        } else if self.consume_kw(Keyword::User) {
+            let username = self.expect_ident()?;
+            Ok(Statement::DropUser { username })
+        } else if self.is_kw(Keyword::Global)
+            || self.is_kw(Keyword::Tenant)
+            || self.is_kw(Keyword::Role)
+        {
+            let (is_tenant, tenant_id) = self.parse_role_scope()?;
+            self.expect_kw(Keyword::Role)?;
+            let name = self.expect_ident()?;
+            Ok(Statement::DropRole(DropRoleStmt {
+                name,
+                is_tenant,
+                tenant_id,
+            }))
         } else {
             Err(ZenonError::InvalidSql(
-                "DROP requires TABLE or INDEX".into(),
+                "DROP requires TABLE, INDEX, ROLE, or USER".into(),
             ))
         }
     }
@@ -1271,7 +1465,13 @@ impl Parser {
                 | Keyword::Work
                 | Keyword::Snapshot
                 | Keyword::Rollup
-                | Keyword::Default,
+                | Keyword::Default
+                | Keyword::Global
+                | Keyword::Tenant
+                | Keyword::Role
+                | Keyword::User
+                | Keyword::Password
+                | Keyword::Permissions,
             ) => {
                 let name = self.expect_ident()?;
                 if self.consume_kind(&TokenKind::Dot) {

@@ -7,11 +7,12 @@ pub mod program;
 pub mod scatter;
 
 pub use ast::{
-    AggFuncAst, BinOpAst, ColumnDefAst, CopyDirection, CopyStmt, CreateIndexStmt, CreateRollupStmt,
-    CreateSnapshotStmt, CreateTableStmt, CteDef, DeleteStmt, DropIndexStmt, DropTableStmt, Expr,
-    InsertStmt, IsolationLevel, JoinClause, JoinType, LiteralAst, OnConflictAction,
-    OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst, SelectItem, Statement,
-    TableRef, UnaryOpAst, UpdateStmt,
+    AggFuncAst, BinOpAst, ColumnDefAst, CopyDirection, CopyStmt, CreateIndexStmt, CreateRoleStmt,
+    CreateRollupStmt, CreateSnapshotStmt, CreateTableStmt, CreateUserStmt, CteDef, DeleteStmt,
+    DropIndexStmt, DropRoleStmt, DropTableStmt, Expr, GrantRevokeStmt, InsertStmt, IsolationLevel,
+    JoinClause, JoinType, LiteralAst, OnConflictAction, OnConflictClause, OrderByItem,
+    PartitionSpec, QueryStmt, RollupAggAst, SelectItem, Statement, TableRef, UnaryOpAst,
+    UpdateStmt,
 };
 pub use ir::{
     AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CtePlan, DdlPlan, OutputCol, ParamIdx,
@@ -20,7 +21,9 @@ pub use ir::{
 };
 pub use lexer::{Keyword, Token, TokenKind, lookup_keyword, tokenize};
 pub use parser::{parse_multi, parse_sql};
-pub use planner::{CatalogProvider, plan_sql, plan_sql_cached, plan_statement};
+pub use planner::{
+    CatalogProvider, plan_sql, plan_sql_cached, plan_statement, required_permission,
+};
 pub use program::{
     CompiledProgram, DmlWriteKind, OpCode, TxPlanKind, compile_plan, compile_sql, primary_table_id,
 };

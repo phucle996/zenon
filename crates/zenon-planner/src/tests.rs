@@ -866,3 +866,229 @@ fn scatter_tasks_from_topology_and_gather_partial_merge() {
         assert!(bytes <= CHUNK_MAX_BYTES);
     }
 }
+
+#[test]
+fn parse_rbac_ddl() {
+    assert_eq!(
+        parse_sql("CREATE GLOBAL ROLE admin LEVEL 100 WITH PERMISSIONS select, insert, all")
+            .unwrap(),
+        Statement::CreateRole(CreateRoleStmt {
+            name: "admin".into(),
+            is_tenant: false,
+            tenant_id: None,
+            level: Some(100),
+            perms: vec!["select".into(), "insert".into(), "all".into()],
+        })
+    );
+    assert_eq!(
+        parse_sql("create tenant 42 role app_rw level 50 with permissions select, update").unwrap(),
+        Statement::CreateRole(CreateRoleStmt {
+            name: "app_rw".into(),
+            is_tenant: true,
+            tenant_id: Some(42),
+            level: Some(50),
+            perms: vec!["select".into(), "update".into()],
+        })
+    );
+    assert_eq!(
+        parse_sql("CREATE ROLE reader").unwrap(),
+        Statement::CreateRole(CreateRoleStmt {
+            name: "reader".into(),
+            is_tenant: false,
+            tenant_id: None,
+            level: None,
+            perms: Vec::new(),
+        })
+    );
+    assert_eq!(
+        parse_sql("DROP TENANT 42 ROLE app_rw").unwrap(),
+        Statement::DropRole(DropRoleStmt {
+            name: "app_rw".into(),
+            is_tenant: true,
+            tenant_id: Some(42),
+        })
+    );
+    assert_eq!(
+        parse_sql("DROP GLOBAL ROLE admin").unwrap(),
+        Statement::DropRole(DropRoleStmt {
+            name: "admin".into(),
+            is_tenant: false,
+            tenant_id: None,
+        })
+    );
+    assert_eq!(
+        parse_sql("CREATE USER alice PASSWORD 's3cr3t' ROLE TENANT 7 analyst").unwrap(),
+        Statement::CreateUser(CreateUserStmt {
+            username: "alice".into(),
+            password: "s3cr3t".into(),
+            role_name: "analyst".into(),
+            is_tenant: true,
+            tenant_id: Some(7),
+        })
+    );
+    assert_eq!(
+        parse_sql("DROP USER alice").unwrap(),
+        Statement::DropUser {
+            username: "alice".into(),
+        }
+    );
+    assert_eq!(
+        parse_sql("GRANT SELECT, INSERT ON TABLE orders TO TENANT 7 ROLE analyst").unwrap(),
+        Statement::Grant(GrantRevokeStmt {
+            perms: vec!["select".into(), "insert".into()],
+            table: Some("orders".into()),
+            role_name: "analyst".into(),
+            is_tenant: true,
+            tenant_id: Some(7),
+        })
+    );
+    assert_eq!(
+        parse_sql("REVOKE DELETE FROM GLOBAL ROLE admin").unwrap(),
+        Statement::Revoke(GrantRevokeStmt {
+            perms: vec!["delete".into()],
+            table: None,
+            role_name: "admin".into(),
+            is_tenant: false,
+            tenant_id: None,
+        })
+    );
+    assert_eq!(
+        parse_sql("ALTER USER alice PASSWORD 'new_pw'").unwrap(),
+        Statement::ResetPassword {
+            username: "alice".into(),
+            password: "new_pw".into(),
+        }
+    );
+    assert_eq!(parse_sql("SHOW ROLES").unwrap(), Statement::ShowRoles);
+    assert_eq!(parse_sql("show users").unwrap(), Statement::ShowUsers);
+}
+
+#[test]
+fn classify_required_permission() {
+    use zenon_identity::PermMask;
+
+    let cases: [(&str, PermMask, Option<&str>); 24] = [
+        ("SELECT 1", PermMask::NONE, None),
+        ("SELECT version()", PermMask::NONE, None),
+        ("SELECT * FROM orders", PermMask::SELECT, Some("orders")),
+        (
+            "WITH x AS (SELECT * FROM orders) SELECT * FROM x",
+            PermMask::SELECT,
+            Some("orders"),
+        ),
+        (
+            "INSERT INTO orders (id) VALUES (1)",
+            PermMask::INSERT,
+            Some("orders"),
+        ),
+        (
+            "INSERT INTO orders (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
+            PermMask::INSERT,
+            Some("orders"),
+        ),
+        (
+            "INSERT INTO orders (id, amount) VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET amount = 20",
+            PermMask::INSERT | PermMask::UPDATE,
+            Some("orders"),
+        ),
+        (
+            "UPDATE orders SET amount = 5 WHERE id = 1",
+            PermMask::UPDATE,
+            Some("orders"),
+        ),
+        (
+            "DELETE FROM orders WHERE id = 1",
+            PermMask::DELETE,
+            Some("orders"),
+        ),
+        (
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY)",
+            PermMask::CREATE_TABLE,
+            Some("orders"),
+        ),
+        ("DROP TABLE orders", PermMask::DROP_TABLE, Some("orders")),
+        (
+            "CREATE INDEX idx_ord ON orders (id)",
+            PermMask::CREATE_INDEX,
+            Some("orders"),
+        ),
+        ("DROP INDEX idx_ord", PermMask::DROP_INDEX, None),
+        (
+            "CREATE MATERIALIZED ROLLUP r_ord ON orders (id) AS (COUNT(*))",
+            PermMask::CREATE_ROLLUP,
+            Some("orders"),
+        ),
+        (
+            "CREATE SNAPSHOT s1 ON orders",
+            PermMask::CREATE_SNAPSHOT,
+            Some("orders"),
+        ),
+        ("CREATE SNAPSHOT s2", PermMask::CREATE_SNAPSHOT, None),
+        ("COPY orders FROM STDIN", PermMask::COPY, Some("orders")),
+        (
+            "EXPLAIN SELECT * FROM orders",
+            PermMask::SELECT | PermMask::EXPLAIN,
+            Some("orders"),
+        ),
+        (
+            "CREATE ROLE r1 WITH PERMISSIONS select",
+            PermMask::CREATE_ROLE,
+            None,
+        ),
+        ("DROP ROLE r1", PermMask::DROP_ROLE, None),
+        (
+            "CREATE USER u1 PASSWORD 'pw' ROLE r1",
+            PermMask::CREATE_USER,
+            None,
+        ),
+        ("DROP USER u1", PermMask::DROP_USER, None),
+        (
+            "GRANT SELECT ON TABLE orders TO ROLE r1",
+            PermMask::GRANT_PERM,
+            None,
+        ),
+        ("BEGIN", PermMask::NONE, None),
+    ];
+
+    for (sql, expected_mask, expected_table) in cases {
+        let stmt = parse_sql(sql).unwrap();
+        assert_eq!(
+            required_permission(&stmt),
+            (expected_mask, expected_table),
+            "sql={sql}"
+        );
+    }
+
+    assert_eq!(
+        required_permission(&parse_sql("REVOKE SELECT FROM ROLE r1").unwrap()),
+        (PermMask::REVOKE_PERM, None)
+    );
+    assert_eq!(
+        required_permission(&parse_sql("ALTER USER u1 PASSWORD 'pw2'").unwrap()),
+        (PermMask::RESET_PASSWORD, None)
+    );
+    assert_eq!(
+        required_permission(&parse_sql("SHOW ROLES").unwrap()),
+        (PermMask::NONE, None)
+    );
+    assert_eq!(
+        required_permission(&parse_sql("SHOW USERS").unwrap()),
+        (PermMask::NONE, None)
+    );
+    assert_eq!(
+        required_permission(&parse_sql("COMMIT").unwrap()),
+        (PermMask::NONE, None)
+    );
+    assert_eq!(
+        required_permission(&parse_sql("ROLLBACK").unwrap()),
+        (PermMask::NONE, None)
+    );
+    assert_eq!(
+        required_permission(&parse_sql("SET search_path = public").unwrap()),
+        (PermMask::NONE, None)
+    );
+    assert_eq!(
+        required_permission(&parse_sql("SHOW server_version").unwrap()),
+        (PermMask::NONE, None)
+    );
+}

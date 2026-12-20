@@ -5,7 +5,7 @@ pub mod startup;
 
 pub use auth::{
     AuthCredential, AuthOutcome, AuthSession, DEFAULT_SCRAM_ITERATIONS, SCRAM_MECHANISM,
-    ScramCredentials, ScramServer,
+    ScramClient, ScramCredentials, ScramServer,
 };
 pub use codec::{
     FormatCode, FrontendMsg, MAX_FRONTEND_MSG_LEN, PrebakedRowDesc, RowDescField, SqlState,

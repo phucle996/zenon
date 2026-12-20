@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
@@ -12,19 +12,26 @@ use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    BootstrapHardwareProfile, CoreId, KernelCapabilities, LinuxKernelEnv, Lsn, RaftTerm, Result,
-    SpscRing, TenantId, TxId, Value, ZenonError, configure_shadow_thread, pin_thread_to_core,
-    probe::bootstrap_probe,
+    BootstrapHardwareProfile, ColType, CoreId, KernelCapabilities, LinuxKernelEnv, Lsn, RaftTerm,
+    Result, SpscRing, TenantId, TxId, Value, ZenonError, configure_shadow_thread,
+    pin_thread_to_core, probe::bootstrap_probe,
 };
-use zenon_planner::{OutputCol, PlanCache};
+use zenon_identity::{
+    ActorContext, AuthRateLimiter, IdentityEngine, IdentityOp, PermMask, RoleId,
+    SessionIdentityCache, UserId, check_base_perm_fast, check_perm_fast, decode_identity_op,
+    verify_password_direct,
+};
+use zenon_planner::{
+    CatalogProvider, OutputCol, PlanCache, Statement, parse_sql, required_permission,
+};
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager, set_current_thread_lane};
 use zenon_storage::CowSnapshotManifest;
 use zenon_topology::{
     EntryPayload, NodeId, RaftConfig, TopologyMode, TopologySnapshot, TopologyWatch,
 };
 use zenon_transport::{
-    L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqOp, SockListener, decode_l4_req,
-    tune_accepted_socket,
+    L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqOp, SockListener,
+    decode_l4_auth_payload, decode_l4_req, tune_accepted_socket,
 };
 use zenon_wal::WalConfig;
 use zenon_wire::{
@@ -76,6 +83,16 @@ pub enum AuthMode {
         user: String,
         creds: ScramCredentials,
     },
+    Identity {
+        root_password: String,
+    },
+}
+
+impl AuthMode {
+    #[inline(always)]
+    pub const fn is_identity(&self) -> bool {
+        matches!(self, Self::Identity { .. })
+    }
 }
 
 #[derive(Clone)]
@@ -426,6 +443,13 @@ enum WriteReq {
         params: Vec<Value>,
         meta: ReplyMeta,
     },
+    RbacDdl {
+        worker_id: usize,
+        handle: ConnHandle,
+        actor: ActorContext,
+        stmt: Box<Statement>,
+        meta: ReplyMeta,
+    },
     UpdateI64 {
         worker_id: usize,
         handle: ConnHandle,
@@ -451,6 +475,7 @@ pub(crate) struct WriteReply {
 #[derive(Default)]
 struct ConnAux {
     tls: Option<rustls::ServerConnection>,
+    pending_user: Option<(UserId, String)>,
     stmt_output_cols: HashMap<String, Vec<OutputCol>>,
     session_vars: HashMap<String, String>,
     pending_simple: VecDeque<String>,
@@ -466,6 +491,9 @@ struct WorkerCtx<'a> {
     admission: &'a SharedAdmission,
     read_snapshot: &'a ArcSwap<ReadSnapshot>,
     raft_view: &'a LocalRaftView,
+    identity: &'a IdentityEngine,
+    rate_limiter: &'a Mutex<AuthRateLimiter>,
+    forward_pool: &'a ZenonPoolManager<PgForwardConn>,
     metrics: &'a WorkerReadMetrics,
     to_writer: &'a SpscRing<WriteReq>,
     plan_cache: &'a mut PlanCache,
@@ -590,6 +618,19 @@ impl ZenonServer {
             1,
             PoolConfig::default(),
         ));
+        let identity = match &cfg.auth {
+            AuthMode::Identity { root_password } => {
+                std::fs::create_dir_all(&cfg.data_dir)?;
+                Arc::new(IdentityEngine::new_with_root(
+                    root_password,
+                    Some(cfg.data_dir.join("identity.bin")),
+                )?)
+            }
+            AuthMode::Trust | AuthMode::Cleartext { .. } | AuthMode::ScramSha256 { .. } => {
+                Arc::new(IdentityEngine::new_with_root("zenon", None)?)
+            }
+        };
+        let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
 
         let init_peer_str = cfg
             .peer_listen_addr
@@ -661,6 +702,7 @@ impl ZenonServer {
         let wr_watch = topology_watch.clone();
         let wr_view = Arc::clone(&local_raft_view);
         let wr_pool = Arc::clone(&forward_pool);
+        let wr_identity = Arc::clone(&identity);
         let wr_in_rings = to_writer_rings.clone();
         let wr_out_rings = reply_rings.clone();
         let wr_out_efds = worker_reply_efds.clone();
@@ -680,6 +722,7 @@ impl ZenonServer {
                         wr_watch,
                         wr_view,
                         wr_pool,
+                        wr_identity,
                         forward_tx,
                         forwarded_reply_rx,
                         wr_in_rings,
@@ -725,6 +768,9 @@ impl ZenonServer {
             let w_adm = Arc::clone(&admission);
             let w_snap = Arc::clone(&read_snapshot);
             let w_view = Arc::clone(&local_raft_view);
+            let w_identity = Arc::clone(&identity);
+            let w_rate_limiter = Arc::clone(&rate_limiter);
+            let w_pool = Arc::clone(&forward_pool);
             let w_to_writer = Arc::clone(&to_writer_rings[worker_id]);
             let w_reply_ring = Arc::clone(&reply_rings[worker_id]);
             let w_reply_efd = Arc::clone(&worker_reply_efds[worker_id]);
@@ -745,6 +791,9 @@ impl ZenonServer {
                         w_adm,
                         w_snap,
                         w_view,
+                        w_identity,
+                        w_rate_limiter,
+                        w_pool,
                         w_to_writer,
                         w_reply_ring,
                         w_reply_efd,
@@ -780,6 +829,7 @@ impl ZenonServer {
             let ad_wake = Arc::clone(&writer_wake);
             let ad_watch = topology_watch.clone();
             let ad_view = Arc::clone(&local_raft_view);
+            let ad_identity = Arc::clone(&identity);
             Some(
                 thread::Builder::new()
                     .name("zenon-admin".into())
@@ -793,6 +843,7 @@ impl ZenonServer {
                             ad_wake,
                             ad_watch,
                             ad_view,
+                            ad_identity,
                         );
                     })?,
             )
@@ -969,6 +1020,437 @@ struct PendingRead {
     deadline: Instant,
 }
 
+struct PendingMetaProposal {
+    lsn: Option<(RaftTerm, Lsn)>,
+    op_bytes: Vec<u8>,
+    worker_id: usize,
+    handle: ConnHandle,
+    meta: ReplyMeta,
+    command_tag: &'static str,
+    deadline: Instant,
+    last_send: Instant,
+}
+
+#[inline]
+fn query_error_sqlstate(err: &ZenonError) -> SqlState {
+    match err {
+        ZenonError::AuthFailed(_) => SqlState::InsufficientPrivilege,
+        other => SqlState::from_zenon_error(other),
+    }
+}
+
+fn rbac_ok_result(tag: &'static str) -> ExecResult {
+    ExecResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        rows_affected: 0,
+        command_tag: tag.into(),
+        batches_yielded: 0,
+    }
+}
+
+fn exec_show_roles(identity: &IdentityEngine, actor: &ActorContext) -> Result<ExecResult> {
+    let roles = identity.list_visible_roles(actor)?;
+    let rows = roles
+        .into_iter()
+        .map(|r| {
+            vec![
+                Value::Int64(i64::from(r.role_id.0)),
+                Value::Text(if r.is_tenant { "tenant" } else { "global" }.into()),
+                Value::Int64(i64::from(r.tenant_id)),
+                Value::Text(r.role_name),
+                Value::Text(format!("0x{:016x}", r.base_mask.0)),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let count = rows.len() as u64;
+    Ok(ExecResult {
+        columns: vec![
+            OutputCol {
+                name: "role_id".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "scope".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "tenant_id".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "role_name".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "base_mask_hex".into(),
+                col_type: ColType::Text,
+            },
+        ],
+        rows,
+        rows_affected: count,
+        command_tag: "SHOW ROLES".into(),
+        batches_yielded: 0,
+    })
+}
+
+fn exec_show_users(identity: &IdentityEngine, actor: &ActorContext) -> Result<ExecResult> {
+    let users = identity.list_visible_users(actor)?;
+    let rows = users
+        .into_iter()
+        .map(|u| {
+            vec![
+                Value::Int64(i64::from(u.user_id.0)),
+                Value::Int64(i64::from(u.tenant_id)),
+                Value::Int64(i64::from(u.role_id.0)),
+                Value::Text(u.username),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let count = rows.len() as u64;
+    Ok(ExecResult {
+        columns: vec![
+            OutputCol {
+                name: "user_id".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "tenant_id".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "role_id".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "username".into(),
+                col_type: ColType::Text,
+            },
+        ],
+        rows,
+        rows_affected: count,
+        command_tag: "SHOW USERS".into(),
+        batches_yielded: 0,
+    })
+}
+
+fn identity_op_affected_tenant(identity: &IdentityEngine, op_bytes: &[u8]) -> Option<u32> {
+    let Ok(op) = decode_identity_op(op_bytes) else {
+        return None;
+    };
+    match op {
+        IdentityOp::CreateRole {
+            role_id, tenant_id, ..
+        }
+        | IdentityOp::DropRole { role_id, tenant_id }
+        | IdentityOp::GrantPerm {
+            role_id, tenant_id, ..
+        }
+        | IdentityOp::RevokePerm {
+            role_id, tenant_id, ..
+        }
+        | IdentityOp::CreateUser {
+            role_id, tenant_id, ..
+        } => {
+            if role_id.is_global() {
+                None
+            } else {
+                Some(tenant_id)
+            }
+        }
+        IdentityOp::DropUser { user_id } | IdentityOp::ResetPassword { user_id, .. } => {
+            let snap = identity.snapshot_guard();
+            snap.user_slot(user_id).and_then(|u| {
+                if u.role_id.is_global() {
+                    None
+                } else {
+                    Some(u.tenant_id)
+                }
+            })
+        }
+    }
+}
+
+fn exec_rbac_ddl_standalone(
+    identity: &IdentityEngine,
+    engine: &ZenonEngine<LinuxKernelEnv>,
+    pool: &ZenonPoolManager<PgForwardConn>,
+    actor: &ActorContext,
+    stmt: &Statement,
+) -> Result<ExecResult> {
+    match stmt {
+        Statement::CreateRole(s) => {
+            let mask = PermMask::parse_perm_list(&s.perms)?;
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let (rid, ep) =
+                identity.create_role(actor, &s.name, s.is_tenant, tenant_id, s.level, mask)?;
+            let affected = if rid.is_global() {
+                None
+            } else {
+                Some(tenant_id)
+            };
+            pool.on_identity_epoch_change(ep, affected);
+            Ok(rbac_ok_result("CREATE ROLE"))
+        }
+        Statement::DropRole(s) => {
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let ep = identity.drop_role(actor, role_id, tenant_id)?;
+            let affected = if role_id.is_global() {
+                None
+            } else {
+                Some(tenant_id)
+            };
+            pool.on_identity_epoch_change(ep, affected);
+            Ok(rbac_ok_result("DROP ROLE"))
+        }
+        Statement::CreateUser(s) => {
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.role_name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let (_, ep) =
+                identity.create_user(actor, &s.username, &s.password, role_id, tenant_id)?;
+            let affected = if role_id.is_global() {
+                None
+            } else {
+                Some(tenant_id)
+            };
+            pool.on_identity_epoch_change(ep, affected);
+            Ok(rbac_ok_result("CREATE USER"))
+        }
+        Statement::DropUser { username } => {
+            let snap = identity.snapshot();
+            let user_id = snap
+                .resolve_user_id(username)
+                .ok_or_else(|| ZenonError::NotFound("user not found".into()))?;
+            let affected = snap.user_slot(user_id).and_then(|u| {
+                if u.role_id.is_global() {
+                    None
+                } else {
+                    Some(u.tenant_id)
+                }
+            });
+            let ep = identity.drop_user(actor, user_id)?;
+            pool.on_identity_epoch_change(ep, affected);
+            Ok(rbac_ok_result("DROP USER"))
+        }
+        Statement::Grant(s) => {
+            let mask = PermMask::parse_perm_list(&s.perms)?;
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.role_name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let table_id =
+                match &s.table {
+                    Some(t) => Some(engine.table_id_by_name(t).ok_or_else(|| {
+                        ZenonError::NotFound(format!("table '{t}' does not exist"))
+                    })?),
+                    None => None,
+                };
+            let ep = identity.grant_perm(actor, role_id, tenant_id, table_id, mask)?;
+            let affected = if role_id.is_global() {
+                None
+            } else {
+                Some(tenant_id)
+            };
+            pool.on_identity_epoch_change(ep, affected);
+            Ok(rbac_ok_result("GRANT"))
+        }
+        Statement::Revoke(s) => {
+            let mask = PermMask::parse_perm_list(&s.perms)?;
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.role_name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let table_id =
+                match &s.table {
+                    Some(t) => Some(engine.table_id_by_name(t).ok_or_else(|| {
+                        ZenonError::NotFound(format!("table '{t}' does not exist"))
+                    })?),
+                    None => None,
+                };
+            let ep = identity.revoke_perm(actor, role_id, tenant_id, table_id, mask)?;
+            let affected = if role_id.is_global() {
+                None
+            } else {
+                Some(tenant_id)
+            };
+            pool.on_identity_epoch_change(ep, affected);
+            Ok(rbac_ok_result("REVOKE"))
+        }
+        Statement::ResetPassword { username, password } => {
+            let snap = identity.snapshot();
+            let user_id = snap
+                .resolve_user_id(username)
+                .ok_or_else(|| ZenonError::NotFound("user not found".into()))?;
+            let affected = snap.user_slot(user_id).and_then(|u| {
+                if u.role_id.is_global() {
+                    None
+                } else {
+                    Some(u.tenant_id)
+                }
+            });
+            let ep = identity.reset_password(actor, user_id, password)?;
+            pool.on_identity_epoch_change(ep, affected);
+            Ok(rbac_ok_result("ALTER USER"))
+        }
+        _ => Err(ZenonError::InvalidSql("unsupported RBAC statement".into())),
+    }
+}
+
+fn prepare_rbac_ddl_op(
+    identity: &IdentityEngine,
+    engine: &ZenonEngine<LinuxKernelEnv>,
+    actor: &ActorContext,
+    stmt: &Statement,
+) -> Result<(Vec<u8>, &'static str)> {
+    match stmt {
+        Statement::CreateRole(s) => {
+            let mask = PermMask::parse_perm_list(&s.perms)?;
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let (_, op) = identity.prepare_create_role(
+                actor,
+                &s.name,
+                s.is_tenant,
+                tenant_id,
+                s.level,
+                mask,
+            )?;
+            Ok((op, "CREATE ROLE"))
+        }
+        Statement::DropRole(s) => {
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let op = identity.prepare_drop_role(actor, role_id, tenant_id)?;
+            Ok((op, "DROP ROLE"))
+        }
+        Statement::CreateUser(s) => {
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.role_name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let (_, op) = identity.prepare_create_user(
+                actor,
+                &s.username,
+                &s.password,
+                role_id,
+                tenant_id,
+            )?;
+            Ok((op, "CREATE USER"))
+        }
+        Statement::DropUser { username } => {
+            let snap = identity.snapshot();
+            let user_id = snap
+                .resolve_user_id(username)
+                .ok_or_else(|| ZenonError::NotFound("user not found".into()))?;
+            let op = identity.prepare_drop_user(actor, user_id)?;
+            Ok((op, "DROP USER"))
+        }
+        Statement::Grant(s) => {
+            let mask = PermMask::parse_perm_list(&s.perms)?;
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.role_name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let table_id =
+                match &s.table {
+                    Some(t) => Some(engine.table_id_by_name(t).ok_or_else(|| {
+                        ZenonError::NotFound(format!("table '{t}' does not exist"))
+                    })?),
+                    None => None,
+                };
+            let op = identity.prepare_grant_perm(actor, role_id, tenant_id, table_id, mask)?;
+            Ok((op, "GRANT"))
+        }
+        Statement::Revoke(s) => {
+            let mask = PermMask::parse_perm_list(&s.perms)?;
+            let tenant_id = if s.is_tenant {
+                s.tenant_id.unwrap_or(actor.tenant_id)
+            } else {
+                0
+            };
+            let lookup = s.is_tenant.then_some(tenant_id);
+            let snap = identity.snapshot();
+            let role_id = snap
+                .resolve_role_id(&s.role_name, lookup)
+                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+            let table_id =
+                match &s.table {
+                    Some(t) => Some(engine.table_id_by_name(t).ok_or_else(|| {
+                        ZenonError::NotFound(format!("table '{t}' does not exist"))
+                    })?),
+                    None => None,
+                };
+            let op = identity.prepare_revoke_perm(actor, role_id, tenant_id, table_id, mask)?;
+            Ok((op, "REVOKE"))
+        }
+        Statement::ResetPassword { username, password } => {
+            let snap = identity.snapshot();
+            let user_id = snap
+                .resolve_user_id(username)
+                .ok_or_else(|| ZenonError::NotFound("user not found".into()))?;
+            let op = identity.prepare_reset_password(actor, user_id, password)?;
+            Ok((op, "ALTER USER"))
+        }
+        _ => Err(ZenonError::InvalidSql("unsupported RBAC statement".into())),
+    }
+}
+
 fn push_reply_to_worker(
     worker_id: usize,
     mut reply: WriteReply,
@@ -1011,6 +1493,7 @@ fn run_writer_core(
     topology_watch: TopologyWatch,
     local_raft_view: Arc<LocalRaftView>,
     forward_pool: Arc<ZenonPoolManager<PgForwardConn>>,
+    identity: Arc<IdentityEngine>,
     forward_tx: Option<mpsc::Sender<ForwardReq>>,
     forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
     in_rings: Vec<Arc<SpscRing<WriteReq>>>,
@@ -1075,6 +1558,7 @@ fn run_writer_core(
     let mut batch_dirty_keys: Vec<(zenon_core::TableId, Vec<u8>)> = Vec::with_capacity(128);
     let mut notify_workers = vec![false; worker_count];
     let mut pending_proposals: VecDeque<PendingProposal> = VecDeque::new();
+    let mut pending_meta_proposals: Vec<PendingMetaProposal> = Vec::new();
     let mut pending_reads: Vec<PendingRead> = Vec::new();
     let mut tx_buffered_stmts: HashMap<TxId, Vec<ReplicatedStmt>> = HashMap::new();
     let mut shadow_stats = ShadowCounters {
@@ -1093,6 +1577,82 @@ fn run_writer_core(
             let now_ns = monotonic_now_ns();
             if cl.poll_and_step(now_ns) {
                 did_work = true;
+            }
+            let id_ops = cl.drain_identity_ops();
+            if !id_ops.is_empty() {
+                did_work = true;
+                for op_bytes in id_ops {
+                    let affected_tenant = identity_op_affected_tenant(&identity, &op_bytes);
+                    let apply_res = identity.apply_replicated_op(&op_bytes);
+                    if let Ok(new_epoch) = apply_res {
+                        forward_pool.on_identity_epoch_change(new_epoch, affected_tenant);
+                    }
+                    if let Some(pos) = pending_meta_proposals
+                        .iter()
+                        .position(|p| p.op_bytes == op_bytes)
+                    {
+                        let done = pending_meta_proposals.remove(pos);
+                        let reply_res = apply_res.map(|_| rbac_ok_result(done.command_tag));
+                        push_reply_to_worker(
+                            done.worker_id,
+                            WriteReply {
+                                handle: done.handle,
+                                meta: done.meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: reply_res,
+                            },
+                            &out_rings,
+                            &out_efds,
+                            &mut notify_workers,
+                        );
+                    }
+                }
+                flush_worker_signals(&out_efds, &mut notify_workers);
+            }
+            if !pending_meta_proposals.is_empty() {
+                let now_inst = Instant::now();
+                let mut idx = 0usize;
+                while idx < pending_meta_proposals.len() {
+                    if now_inst >= pending_meta_proposals[idx].deadline {
+                        let expired = pending_meta_proposals.remove(idx);
+                        did_work = true;
+                        push_reply_to_worker(
+                            expired.worker_id,
+                            WriteReply {
+                                handle: expired.handle,
+                                meta: expired.meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: Err(ZenonError::Timeout(
+                                    "meta-raft identity proposal timed out".into(),
+                                )),
+                            },
+                            &out_rings,
+                            &out_efds,
+                            &mut notify_workers,
+                        );
+                        continue;
+                    }
+                    if pending_meta_proposals[idx].lsn.is_none()
+                        && pending_meta_proposals[idx].last_send.elapsed()
+                            >= Duration::from_millis(120)
+                    {
+                        if cl.is_meta_leader() {
+                            let bytes = pending_meta_proposals[idx].op_bytes.clone();
+                            if let Ok((term, lsn)) = cl.propose_identity_op(bytes, now_ns) {
+                                pending_meta_proposals[idx].lsn = Some((term, lsn));
+                            }
+                        } else {
+                            let _ = cl.forward_identity_op_to_meta_leader(
+                                &pending_meta_proposals[idx].op_bytes,
+                            );
+                        }
+                        pending_meta_proposals[idx].last_send = now_inst;
+                    }
+                    idx += 1;
+                }
+                flush_worker_signals(&out_efds, &mut notify_workers);
             }
         }
 
@@ -1219,6 +1779,76 @@ fn run_writer_core(
                             tx_buffered_stmts.remove(&tx_id);
                             engine.abort_tx(tx_id);
                         }
+                        WriteReq::RbacDdl {
+                            worker_id,
+                            handle,
+                            actor,
+                            stmt,
+                            meta,
+                        } => match prepare_rbac_ddl_op(&identity, &engine, &actor, &stmt) {
+                            Ok((op_bytes, command_tag)) => {
+                                let now_inst = Instant::now();
+                                let deadline = now_inst + Duration::from_secs(5);
+                                if cl.is_meta_leader() {
+                                    match cl.propose_identity_op(op_bytes.clone(), now_ns) {
+                                        Ok((term, lsn)) => {
+                                            pending_meta_proposals.push(PendingMetaProposal {
+                                                lsn: Some((term, lsn)),
+                                                op_bytes,
+                                                worker_id,
+                                                handle,
+                                                meta,
+                                                command_tag,
+                                                deadline,
+                                                last_send: now_inst,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            push_reply_to_worker(
+                                                worker_id,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx: None,
+                                                    tx_still_pending: false,
+                                                    result: Err(e),
+                                                },
+                                                &out_rings,
+                                                &out_efds,
+                                                &mut notify_workers,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    let _ = cl.forward_identity_op_to_meta_leader(&op_bytes);
+                                    pending_meta_proposals.push(PendingMetaProposal {
+                                        lsn: None,
+                                        op_bytes,
+                                        worker_id,
+                                        handle,
+                                        meta,
+                                        command_tag,
+                                        deadline,
+                                        last_send: now_inst,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                push_reply_to_worker(
+                                    worker_id,
+                                    WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: None,
+                                        tx_still_pending: false,
+                                        result: Err(e),
+                                    },
+                                    &out_rings,
+                                    &out_efds,
+                                    &mut notify_workers,
+                                );
+                            }
+                        },
                         WriteReq::UpdateI64 {
                             worker_id,
                             handle,
@@ -2074,6 +2704,32 @@ fn run_writer_core(
                     WriteReq::AbortTx { tx_id } => {
                         engine.abort_tx(tx_id);
                     }
+                    WriteReq::RbacDdl {
+                        worker_id,
+                        handle,
+                        actor,
+                        stmt,
+                        meta,
+                    } => {
+                        let res = exec_rbac_ddl_standalone(
+                            &identity,
+                            &engine,
+                            &forward_pool,
+                            &actor,
+                            &stmt,
+                        );
+                        pending_replies.push((
+                            worker_id,
+                            false,
+                            WriteReply {
+                                handle,
+                                meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: res,
+                            },
+                        ));
+                    }
                     WriteReq::UpdateI64 {
                         worker_id,
                         handle,
@@ -2220,6 +2876,9 @@ fn run_writer_core(
 struct L4Conn {
     fd: RawFd,
     generation: u32,
+    peer_ip: IpAddr,
+    l4_identity: SessionIdentityCache,
+    l4_authenticated: bool,
     read_buf: Vec<u8>,
     read_pos: usize,
     write_buf: Vec<u8>,
@@ -2276,7 +2935,13 @@ impl L4ConnSlab {
         self.active
     }
 
-    fn allocate(&mut self, fd: RawFd) -> Option<ConnHandle> {
+    fn allocate(
+        &mut self,
+        fd: RawFd,
+        peer_ip: IpAddr,
+        require_auth: bool,
+        init_epoch: u64,
+    ) -> Option<ConnHandle> {
         if self.active >= self.max_conns {
             return None;
         }
@@ -2285,6 +2950,9 @@ impl L4ConnSlab {
         let conn = L4Conn {
             fd,
             generation,
+            peer_ip,
+            l4_identity: SessionIdentityCache::root(init_epoch),
+            l4_authenticated: !require_auth,
             read_buf: Vec::with_capacity(CHUNK_SLOT_BYTES),
             read_pos: 0,
             write_buf: Vec::with_capacity(CHUNK_SLOT_BYTES),
@@ -2344,6 +3012,9 @@ fn run_frontline_worker(
     admission: Arc<SharedAdmission>,
     read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
     raft_view: Arc<LocalRaftView>,
+    identity: Arc<IdentityEngine>,
+    rate_limiter: Arc<Mutex<AuthRateLimiter>>,
+    forward_pool: Arc<ZenonPoolManager<PgForwardConn>>,
     to_writer: Arc<SpscRing<WriteReq>>,
     reply_ring: Arc<SpscRing<WriteReply>>,
     reply_efd: Arc<EventFd>,
@@ -2459,6 +3130,9 @@ fn run_frontline_worker(
             admission: &admission,
             read_snapshot: &read_snapshot,
             raft_view: &raft_view,
+            identity: &identity,
+            rate_limiter: &rate_limiter,
+            forward_pool: &forward_pool,
             metrics: &metrics,
             to_writer: &to_writer,
             plan_cache: &mut plan_cache,
@@ -2505,7 +3179,13 @@ fn run_frontline_worker(
         if let (Some(l4_l), Some(idx)) = (l4_listener.as_ref(), l4_listen_poll_idx)
             && (poll_fds[idx].revents & libc::POLLIN) != 0
         {
-            accept_pending_l4(l4_l, &mut l4_slab, &mut l4_active_handles);
+            accept_pending_l4(
+                l4_l,
+                &mut l4_slab,
+                &mut l4_active_handles,
+                cfg.auth.is_identity(),
+                identity.epoch(),
+            );
             metrics.active_connections.store(
                 slab.active_count() + l4_slab.active_count(),
                 Ordering::Relaxed,
@@ -2707,7 +3387,7 @@ fn handle_writer_reply(
                     update_tx_state_from_reply(slot, reply.conn_tx, reply.tx_still_pending);
                     encode_error_response(
                         "ERROR",
-                        SqlState::from_zenon_error(&e),
+                        query_error_sqlstate(&e),
                         &e.to_string(),
                         None,
                         &mut slot.write_buf,
@@ -2750,7 +3430,7 @@ fn handle_writer_reply(
                 update_tx_state_from_reply(slot, reply.conn_tx, reply.tx_still_pending);
                 encode_error_response(
                     "ERROR",
-                    SqlState::from_zenon_error(&e),
+                    query_error_sqlstate(&e),
                     &e.to_string(),
                     None,
                     &mut slot.write_buf,
@@ -2772,6 +3452,25 @@ fn handle_writer_reply(
     false
 }
 
+fn peer_ip_from_sockaddr(storage: &libc::sockaddr_storage) -> IpAddr {
+    match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            // SAFETY: ss_family == AF_INET guarantees storage holds a valid sockaddr_in.
+            let sin =
+                unsafe { &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
+            IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: ss_family == AF_INET6 guarantees storage holds a valid sockaddr_in6.
+            let sin6 = unsafe {
+                &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6)
+            };
+            IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr))
+        }
+        _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
 fn accept_pending(
     listen_fd: i32,
     slab: &mut ConnSlab,
@@ -2780,12 +3479,15 @@ fn accept_pending(
     next_pid: &mut i32,
 ) {
     loop {
-        // SAFETY: listen_fd is a valid non-blocking listening socket.
+        // SAFETY: sockaddr_storage is a plain C struct safe to zero-initialize.
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: listen_fd is a valid non-blocking listening socket; storage/addr_len are valid out-params.
         let client_fd = unsafe {
             libc::accept4(
                 listen_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                (&raw mut storage).cast::<libc::sockaddr>(),
+                &raw mut addr_len,
                 libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
             )
         };
@@ -2799,6 +3501,7 @@ fn accept_pending(
             break;
         }
         tune_accepted_socket(client_fd);
+        let peer_ip = peer_ip_from_sockaddr(&storage);
         let pid = *next_pid;
         *next_pid = next_pid.wrapping_add(1);
         let cancel_key = CancelKey {
@@ -2806,6 +3509,9 @@ fn accept_pending(
             secret_key: pid.wrapping_mul(0x045d_9f3b),
         };
         if let Some(handle) = slab.allocate(client_fd, cancel_key) {
+            if let Some(slot) = slab.get_mut(handle) {
+                slot.peer_ip = peer_ip;
+            }
             aux_map.insert(handle.index, ConnAux::default());
             active_handles.push(handle);
         } else {
@@ -3036,7 +3742,7 @@ fn process_conn_frames(
                 Ok(None) => return,
                 Ok(Some((pkt, consumed))) => {
                     slot.consume_read(consumed);
-                    handle_startup_packet(slot, aux, ctx.admission, ctx.cfg, pkt);
+                    handle_startup_packet(slot, aux, ctx, pkt);
                 }
                 Err(e) => {
                     encode_error_response(
@@ -3081,9 +3787,54 @@ fn process_conn_frames(
                     {
                         Ok(AuthOutcome::Continue) => {}
                         Ok(AuthOutcome::Authenticated) => {
-                            finish_authentication(slot);
+                            if let Some((user_id, username)) = aux.pending_user.take() {
+                                ctx.rate_limiter
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_success(&username, slot.peer_ip);
+                                let id_snap = ctx.identity.snapshot_guard();
+                                match id_snap.refresh_session(user_id) {
+                                    Ok(cache) => {
+                                        let new_tid = TenantId(cache.tenant_id);
+                                        if slot.admitted && slot.tenant_id != new_tid {
+                                            ctx.admission.release_connection(slot.tenant_id);
+                                            if let Err(adm_err) =
+                                                ctx.admission.admit_connection(new_tid)
+                                            {
+                                                slot.admitted = false;
+                                                adm_err.write_error_response(&mut slot.write_buf);
+                                                aux.closing = true;
+                                                return;
+                                            }
+                                            slot.tenant_id = new_tid;
+                                        }
+                                        slot.identity = cache;
+                                        finish_authentication(slot);
+                                    }
+                                    Err(_) => {
+                                        encode_error_response(
+                                            "FATAL",
+                                            SqlState::InvalidPassword,
+                                            "session revoked",
+                                            None,
+                                            &mut slot.write_buf,
+                                        );
+                                        aux.closing = true;
+                                        return;
+                                    }
+                                }
+                            } else {
+                                slot.identity = SessionIdentityCache::root(ctx.identity.epoch());
+                                finish_authentication(slot);
+                            }
                         }
                         Err(e) => {
+                            if let Some((_, username)) = aux.pending_user.take() {
+                                ctx.rate_limiter
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_failure(&username, slot.peer_ip, wall_clock_ms());
+                            }
                             encode_error_response(
                                 "FATAL",
                                 SqlState::from_zenon_error(&e),
@@ -3230,13 +3981,12 @@ fn process_conn_frames(
 fn handle_startup_packet(
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    admission: &SharedAdmission,
-    cfg: &ServerConfig,
+    ctx: &WorkerCtx<'_>,
     pkt: StartupPacket,
 ) {
     match pkt {
         StartupPacket::SslRequest => {
-            if let Some(tls_cfg) = &cfg.tls_config {
+            if let Some(tls_cfg) = &ctx.cfg.tls_config {
                 write_ssl_response(true, &mut slot.write_buf);
                 let _ = flush_conn(slot, aux);
                 match new_tls_server_connection(Arc::clone(tls_cfg)) {
@@ -3266,7 +4016,7 @@ fn handle_startup_packet(
             aux.closing = true;
         }
         StartupPacket::Startup(params) => {
-            handle_startup_auth(slot, aux, admission, cfg, params);
+            handle_startup_auth(slot, aux, ctx, params);
         }
     }
 }
@@ -3274,8 +4024,7 @@ fn handle_startup_packet(
 fn handle_startup_auth(
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    admission: &SharedAdmission,
-    cfg: &ServerConfig,
+    ctx: &WorkerCtx<'_>,
     params: StartupParams,
 ) {
     let tenant_id = params
@@ -3286,7 +4035,7 @@ fn handle_startup_auth(
         .map(TenantId)
         .unwrap_or(TenantId(1));
 
-    if let Err(adm_err) = admission.admit_connection(tenant_id) {
+    if let Err(adm_err) = ctx.admission.admit_connection(tenant_id) {
         adm_err.write_error_response(&mut slot.write_buf);
         aux.closing = true;
         return;
@@ -3298,8 +4047,11 @@ fn handle_startup_auth(
     slot.database = params.database;
     slot.application_name = params.application_name;
 
-    let cred = match &cfg.auth {
-        AuthMode::Trust => AuthCredential::Trust,
+    let cred = match &ctx.cfg.auth {
+        AuthMode::Trust => {
+            slot.identity = SessionIdentityCache::root(ctx.identity.epoch());
+            AuthCredential::Trust
+        }
         AuthMode::Cleartext { user, password } => {
             if !user.is_empty() && slot.user != *user {
                 encode_error_response(
@@ -3312,6 +4064,7 @@ fn handle_startup_auth(
                 aux.closing = true;
                 return;
             }
+            slot.identity = SessionIdentityCache::root(ctx.identity.epoch());
             AuthCredential::Cleartext(password.clone())
         }
         AuthMode::ScramSha256 { user, creds } => {
@@ -3326,7 +4079,47 @@ fn handle_startup_auth(
                 aux.closing = true;
                 return;
             }
+            slot.identity = SessionIdentityCache::root(ctx.identity.epoch());
             AuthCredential::ScramSha256(creds.clone())
+        }
+        AuthMode::Identity { .. } => {
+            let now_ms = wall_clock_ms();
+            if let Err(e) = ctx
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_allowed(&slot.user, slot.peer_ip, now_ms)
+            {
+                encode_error_response(
+                    "FATAL",
+                    SqlState::InvalidPassword,
+                    &e.to_string(),
+                    None,
+                    &mut slot.write_buf,
+                );
+                aux.closing = true;
+                return;
+            }
+            let id_snap = ctx.identity.snapshot_guard();
+            let Some((user_id, _, _, _, _, scram)) = id_snap.authenticate_user_lookup(&slot.user)
+            else {
+                ctx.rate_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_failure(&slot.user, slot.peer_ip, now_ms);
+                encode_error_response(
+                    "FATAL",
+                    SqlState::InvalidPassword,
+                    "authentication failed",
+                    None,
+                    &mut slot.write_buf,
+                );
+                aux.closing = true;
+                return;
+            };
+            let creds = ScramCredentials::from_identity_record(scram);
+            aux.pending_user = Some((user_id, slot.user.clone()));
+            AuthCredential::ScramSha256(creds)
         }
     };
 
@@ -3340,6 +4133,11 @@ fn handle_startup_auth(
 }
 
 fn finish_authentication(slot: &mut ConnSlot) {
+    let superuser = if slot.identity.role_id == RoleId::ROOT_ROLE_ID {
+        "on"
+    } else {
+        "off"
+    };
     encode_parameter_status("server_version", "16.0 (Zenon 0.1.0)", &mut slot.write_buf);
     encode_parameter_status("server_encoding", "UTF8", &mut slot.write_buf);
     encode_parameter_status("client_encoding", "UTF8", &mut slot.write_buf);
@@ -3347,7 +4145,7 @@ fn finish_authentication(slot: &mut ConnSlot) {
     encode_parameter_status("DateStyle", "ISO, MDY", &mut slot.write_buf);
     encode_parameter_status("TimeZone", "UTC", &mut slot.write_buf);
     encode_parameter_status("integer_datetimes", "on", &mut slot.write_buf);
-    encode_parameter_status("is_superuser", "on", &mut slot.write_buf);
+    encode_parameter_status("is_superuser", superuser, &mut slot.write_buf);
     encode_backend_key_data(
         slot.cancel_key.process_id,
         slot.cancel_key.secret_key,
@@ -3355,6 +4153,123 @@ fn finish_authentication(slot: &mut ConnSlot) {
     );
     encode_ready_for_query(TxStatus::Idle, &mut slot.write_buf);
     slot.state = ConnState::Idle;
+}
+
+enum PgAuthzAction {
+    Proceed,
+    ShowRoles,
+    ShowUsers,
+    RbacDdl(Box<Statement>),
+    Denied,
+    Revoked,
+}
+
+fn authorize_pg_sql(
+    slot: &mut ConnSlot,
+    aux: &mut ConnAux,
+    ctx: &WorkerCtx<'_>,
+    sql: &str,
+) -> PgAuthzAction {
+    let enforce = ctx.cfg.auth.is_identity();
+    if enforce {
+        let id_snap = ctx.identity.snapshot_guard();
+        if slot.identity.cached_epoch != id_snap.epoch {
+            match id_snap.refresh_session(slot.identity.user_id) {
+                Ok(refreshed) => {
+                    slot.identity = refreshed;
+                }
+                Err(_) => {
+                    ctx.forward_pool
+                        .on_identity_epoch_change(id_snap.epoch, Some(slot.identity.tenant_id));
+                    encode_error_response(
+                        "FATAL",
+                        SqlState::InvalidPassword,
+                        "session revoked",
+                        None,
+                        &mut slot.write_buf,
+                    );
+                    aux.closing = true;
+                    return PgAuthzAction::Revoked;
+                }
+            }
+        }
+    }
+
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return PgAuthzAction::Proceed;
+    }
+
+    let Ok(stmt) = parse_sql(trimmed) else {
+        return PgAuthzAction::Proceed;
+    };
+
+    if enforce {
+        let (req_mask, table_name) = required_permission(&stmt);
+        if req_mask != PermMask::NONE {
+            let id_snap = ctx.identity.snapshot_guard();
+            if !check_base_perm_fast(&slot.identity, id_snap.epoch, req_mask) {
+                let table_id = table_name.and_then(|t| {
+                    let rsnap = ctx.read_snapshot.load();
+                    rsnap.table_by_name(t).map(|s| s.id.0)
+                });
+                if check_perm_fast(&slot.identity, &id_snap, req_mask, table_id).is_err() {
+                    encode_error_response(
+                        "ERROR",
+                        SqlState::InsufficientPrivilege,
+                        "permission denied",
+                        None,
+                        &mut slot.write_buf,
+                    );
+                    return PgAuthzAction::Denied;
+                }
+            }
+        }
+    }
+
+    match stmt {
+        Statement::ShowRoles => PgAuthzAction::ShowRoles,
+        Statement::ShowUsers => PgAuthzAction::ShowUsers,
+        Statement::CreateRole(_)
+        | Statement::DropRole(_)
+        | Statement::CreateUser(_)
+        | Statement::DropUser { .. }
+        | Statement::Grant(_)
+        | Statement::Revoke(_)
+        | Statement::ResetPassword { .. } => PgAuthzAction::RbacDdl(Box::new(stmt)),
+        _ => PgAuthzAction::Proceed,
+    }
+}
+
+fn write_simple_exec_result(
+    slot: &mut ConnSlot,
+    ctx: &mut WorkerCtx<'_>,
+    res: Result<ExecResult>,
+) -> bool {
+    match res {
+        Ok(exec) => {
+            if !exec.columns.is_empty() {
+                let epoch = ctx.read_snapshot.load().epoch;
+                prebaked_row_desc_cached(ctx.row_desc_cache, epoch, &exec.columns, &[])
+                    .write_to(&mut slot.write_buf);
+                for row in &exec.rows {
+                    encode_data_row(row, &[], &mut slot.write_buf);
+                }
+            }
+            encode_command_complete(&exec.command_tag, &mut slot.write_buf);
+            true
+        }
+        Err(e) => {
+            encode_error_response(
+                "ERROR",
+                query_error_sqlstate(&e),
+                &e.to_string(),
+                None,
+                &mut slot.write_buf,
+            );
+            false
+        }
+    }
 }
 
 fn handle_simple_query(
@@ -3373,6 +4288,42 @@ fn handle_simple_query(
 
     if stmts.len() == 1 && slot.tx_id.0 == 0 && slot.state != ConnState::TxFailed {
         let stmt_sql = stmts[0];
+        match authorize_pg_sql(slot, aux, ctx, stmt_sql) {
+            PgAuthzAction::Revoked => return,
+            PgAuthzAction::Denied => {
+                encode_ready_for_query(slot.tx_status(), &mut slot.write_buf);
+                return;
+            }
+            PgAuthzAction::ShowRoles => {
+                let res = exec_show_roles(ctx.identity, &slot.identity.to_actor());
+                let _ = write_simple_exec_result(slot, ctx, res);
+                encode_ready_for_query(slot.tx_status(), &mut slot.write_buf);
+                return;
+            }
+            PgAuthzAction::ShowUsers => {
+                let res = exec_show_users(ctx.identity, &slot.identity.to_actor());
+                let _ = write_simple_exec_result(slot, ctx, res);
+                encode_ready_for_query(slot.tx_status(), &mut slot.write_buf);
+                return;
+            }
+            PgAuthzAction::RbacDdl(stmt) => {
+                aux.in_simple_query = true;
+                aux.awaiting_writer = true;
+                push_to_writer_ring(
+                    ctx.to_writer,
+                    WriteReq::RbacDdl {
+                        worker_id: ctx.worker_id,
+                        handle,
+                        actor: slot.identity.to_actor(),
+                        stmt,
+                        meta: ReplyMeta::Simple,
+                    },
+                );
+                ctx.pushed_to_writer = true;
+                return;
+            }
+            PgAuthzAction::Proceed => {}
+        }
         if let Err(adm_err) = ctx
             .admission
             .admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM)
@@ -3483,6 +4434,50 @@ fn drive_pending_simple(
             break;
         }
 
+        match authorize_pg_sql(slot, aux, ctx, &stmt_sql) {
+            PgAuthzAction::Revoked => {
+                aux.pending_simple.clear();
+                aux.in_simple_query = false;
+                return;
+            }
+            PgAuthzAction::Denied => {
+                aux.pending_simple.clear();
+                break;
+            }
+            PgAuthzAction::ShowRoles => {
+                let res = exec_show_roles(ctx.identity, &slot.identity.to_actor());
+                if !write_simple_exec_result(slot, ctx, res) {
+                    aux.pending_simple.clear();
+                    break;
+                }
+                continue;
+            }
+            PgAuthzAction::ShowUsers => {
+                let res = exec_show_users(ctx.identity, &slot.identity.to_actor());
+                if !write_simple_exec_result(slot, ctx, res) {
+                    aux.pending_simple.clear();
+                    break;
+                }
+                continue;
+            }
+            PgAuthzAction::RbacDdl(stmt) => {
+                aux.awaiting_writer = true;
+                push_to_writer_ring(
+                    ctx.to_writer,
+                    WriteReq::RbacDdl {
+                        worker_id: ctx.worker_id,
+                        handle,
+                        actor: slot.identity.to_actor(),
+                        stmt,
+                        meta: ReplyMeta::Simple,
+                    },
+                );
+                ctx.pushed_to_writer = true;
+                return;
+            }
+            PgAuthzAction::Proceed => {}
+        }
+
         if let Err(adm_err) = ctx
             .admission
             .admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM)
@@ -3576,6 +4571,17 @@ fn handle_parse(
     query: String,
     param_oids: Vec<u32>,
 ) {
+    match authorize_pg_sql(slot, aux, ctx, &query) {
+        PgAuthzAction::Revoked => return,
+        PgAuthzAction::Denied => {
+            aux.extended_skip_until_sync = true;
+            return;
+        }
+        PgAuthzAction::ShowRoles
+        | PgAuthzAction::ShowUsers
+        | PgAuthzAction::RbacDdl(_)
+        | PgAuthzAction::Proceed => {}
+    }
     let snap = ctx.read_snapshot.load();
     match prepare_statement_on_snapshot(&snap, ctx.plan_cache, &query, &param_oids) {
         Ok(info) => {
@@ -3778,6 +4784,78 @@ fn handle_execute(
         }
     }
 
+    match authorize_pg_sql(slot, aux, ctx, &stmt.sql) {
+        PgAuthzAction::Revoked => return,
+        PgAuthzAction::Denied => {
+            aux.extended_skip_until_sync = true;
+            return;
+        }
+        PgAuthzAction::ShowRoles | PgAuthzAction::ShowUsers => {
+            let res = if stmt
+                .sql
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .eq_ignore_ascii_case("show roles")
+            {
+                exec_show_roles(ctx.identity, &slot.identity.to_actor())
+            } else {
+                exec_show_users(ctx.identity, &slot.identity.to_actor())
+            };
+            match res {
+                Ok(exec) => {
+                    let limit = if max_rows == 0 {
+                        exec.rows.len()
+                    } else {
+                        (max_rows as usize).min(exec.rows.len())
+                    };
+                    for row in &exec.rows[..limit] {
+                        encode_data_row(row, &portal.result_formats, &mut slot.write_buf);
+                    }
+                    if max_rows > 0 && exec.rows.len() > limit {
+                        encode_portal_suspended(&mut slot.write_buf);
+                    } else {
+                        if let Some(p) = slot.portals.get_mut(portal_name) {
+                            p.completed = true;
+                        }
+                        encode_command_complete(&exec.command_tag, &mut slot.write_buf);
+                    }
+                }
+                Err(e) => {
+                    encode_error_response(
+                        "ERROR",
+                        query_error_sqlstate(&e),
+                        &e.to_string(),
+                        None,
+                        &mut slot.write_buf,
+                    );
+                    aux.extended_skip_until_sync = true;
+                }
+            }
+            return;
+        }
+        PgAuthzAction::RbacDdl(rbac_stmt) => {
+            aux.awaiting_writer = true;
+            push_to_writer_ring(
+                ctx.to_writer,
+                WriteReq::RbacDdl {
+                    worker_id: ctx.worker_id,
+                    handle,
+                    actor: slot.identity.to_actor(),
+                    stmt: rbac_stmt,
+                    meta: ReplyMeta::Extended {
+                        portal_name: portal_name.to_owned(),
+                        result_formats: portal.result_formats,
+                        max_rows,
+                    },
+                },
+            );
+            ctx.pushed_to_writer = true;
+            return;
+        }
+        PgAuthzAction::Proceed => {}
+    }
+
     if let Err(adm_err) = ctx
         .admission
         .admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM)
@@ -3953,11 +5031,13 @@ fn accept_pending_l4(
     listener: &SockListener,
     l4_slab: &mut L4ConnSlab,
     l4_active_handles: &mut Vec<ConnHandle>,
+    require_auth: bool,
+    init_epoch: u64,
 ) {
     use std::os::fd::IntoRawFd as _;
-    while let Ok(Some((owned_fd, _peer))) = listener.accept_nonblocking() {
+    while let Ok(Some((owned_fd, peer))) = listener.accept_nonblocking() {
         let raw_fd = owned_fd.into_raw_fd();
-        if let Some(handle) = l4_slab.allocate(raw_fd) {
+        if let Some(handle) = l4_slab.allocate(raw_fd, peer.ip(), require_auth, init_epoch) {
             l4_active_handles.push(handle);
         } else {
             // SAFETY: raw_fd is freshly accepted and not owned elsewhere.
@@ -3966,6 +5046,24 @@ fn accept_pending_l4(
             }
         }
     }
+}
+
+fn l4_check_perm(
+    conn: &L4Conn,
+    ctx: &WorkerCtx<'_>,
+    snap: &ReadSnapshot,
+    required: PermMask,
+    table_name: Option<&str>,
+) -> bool {
+    if !ctx.cfg.auth.is_identity() || required == PermMask::NONE {
+        return true;
+    }
+    let id_snap = ctx.identity.snapshot_guard();
+    if check_base_perm_fast(&conn.l4_identity, id_snap.epoch, required) {
+        return true;
+    }
+    let table_id = table_name.and_then(|t| snap.table_by_name(t).map(|s| s.id.0));
+    check_perm_fast(&conn.l4_identity, &id_snap, required, table_id).is_ok()
 }
 
 fn drive_l4_connection(
@@ -4156,20 +5254,79 @@ fn process_l4_frames(
             return false;
         }
 
-        let (hdr, payload) = match decode_l4_req(&unread[..frame_len]) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ =
-                    send_l4_error_chunk(conn, 0, CHUNK_FLAG_EOS_ABORT, &e.to_string(), chunk_slot);
-                conn.closing = true;
-                return false;
+        let (req_id, op) = {
+            let unread = &conn.read_buf[conn.read_pos..];
+            match decode_l4_req(&unread[..frame_len]) {
+                Ok((hdr, _)) => (
+                    hdr.req_id,
+                    L4ReqOp::from_u8(hdr.op).expect("validated by decode_l4_req"),
+                ),
+                Err(e) => {
+                    let _ = send_l4_error_chunk(
+                        conn,
+                        0,
+                        CHUNK_FLAG_EOS_ABORT,
+                        &e.to_string(),
+                        chunk_slot,
+                    );
+                    conn.closing = true;
+                    return false;
+                }
             }
         };
-        let req_id = hdr.req_id;
-        let op = L4ReqOp::from_u8(hdr.op).expect("validated by decode_l4_req");
 
         let mut close_now = false;
         let mut dispatched_writer = false;
+
+        let enforce_identity = ctx.cfg.auth.is_identity();
+        if enforce_identity
+            && !matches!(
+                op,
+                L4ReqOp::Ping | L4ReqOp::CreditAck | L4ReqOp::AuthPassword
+            )
+        {
+            if !conn.l4_authenticated {
+                close_now = send_l4_error_chunk(
+                    conn,
+                    req_id,
+                    CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                    "authentication required",
+                    chunk_slot,
+                );
+                conn.consume_read(frame_len);
+                if close_now {
+                    return true;
+                }
+                continue;
+            }
+            let id_snap = ctx.identity.snapshot_guard();
+            if conn.l4_identity.cached_epoch != id_snap.epoch {
+                match id_snap.refresh_session(conn.l4_identity.user_id) {
+                    Ok(refreshed) => {
+                        conn.l4_identity = refreshed;
+                    }
+                    Err(_) => {
+                        ctx.forward_pool.on_identity_epoch_change(
+                            id_snap.epoch,
+                            Some(conn.l4_identity.tenant_id),
+                        );
+                        close_now = send_l4_error_chunk(
+                            conn,
+                            req_id,
+                            CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                            "session revoked",
+                            chunk_slot,
+                        );
+                        conn.closing = true;
+                        conn.consume_read(frame_len);
+                        return close_now;
+                    }
+                }
+            }
+        }
+
+        let payload_start = conn.read_pos + L4_REQ_HEADER_SIZE;
+        let payload_end = conn.read_pos + frame_len;
 
         match op {
             L4ReqOp::Ping => {
@@ -4182,29 +5339,30 @@ fn process_l4_frames(
                 );
             }
             L4ReqOp::CreditAck => {}
-            L4ReqOp::PointLookupI64 => {
-                let snap = ctx.read_snapshot.load();
-                let gate = ctx.read_gate();
-                match parse_l4_point_lookup(payload) {
-                    Ok((table_name, pk)) => {
-                        match l4_point_lookup_i64(
-                            &snap,
-                            ctx.metrics,
-                            gate,
-                            table_name,
-                            pk,
-                            payload_scratch,
-                        ) {
-                            Ok(()) => {
-                                close_now = send_l4_chunk_payload(
-                                    conn,
-                                    req_id,
-                                    CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
-                                    payload_scratch,
-                                    chunk_slot,
-                                );
-                            }
-                            Err(e) => {
+            L4ReqOp::AuthPassword => {
+                let auth_parsed =
+                    decode_l4_auth_payload(&conn.read_buf[payload_start..payload_end])
+                        .map(|(u, p)| (u.to_owned(), p.to_owned()));
+                match auth_parsed {
+                    Ok((username, password)) => {
+                        if !enforce_identity {
+                            conn.l4_authenticated = true;
+                            conn.l4_identity = SessionIdentityCache::root(ctx.identity.epoch());
+                            close_now = send_l4_chunk_payload(
+                                conn,
+                                req_id,
+                                CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                                b"OK",
+                                chunk_slot,
+                            );
+                        } else {
+                            let now_ms = wall_clock_ms();
+                            let rate_res = ctx
+                                .rate_limiter
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .check_allowed(&username, conn.peer_ip, now_ms);
+                            if let Err(e) = rate_res {
                                 close_now = send_l4_error_chunk(
                                     conn,
                                     req_id,
@@ -4212,54 +5370,255 @@ fn process_l4_frames(
                                     &e.to_string(),
                                     chunk_slot,
                                 );
+                            } else {
+                                let id_snap = ctx.identity.snapshot_guard();
+                                let auth_ok = id_snap
+                                    .authenticate_user_lookup(&username)
+                                    .filter(|(_, _, _, _, _, scram)| {
+                                        verify_password_direct(&password, scram)
+                                    })
+                                    .and_then(|(uid, _, _, _, _, _)| {
+                                        id_snap.refresh_session(uid).ok()
+                                    });
+                                if let Some(cache) = auth_ok {
+                                    ctx.rate_limiter
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_success(&username, conn.peer_ip);
+                                    conn.l4_identity = cache;
+                                    conn.l4_authenticated = true;
+                                    close_now = send_l4_chunk_payload(
+                                        conn,
+                                        req_id,
+                                        CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                                        b"OK",
+                                        chunk_slot,
+                                    );
+                                } else {
+                                    ctx.rate_limiter
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .record_failure(&username, conn.peer_ip, now_ms);
+                                    close_now = send_l4_error_chunk(
+                                        conn,
+                                        req_id,
+                                        CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                                        "authentication failed",
+                                        chunk_slot,
+                                    );
+                                }
                             }
                         }
                     }
-                    Err(msg) => {
+                    Err(e) => {
                         close_now = send_l4_error_chunk(
                             conn,
                             req_id,
                             CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
-                            msg,
+                            &e.to_string(),
                             chunk_slot,
                         );
                     }
                 }
+            }
+            L4ReqOp::PointLookupI64 => {
+                let snap = ctx.read_snapshot.load();
+                let gate = ctx.read_gate();
+                let res = match parse_l4_point_lookup(&conn.read_buf[payload_start..payload_end]) {
+                    Ok((table_name, pk)) => {
+                        if !l4_check_perm(conn, ctx, &snap, PermMask::SELECT, Some(table_name)) {
+                            Err(String::from("permission denied"))
+                        } else {
+                            l4_point_lookup_i64(
+                                &snap,
+                                ctx.metrics,
+                                gate,
+                                table_name,
+                                pk,
+                                payload_scratch,
+                            )
+                            .map_err(|e| e.to_string())
+                        }
+                    }
+                    Err(msg) => Err(msg.to_owned()),
+                };
+                close_now = match res {
+                    Ok(()) => send_l4_chunk_payload(
+                        conn,
+                        req_id,
+                        CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                        payload_scratch,
+                        chunk_slot,
+                    ),
+                    Err(msg) => send_l4_error_chunk(
+                        conn,
+                        req_id,
+                        CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                        &msg,
+                        chunk_slot,
+                    ),
+                };
             }
             L4ReqOp::AggFull => {
                 let snap = ctx.read_snapshot.load();
                 let gate = ctx.read_gate();
-                match parse_l4_agg_full(payload) {
+                let res = match parse_l4_agg_full(&conn.read_buf[payload_start..payload_end]) {
                     Ok((table_name, col_idx)) => {
-                        match l4_agg_full(
-                            &snap,
-                            ctx.metrics,
-                            gate,
-                            table_name,
-                            col_idx,
-                            payload_scratch,
-                        ) {
-                            Ok(()) => {
-                                close_now = send_l4_chunk_payload(
-                                    conn,
-                                    req_id,
-                                    CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
-                                    payload_scratch,
-                                    chunk_slot,
-                                );
-                            }
-                            Err(e) => {
-                                close_now = send_l4_error_chunk(
-                                    conn,
-                                    req_id,
-                                    CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
-                                    &e.to_string(),
-                                    chunk_slot,
-                                );
-                            }
+                        if !l4_check_perm(conn, ctx, &snap, PermMask::SELECT, Some(table_name)) {
+                            Err(String::from("permission denied"))
+                        } else {
+                            l4_agg_full(
+                                &snap,
+                                ctx.metrics,
+                                gate,
+                                table_name,
+                                col_idx,
+                                payload_scratch,
+                            )
+                            .map_err(|e| e.to_string())
                         }
                     }
+                    Err(msg) => Err(msg.to_owned()),
+                };
+                close_now = match res {
+                    Ok(()) => send_l4_chunk_payload(
+                        conn,
+                        req_id,
+                        CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                        payload_scratch,
+                        chunk_slot,
+                    ),
+                    Err(msg) => send_l4_error_chunk(
+                        conn,
+                        req_id,
+                        CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                        &msg,
+                        chunk_slot,
+                    ),
+                };
+            }
+            L4ReqOp::AggFilteredGtI64 => {
+                let snap = ctx.read_snapshot.load();
+                let gate = ctx.read_gate();
+                let res = match parse_l4_agg_filtered_gt(&conn.read_buf[payload_start..payload_end])
+                {
+                    Ok((table_name, group_col, filter_col, threshold)) => {
+                        if !l4_check_perm(conn, ctx, &snap, PermMask::SELECT, Some(table_name)) {
+                            Err(String::from("permission denied"))
+                        } else {
+                            l4_agg_filtered_gt_i64(
+                                &snap,
+                                ctx.metrics,
+                                gate,
+                                table_name,
+                                group_col,
+                                filter_col,
+                                threshold,
+                                payload_scratch,
+                            )
+                            .map_err(|e| e.to_string())
+                        }
+                    }
+                    Err(msg) => Err(msg.to_owned()),
+                };
+                close_now = match res {
+                    Ok(()) => send_l4_chunk_payload(
+                        conn,
+                        req_id,
+                        CHUNK_FLAG_EOS_OK,
+                        payload_scratch,
+                        chunk_slot,
+                    ),
                     Err(msg) => {
+                        send_l4_error_chunk(conn, req_id, CHUNK_FLAG_EOS_ABORT, &msg, chunk_slot)
+                    }
+                };
+            }
+            L4ReqOp::UpdateI64 => {
+                enum L4UpdAction {
+                    Bin {
+                        table_name: String,
+                        pk: i64,
+                        delta: i64,
+                        col_idx: Option<u16>,
+                    },
+                    Sql(String),
+                    Err(&'static str),
+                }
+                let action = {
+                    let payload = &conn.read_buf[payload_start..payload_end];
+                    let snap = ctx.read_snapshot.load();
+                    if let Some((table_name, pk, delta, col_idx)) = parse_l4_update_i64(payload) {
+                        if !l4_check_perm(conn, ctx, &snap, PermMask::UPDATE, Some(table_name)) {
+                            L4UpdAction::Err("permission denied")
+                        } else {
+                            L4UpdAction::Bin {
+                                table_name: table_name.to_owned(),
+                                pk,
+                                delta,
+                                col_idx,
+                            }
+                        }
+                    } else if let Ok(sql) = std::str::from_utf8(payload) {
+                        let allowed = if enforce_identity {
+                            let trimmed = sql.trim().trim_end_matches(';').trim();
+                            parse_sql(trimmed).map_or(true, |stmt| {
+                                let (mask, tbl) = required_permission(&stmt);
+                                l4_check_perm(conn, ctx, &snap, mask, tbl)
+                            })
+                        } else {
+                            true
+                        };
+                        if !allowed {
+                            L4UpdAction::Err("permission denied")
+                        } else {
+                            L4UpdAction::Sql(sql.to_owned())
+                        }
+                    } else {
+                        L4UpdAction::Err("invalid UpdateI64 payload")
+                    }
+                };
+                match action {
+                    L4UpdAction::Bin {
+                        table_name,
+                        pk,
+                        delta,
+                        col_idx,
+                    } => {
+                        push_to_writer_ring(
+                            ctx.to_writer,
+                            WriteReq::UpdateI64 {
+                                worker_id: ctx.worker_id,
+                                handle,
+                                req_id,
+                                table_name,
+                                pk,
+                                delta,
+                                col_idx,
+                            },
+                        );
+                        ctx.pushed_to_writer = true;
+                        dispatched_writer = true;
+                    }
+                    L4UpdAction::Sql(sql_owned) => {
+                        push_to_writer_ring(
+                            ctx.to_writer,
+                            WriteReq::Exec {
+                                worker_id: ctx.worker_id,
+                                handle,
+                                conn_tx: None,
+                                sql: sql_owned,
+                                params: Vec::new(),
+                                meta: ReplyMeta::L4 {
+                                    req_id,
+                                    op: L4ReqOp::UpdateI64,
+                                },
+                            },
+                        );
+                        ctx.pushed_to_writer = true;
+                        dispatched_writer = true;
+                    }
+                    L4UpdAction::Err(msg) => {
                         close_now = send_l4_error_chunk(
                             conn,
                             req_id,
@@ -4270,160 +5629,137 @@ fn process_l4_frames(
                     }
                 }
             }
-            L4ReqOp::AggFilteredGtI64 => {
-                let snap = ctx.read_snapshot.load();
-                let gate = ctx.read_gate();
-                match parse_l4_agg_filtered_gt(payload) {
-                    Ok((table_name, group_col, filter_col, threshold)) => {
-                        match l4_agg_filtered_gt_i64(
-                            &snap,
-                            ctx.metrics,
-                            gate,
-                            table_name,
-                            group_col,
-                            filter_col,
-                            threshold,
-                            payload_scratch,
-                        ) {
-                            Ok(()) => {
-                                close_now = send_l4_chunk_payload(
-                                    conn,
-                                    req_id,
-                                    CHUNK_FLAG_EOS_OK,
-                                    payload_scratch,
-                                    chunk_slot,
-                                );
-                            }
-                            Err(e) => {
-                                close_now = send_l4_error_chunk(
-                                    conn,
-                                    req_id,
-                                    CHUNK_FLAG_EOS_ABORT,
-                                    &e.to_string(),
-                                    chunk_slot,
-                                );
+            L4ReqOp::SqlQuery => {
+                enum L4SqlOutcome {
+                    Encoded,
+                    Err(String),
+                    WriterExec(String),
+                    WriterRbac(Box<Statement>),
+                }
+                let outcome = {
+                    let payload = &conn.read_buf[payload_start..payload_end];
+                    match std::str::from_utf8(payload) {
+                        Ok(sql) => {
+                            let snap = ctx.read_snapshot.load();
+                            let trimmed = sql.trim().trim_end_matches(';').trim();
+                            let parsed = parse_sql(trimmed).ok();
+                            let perm_denied = enforce_identity
+                                && parsed.as_ref().is_some_and(|stmt| {
+                                    let (mask, tbl) = required_permission(stmt);
+                                    !l4_check_perm(conn, ctx, &snap, mask, tbl)
+                                });
+                            if perm_denied {
+                                L4SqlOutcome::Err("permission denied".into())
+                            } else if let Some(Statement::ShowRoles) = parsed {
+                                match exec_show_roles(ctx.identity, &conn.l4_identity.to_actor()) {
+                                    Ok(exec) => {
+                                        encode_l4_exec_result(&exec, payload_scratch);
+                                        L4SqlOutcome::Encoded
+                                    }
+                                    Err(e) => L4SqlOutcome::Err(e.to_string()),
+                                }
+                            } else if let Some(Statement::ShowUsers) = parsed {
+                                match exec_show_users(ctx.identity, &conn.l4_identity.to_actor()) {
+                                    Ok(exec) => {
+                                        encode_l4_exec_result(&exec, payload_scratch);
+                                        L4SqlOutcome::Encoded
+                                    }
+                                    Err(e) => L4SqlOutcome::Err(e.to_string()),
+                                }
+                            } else if let Some(
+                                stmt @ (Statement::CreateRole(_)
+                                | Statement::DropRole(_)
+                                | Statement::CreateUser(_)
+                                | Statement::DropUser { .. }
+                                | Statement::Grant(_)
+                                | Statement::Revoke(_)
+                                | Statement::ResetPassword { .. }),
+                            ) = parsed
+                            {
+                                L4SqlOutcome::WriterRbac(Box::new(stmt))
+                            } else {
+                                let gate = ctx.read_gate();
+                                match try_execute_local(
+                                    &snap,
+                                    ctx.plan_cache,
+                                    session_vars,
+                                    ctx.metrics,
+                                    gate,
+                                    sql,
+                                    &[],
+                                ) {
+                                    LocalTryResult::Handled(Ok(exec)) => {
+                                        encode_l4_exec_result(&exec, payload_scratch);
+                                        L4SqlOutcome::Encoded
+                                    }
+                                    LocalTryResult::Handled(Err(e)) => {
+                                        L4SqlOutcome::Err(e.to_string())
+                                    }
+                                    LocalTryResult::NeedsWriter => {
+                                        L4SqlOutcome::WriterExec(sql.to_owned())
+                                    }
+                                }
                             }
                         }
+                        Err(_) => L4SqlOutcome::Err("invalid utf-8 sql payload".into()),
                     }
-                    Err(msg) => {
+                };
+                match outcome {
+                    L4SqlOutcome::Encoded => {
+                        close_now = send_l4_chunk_payload(
+                            conn,
+                            req_id,
+                            CHUNK_FLAG_EOS_OK,
+                            payload_scratch,
+                            chunk_slot,
+                        );
+                    }
+                    L4SqlOutcome::Err(msg) => {
                         close_now = send_l4_error_chunk(
                             conn,
                             req_id,
                             CHUNK_FLAG_EOS_ABORT,
-                            msg,
+                            &msg,
                             chunk_slot,
                         );
                     }
-                }
-            }
-            L4ReqOp::UpdateI64 => {
-                if let Some((table_name, pk, delta, col_idx)) = parse_l4_update_i64(payload) {
-                    let table_owned = table_name.to_owned();
-                    push_to_writer_ring(
-                        ctx.to_writer,
-                        WriteReq::UpdateI64 {
-                            worker_id: ctx.worker_id,
-                            handle,
-                            req_id,
-                            table_name: table_owned,
-                            pk,
-                            delta,
-                            col_idx,
-                        },
-                    );
-                    ctx.pushed_to_writer = true;
-                    dispatched_writer = true;
-                } else if let Ok(sql) = std::str::from_utf8(payload) {
-                    let sql_owned = sql.to_owned();
-                    push_to_writer_ring(
-                        ctx.to_writer,
-                        WriteReq::Exec {
-                            worker_id: ctx.worker_id,
-                            handle,
-                            conn_tx: None,
-                            sql: sql_owned,
-                            params: Vec::new(),
-                            meta: ReplyMeta::L4 {
-                                req_id,
-                                op: L4ReqOp::UpdateI64,
-                            },
-                        },
-                    );
-                    ctx.pushed_to_writer = true;
-                    dispatched_writer = true;
-                } else {
-                    close_now = send_l4_error_chunk(
-                        conn,
-                        req_id,
-                        CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
-                        "invalid UpdateI64 payload",
-                        chunk_slot,
-                    );
-                }
-            }
-            L4ReqOp::SqlQuery => match std::str::from_utf8(payload) {
-                Ok(sql) => {
-                    let snap = ctx.read_snapshot.load();
-                    let gate = ctx.read_gate();
-                    match try_execute_local(
-                        &snap,
-                        ctx.plan_cache,
-                        session_vars,
-                        ctx.metrics,
-                        gate,
-                        sql,
-                        &[],
-                    ) {
-                        LocalTryResult::Handled(Ok(exec)) => {
-                            encode_l4_exec_result(&exec, payload_scratch);
-                            close_now = send_l4_chunk_payload(
-                                conn,
-                                req_id,
-                                CHUNK_FLAG_EOS_OK,
-                                payload_scratch,
-                                chunk_slot,
-                            );
-                        }
-                        LocalTryResult::Handled(Err(e)) => {
-                            close_now = send_l4_error_chunk(
-                                conn,
-                                req_id,
-                                CHUNK_FLAG_EOS_ABORT,
-                                &e.to_string(),
-                                chunk_slot,
-                            );
-                        }
-                        LocalTryResult::NeedsWriter => {
-                            let sql_owned = sql.to_owned();
-                            push_to_writer_ring(
-                                ctx.to_writer,
-                                WriteReq::Exec {
-                                    worker_id: ctx.worker_id,
-                                    handle,
-                                    conn_tx: None,
-                                    sql: sql_owned,
-                                    params: Vec::new(),
-                                    meta: ReplyMeta::L4 {
-                                        req_id,
-                                        op: L4ReqOp::SqlQuery,
-                                    },
+                    L4SqlOutcome::WriterExec(sql_owned) => {
+                        push_to_writer_ring(
+                            ctx.to_writer,
+                            WriteReq::Exec {
+                                worker_id: ctx.worker_id,
+                                handle,
+                                conn_tx: None,
+                                sql: sql_owned,
+                                params: Vec::new(),
+                                meta: ReplyMeta::L4 {
+                                    req_id,
+                                    op: L4ReqOp::SqlQuery,
                                 },
-                            );
-                            ctx.pushed_to_writer = true;
-                            dispatched_writer = true;
-                        }
+                            },
+                        );
+                        ctx.pushed_to_writer = true;
+                        dispatched_writer = true;
+                    }
+                    L4SqlOutcome::WriterRbac(stmt) => {
+                        push_to_writer_ring(
+                            ctx.to_writer,
+                            WriteReq::RbacDdl {
+                                worker_id: ctx.worker_id,
+                                handle,
+                                actor: conn.l4_identity.to_actor(),
+                                stmt,
+                                meta: ReplyMeta::L4 {
+                                    req_id,
+                                    op: L4ReqOp::SqlQuery,
+                                },
+                            },
+                        );
+                        ctx.pushed_to_writer = true;
+                        dispatched_writer = true;
                     }
                 }
-                Err(_) => {
-                    close_now = send_l4_error_chunk(
-                        conn,
-                        req_id,
-                        CHUNK_FLAG_EOS_ABORT,
-                        "invalid utf-8 sql payload",
-                        chunk_slot,
-                    );
-                }
-            },
+            }
         }
 
         conn.consume_read(frame_len);
@@ -4630,6 +5966,7 @@ fn run_admin_http(
     writer_wake: Arc<WriterWake>,
     topology_watch: TopologyWatch,
     local_raft_view: Arc<LocalRaftView>,
+    identity: Arc<IdentityEngine>,
 ) {
     let fd = listener.as_raw_fd();
     while !shutdown.load(Ordering::Acquire) {
@@ -4678,6 +6015,18 @@ fn run_admin_http(
                 "200 OK",
                 format_topology_json(&topology_watch, &local_raft_view),
             ),
+            ("GET", "/identity/epoch") => {
+                let snap = identity.snapshot_guard();
+                (
+                    "200 OK",
+                    format!(
+                        "{{\"epoch\":{},\"users\":{},\"global_roles\":{}}}",
+                        snap.epoch,
+                        snap.active_user_count(),
+                        snap.active_global_role_count(),
+                    ),
+                )
+            }
             ("POST", "/transfer-leader") => {
                 let target = req_str
                     .split_once("\r\n\r\n")

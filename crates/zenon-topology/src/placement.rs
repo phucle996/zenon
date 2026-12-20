@@ -49,6 +49,7 @@ pub enum MetaCommand {
         hot_standby: Option<NodeId>,
         lease_deadline_ns: u64,
     },
+    IdentityOp(Vec<u8>),
 }
 
 pub struct MetaState {
@@ -58,6 +59,7 @@ pub struct MetaState {
     pub nodes: Vec<NodeInfo>,
     pub tablets: HashMap<TabletId, TabletTopology>,
     pub last_applied: Lsn,
+    pub pending_identity_ops: Vec<Vec<u8>>,
 }
 
 impl MetaState {
@@ -69,7 +71,12 @@ impl MetaState {
             nodes: Vec::new(),
             tablets: HashMap::new(),
             last_applied: Lsn(0),
+            pending_identity_ops: Vec::new(),
         }
+    }
+
+    pub fn drain_identity_ops(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_identity_ops)
     }
 
     pub fn compile_snapshot(&self) -> Arc<TopologySnapshot> {
@@ -237,6 +244,9 @@ impl MetaState {
                 t.hot_standby = hot_standby;
                 t.lease_deadline_ns = lease_deadline_ns;
                 t.epoch = next_epoch;
+            }
+            MetaCommand::IdentityOp(bytes) => {
+                self.pending_identity_ops.push(bytes);
             }
         }
         self.epoch = next_epoch;

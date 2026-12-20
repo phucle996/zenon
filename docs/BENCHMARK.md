@@ -169,3 +169,29 @@ net[peer=SockIoUring client=AfXdp rdma=0 nics=2 xdp=true]
 
 - **Memory Footprint:** `VmRSS = 75.0 MiB` (`VmHWM = 75.1 MiB`), `Threads = 9`, `worker_guard_pages = true`, `repacked_tablets = 16`, `pre_agg_hits = 842,528`.
 - **Key Architectural Takeaway:** On `point_select` (16c), **82% of total CPU cycles** now sit inside kernel TCP/virtio-net (`cycles:k = 11.61B` vs `cycles:u = 2.55B`) — proving that Zenon's userspace hot path (`zenon-transport` 24B L4 binary header + `32 KiB` chunk framing + `IsolatedWorkerArena`) is already lighter than the Linux TCP stack itself, directly justifying the `rdma/` and `xdp/` bypass modules built in `zenon-transport`.
+
+---
+
+## 10. Phase 5 — Live `--auth identity` RBAC Enforcement (`zenon-identity`) on Dual-VM KVM & Kernel PMU
+
+Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-gw`, 4 pinned vCPUs, `host-passthrough`, `virtio-blk cache=none`, 20,000 rows, strict `fdatasync`, 0 errors) with **`--auth identity --root-password zenon_p5`** enforcing live `identity_epoch` + 6-instruction BMI1 `andnq` `PermMask` authorization on **every single query**, persisted to binary `identity.bin` (`166 bytes`, CRC32C-protected, `0` plaintext password bytes on disk).
+
+### 10.1 Throughput & Tail Latency (Live `--auth identity` vs PostgreSQL 17.12 `--auth trust`)
+
+| Workload (20,000 rows, 8s) | PostgreSQL 17.12 (`trust`) | **Zenon Phase 5 (`--auth identity`, L4 `32 KiB`)** | Speedup vs PG17 |
+| :--- | ---: | ---: | ---: |
+| **`point_select` (16c)** | `26,908 QPS` (`P50 365 µs`) | **`55,175 QPS`** (`P50 230 µs`, `P99 1,493 µs`) | **`2.05×`** (`1.59×` lower P50) |
+| **`point_select` (64c)** | `52,953 QPS` (`P50 1,184 µs`) | **`127,683 QPS`** (`P50 414 µs`, `P99 1,862 µs`) | **`2.41×`** (`2.86×` lower P50) |
+| **`agg_full` (16c, O(1) Cold-PAX)** | `1,893 QPS` | **`81,837 QPS`** (`P50 180 µs`, `P99 468 µs`) | **`43.2×`** |
+| **`agg_filtered` (16c, `WHERE > 500 GROUP BY`)** | `1,231 QPS` | **`28,473 QPS`** (`P50 508 µs`, `P99 1,363 µs`) | **`23.1×`** |
+| **`mixed` (16c: 75% pt / 15% upd / 10% agg)** | `8,417 QPS` (`OLTP P99 25.41 ms`) | **`20,326 QPS`** (`P50 137 µs`, `OLTP P99 5.57 ms`, `Scan P99 1.41 ms`) | **`2.41×`** (**`4.56×`** lower OLTP P99) |
+
+### 10.2 Phase 5 Linux Kernel PMU Counters (`perf stat -p <zenond>`, 6s) & Footprint
+
+| Workload | `cycles:u` / `cycles:k` | `instructions:u` / `instructions:k` | User IPC | Branch Miss | L1-dcache Miss | dTLB Miss |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`point_select` (16c, live RBAC)** | `0.77B` (`6.5%`) / `11.19B` (`93.5%`) | `0.81B` / `6.58B` | **`1.05`** | `1.18%` | `10.95%` | `0.23%` |
+| **`agg_filtered` (16c, live RBAC)** | `20.19B` / `7.60B` | `85.61B` / `3.91B` | **`4.24`** | **`0.12%`** | **`3.82%`** | **`0.01%`** |
+
+- **Footprint & Binary Hygiene:** `VmRSS = 66.6 MiB` (`VmHWM = 66.6 MiB`), `Threads = 9`, `identity.bin = 166 bytes`, `grep -a -c 'zenon_p5' identity.bin == 0` (zero plaintext secrets on disk), `GET /identity/epoch -> {"epoch":1,"users":1,"global_roles":1}` (zero `role_level` exposure).
+- **Hot-Path Cost Verification:** On `point_select` (16c), total userspace execution including L4 binary decode, CRC32C verification, `ArcSwap::load()` epoch check, 6-instruction `andnq` `PermMask` validation, B-Tree lookup, and `32 KiB` chunk framing consumes only **`6.5%`** of total CPU cycles (`~2,438` user instructions/op, `< 0.9 µs` userspace CPU per request); **`93.5%`** remains inside kernel TCP/virtio-net.

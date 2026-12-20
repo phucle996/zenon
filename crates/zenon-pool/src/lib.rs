@@ -384,4 +384,39 @@ mod tests {
         let k_leader2 = ZenonPoolKey::new(2, 0, TargetRole::Leader, PoolMode::Transaction, 9, 1, 2);
         assert_eq!(mgr.prewarm_deficit(0, &k_leader2), 3);
     }
+
+    #[test]
+    fn identity_epoch_poison_evicts_idle_conns() {
+        let mgr = ZenonPoolManager::<MockConn>::new(2, PoolConfig::default());
+        let k_t1 = ZenonPoolKey::new(1, 0, TargetRole::Leader, PoolMode::Transaction, 10, 1, 1);
+        let k_t2 = ZenonPoolKey::new(1, 0, TargetRole::Leader, PoolMode::Transaction, 20, 1, 1);
+
+        let (c1a, closed_1a, _) = MockConn::new(1, 1_000);
+        let (c1b, closed_1b, _) = MockConn::new(2, 1_000);
+        let (c2a, closed_2a, _) = MockConn::new(3, 1_000);
+        assert!(mgr.prewarm_to_lane(0, k_t1, c1a));
+        assert!(mgr.prewarm_to_lane(1, k_t1, c1b));
+        assert!(mgr.prewarm_to_lane(0, k_t2, c2a));
+
+        assert_eq!(mgr.identity_epoch(), 0);
+        assert_eq!(mgr.on_identity_epoch_change(1, Some(10)), 2);
+        assert_eq!(mgr.identity_epoch(), 1);
+        assert!(closed_1a.load(Ordering::Acquire));
+        assert!(closed_1b.load(Ordering::Acquire));
+        assert!(!closed_2a.load(Ordering::Acquire));
+        assert_eq!(mgr.stats().poisoned_drops, 2);
+        assert_eq!(mgr.stats().idle_conns, 1);
+
+        assert_eq!(mgr.on_identity_epoch_change(1, None), 0);
+        assert!(!closed_2a.load(Ordering::Acquire));
+
+        let (c1_fresh, closed_1f, _) = MockConn::new(4, 1_100);
+        assert!(mgr.prewarm_to_lane(0, k_t1, c1_fresh));
+        assert_eq!(mgr.on_identity_epoch_change(2, None), 2);
+        assert_eq!(mgr.identity_epoch(), 2);
+        assert!(closed_2a.load(Ordering::Acquire));
+        assert!(closed_1f.load(Ordering::Acquire));
+        assert_eq!(mgr.stats().poisoned_drops, 4);
+        assert_eq!(mgr.stats().idle_conns, 0);
+    }
 }

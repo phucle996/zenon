@@ -80,6 +80,15 @@ impl ScramCredentials {
             .map_err(|_| ZenonError::AuthFailed("CSPRNG failure generating SCRAM salt".into()))?;
         Self::from_password(password, &salt, iterations)
     }
+
+    pub fn from_identity_record(rec: &zenon_identity::ScramCredentialRecord) -> Self {
+        Self {
+            salt: rec.salt.to_vec(),
+            iterations: rec.iterations,
+            stored_key: rec.stored_key,
+            server_key: rec.server_key,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,97 +371,121 @@ impl AuthSession {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ScramClient {
+    password: String,
+    client_nonce: String,
+    client_first_bare: String,
+    expected_server_sig: [u8; 32],
+}
+
+impl ScramClient {
+    pub fn start(password: &str) -> Result<(Self, Vec<u8>)> {
+        let mut nonce_raw = [0u8; 18];
+        SystemRandom::new()
+            .fill(&mut nonce_raw)
+            .map_err(|_| ZenonError::AuthFailed("CSPRNG failure generating SCRAM nonce".into()))?;
+        let client_nonce = B64.encode(nonce_raw);
+        let client_first_bare = format!("n=,r={client_nonce}");
+        let client_first = format!("n,,{client_first_bare}");
+
+        let mut payload = Vec::with_capacity(SCRAM_MECHANISM.len() + 1 + 4 + client_first.len());
+        payload.extend_from_slice(SCRAM_MECHANISM.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
+        payload.extend_from_slice(client_first.as_bytes());
+
+        Ok((
+            Self {
+                password: password.to_owned(),
+                client_nonce,
+                client_first_bare,
+                expected_server_sig: [0u8; 32],
+            },
+            payload,
+        ))
+    }
+
+    pub fn handle_server_first(&mut self, server_first: &str) -> Result<Vec<u8>> {
+        let mut full_nonce = "";
+        let mut salt_b64 = "";
+        let mut iterations = 0u32;
+        for part in server_first.split(',') {
+            if let Some(v) = part.strip_prefix("r=") {
+                full_nonce = v;
+            } else if let Some(v) = part.strip_prefix("s=") {
+                salt_b64 = v;
+            } else if let Some(v) = part.strip_prefix("i=") {
+                iterations = v
+                    .parse()
+                    .map_err(|_| ZenonError::AuthFailed("invalid SCRAM iteration count".into()))?;
+            }
+        }
+        if !full_nonce.starts_with(&self.client_nonce) {
+            return Err(ZenonError::AuthFailed("SCRAM server nonce mismatch".into()));
+        }
+        let iters = NonZeroU32::new(iterations)
+            .ok_or_else(|| ZenonError::AuthFailed("SCRAM iterations must be > 0".into()))?;
+        let salt = B64
+            .decode(salt_b64)
+            .map_err(|_| ZenonError::AuthFailed("invalid SCRAM salt base64".into()))?;
+
+        let mut salted_password = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            iters,
+            &salt,
+            self.password.as_bytes(),
+            &mut salted_password,
+        );
+        let sp_key = hmac::Key::new(hmac::HMAC_SHA256, &salted_password);
+        let client_key = hmac::sign(&sp_key, b"Client Key");
+        let server_key = hmac::sign(&sp_key, b"Server Key");
+        let stored_key = digest(&SHA256, client_key.as_ref());
+
+        salted_password.fill(0);
+        std::hint::black_box(&salted_password);
+
+        let without_proof = format!("c=biws,r={full_nonce}");
+        let auth_message = format!("{},{server_first},{without_proof}", self.client_first_bare);
+
+        let sk_hmac = hmac::Key::new(hmac::HMAC_SHA256, stored_key.as_ref());
+        let client_sig = hmac::sign(&sk_hmac, auth_message.as_bytes());
+        let mut proof = [0u8; 32];
+        for (dst, (&ck, &cs)) in proof
+            .iter_mut()
+            .zip(client_key.as_ref().iter().zip(client_sig.as_ref().iter()))
+        {
+            *dst = ck ^ cs;
+        }
+
+        let srv_hmac = hmac::Key::new(hmac::HMAC_SHA256, server_key.as_ref());
+        let expected_srv = hmac::sign(&srv_hmac, auth_message.as_bytes());
+        self.expected_server_sig
+            .copy_from_slice(expected_srv.as_ref());
+
+        Ok(format!("{without_proof},p={}", B64.encode(proof)).into_bytes())
+    }
+
+    pub fn verify_server_final(&self, server_final: &str) -> Result<()> {
+        let sig_b64 = server_final
+            .strip_prefix("v=")
+            .ok_or_else(|| ZenonError::AuthFailed("missing SCRAM server signature".into()))?;
+        let actual = B64
+            .decode(sig_b64)
+            .map_err(|_| ZenonError::AuthFailed("invalid SCRAM server signature base64".into()))?;
+        if !ct_eq_32(&actual, &self.expected_server_sig) {
+            return Err(ZenonError::AuthFailed(
+                "SCRAM server signature verification failed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct ScramClient {
-        password: String,
-        client_nonce: String,
-        client_first_bare: String,
-        expected_server_sig: [u8; 32],
-    }
-
-    impl ScramClient {
-        fn start(password: &str) -> (Self, Vec<u8>) {
-            let mut nonce_raw = [0u8; 18];
-            SystemRandom::new().fill(&mut nonce_raw).unwrap();
-            let client_nonce = B64.encode(nonce_raw);
-            let client_first_bare = format!("n=,r={client_nonce}");
-            let client_first = format!("n,,{client_first_bare}");
-
-            let mut payload = Vec::new();
-            payload.extend_from_slice(b"SCRAM-SHA-256\0");
-            payload.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
-            payload.extend_from_slice(client_first.as_bytes());
-
-            (
-                Self {
-                    password: password.to_owned(),
-                    client_nonce,
-                    client_first_bare,
-                    expected_server_sig: [0u8; 32],
-                },
-                payload,
-            )
-        }
-
-        fn handle_server_first(&mut self, server_first: &str) -> Vec<u8> {
-            let mut full_nonce = "";
-            let mut salt_b64 = "";
-            let mut iterations = 0u32;
-            for part in server_first.split(',') {
-                if let Some(v) = part.strip_prefix("r=") {
-                    full_nonce = v;
-                } else if let Some(v) = part.strip_prefix("s=") {
-                    salt_b64 = v;
-                } else if let Some(v) = part.strip_prefix("i=") {
-                    iterations = v.parse().unwrap();
-                }
-            }
-            assert!(full_nonce.starts_with(&self.client_nonce));
-            let salt = B64.decode(salt_b64).unwrap();
-
-            let mut salted_password = [0u8; 32];
-            pbkdf2::derive(
-                pbkdf2::PBKDF2_HMAC_SHA256,
-                NonZeroU32::new(iterations).unwrap(),
-                &salt,
-                self.password.as_bytes(),
-                &mut salted_password,
-            );
-            let sp_key = hmac::Key::new(hmac::HMAC_SHA256, &salted_password);
-            let client_key = hmac::sign(&sp_key, b"Client Key");
-            let server_key = hmac::sign(&sp_key, b"Server Key");
-            let stored_key = digest(&SHA256, client_key.as_ref());
-
-            let without_proof = format!("c=biws,r={full_nonce}");
-            let auth_message = format!("{},{server_first},{without_proof}", self.client_first_bare);
-
-            let sk_hmac = hmac::Key::new(hmac::HMAC_SHA256, stored_key.as_ref());
-            let client_sig = hmac::sign(&sk_hmac, auth_message.as_bytes());
-            let mut proof = [0u8; 32];
-            for (dst, (&ck, &cs)) in proof
-                .iter_mut()
-                .zip(client_key.as_ref().iter().zip(client_sig.as_ref().iter()))
-            {
-                *dst = ck ^ cs;
-            }
-
-            let srv_hmac = hmac::Key::new(hmac::HMAC_SHA256, server_key.as_ref());
-            let expected_srv = hmac::sign(&srv_hmac, auth_message.as_bytes());
-            self.expected_server_sig
-                .copy_from_slice(expected_srv.as_ref());
-
-            format!("{without_proof},p={}", B64.encode(proof)).into_bytes()
-        }
-
-        fn verify_server_final(&self, server_final: &str) {
-            let sig_b64 = server_final.strip_prefix("v=").unwrap();
-            let actual = B64.decode(sig_b64).unwrap();
-            assert_eq!(actual.as_slice(), self.expected_server_sig.as_slice());
-        }
-    }
 
     fn read_auth_frame(buf: &[u8]) -> (u32, &[u8], usize) {
         assert_eq!(buf[0], b'R');
@@ -472,7 +505,7 @@ mod tests {
         assert_eq!(code, 10);
         assert_eq!(mechs, b"SCRAM-SHA-256\0\0");
 
-        let (mut client, initial_payload) = ScramClient::start("s3cr3t!");
+        let (mut client, initial_payload) = ScramClient::start("s3cr3t!").unwrap();
         out.clear();
         assert_eq!(
             session.handle_password(&initial_payload, &mut out).unwrap(),
@@ -481,7 +514,9 @@ mod tests {
         let (code, srv_first, _) = read_auth_frame(&out);
         assert_eq!(code, 11);
 
-        let final_payload = client.handle_server_first(std::str::from_utf8(srv_first).unwrap());
+        let final_payload = client
+            .handle_server_first(std::str::from_utf8(srv_first).unwrap())
+            .unwrap();
         out.clear();
         assert_eq!(
             session.handle_password(&final_payload, &mut out).unwrap(),
@@ -489,11 +524,39 @@ mod tests {
         );
         let (code1, srv_final, n1) = read_auth_frame(&out);
         assert_eq!(code1, 12);
-        client.verify_server_final(std::str::from_utf8(srv_final).unwrap());
+        client
+            .verify_server_final(std::str::from_utf8(srv_final).unwrap())
+            .unwrap();
         let (code2, rest, n2) = read_auth_frame(&out[n1..]);
         assert_eq!(code2, 0);
         assert!(rest.is_empty());
         assert_eq!(n1 + n2, out.len());
+
+        let id_rec = zenon_identity::derive_scram_record("id-s3cr3t!", 4096).unwrap();
+        let id_creds = ScramCredentials::from_identity_record(&id_rec);
+        out.clear();
+        let (mut id_session, id_outcome) =
+            AuthSession::start(AuthCredential::ScramSha256(id_creds), &mut out);
+        assert_eq!(id_outcome, AuthOutcome::Continue);
+        let (mut id_client, id_init) = ScramClient::start("id-s3cr3t!").unwrap();
+        out.clear();
+        assert_eq!(
+            id_session.handle_password(&id_init, &mut out).unwrap(),
+            AuthOutcome::Continue
+        );
+        let (_, id_srv_first, _) = read_auth_frame(&out);
+        let id_final = id_client
+            .handle_server_first(std::str::from_utf8(id_srv_first).unwrap())
+            .unwrap();
+        out.clear();
+        assert_eq!(
+            id_session.handle_password(&id_final, &mut out).unwrap(),
+            AuthOutcome::Authenticated
+        );
+        let (_, id_srv_final, _) = read_auth_frame(&out);
+        id_client
+            .verify_server_final(std::str::from_utf8(id_srv_final).unwrap())
+            .unwrap();
     }
 
     #[test]
@@ -519,11 +582,13 @@ mod tests {
         let creds = ScramCredentials::from_password_random_salt("good-pass", 4096).unwrap();
         out.clear();
         let (mut session, _) = AuthSession::start(AuthCredential::ScramSha256(creds), &mut out);
-        let (mut bad_client, init) = ScramClient::start("bad-pass");
+        let (mut bad_client, init) = ScramClient::start("bad-pass").unwrap();
         out.clear();
         session.handle_password(&init, &mut out).unwrap();
         let (_, srv_first, _) = read_auth_frame(&out);
-        let final_msg = bad_client.handle_server_first(std::str::from_utf8(srv_first).unwrap());
+        let final_msg = bad_client
+            .handle_server_first(std::str::from_utf8(srv_first).unwrap())
+            .unwrap();
         out.clear();
         assert!(session.handle_password(&final_msg, &mut out).is_err());
     }

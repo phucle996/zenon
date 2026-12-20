@@ -23,7 +23,7 @@ use zenon_topology::{
     TopologyWatch, decode_peer_frame, encode_peer_frame,
 };
 use zenon_wal::{CoreWal, WalConfig};
-use zenon_wire::{FormatCode, PROTOCOL_V3_0, decode_param_value};
+use zenon_wire::{FormatCode, PROTOCOL_V3_0, ScramClient, decode_param_value};
 use zenon_worker::ExecResult;
 
 use crate::backend::col_type_from_pg_oid;
@@ -37,6 +37,7 @@ const FORWARD_LEADER_WAIT_MS: u64 = 1500;
 const FORWARD_APPLY_WAIT_MS: u64 = 180;
 const FORWARD_POOL_LANE: usize = 0;
 const FORWARD_POOL_TENANT_ID: u32 = 1;
+const IDENTITY_OP_FWD_TAG: u8 = 0x5A;
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -616,6 +617,53 @@ impl ClusterRuntime {
     }
 
     #[inline]
+    pub(crate) fn is_meta_leader(&self) -> bool {
+        self.raft
+            .tablet(META_TABLET_ID)
+            .is_some_and(|g| g.role == RaftRole::Leader)
+    }
+
+    pub(crate) fn propose_identity_op(
+        &mut self,
+        op_bytes: Vec<u8>,
+        now_ns: u64,
+    ) -> Result<(RaftTerm, Lsn)> {
+        let cmd = MetaCommand::IdentityOp(op_bytes);
+        let (term, lsn) = MetaState::propose_command(&mut self.raft, &cmd, now_ns)?;
+        self.persist_and_flush();
+        self.sync_view();
+        Ok((term, lsn))
+    }
+
+    pub(crate) fn forward_identity_op_to_meta_leader(&mut self, op_bytes: &[u8]) -> Result<()> {
+        let Some(meta_leader) = self.raft.tablet(META_TABLET_ID).and_then(|g| g.leader_id) else {
+            return Err(ZenonError::TxConflict(
+                "no meta-raft leader available".into(),
+            ));
+        };
+        if meta_leader == self.local_node {
+            return Err(ZenonError::TxConflict(
+                "local node is meta-raft leader".into(),
+            ));
+        }
+        let mut payload = Vec::with_capacity(1 + op_bytes.len());
+        payload.push(IDENTITY_OP_FWD_TAG);
+        payload.extend_from_slice(op_bytes);
+        encode_peer_frame(
+            PeerMsgType::TopologyPush,
+            self.local_node,
+            &payload,
+            &mut self.frame_scratch,
+        )?;
+        self.transport.send_to(meta_leader, &self.frame_scratch)
+    }
+
+    #[inline]
+    pub(crate) fn drain_identity_ops(&mut self) -> Vec<Vec<u8>> {
+        self.meta.drain_identity_ops()
+    }
+
+    #[inline]
     pub(crate) fn is_lease_valid(&self, now_ns: u64) -> bool {
         self.raft.is_lease_valid(DATA_TABLET_ID, now_ns)
     }
@@ -733,10 +781,24 @@ impl ClusterRuntime {
                 let Ok((hdr, payload, _)) = decode_peer_frame(&raw) else {
                     continue;
                 };
-                if hdr.msg_type == PeerMsgType::RaftMsg
-                    && let Ok(msg) = serde_json::from_slice::<RaftMessage>(payload)
-                {
-                    self.raft.step(now_ns, from, msg);
+                match hdr.msg_type {
+                    PeerMsgType::RaftMsg => {
+                        if let Ok(msg) = serde_json::from_slice::<RaftMessage>(payload) {
+                            self.raft.step(now_ns, from, msg);
+                        }
+                    }
+                    PeerMsgType::TopologyPush
+                        if payload.first() == Some(&IDENTITY_OP_FWD_TAG)
+                            && payload.len() > 1
+                            && self
+                                .raft
+                                .tablet(META_TABLET_ID)
+                                .is_some_and(|g| g.role == RaftRole::Leader) =>
+                    {
+                        let cmd = MetaCommand::IdentityOp(payload[1..].to_vec());
+                        let _ = MetaState::propose_command(&mut self.raft, &cmd, now_ns);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1226,10 +1288,11 @@ fn connect_pg_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
     stream.set_read_timeout(Some(FORWARD_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(FORWARD_IO_TIMEOUT))?;
 
-    let (user, cleartext_pw) = match auth {
-        AuthMode::Trust => ("zenon", None),
-        AuthMode::Cleartext { user, password } => (user.as_str(), Some(password.as_str())),
-        AuthMode::ScramSha256 { user, .. } => (user.as_str(), None),
+    let (user, cleartext_pw, scram_pw) = match auth {
+        AuthMode::Trust => ("zenon", None, None),
+        AuthMode::Cleartext { user, password } => (user.as_str(), Some(password.as_str()), None),
+        AuthMode::ScramSha256 { user, .. } => (user.as_str(), None, None),
+        AuthMode::Identity { root_password } => ("root", None, Some(root_password.as_str())),
     };
 
     let mut body = Vec::with_capacity(64);
@@ -1242,6 +1305,8 @@ fn connect_pg_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
     frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
     frame.extend_from_slice(&body);
     stream.write_all(&frame)?;
+
+    let mut scram_client: Option<ScramClient> = None;
 
     loop {
         let (tag, payload) = read_pg_msg(&mut stream)?;
@@ -1259,6 +1324,34 @@ fn connect_pg_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
                         pw_buf.extend_from_slice(pw.as_bytes());
                         pw_buf.push(0);
                         write_pg_frame(&mut stream, b'p', &pw_buf)?;
+                    }
+                    10 => {
+                        let pw = scram_pw.ok_or_else(|| {
+                            ZenonError::AuthFailed(
+                                "missing SCRAM password for internal leader forwarding".into(),
+                            )
+                        })?;
+                        let (client, init_payload) = ScramClient::start(pw)?;
+                        scram_client = Some(client);
+                        write_pg_frame(&mut stream, b'p', &init_payload)?;
+                    }
+                    11 => {
+                        let srv_first = std::str::from_utf8(&payload[4..]).map_err(|_| {
+                            ZenonError::AuthFailed("invalid UTF-8 in SCRAM server-first".into())
+                        })?;
+                        let client = scram_client.as_mut().ok_or_else(|| {
+                            ZenonError::AuthFailed("unexpected SCRAM continue".into())
+                        })?;
+                        let final_payload = client.handle_server_first(srv_first)?;
+                        write_pg_frame(&mut stream, b'p', &final_payload)?;
+                    }
+                    12 => {
+                        let srv_final = std::str::from_utf8(&payload[4..]).map_err(|_| {
+                            ZenonError::AuthFailed("invalid UTF-8 in SCRAM server-final".into())
+                        })?;
+                        if let Some(client) = scram_client.as_ref() {
+                            client.verify_server_final(srv_final)?;
+                        }
                     }
                     _ => {
                         return Err(ZenonError::AuthFailed(
@@ -1469,7 +1562,7 @@ fn error_from_sqlstate(code: &str, msg: String) -> ZenonError {
         "23505" => ZenonError::DuplicateKey(msg),
         "40001" => ZenonError::TxConflict(msg),
         "42P01" => ZenonError::NotFound(msg),
-        "28P01" => ZenonError::AuthFailed(msg),
+        "28P01" | "42501" => ZenonError::AuthFailed(msg),
         "57014" => ZenonError::Timeout(msg),
         _ => ZenonError::InvalidSql(msg),
     }

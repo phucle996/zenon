@@ -883,4 +883,54 @@ mod tests {
         mesh_b.poll_incoming(&mut received).unwrap();
         assert_eq!(received.len(), 2);
     }
+
+    #[test]
+    fn meta_raft_identity_op() {
+        let cfg = RaftConfig::default();
+        let reps = vec![
+            mk_replica(1, ReplicaRole::Voter),
+            mk_replica(2, ReplicaRole::HotStandby),
+            mk_replica(3, ReplicaRole::Voter),
+        ];
+        let mut nodes: Vec<MultiRaftCore> = (1..=3)
+            .map(|id| {
+                let mut c = MultiRaftCore::new(NodeId(id), cfg).unwrap();
+                c.register_tablet(
+                    META_TABLET_ID,
+                    TopologyMode::Quorum,
+                    reps.clone(),
+                    Some(NodeId(1)),
+                    1_000,
+                )
+                .unwrap();
+                c
+            })
+            .collect();
+
+        let op1 = b"create-role:admin".to_vec();
+        let op2 = b"create-user:alice".to_vec();
+        MetaState::propose_command(&mut nodes[0], &MetaCommand::IdentityOp(op1.clone()), 2_000)
+            .unwrap();
+        MetaState::propose_command(&mut nodes[0], &MetaCommand::IdentityOp(op2.clone()), 2_100)
+            .unwrap();
+
+        pump_cluster(&mut nodes, 3_000, &[]);
+        nodes[0].tick(3_000 + cfg.heartbeat_interval_ns);
+        pump_cluster(&mut nodes, 3_000 + cfg.heartbeat_interval_ns + 100, &[]);
+
+        for node in &mut nodes {
+            let watch = TopologyWatch::new(TopologySnapshot::standalone(
+                node.local_node,
+                "127.0.0.1:5432".into(),
+                "127.0.0.1:9432".into(),
+            ));
+            let mut meta = MetaState::new(node.local_node, TopologyMode::Quorum);
+            let applied = meta.apply_committed_meta_raft(node, &watch).unwrap();
+            assert_eq!(applied, 2);
+            assert_eq!(meta.epoch, TopologyEpoch(2));
+            assert_eq!(watch.epoch(), TopologyEpoch(2));
+            assert_eq!(meta.drain_identity_ops(), vec![op1.clone(), op2.clone()]);
+            assert!(meta.drain_identity_ops().is_empty());
+        }
+    }
 }
