@@ -1,9 +1,6 @@
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest::{Context as Sha256Context, SHA256};
-use zenon_core::{
-    AlignedBuf, Result, SECTOR_SIZE, ZenonError, align_up, crc32c, nt_sfence,
-    stream_bytes_nt_aligned,
-};
+use zenon_core::{AlignedBuf, Result, SECTOR_SIZE, ZenonError, align_up, crc32c};
 
 pub const ZBK_MAGIC: [u8; 4] = *b"ZBK1";
 pub const ZBK_END_MAGIC: [u8; 8] = *b"ZBK1_END";
@@ -119,6 +116,44 @@ impl AlignedChunkSlab {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn stream_chunk_nt_avx2(dst: *mut u8, src: *const u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+
+    let mut offset = 0usize;
+    while offset + 128 <= len {
+        // SAFETY: offset + 128 <= len and dst is 64-byte aligned.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.add(offset).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(offset + 32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(offset + 64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(offset + 96).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(offset).cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(offset + 32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(offset + 64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(offset + 96).cast::<__m256i>(), v3);
+        }
+        offset += 128;
+    }
+    while offset + 32 <= len {
+        // SAFETY: offset + 32 <= len and dst + offset is 32-byte aligned.
+        unsafe {
+            let v = _mm256_loadu_si256(src.add(offset).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(offset).cast::<__m256i>(), v);
+        }
+        offset += 32;
+    }
+    if offset < len {
+        // SAFETY: remaining tail < 32 bytes fits within both src and dst slices.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.add(offset), dst.add(offset), len - offset);
+        }
+    }
+    _mm_sfence();
+}
+
 #[inline(never)]
 pub fn nt_stage_backup_chunk_asm(dst_64b_aligned: &mut [u8], src: &[u8]) -> usize {
     if src.is_empty() {
@@ -127,20 +162,27 @@ pub fn nt_stage_backup_chunk_asm(dst_64b_aligned: &mut [u8], src: &[u8]) -> usiz
     assert!(dst_64b_aligned.len() >= src.len());
     assert!((dst_64b_aligned.as_ptr() as usize).is_multiple_of(64));
 
-    let aligned_total = align_up(src.len(), SECTOR_SIZE);
-    if dst_64b_aligned.len() >= aligned_total {
-        stream_bytes_nt_aligned(dst_64b_aligned, src);
-        nt_sfence();
-        return src.len();
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: dst_64b_aligned covers src.len(), is 64B-aligned, AVX2 is enabled at compile time.
+        unsafe {
+            stream_chunk_nt_avx2(dst_64b_aligned.as_mut_ptr(), src.as_ptr(), src.len());
+        }
     }
-
-    let nt_prefix = src.len() & !(SECTOR_SIZE - 1);
-    if nt_prefix > 0 {
-        stream_bytes_nt_aligned(&mut dst_64b_aligned[..nt_prefix], &src[..nt_prefix]);
-        nt_sfence();
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: dst_64b_aligned covers src.len(), is 64B-aligned, runtime check confirmed AVX2.
+            unsafe {
+                stream_chunk_nt_avx2(dst_64b_aligned.as_mut_ptr(), src.as_ptr(), src.len());
+            }
+        } else {
+            dst_64b_aligned[..src.len()].copy_from_slice(src);
+        }
     }
-    if nt_prefix < src.len() {
-        dst_64b_aligned[nt_prefix..src.len()].copy_from_slice(&src[nt_prefix..]);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        dst_64b_aligned[..src.len()].copy_from_slice(src);
     }
     src.len()
 }

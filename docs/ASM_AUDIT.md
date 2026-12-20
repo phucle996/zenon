@@ -1057,7 +1057,7 @@ Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
 
 | Crate | Symbol | Insns | Stack Bytes | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
-| `zenon-backup` | `format::nt_stage_backup_chunk_asm` | 62 | 40 B *(5 pushes)* | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `testb $63`, calls `stream_bytes_nt_aligned` (12x AVX2 **`vmovntdq`**) + **`2x sfence`** | **PASS** (AVX2 `vmovntdq` + `sfence`, 0 alloc, 0 spill, 0 `div`, 0 `lock`) |
+| `zenon-backup` | `format::nt_stage_backup_chunk_asm` | 68 | 16 B *(2 pushes)* | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 5 | 0 / 0 | 0 | `testb $63`, **inline 4x `vmovups` + 4x `vmovntdq` (128B/iter) + 32B `vmovntdq` tail + `sfence`** (`0` GOT calls) | **PASS** (pure inline AVX2 `vmovntdq` + `sfence`, 0 alloc, 0 spill, 0 `div`, 0 `lock`) |
 | `zenon-backup` | `format::zbk_parse_footer_asm` | 31 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `cmpq` `ZBK1_END` + fully unrolled **7x `crc32q`** + **4x `crc32b`** + `xorl`/`cmpl $-1` | **PASS** (31-insn loop-free leaf fn, 0B stack, 0 alloc, 0 spill, 0 `div`, 0 `lock`) |
 | `zenon-identity` | `store::resolve_ns_binding_binary_search_asm` *(post-polish)* | 53 | 0 B *(0/1-elem)* / 16 B *(loop)* | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | Shrink-wrapped branchless `cmovel`/`cmovneq` 12B-stride bsearch, **0 panic stubs** | **PASS** (`panic_bounds_check` eliminated; stack 24B → 0B/16B, 0 alloc, 0 `lock`) |
 | `zenon-identity` | `store::check_base_perm_asm` *(re-verify w/ `BACKUP_ADMIN`)* | 6 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | Branchless BMI1 `andnq` + `xorq`/`orq`/`sete` | **PASS** (zero regression: identical 6 insns covering `1 << 41`) |
@@ -1093,20 +1093,22 @@ _RNvNtCsjsf2lCmsSLH_12zenon_backup6format20zbk_parse_footer_asm:
 	je	.LBB212_4
 ```
 
-#### `format::nt_stage_backup_chunk_asm` — 64B Alignment Guard + NT Streaming (`vmovntdq`) + `sfence`
+#### `format::nt_stage_backup_chunk_asm` (68 insns — pure inline 4x unrolled 128B/iter `vmovups` + `vmovntdq` + `sfence`, zero GOT calls)
 ```asm
+_RNvNtCsjsf2lCmsSLH_12zenon_backup6format25nt_stage_backup_chunk_asm:
 	testb	$63, %dil                    # 64-byte alignment check
-	jne	.LBB214_12
-	leaq	4095(%rbx), %rax
-	andq	$-4096, %rax
-	cmpq	%rax, %rsi
-	jae	.LBB214_7
 ...
-.LBB214_7:
-	movq	%rbx, %rcx
-	callq	*_RNvNtCs3QOJn3IxQng_10zenon_core7nt_copy23stream_bytes_nt_aligned@GOTPCREL(%rip)
+	vmovups	(%rdx,%rsi), %ymm0
+	vmovups	32(%rdx,%rsi), %ymm1
+	vmovups	64(%rdx,%rsi), %ymm2
+	vmovups	96(%rdx,%rsi), %ymm3
+	vmovntdq	%ymm0, (%rax)            # bypass L1/L2/L3 cache (WC streaming store)
+	vmovntdq	%ymm1, (%rax)
+	vmovntdq	%ymm2, (%rax)
+	vmovntdq	%ymm3, (%rax)
+...
 	sfence                               # drain WC buffers before DMA/readback
 ```
 
-### Minor Low-Severity Observation (`zenon-backup/src/format.rs:123-146`)
-- **Low (`nt_stage_backup_chunk_asm`)**: Because `zenon_core::nt_copy::stream_bytes_nt_aligned` carries `#[inline(never)]`, `nt_stage_backup_chunk_asm` dispatches to it via a library GOT call (`callq *stream_bytes_nt_aligned@GOTPCREL(%rip)`) before emitting `sfence` (the callee itself is directly verified in Phase 7 to emit 12x AVX2 `vmovntdq` with 0 allocs and 0 spills). No hot-path anomaly; thin-LTO binary linking resolves the cross-crate call directly.
+### Audit Note (`zenon-core/src/nt_copy.rs` Retired)
+- Removed centralized `nt_copy.rs` from `zenon-core`; each write-once workflow owner (`zenon-wal/src/ring_wal.rs` and `zenon-backup/src/format.rs`) owns its own inline AVX2 `vmovntdq` + `sfence`, eliminating the cross-crate GOT call cleanly.

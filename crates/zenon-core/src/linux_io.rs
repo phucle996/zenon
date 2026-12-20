@@ -6,7 +6,6 @@ use io_uring::{IoUring, opcode, squeue, types};
 
 use crate::clock::CoreClock;
 use crate::lanes::configure_logistics_thread;
-use crate::nt_copy::{nt_sfence, stream_bytes_nt_aligned};
 use crate::probe::kernel::{KernelCapabilities, probe_kernel};
 use crate::storage_env::{BlockFileId, BlockIo, Clock, Rng};
 use crate::{AlignedBuf, CoreId, Result, SECTOR_SIZE, ZenonError, align_up};
@@ -598,8 +597,7 @@ impl BlockIo for LinuxCoreRing {
             ));
         }
         if self.fixed_bufs && aligned_len <= self.scratch_io.len() {
-            stream_bytes_nt_aligned(&mut self.scratch_io[..aligned_len], &buf[..aligned_len]);
-            nt_sfence();
+            self.scratch_io[..aligned_len].copy_from_slice(&buf[..aligned_len]);
             let entry = opcode::WriteFixed::new(
                 types::Fixed(file.0),
                 self.scratch_io.as_ptr(),
@@ -636,8 +634,10 @@ impl BlockIo for LinuxCoreRing {
                 continue;
             }
             if aligned_len <= self.scratch_io.len() {
-                stream_bytes_nt_aligned(&mut self.scratch_io[..aligned_len], data);
-                nt_sfence();
+                self.scratch_io[..data.len()].copy_from_slice(data);
+                if aligned_len > data.len() {
+                    self.scratch_io[data.len()..aligned_len].fill(0);
+                }
                 let ptr = self.scratch_io.as_ptr();
                 if is_last {
                     self.submit_synced_write(file, offset, ptr, aligned_len, self.fixed_bufs)?;
@@ -657,8 +657,7 @@ impl BlockIo for LinuxCoreRing {
                 self.submit_one_and_wait(entry)?;
             } else {
                 let mut tmp = AlignedBuf::new_zeroed(aligned_len, SECTOR_SIZE);
-                stream_bytes_nt_aligned(&mut tmp[..aligned_len], data);
-                nt_sfence();
+                tmp[..data.len()].copy_from_slice(data);
                 if is_last {
                     self.submit_synced_write(file, offset, tmp.as_ptr(), aligned_len, false)?;
                     return Ok(());

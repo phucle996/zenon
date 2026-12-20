@@ -5,7 +5,77 @@ use std::path::Path;
 
 use io_uring::{IoUring, opcode, squeue, types};
 use zenon_core::{AlignedBuf, Result, SECTOR_SIZE, ZenonError, crc32c, crc32c_append};
-pub use zenon_core::{nt_sfence, stream_sector_nt, stream_sector_regular};
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn stream_sector_nt_avx2(dst: *mut u8, src: *const u8) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+
+    let mut offset = 0usize;
+    while offset < SECTOR_SIZE {
+        // SAFETY: caller verified dst/src cover SECTOR_SIZE bytes and dst is 32-byte aligned.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.add(offset).cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(offset + 32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(offset + 64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(offset + 96).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(offset).cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(offset + 32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(offset + 64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(offset + 96).cast::<__m256i>(), v3);
+        }
+        offset += 128;
+    }
+}
+
+#[inline(never)]
+pub fn stream_sector_nt(dst_4k_aligned: &mut [u8], src_4k: &[u8]) {
+    assert!(dst_4k_aligned.len() == SECTOR_SIZE && src_4k.len() == SECTOR_SIZE);
+    assert!((dst_4k_aligned.as_ptr() as usize).is_multiple_of(32));
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        // SAFETY: lengths == SECTOR_SIZE, dst is 32B-aligned, AVX2 is enabled at compile time.
+        unsafe {
+            stream_sector_nt_avx2(dst_4k_aligned.as_mut_ptr(), src_4k.as_ptr());
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: lengths == SECTOR_SIZE, dst is 32B-aligned, runtime check confirmed AVX2.
+            unsafe {
+                stream_sector_nt_avx2(dst_4k_aligned.as_mut_ptr(), src_4k.as_ptr());
+            }
+        } else {
+            dst_4k_aligned.copy_from_slice(src_4k);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        dst_4k_aligned.copy_from_slice(src_4k);
+    }
+}
+
+#[inline(never)]
+pub fn stream_sector_regular(dst: &mut [u8], src: &[u8]) {
+    assert!(dst.len() == SECTOR_SIZE && src.len() == SECTOR_SIZE);
+    dst.copy_from_slice(src);
+}
+
+#[inline(always)]
+pub fn nt_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: _mm_sfence is baseline SSE2 on all x86_64 processors.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    }
+}
 
 pub const RING_SECTOR_MAGIC: u32 = 0x5A52_5737;
 pub const RING_SECTOR_HEADER_SIZE: usize = 24;

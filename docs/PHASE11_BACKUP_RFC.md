@@ -28,7 +28,7 @@ Architectural specification for **Phase 11**, enforcing a strict one-way separat
 1. **Zero-Blocking Freeze (`< 1 ms`):** Coordinator creates hardlink CoW snapshots per namespace; `FrontlineLane` continues serving writes with `0` stalls.
 2. **Parallel Fan-Out Across All `C` `LogisticsLane`s (`chunk_id % C == c`):**
    - Each lane independently reads raw PAX/manifest/registry/identity slices into fixed chunks (`5–8 MiB`, matching S3 Multipart minimum part size), compresses via **RFC 8878 Zstandard (`zstd`)**, encrypts via **AES-256-GCM (`ring::aead`)**, and computes `SHA-256` + `CRC32C`.
-   - **Zero LLC Pollution:** Staging/assembling large write-once chunk payloads into 64-byte-aligned slabs uses single-source AVX2 **`vmovntdq` + `sfence`** (`zenon_core::nt_copy::stream_bytes_nt_aligned`), bypassing CPU caches so `FrontlineLane`'s hot working set is never evicted.
+   - **Zero LLC Pollution:** Staging/assembling large write-once chunk payloads into 64-byte-aligned slabs uses workflow-local inline AVX2 **`vmovntdq` + `sfence`** directly inside `zenon-backup/src/format.rs` (`nt_stage_backup_chunk_asm`), bypassing CPU caches so `FrontlineLane`'s hot working set is never evicted.
 3. **Single-File Archive `*.zbk` (`ZBK1`):**
    - **Local / NFS Target:** Ordered assembly of independent `(Zstd + AES-256-GCM)` chunk frames followed by a **Chunk Index Table** + fixed **Footer (`ZBK1_END`, `index_offset`, `chunk_count`, `master_sha256`, `footer_crc32c`)**.
    - **S3-Compatible Target (Zero-SDK HTTP/1.1 + `zenon-tls` + AWS SigV4):** `CreateMultipartUpload` → parallel `UploadPart(PartNumber = chunk_id + 1)` straight from `LogisticsLane[c]` → `CompleteMultipartUpload` assembling 1 single `.zbk` object on S3 with zero local temp file.
