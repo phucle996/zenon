@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 zenon-core = { workspace = true }
 zenon-wal = { workspace = true }
+libc = { workspace = true }
 arc-swap = { workspace = true }
 hashbrown = { workspace = true }
 serde = { workspace = true }

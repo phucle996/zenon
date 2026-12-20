@@ -899,6 +899,23 @@ impl<E: StorageEnv> CoreWal<E> {
         self.tablet_index.get(&tablet)?.get(&lsn).copied()
     }
 
+    pub fn indexed_tablets(&self) -> Vec<TabletId> {
+        self.tablet_index.keys().copied().collect()
+    }
+
+    pub fn next_prealloc_target(&self) -> Option<(PathBuf, u64)> {
+        if self.next_prealloc_segment.is_some()
+            || self.slot_free_mask != 0
+            || self.active_segment.write_offset < self.config.segment_size / 2
+        {
+            return None;
+        }
+        Some((
+            segment_path(&self.dir, self.next_segment_id),
+            self.config.segment_size,
+        ))
+    }
+
     fn acquire_or_create_segment(&mut self) -> Result<PreallocSegment> {
         let id = self.next_segment_id;
         self.next_segment_id += 1;

@@ -258,3 +258,22 @@ Directly measured on the identical KVM `velda-gw` (`virtio-blk cache=none`, 4 pi
 | **`point_select` (16c, L4 `32 KiB`)** | `26,908 QPS` | `76,994 QPS` (`P99 907 µs`) | **`75,161 QPS`** (`P50 199 µs`, **`P99 468 µs`**) | **`2.79×`** |
 
 - **Transparent Observation Driving Phase 8 (`LogisticsLane`):** During `L4 oltp_update (16c)`, the writer hit 80% segment fill and synchronously pre-converted `wal-0000000000000002.seg` (`64 MiB`), causing a one-time `27.6 ms` P99 pause; immediately afterward on `PGv3 oltp_update (16c)` (already on pre-converted extents), Zenon ran cleanly at **`10,371 TPS` with `P99 = 2.82 ms`**, surpassing PostgreSQL 17.12 (`8,000 TPS`) on the identical PGv3 wire protocol! Offloading WAL pre-conversion & Cold-PAX `*.pax` sealing onto dedicated per-core `LogisticsLane` (`SCHED_IDLE`) is the direct focus of Phase 8.
+
+---
+
+## 13. Phase 8 — `FrontlineLane`/`LogisticsLane`, `CoreClock` & Cold-PAX On-Disk Instant Boot (`*.pax` + Dual-Manifest)
+
+Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-gw`, 4 pinned vCPUs, `host-passthrough`, `virtio-blk cache=none`, 20,000 rows, strict durability, **0 errors**):
+
+### 13.1 On-Disk Cold-PAX Checkpoint, Instant Boot & Thread Isolation Verification
+
+| Metric | Directly Measured on KVM (`velda-gw`) | Notes |
+| :--- | ---: | :--- |
+| **Per-Core Lane Threads (`ps -L`)** | **4 × `zenon-frontline` (`TS`) + 4 × `zenon-logistics` (`IDL`)** | 1-to-1 `SCHED_IDLE + IOPRIO_CLASS_IDLE` paired via non-`Sync` SPSC |
+| **On-Disk Cold-PAX Size (20,000 rows)** | **`932 KiB`** (`4 × ~230 KiB` `pax_*.pax` + `2 × 196 B` `manifest_a/b.bin`) | Pure binary `ZPX1`/`ZMN1` + hardware SSE4.2 CRC32C (`O_DIRECT`) |
+| **Cold Restart Instant Boot (`boot_recovery_ms`)** | **`65 ms`** (`pax_manifest_gen = 2`, `checkpoint_lsn = 20,200`) | Skips checkpointed WAL prefix; restores all 4 Cold-PAX tablets directly |
+| **Immediate Post-Boot `agg_full` (16c, 0 re-seal)** | **`80,266 QPS`** (`P50 182 µs`, `P99 492 µs`, `pre_agg_hits = 401,646`) | 100% O(1) Cold-PAX pre-aggregate hits straight off disk boot |
+| **Closed-Loop Disk Lifecycle Under Load** | `pax_manifest_gen = 15`, `repacked = 52`, `wal_reclaimed = 1`, `wal_preconverted = 1` | Live repacking, async `LogisticsLane` WAL pre-conversion & 1-bit WAL slot reclaim |
+| **`L4 oltp_update` (64c, strict durability)** | **`19,675 TPS`** (`P50 2.68 ms`, `0` errors) | **`+23.4%`** over Phase 7 (`15,948 TPS`) |
+| **`L4 mixed` (16c: 75% pt / 15% upd / 10% agg)** | **`18,289 QPS`** (`P50 216 µs`, `0` errors) | **`+19.2%`** over Phase 7 (`15,345 QPS`) |
+| **Memory Footprint (`VmRSS`)** | **`99.5 MiB`** (`-11.0 MiB` vs Phase 7 `110.5 MiB`) | 11 total threads (`worker_guard_pages = true`) |

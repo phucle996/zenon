@@ -2,6 +2,7 @@ pub mod btree;
 pub mod buffer_pool;
 pub mod page;
 pub mod pax;
+pub mod pax_store;
 pub mod snapshot;
 pub mod tablet;
 pub mod undo;
@@ -15,6 +16,11 @@ pub use page::{
 pub use pax::{
     ColdDeltaOverlay, ColdPaxPage, ColdPaxTablet, HotSealRow, LOCAL_REPACK_DEAD_THRESHOLD,
     PAX_PAGE_ROWS, PaxColumn, hash_bytes_u64,
+};
+pub use pax_store::{
+    MANIFEST_MAGIC, MANIFEST_VERSION, PAX_FILE_MAGIC, PAX_FILE_VERSION, PaxDiskStore, PaxManifest,
+    PaxManifestEntry, decode_cold_pax_tablet, decode_manifest, encode_cold_pax_tablet,
+    encode_manifest,
 };
 pub use snapshot::{CowSnapshotManifest, TableSnapshotEntry, TabletSnapshotEntry};
 pub use tablet::{
@@ -517,6 +523,376 @@ mod tests {
                 .get_visible(&key_i64(3), &key_i64(3), &snap)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "zenon_pax_store_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn all_types_schema(table_id: TableId) -> TableSchema {
+        let cols = vec![
+            ColDef {
+                name: "id".into(),
+                col_type: ColType::Int64,
+                nullable: false,
+                fixed_offset: 0,
+                var_slot: 0,
+            },
+            ColDef {
+                name: "qty".into(),
+                col_type: ColType::Int32,
+                nullable: true,
+                fixed_offset: 0,
+                var_slot: 0,
+            },
+            ColDef {
+                name: "price".into(),
+                col_type: ColType::Float64,
+                nullable: true,
+                fixed_offset: 0,
+                var_slot: 0,
+            },
+            ColDef {
+                name: "active".into(),
+                col_type: ColType::Bool,
+                nullable: true,
+                fixed_offset: 0,
+                var_slot: 0,
+            },
+            ColDef {
+                name: "payload".into(),
+                col_type: ColType::Bytes,
+                nullable: true,
+                fixed_offset: 0,
+                var_slot: 0,
+            },
+        ];
+        TableSchema::new(
+            table_id,
+            TenantId(1),
+            DbId(1),
+            "items".into(),
+            cols,
+            vec![0],
+            vec![0],
+            1,
+            true,
+        )
+    }
+
+    fn seal_all_types_tablet(
+        schema: &TableSchema,
+        tablet_id: TabletId,
+        start_id: i64,
+        count: usize,
+        min_active_tx: TxId,
+    ) -> Arc<ColdPaxTablet> {
+        let mut owned = Vec::with_capacity(count);
+        for offset in 0..count {
+            let id = start_id + offset as i64;
+            let pk = key_i64(id);
+            let row = vec![
+                Value::Int64(id),
+                if offset % 7 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int32((id % 10_000) as i32 - 500)
+                },
+                if offset % 11 == 0 {
+                    Value::Null
+                } else {
+                    Value::Float64(id as f64 * 0.25 - 12.5)
+                },
+                if offset % 13 == 0 {
+                    Value::Null
+                } else {
+                    Value::Bool(offset % 2 == 0)
+                },
+                if offset % 5 == 0 {
+                    Value::Null
+                } else {
+                    Value::Bytes(format!("blob-{id}").into_bytes())
+                },
+            ];
+            let mut payload = Vec::with_capacity(64);
+            encode_tuple_into(schema, &row, &mut payload).unwrap();
+            owned.push((
+                pk,
+                RowVersionMeta {
+                    tx_id: TxId(10 + (offset as u64 % 5)),
+                    undo_ptr: 0,
+                    deleted: false,
+                    intent_tx: TxId(0),
+                },
+                payload,
+            ));
+        }
+        let refs: Vec<HotSealRow<'_>> = owned
+            .iter()
+            .map(|(k, m, p)| HotSealRow {
+                key: k,
+                meta: *m,
+                payload: p,
+            })
+            .collect();
+        ColdPaxTablet::seal_from_hot(
+            tablet_id,
+            schema,
+            &refs,
+            min_active_tx,
+            key_i64(start_id),
+            key_i64(start_id + count as i64),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pax_tablet_codec_roundtrip() {
+        let table_id = TableId(42);
+        let schema = all_types_schema(table_id);
+
+        for min_active_tx in [TxId(100), TxId(12)] {
+            let cold = seal_all_types_tablet(&schema, TabletId(9), 1, 1200, min_active_tx);
+            assert_eq!(cold.pages.len(), 2);
+            let encoded = encode_cold_pax_tablet(&cold, table_id).unwrap();
+            let (dec_table, dec_tablet) = decode_cold_pax_tablet(&encoded).unwrap();
+            assert_eq!(dec_table, table_id);
+            assert_eq!(dec_tablet, *cold);
+
+            let mut bad_magic = encoded.clone();
+            bad_magic[0] ^= 0xFF;
+            assert!(matches!(
+                decode_cold_pax_tablet(&bad_magic),
+                Err(zenon_core::ZenonError::Corruption(_))
+            ));
+
+            let mut bad_ver = encoded.clone();
+            bad_ver[4] = PAX_FILE_VERSION + 1;
+            assert!(matches!(
+                decode_cold_pax_tablet(&bad_ver),
+                Err(zenon_core::ZenonError::Corruption(_))
+            ));
+
+            assert!(matches!(
+                decode_cold_pax_tablet(&encoded[..encoded.len() - 1]),
+                Err(zenon_core::ZenonError::Corruption(_))
+            ));
+            assert!(matches!(
+                decode_cold_pax_tablet(&encoded[..16]),
+                Err(zenon_core::ZenonError::Corruption(_))
+            ));
+
+            for flip_pos in [12, encoded.len() / 2, encoded.len() - 1] {
+                let mut flipped = encoded.clone();
+                flipped[flip_pos] ^= 0x01;
+                assert!(matches!(
+                    decode_cold_pax_tablet(&flipped),
+                    Err(zenon_core::ZenonError::Corruption(_))
+                ));
+            }
+        }
+
+        let manifest = PaxManifest {
+            manifest_gen: 7,
+            checkpoint_lsn: Lsn(9001),
+            entries: vec![PaxManifestEntry {
+                table_id,
+                tablet_id: TabletId(9),
+                pax_file_id: 3,
+                file_bytes: 12_345,
+                row_count: 1200,
+                file_crc32c: 0xDEAD_BEEF,
+            }],
+        };
+        let raw_m = encode_manifest(&manifest);
+        assert_eq!(decode_manifest(&raw_m).unwrap(), manifest);
+        let mut flipped_m = raw_m.clone();
+        flipped_m[raw_m.len() / 2] ^= 0x04;
+        assert!(matches!(
+            decode_manifest(&flipped_m),
+            Err(zenon_core::ZenonError::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn pax_store_multi_gen_and_gc() {
+        let dir = TempDirGuard::new("multi_gen");
+        let table_id = TableId(7);
+        let schema = all_types_schema(table_id);
+
+        let mut store = PaxDiskStore::open(&dir.0).unwrap();
+        assert_eq!(store.active_manifest().manifest_gen, 0);
+        assert_eq!(store.checkpoint_lsn(), Lsn(0));
+
+        let t1 = seal_all_types_tablet(&schema, TabletId(1), 0, 100, TxId(50));
+        let m1 = store
+            .commit_checkpoint(&[(table_id, &t1)], Lsn(100))
+            .unwrap();
+        assert_eq!(m1.manifest_gen, 1);
+        assert!(dir.0.join("manifest_b.bin").exists());
+        let f1 = m1.entries[0].pax_file_id;
+        assert!(dir.0.join(format!("pax_{f1:016x}.pax")).exists());
+        assert_eq!(
+            std::fs::metadata(dir.0.join(format!("pax_{f1:016x}.pax")))
+                .unwrap()
+                .len()
+                % SECTOR_SIZE as u64,
+            0
+        );
+
+        let t2 = seal_all_types_tablet(&schema, TabletId(1), 0, 150, TxId(50));
+        let m2 = store
+            .commit_checkpoint(&[(table_id, &t2)], Lsn(200))
+            .unwrap();
+        assert_eq!(m2.manifest_gen, 2);
+        assert!(dir.0.join("manifest_a.bin").exists());
+        assert!(!dir.0.join(format!("pax_{f1:016x}.pax")).exists());
+        let f2 = m2.entries[0].pax_file_id;
+        assert!(dir.0.join(format!("pax_{f2:016x}.pax")).exists());
+
+        let t3 = seal_all_types_tablet(&schema, TabletId(2), 500, 120, TxId(50));
+        let m3 = store
+            .commit_checkpoint(&[(table_id, &t2), (table_id, &t3)], Lsn(300))
+            .unwrap();
+        assert_eq!(m3.manifest_gen, 3);
+        assert!(!dir.0.join(format!("pax_{f2:016x}.pax")).exists());
+
+        let orphan = dir.0.join("pax_0000000000000099.pax");
+        std::fs::write(&orphan, b"orphan").unwrap();
+
+        let mut reopened = PaxDiskStore::open(&dir.0).unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(reopened.active_manifest(), &m3);
+        let (lsn, loaded) = reopened.load_all_tablets().unwrap();
+        assert_eq!(lsn, Lsn(300));
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], (table_id, (*t2).clone()));
+        assert_eq!(loaded[1], (table_id, (*t3).clone()));
+
+        let m4 = reopened
+            .commit_checkpoint(&[(table_id, &t3)], Lsn(400))
+            .unwrap();
+        assert_eq!(m4.manifest_gen, 4);
+        assert!(m4.entries[0].pax_file_id > 0x99);
+    }
+
+    #[test]
+    fn pax_store_torn_manifest_fallback() {
+        let dir = TempDirGuard::new("torn");
+        let table_id = TableId(3);
+        let schema = all_types_schema(table_id);
+
+        let mut store = PaxDiskStore::open(&dir.0).unwrap();
+        let t1 = seal_all_types_tablet(&schema, TabletId(11), 0, 80, TxId(50));
+        let t2 = seal_all_types_tablet(&schema, TabletId(12), 1000, 90, TxId(50));
+        store
+            .commit_checkpoint(&[(table_id, &t1)], Lsn(100))
+            .unwrap();
+        let m2 = store
+            .commit_checkpoint(&[(table_id, &t1), (table_id, &t2)], Lsn(200))
+            .unwrap();
+        assert_eq!(m2.manifest_gen, 2);
+
+        let fake_gen3 = PaxManifest {
+            manifest_gen: 3,
+            checkpoint_lsn: Lsn(300),
+            entries: vec![PaxManifestEntry {
+                table_id,
+                tablet_id: TabletId(99),
+                pax_file_id: 0xAA,
+                file_bytes: 512,
+                row_count: 10,
+                file_crc32c: 1234,
+            }],
+        };
+        let mut torn = encode_manifest(&fake_gen3);
+        let orphan = dir.0.join("pax_00000000000000aa.pax");
+        std::fs::write(&orphan, b"partial-pax").unwrap();
+
+        std::fs::write(dir.0.join("manifest_b.bin"), &torn[..torn.len() / 2]).unwrap();
+        let recovered = PaxDiskStore::open(&dir.0).unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(recovered.active_manifest().manifest_gen, 2);
+        assert_eq!(recovered.checkpoint_lsn(), Lsn(200));
+        let (lsn, tablets) = recovered.load_all_tablets().unwrap();
+        assert_eq!(lsn, Lsn(200));
+        assert_eq!(
+            tablets,
+            vec![(table_id, (*t1).clone()), (table_id, (*t2).clone())]
+        );
+
+        let last = torn.len() - 1;
+        torn[last] ^= 0x01;
+        std::fs::write(dir.0.join("manifest_b.bin"), &torn).unwrap();
+        let recovered2 = PaxDiskStore::open(&dir.0).unwrap();
+        assert_eq!(recovered2.active_manifest().manifest_gen, 2);
+        let (lsn2, tablets2) = recovered2.load_all_tablets().unwrap();
+        assert_eq!(lsn2, Lsn(200));
+        assert_eq!(
+            tablets2,
+            vec![(table_id, (*t1).clone()), (table_id, (*t2).clone())]
+        );
+    }
+
+    #[test]
+    fn pax_store_instant_boot_20k_rows() {
+        let dir = TempDirGuard::new("boot20k");
+        let table_id = TableId(9);
+        let schema = all_types_schema(table_id);
+
+        let tablets: Vec<Arc<ColdPaxTablet>> = (0..4usize)
+            .map(|i| {
+                seal_all_types_tablet(
+                    &schema,
+                    TabletId((i + 1) as u64),
+                    (i as i64) * 5_000,
+                    5_000,
+                    TxId(100),
+                )
+            })
+            .collect();
+        let refs: Vec<(TableId, &ColdPaxTablet)> =
+            tablets.iter().map(|t| (table_id, t.as_ref())).collect();
+
+        let mut store = PaxDiskStore::open(&dir.0).unwrap();
+        store.commit_checkpoint(&refs, Lsn(20_000)).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let reopened = PaxDiskStore::open(&dir.0).unwrap();
+        let (lsn, loaded) = reopened.load_all_tablets().unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(lsn, Lsn(20_000));
+        assert_eq!(loaded.len(), 4);
+        let total_rows: usize = loaded.iter().map(|(_, t)| t.total_rows).sum();
+        assert_eq!(total_rows, 20_000);
+        for (i, (tid, tab)) in loaded.iter().enumerate() {
+            assert_eq!(*tid, table_id);
+            assert_eq!(tab, tablets[i].as_ref());
+        }
+        assert!(
+            elapsed.as_millis() < 20,
+            "instant boot reload took {:?} (limit 20 ms)",
+            elapsed
         );
     }
 }

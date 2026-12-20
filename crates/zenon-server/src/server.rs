@@ -1,20 +1,23 @@
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    BootstrapHardwareProfile, ColType, CoreId, KernelCapabilities, LinuxKernelEnv, Lsn, RaftTerm,
-    Result, SpscRing, TenantId, TxId, Value, ZenonError, configure_shadow_thread,
-    pin_thread_to_core, probe::bootstrap_probe,
+    AlignedBuf, BootstrapHardwareProfile, ColType, CoreClock, CoreId, DEFAULT_LOGISTICS_RING_CAP,
+    FrontlineLaneHandle, KernelCapabilities, LinuxKernelEnv, LogisticsLaneInbox, LogisticsTask,
+    Lsn, RaftTerm, Result, SECTOR_SIZE, SpscRing, TableId, TabletId, TenantId, TxId, Value,
+    ZenonError, align_up, build_lane_bindings, configure_frontline_thread,
+    configure_logistics_thread, create_lane_pair, pin_thread_to_core, probe::bootstrap_probe,
 };
 use zenon_identity::{
     ActorContext, AuthRateLimiter, IdentityEngine, IdentityOp, PermMask, RoleId,
@@ -62,8 +65,7 @@ use crate::backend::{
 };
 use crate::topology_runtime::{
     ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, PeerSpec, PgForwardConn,
-    ReplicatedSqlOp, ReplicatedStmt, format_topology_json, monotonic_now_ns, run_forwarder_thread,
-    wall_clock_ms,
+    ReplicatedSqlOp, ReplicatedStmt, format_topology_json, run_forwarder_thread,
 };
 
 const READ_BUF_CAP: usize = 8192;
@@ -193,6 +195,10 @@ pub struct AdminStats {
     pub sealed_tablets: u64,
     pub pool_stats: PoolStatsSnapshot,
     pub worker_guard_pages: bool,
+    pub pax_manifest_gen: u64,
+    pub pax_checkpoint_lsn: u64,
+    pub boot_recovery_ms: u64,
+    pub wal_preconverted_slots: u64,
 }
 
 struct EventFd {
@@ -428,6 +434,17 @@ enum EngineCmd {
     ShadowTick {
         seal_threshold: usize,
     },
+    SealTabletToColdPax {
+        table_id: TableId,
+        tablet_id: TabletId,
+    },
+    RepackColdPax {
+        table_id: TableId,
+        tablet_id: TabletId,
+    },
+    ReclaimWalSlots {
+        checkpoint_lsn: Lsn,
+    },
     Shutdown,
 }
 
@@ -549,10 +566,11 @@ pub struct ZenonServer {
     cmd_tx: mpsc::Sender<EngineCmd>,
     writer_wake: Arc<WriterWake>,
     worker_reply_efds: Vec<Arc<EventFd>>,
+    logistics_wakes: Vec<Arc<EventFd>>,
     worker_handles: Vec<JoinHandle<()>>,
+    logistics_handles: Vec<JoinHandle<()>>,
     writer_handle: Option<JoinHandle<()>>,
     forwarder_handle: Option<JoinHandle<()>>,
-    shadow_handle: Option<JoinHandle<()>>,
     admin_handle: Option<JoinHandle<()>>,
 }
 
@@ -604,8 +622,8 @@ impl ZenonServer {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Option<SocketAddr>>>(1);
 
         let avail_cpus = thread::available_parallelism().map_or(1, |n| n.get());
+        let lane_bindings = build_lane_bindings(worker_count, &hardware.cpu);
         let writer_core = CoreId((worker_count % avail_cpus) as u16);
-        let shadow_core = CoreId((worker_count.saturating_sub(1) % avail_cpus) as u16);
 
         let ring_cap = (cfg.max_slab_conns.max(16) * 2)
             .max(256)
@@ -615,7 +633,10 @@ impl ZenonServer {
         let mut worker_reply_efds = Vec::with_capacity(worker_count);
         let mut worker_metrics = Vec::with_capacity(worker_count);
         let mut worker_arenas = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        let mut frontline_logistics_txs = Vec::with_capacity(worker_count);
+        let mut logistics_inboxes = Vec::with_capacity(worker_count);
+        let mut logistics_wakes = Vec::with_capacity(worker_count);
+        for binding in &lane_bindings {
             let arena = IsolatedWorkerArena::with_defaults()?;
             if !arena.has_guard_pages()
                 || arena.front_guard_ptr() >= arena.base_ptr()
@@ -632,13 +653,20 @@ impl ZenonServer {
             worker_reply_efds.push(Arc::new(EventFd::new()?));
             worker_metrics.push(metrics);
             worker_arenas.push(arena);
+            let (fl_tx, lg_rx) = create_lane_pair(*binding, DEFAULT_LOGISTICS_RING_CAP);
+            frontline_logistics_txs.push(fl_tx);
+            logistics_inboxes.push(lg_rx);
+            logistics_wakes.push(Arc::new(EventFd::new()?));
         }
+        let (writer_logistics_tx, writer_logistics_inbox) =
+            create_lane_pair(lane_bindings[0], DEFAULT_LOGISTICS_RING_CAP);
+        let wal_preconverted_slots = Arc::new(AtomicU64::new(0));
 
         let writer_wake = Arc::new(WriterWake::new()?);
         let read_snapshot = Arc::new(ArcSwap::from_pointee(ReadSnapshot::empty()));
         let admission = Arc::new(SharedAdmission::new(cfg.tenant_limits));
         let forward_pool = Arc::new(ZenonPoolManager::<PgForwardConn>::new(
-            1,
+            worker_count.max(1),
             PoolConfig::default(),
         ));
         let identity = match &cfg.auth {
@@ -704,7 +732,7 @@ impl ZenonServer {
                 cfg.topology_mode,
                 is_voter,
                 voter_count,
-                monotonic_now_ns(),
+                CoreClock::now_ns(),
             ))
         };
 
@@ -752,6 +780,8 @@ impl ZenonServer {
         let wr_out_rings = reply_rings.clone();
         let wr_out_efds = worker_reply_efds.clone();
         let wr_metrics = worker_metrics.clone();
+        let wr_logistics_wake = Arc::clone(&logistics_wakes[0]);
+        let wr_preconverted = Arc::clone(&wal_preconverted_slots);
 
         let writer_handle =
             thread::Builder::new()
@@ -774,6 +804,9 @@ impl ZenonServer {
                         wr_out_rings,
                         wr_out_efds,
                         wr_metrics,
+                        writer_logistics_tx,
+                        wr_logistics_wake,
+                        wr_preconverted,
                         ready_tx,
                     );
                 })?;
@@ -803,11 +836,14 @@ impl ZenonServer {
         };
 
         let mut worker_handles = Vec::with_capacity(worker_count);
-        for (worker_id, (listener, worker_arena)) in
-            listeners.into_iter().zip(worker_arenas).enumerate()
+        for (worker_id, ((listener, worker_arena), logistics_tx)) in listeners
+            .into_iter()
+            .zip(worker_arenas)
+            .zip(frontline_logistics_txs)
+            .enumerate()
         {
             let l4_listener = l4_listeners[worker_id].take();
-            let core = CoreId((worker_id % avail_cpus) as u16);
+            let core = lane_bindings[worker_id].frontline_core;
             let w_cfg = cfg.clone();
             let w_shutdown = Arc::clone(&shutdown_flag);
             let w_adm = Arc::clone(&admission);
@@ -822,9 +858,11 @@ impl ZenonServer {
             let w_reply_efd = Arc::clone(&worker_reply_efds[worker_id]);
             let w_wake = Arc::clone(&writer_wake);
             let w_metrics = Arc::clone(&worker_metrics[worker_id]);
+            let w_logistics_wake = Arc::clone(&logistics_wakes[worker_id]);
+            let w_sighup = if worker_id == 0 { sighup_flag } else { None };
 
             let handle = thread::Builder::new()
-                .name(format!("zenon-worker-{worker_id}"))
+                .name(format!("zenon-frontline-{worker_id}"))
                 .spawn(move || {
                     run_frontline_worker(
                         worker_id,
@@ -846,31 +884,54 @@ impl ZenonServer {
                         w_reply_efd,
                         w_wake,
                         w_metrics,
+                        logistics_tx,
+                        w_logistics_wake,
+                        w_sighup,
                     );
                 })?;
             worker_handles.push(handle);
         }
 
-        let sh_shutdown = Arc::clone(&shutdown_flag);
-        let sh_tx = cmd_tx.clone();
-        let sh_wake = Arc::clone(&writer_wake);
         let seal_threshold = cfg.seal_threshold;
-        let shadow_interval = cfg.shadow_interval;
-        let shadow_handle =
-            thread::Builder::new()
-                .name("zenon-shadow-0".into())
+        let logistics_interval = cfg.shadow_interval;
+        let mut writer_inbox_opt = Some(writer_logistics_inbox);
+        let mut logistics_handles = Vec::with_capacity(worker_count);
+        for (lane_id, inbox) in logistics_inboxes.into_iter().enumerate() {
+            let lg_shutdown = Arc::clone(&shutdown_flag);
+            let lg_cmd_tx = cmd_tx.clone();
+            let lg_writer_wake = Arc::clone(&writer_wake);
+            let lg_wake = Arc::clone(&logistics_wakes[lane_id]);
+            let lg_pool = Arc::clone(&forward_pool);
+            let lg_tls = if lane_id == 0 {
+                shadow_tls_engines.clone()
+            } else {
+                Vec::new()
+            };
+            let lg_writer_inbox = if lane_id == 0 {
+                writer_inbox_opt.take()
+            } else {
+                None
+            };
+            let lg_preconverted = Arc::clone(&wal_preconverted_slots);
+            let handle = thread::Builder::new()
+                .name(format!("zenon-logistics-{lane_id}"))
                 .spawn(move || {
-                    run_shadow_worker(
-                        shadow_core,
-                        sh_shutdown,
-                        sh_tx,
-                        sh_wake,
+                    run_logistics_lane(
+                        inbox,
+                        lg_writer_inbox,
+                        lg_wake,
+                        lg_shutdown,
+                        lg_cmd_tx,
+                        lg_writer_wake,
+                        lg_pool,
                         seal_threshold,
-                        shadow_interval,
-                        sighup_flag,
-                        shadow_tls_engines,
+                        logistics_interval,
+                        lg_tls,
+                        lg_preconverted,
                     );
                 })?;
+            logistics_handles.push(handle);
+        }
 
         let admin_handle = if let Some(al) = admin_listener {
             let ad_shutdown = Arc::clone(&shutdown_flag);
@@ -914,10 +975,11 @@ impl ZenonServer {
             cmd_tx,
             writer_wake,
             worker_reply_efds,
+            logistics_wakes,
             worker_handles,
+            logistics_handles,
             writer_handle: Some(writer_handle),
             forwarder_handle,
-            shadow_handle: Some(shadow_handle),
             admin_handle,
         })
     }
@@ -1026,16 +1088,19 @@ impl ZenonServer {
         for efd in &self.worker_reply_efds {
             efd.signal();
         }
+        for efd in &self.logistics_wakes {
+            efd.signal();
+        }
         if let Some(a) = self.admin_addr {
             let _ = TcpStream::connect_timeout(&a, Duration::from_millis(50));
-        }
-        if let Some(h) = self.shadow_handle.take() {
-            let _ = h.join();
         }
         if let Some(h) = self.admin_handle.take() {
             let _ = h.join();
         }
         for h in self.worker_handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.logistics_handles.drain(..) {
             let _ = h.join();
         }
         let _ = self.cmd_tx.send(EngineCmd::Shutdown);
@@ -1084,7 +1149,7 @@ struct PendingRead {
     sql: String,
     params: Vec<Value>,
     meta: ReplyMeta,
-    deadline: Instant,
+    deadline_ns: u64,
 }
 
 struct PendingMetaProposal {
@@ -1094,8 +1159,8 @@ struct PendingMetaProposal {
     handle: ConnHandle,
     meta: ReplyMeta,
     command_tag: &'static str,
-    deadline: Instant,
-    last_send: Instant,
+    deadline_ns: u64,
+    last_send_ns: u64,
 }
 
 #[inline]
@@ -1567,6 +1632,9 @@ fn run_writer_core(
     out_rings: Vec<Arc<SpscRing<WriteReply>>>,
     out_efds: Vec<Arc<EventFd>>,
     worker_metrics: Vec<Arc<WorkerReadMetrics>>,
+    logistics_tx: FrontlineLaneHandle,
+    logistics_wake: Arc<EventFd>,
+    wal_preconverted_slots: Arc<AtomicU64>,
     ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
 ) {
     let _ = pin_thread_to_core(core);
@@ -1578,7 +1646,7 @@ fn run_writer_core(
             return;
         }
     };
-    let mut engine = match ZenonEngine::open(env, &cfg.data_dir, cfg.wal_config) {
+    let mut engine = match ZenonEngine::open_with_pax(env, &cfg.data_dir, cfg.wal_config) {
         Ok(eng) => eng,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -1634,13 +1702,14 @@ fn run_writer_core(
         undo_gc_records: 0,
         sealed_tablets: 0,
     };
+    let mut last_preconvert_path: Option<PathBuf> = None;
 
     let mut stop = false;
     loop {
         let mut did_work = false;
 
         if let Some(cl) = cluster.as_mut() {
-            let now_ns = monotonic_now_ns();
+            let now_ns = CoreClock::now_ns();
             if cl.poll_and_step(now_ns) {
                 did_work = true;
             }
@@ -1677,10 +1746,10 @@ fn run_writer_core(
                 flush_worker_signals(&out_efds, &mut notify_workers);
             }
             if !pending_meta_proposals.is_empty() {
-                let now_inst = Instant::now();
+                let now_coarse_ns = CoreClock::coarse_ns();
                 let mut idx = 0usize;
                 while idx < pending_meta_proposals.len() {
-                    if now_inst >= pending_meta_proposals[idx].deadline {
+                    if now_coarse_ns >= pending_meta_proposals[idx].deadline_ns {
                         let expired = pending_meta_proposals.remove(idx);
                         did_work = true;
                         push_reply_to_worker(
@@ -1701,8 +1770,8 @@ fn run_writer_core(
                         continue;
                     }
                     if pending_meta_proposals[idx].lsn.is_none()
-                        && pending_meta_proposals[idx].last_send.elapsed()
-                            >= Duration::from_millis(120)
+                        && now_coarse_ns.saturating_sub(pending_meta_proposals[idx].last_send_ns)
+                            >= 120_000_000
                     {
                         if cl.is_meta_leader() {
                             let bytes = pending_meta_proposals[idx].op_bytes.clone();
@@ -1714,7 +1783,7 @@ fn run_writer_core(
                                 &pending_meta_proposals[idx].op_bytes,
                             );
                         }
-                        pending_meta_proposals[idx].last_send = now_inst;
+                        pending_meta_proposals[idx].last_send_ns = now_coarse_ns;
                     }
                     idx += 1;
                 }
@@ -1764,16 +1833,25 @@ fn run_writer_core(
                         sealed_tablets: shadow_stats.sealed_tablets,
                         pool_stats: PoolStatsSnapshot::from(forward_pool.stats()),
                         worker_guard_pages: all_guard_pages,
+                        pax_manifest_gen: engine.pax_manifest_gen(),
+                        pax_checkpoint_lsn: engine.pax_checkpoint_lsn().0,
+                        boot_recovery_ms: engine.boot_recovery_ms(),
+                        wal_preconverted_slots: wal_preconverted_slots.load(Ordering::Acquire),
                     };
                     let _ = reply.send(st);
                 }
                 EngineCmd::SealAll(reply) => {
-                    let res = engine.seal_all_tables();
-                    if let Ok(n) = res {
-                        shadow_stats.sealed_tablets += n as u64;
+                    let res = engine.seal_and_checkpoint_pax(None).map(|outcome| {
+                        shadow_stats.sealed_tablets += outcome.sealed_count as u64;
+                        if let Some(ckpt_lsn) = outcome.checkpoint_lsn
+                            && let Ok(reclaimed) = engine.reclaim_wal_for_active_manifest(ckpt_lsn)
+                        {
+                            shadow_stats.wal_reclaimed_segments += reclaimed as u64;
+                        }
                         current_snap = Arc::new(engine.build_read_snapshot());
                         read_snapshot.store(Arc::clone(&current_snap));
-                    }
+                        outcome.sealed_count
+                    });
                     let _ = reply.send(res);
                 }
                 EngineCmd::CaptureSnapshot { name, reply } => {
@@ -1781,7 +1859,7 @@ fn run_writer_core(
                 }
                 EngineCmd::TransferLeader { target, reply } => {
                     let res = match cluster.as_mut() {
-                        Some(cl) => cl.initiate_transfer_leader(target, monotonic_now_ns()),
+                        Some(cl) => cl.initiate_transfer_leader(target, CoreClock::now_ns()),
                         None => Err(ZenonError::InvalidArg(
                             "leader transfer requires quorum mode".into(),
                         )),
@@ -1790,24 +1868,82 @@ fn run_writer_core(
                 }
                 EngineCmd::ShadowTick { seal_threshold } => {
                     let mut changed = false;
-                    if let Ok(sealed) = engine.seal_tables_above_threshold(seal_threshold)
-                        && sealed > 0
-                    {
-                        shadow_stats.sealed_tablets += sealed as u64;
-                        changed = true;
+                    let mut committed_ckpt: Option<Lsn> = None;
+                    if let Ok(outcome) = engine.seal_and_checkpoint_pax(Some(seal_threshold)) {
+                        if outcome.sealed_count > 0 {
+                            shadow_stats.sealed_tablets += outcome.sealed_count as u64;
+                            changed = true;
+                        }
+                        if outcome.checkpoint_lsn.is_some() {
+                            committed_ckpt = outcome.checkpoint_lsn;
+                        }
                     }
-                    if let Ok(rep) = engine.run_shadow_maintenance() {
+                    if let Ok(rep) = engine.run_maintenance_without_wal_gc() {
                         shadow_stats.repacked_tablets += rep.repacked_tablets as u64;
                         shadow_stats.coalesced_pairs += rep.coalesced_pairs as u64;
-                        shadow_stats.wal_reclaimed_segments += rep.wal_reclaimed_segments as u64;
                         shadow_stats.undo_gc_records += rep.undo_gc_records as u64;
                         if rep.repacked_tablets > 0 || rep.coalesced_pairs > 0 {
                             changed = true;
+                            if let Ok(Some(ckpt_lsn)) = engine.commit_pax_checkpoint() {
+                                committed_ckpt = Some(ckpt_lsn);
+                            }
                         }
+                    }
+                    if let Some(ckpt_lsn) = committed_ckpt
+                        && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots {
+                            checkpoint_lsn: ckpt_lsn,
+                        })
+                    {
+                        logistics_wake.signal();
                     }
                     if changed {
                         current_snap = Arc::new(engine.build_read_snapshot());
                         read_snapshot.store(Arc::clone(&current_snap));
+                    }
+                }
+                EngineCmd::SealTabletToColdPax {
+                    table_id,
+                    tablet_id,
+                } => {
+                    if let Ok((sealed, ckpt)) =
+                        engine.seal_single_tablet_and_checkpoint(table_id, tablet_id)
+                    {
+                        if sealed {
+                            shadow_stats.sealed_tablets += 1;
+                            current_snap = Arc::new(engine.build_read_snapshot());
+                            read_snapshot.store(Arc::clone(&current_snap));
+                        }
+                        if let Some(checkpoint_lsn) = ckpt
+                            && logistics_tx
+                                .dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
+                        {
+                            logistics_wake.signal();
+                        }
+                    }
+                }
+                EngineCmd::RepackColdPax {
+                    table_id,
+                    tablet_id,
+                } => {
+                    if let Ok((repacked, ckpt)) =
+                        engine.repack_single_tablet_and_checkpoint(table_id, tablet_id)
+                    {
+                        if repacked {
+                            shadow_stats.repacked_tablets += 1;
+                            current_snap = Arc::new(engine.build_read_snapshot());
+                            read_snapshot.store(Arc::clone(&current_snap));
+                        }
+                        if let Some(checkpoint_lsn) = ckpt
+                            && logistics_tx
+                                .dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
+                        {
+                            logistics_wake.signal();
+                        }
+                    }
+                }
+                EngineCmd::ReclaimWalSlots { checkpoint_lsn } => {
+                    if let Ok(reclaimed) = engine.reclaim_wal_for_active_manifest(checkpoint_lsn) {
+                        shadow_stats.wal_reclaimed_segments += reclaimed as u64;
                     }
                 }
                 EngineCmd::Shutdown => {
@@ -1838,7 +1974,7 @@ fn run_writer_core(
         if let Some(cl) = cluster.as_mut() {
             if !batch.is_empty() {
                 did_work = true;
-                let now_ns = monotonic_now_ns();
+                let now_ns = CoreClock::now_ns();
                 for req in batch.drain(..) {
                     match req {
                         WriteReq::AbortTx { tx_id } => {
@@ -1853,8 +1989,8 @@ fn run_writer_core(
                             meta,
                         } => match prepare_rbac_ddl_op(&identity, &engine, &actor, &stmt) {
                             Ok((op_bytes, command_tag)) => {
-                                let now_inst = Instant::now();
-                                let deadline = now_inst + Duration::from_secs(5);
+                                let now_coarse_ns = CoreClock::coarse_ns();
+                                let deadline_ns = now_coarse_ns.saturating_add(5_000_000_000);
                                 if cl.is_meta_leader() {
                                     match cl.propose_identity_op(op_bytes.clone(), now_ns) {
                                         Ok((term, lsn)) => {
@@ -1865,8 +2001,8 @@ fn run_writer_core(
                                                 handle,
                                                 meta,
                                                 command_tag,
-                                                deadline,
-                                                last_send: now_inst,
+                                                deadline_ns,
+                                                last_send_ns: now_coarse_ns,
                                             });
                                         }
                                         Err(e) => {
@@ -1894,8 +2030,8 @@ fn run_writer_core(
                                         handle,
                                         meta,
                                         command_tag,
-                                        deadline,
-                                        last_send: now_inst,
+                                        deadline_ns,
+                                        last_send_ns: now_coarse_ns,
                                     });
                                 }
                             }
@@ -1960,7 +2096,7 @@ fn run_writer_core(
                                         }
                                     } else {
                                         let commit_ts =
-                                            engine.tx_manager().hlc().next_ts(wall_clock_ms());
+                                            engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
                                         let op = ReplicatedSqlOp {
                                             commit_ts,
                                             stmts: vec![ReplicatedStmt { sql, params }],
@@ -2065,8 +2201,10 @@ fn run_writer_core(
                                                 &mut notify_workers,
                                             );
                                         } else {
-                                            let commit_ts =
-                                                engine.tx_manager().hlc().next_ts(wall_clock_ms());
+                                            let commit_ts = engine
+                                                .tx_manager()
+                                                .hlc()
+                                                .next_ts(CoreClock::wall_ms());
                                             let op = ReplicatedSqlOp { commit_ts, stmts };
                                             match cl.propose_sql(&op, now_ns) {
                                                 Ok((term, lsn)) => {
@@ -2229,8 +2367,8 @@ fn run_writer_core(
                                                         sql,
                                                         params,
                                                         meta,
-                                                        deadline: Instant::now()
-                                                            + Duration::from_secs(2),
+                                                        deadline_ns: CoreClock::coarse_ns()
+                                                            .saturating_add(2_000_000_000),
                                                     });
                                                 }
                                                 Err(e) => {
@@ -2387,7 +2525,7 @@ fn run_writer_core(
                                         }
                                     } else {
                                         let commit_ts =
-                                            engine.tx_manager().hlc().next_ts(wall_clock_ms());
+                                            engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
                                         let op = ReplicatedSqlOp {
                                             commit_ts,
                                             stmts: vec![ReplicatedStmt { sql, params }],
@@ -2478,7 +2616,7 @@ fn run_writer_core(
                         engine
                             .tx_manager()
                             .hlc()
-                            .observe_remote(op.commit_ts, wall_clock_ms());
+                            .observe_remote(op.commit_ts, CoreClock::wall_ms());
 
                         match matched_prop {
                             Some(PendingProposal {
@@ -2641,6 +2779,16 @@ fn run_writer_core(
                             for item in &mut pending_replies {
                                 item.durability |= TX_FLAG_DURABLE;
                             }
+                            if let Some((path, target_bytes)) = engine.next_wal_prealloc_target()
+                                && last_preconvert_path.as_ref() != Some(&path)
+                                && logistics_tx.dispatch(LogisticsTask::PreconvertWalSlot {
+                                    path: path.clone(),
+                                    target_bytes,
+                                })
+                            {
+                                logistics_wake.signal();
+                                last_preconvert_path = Some(path);
+                            }
                         }
                         Err(flush_err) => {
                             let msg = flush_err.to_string();
@@ -2680,8 +2828,8 @@ fn run_writer_core(
 
             if !pending_reads.is_empty() {
                 let completed_reads = cl.drain_completed_reads();
-                let lease_ok = cl.is_lease_valid(monotonic_now_ns());
-                let now_inst = Instant::now();
+                let lease_ok = cl.is_lease_valid(CoreClock::now_ns());
+                let now_coarse_ns = CoreClock::coarse_ns();
                 let mut remaining = Vec::new();
                 for pr in pending_reads.drain(..) {
                     let matched = completed_reads.iter().find(|r| r.req_id == pr.req_id);
@@ -2705,7 +2853,7 @@ fn run_writer_core(
                             &mut notify_workers,
                         );
                     } else if matched.is_some_and(|r| !r.ok)
-                        || now_inst >= pr.deadline
+                        || now_coarse_ns >= pr.deadline_ns
                         || !cl.is_data_leader()
                     {
                         did_work = true;
@@ -2918,6 +3066,16 @@ fn run_writer_core(
                     Ok(_) => {
                         for item in &mut pending_replies {
                             item.durability |= TX_FLAG_DURABLE;
+                        }
+                        if let Some((path, target_bytes)) = engine.next_wal_prealloc_target()
+                            && last_preconvert_path.as_ref() != Some(&path)
+                            && logistics_tx.dispatch(LogisticsTask::PreconvertWalSlot {
+                                path: path.clone(),
+                                target_bytes,
+                            })
+                        {
+                            logistics_wake.signal();
+                            last_preconvert_path = Some(path);
                         }
                     }
                     Err(flush_err) => {
@@ -3187,9 +3345,14 @@ fn run_frontline_worker(
     reply_efd: Arc<EventFd>,
     writer_wake: Arc<WriterWake>,
     metrics: Arc<WorkerReadMetrics>,
+    logistics_tx: FrontlineLaneHandle,
+    logistics_wake: Arc<EventFd>,
+    sighup_flag: Option<&'static AtomicBool>,
 ) {
-    let _ = pin_thread_to_core(core);
+    let _ = configure_frontline_thread(core);
     set_current_thread_lane(worker_id);
+    let pool_sweep_interval_ns = cfg.shadow_interval.as_nanos().max(1) as u64;
+    let mut last_pool_sweep_ns = CoreClock::coarse_ns();
 
     let max_conns = cfg.max_slab_conns.max(16);
     let mut slab = ConnSlab::new(max_conns, READ_BUF_CAP, WRITE_BUF_CAP);
@@ -3287,6 +3450,21 @@ fn run_frontline_worker(
         }
         if shutdown.load(Ordering::Acquire) {
             break;
+        }
+        if let Some(flag) = sighup_flag
+            && flag.swap(false, Ordering::AcqRel)
+            && logistics_tx.dispatch(LogisticsTask::ReloadTlsFromFiles)
+        {
+            logistics_wake.signal();
+        }
+        let now_coarse_ns = CoreClock::coarse_ns();
+        if now_coarse_ns.saturating_sub(last_pool_sweep_ns) >= pool_sweep_interval_ns {
+            last_pool_sweep_ns = now_coarse_ns;
+            if logistics_tx.dispatch(LogisticsTask::PrewarmPoolLane {
+                lane_id: worker_id as u16,
+            }) {
+                logistics_wake.signal();
+            }
         }
 
         let mut to_close: Vec<ConnHandle> = Vec::new();
@@ -3481,6 +3659,8 @@ fn run_frontline_worker(
         writer_wake.notify();
     }
     metrics.active_connections.store(0, Ordering::Relaxed);
+    let _ = logistics_tx.dispatch(LogisticsTask::Shutdown);
+    logistics_wake.signal();
 }
 
 fn push_to_writer_ring(ring: &SpscRing<WriteReq>, mut req: WriteReq) {
@@ -3779,7 +3959,7 @@ fn read_conn(
                         ctx.tls_limiter
                             .lock()
                             .unwrap_or_else(|err| err.into_inner())
-                            .record_failure(slot.peer_ip, wall_clock_ms());
+                            .record_failure(slot.peer_ip, CoreClock::wall_ms());
                     }
                     return Err(ZenonError::WireProtocol(format!("tls handshake: {e}")));
                 }
@@ -3795,7 +3975,7 @@ fn read_conn(
                                 ctx.tls_limiter
                                     .lock()
                                     .unwrap_or_else(|err| err.into_inner())
-                                    .record_failure(slot.peer_ip, wall_clock_ms());
+                                    .record_failure(slot.peer_ip, CoreClock::wall_ms());
                                 return Err(ZenonError::AuthFailed("certificate revoked".into()));
                             }
                             aux.tls_meta =
@@ -4030,7 +4210,7 @@ fn process_conn_frames(
                                 ctx.rate_limiter
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .record_failure(&username, slot.peer_ip, wall_clock_ms());
+                                    .record_failure(&username, slot.peer_ip, CoreClock::wall_ms());
                             }
                             encode_error_response(
                                 "FATAL",
@@ -4188,7 +4368,7 @@ fn handle_startup_packet(
                     .tls_limiter
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .check_and_record_attempt(slot.peer_ip, wall_clock_ms());
+                    .check_and_record_attempt(slot.peer_ip, CoreClock::wall_ms());
                 if rate_ok.is_err() {
                     write_ssl_response(false, &mut slot.write_buf);
                     aux.closing = true;
@@ -4396,7 +4576,7 @@ fn handle_startup_auth(
             AuthCredential::ScramSha256(creds.clone())
         }
         AuthMode::Identity { .. } => {
-            let now_ms = wall_clock_ms();
+            let now_ms = CoreClock::wall_ms();
             if let Err(e) = ctx
                 .rate_limiter
                 .lock()
@@ -5373,7 +5553,7 @@ fn accept_pending_l4(
             let rate_ok = tls_limiter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .check_and_record_attempt(peer.ip(), wall_clock_ms());
+                .check_and_record_attempt(peer.ip(), CoreClock::wall_ms());
             if rate_ok.is_err() {
                 continue;
             }
@@ -5499,7 +5679,7 @@ fn drive_l4_connection(
             ctx.tls_limiter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_failure(peer_ip, wall_clock_ms());
+                .record_failure(peer_ip, CoreClock::wall_ms());
             return true;
         }
         if !hs_done {
@@ -5528,7 +5708,7 @@ fn drive_l4_connection(
                     ctx.tls_limiter
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .record_failure(peer_ip, wall_clock_ms());
+                        .record_failure(peer_ip, CoreClock::wall_ms());
                     l4_slab.finish_release_taken(handle);
                     return true;
                 }
@@ -5541,7 +5721,7 @@ fn drive_l4_connection(
             ctx.tls_limiter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_failure(peer_ip, wall_clock_ms());
+                .record_failure(peer_ip, CoreClock::wall_ms());
             l4_slab.finish_release_taken(handle);
             return true;
         }
@@ -5561,7 +5741,7 @@ fn drive_l4_connection(
                     ctx.tls_limiter
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .record_failure(peer_ip, wall_clock_ms());
+                        .record_failure(peer_ip, CoreClock::wall_ms());
                     l4_slab.finish_release_taken(handle);
                     return true;
                 };
@@ -5573,7 +5753,7 @@ fn drive_l4_connection(
                     ctx.tls_limiter
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .record_failure(peer_ip, wall_clock_ms());
+                        .record_failure(peer_ip, CoreClock::wall_ms());
                     l4_slab.finish_release_taken(handle);
                     return true;
                 }
@@ -5601,7 +5781,7 @@ fn drive_l4_connection(
             ctx.tls_limiter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record_failure(peer_ip, wall_clock_ms());
+                .record_failure(peer_ip, CoreClock::wall_ms());
             l4_slab.finish_release_taken(handle);
             return true;
         };
@@ -5957,7 +6137,7 @@ fn process_l4_frames(
                                 chunk_slot,
                             );
                         } else {
-                            let now_ms = wall_clock_ms();
+                            let now_ms = CoreClock::wall_ms();
                             let rate_res = ctx
                                 .rate_limiter
                                 .lock()
@@ -6566,42 +6746,284 @@ fn flush_l4_conn(conn: &mut L4Conn) -> Result<()> {
     Ok(())
 }
 
+const PRECONVERT_CHUNK_BYTES: usize = 512 * 1024;
+
 #[allow(clippy::too_many_arguments)]
-fn run_shadow_worker(
-    core: CoreId,
+fn run_logistics_lane(
+    inbox: LogisticsLaneInbox,
+    writer_inbox: Option<LogisticsLaneInbox>,
+    wake_efd: Arc<EventFd>,
     shutdown: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     writer_wake: Arc<WriterWake>,
+    forward_pool: Arc<ZenonPoolManager<PgForwardConn>>,
     seal_threshold: usize,
     interval: Duration,
-    sighup_flag: Option<&'static AtomicBool>,
     tls_engines: Vec<Arc<TlsEngine>>,
+    wal_preconverted_slots: Arc<AtomicU64>,
 ) {
-    let _ = configure_shadow_thread(core);
-    let step = Duration::from_millis(25);
-    let mut last_run = Instant::now();
+    let binding = inbox.binding;
+    let _ = configure_logistics_thread(binding.logistics_core);
+    let lane_id = binding.lane_id as usize;
+    let interval_ns = interval.as_nanos().max(1) as u64;
+    let mut last_tick_ns = CoreClock::coarse_ns();
+    let mut tasks: Vec<LogisticsTask> = Vec::with_capacity(64);
+    let mut prezero_buf = AlignedBuf::new_zeroed(PRECONVERT_CHUNK_BYTES, SECTOR_SIZE);
+    let wake_fd = wake_efd.as_raw_fd();
 
-    while !shutdown.load(Ordering::Acquire) {
-        thread::sleep(step);
-        if shutdown.load(Ordering::Acquire) {
+    loop {
+        tasks.clear();
+        inbox.drain_into(&mut tasks, 64);
+        if let Some(w_inbox) = writer_inbox.as_ref() {
+            w_inbox.drain_into(&mut tasks, 64);
+        }
+
+        let mut stop = false;
+        for task in tasks.drain(..) {
+            match task {
+                LogisticsTask::PreconvertWalSlot { path, target_bytes } => {
+                    if let Ok(true) = preconvert_wal_slot(&path, target_bytes, &mut prezero_buf) {
+                        wal_preconverted_slots.fetch_add(1, Ordering::Release);
+                    }
+                }
+                LogisticsTask::SealTabletToColdPax {
+                    table_id,
+                    tablet_id,
+                    checkpoint_lsn: _,
+                } => {
+                    if cmd_tx
+                        .send(EngineCmd::SealTabletToColdPax {
+                            table_id,
+                            tablet_id,
+                        })
+                        .is_ok()
+                    {
+                        writer_wake.notify_always();
+                    }
+                }
+                LogisticsTask::RepackColdPax {
+                    table_id,
+                    tablet_id,
+                } => {
+                    if cmd_tx
+                        .send(EngineCmd::RepackColdPax {
+                            table_id,
+                            tablet_id,
+                        })
+                        .is_ok()
+                    {
+                        writer_wake.notify_always();
+                    }
+                }
+                LogisticsTask::ReclaimWalSlots { checkpoint_lsn } => {
+                    if cmd_tx
+                        .send(EngineCmd::ReclaimWalSlots { checkpoint_lsn })
+                        .is_ok()
+                    {
+                        writer_wake.notify_always();
+                    }
+                }
+                LogisticsTask::PrewarmPoolLane { lane_id: target } => {
+                    let _ = forward_pool.sweep_lane(target as usize, CoreClock::wall_ms());
+                }
+                LogisticsTask::ReloadTlsFromFiles => {
+                    for eng in &tls_engines {
+                        let _ = eng.reload_from_files();
+                    }
+                }
+                LogisticsTask::Shutdown => {
+                    stop = true;
+                }
+            }
+        }
+        if stop || shutdown.load(Ordering::Acquire) {
             break;
         }
-        if let Some(flag) = sighup_flag
-            && flag.swap(false, Ordering::AcqRel)
-        {
-            for eng in &tls_engines {
-                let _ = eng.reload_from_files();
+
+        let now_ns = CoreClock::coarse_ns();
+        if now_ns.saturating_sub(last_tick_ns) >= interval_ns {
+            last_tick_ns = now_ns;
+            let _ = forward_pool.sweep_lane(lane_id, CoreClock::wall_ms());
+            if lane_id == 0 {
+                if cmd_tx
+                    .send(EngineCmd::ShadowTick { seal_threshold })
+                    .is_err()
+                {
+                    break;
+                }
+                writer_wake.notify_always();
             }
         }
-        if last_run.elapsed() >= interval {
-            last_run = Instant::now();
-            if cmd_tx
-                .send(EngineCmd::ShadowTick { seal_threshold })
-                .is_err()
-            {
-                break;
+
+        let mut pfd = libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd points to a single valid pollfd struct for wake_fd.
+        let _ = unsafe { libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
+        wake_efd.drain();
+    }
+}
+
+fn preconvert_wal_slot(
+    path: &Path,
+    target_bytes: u64,
+    prezero_buf: &mut AlignedBuf,
+) -> Result<bool> {
+    if target_bytes == 0 {
+        return Ok(false);
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() >= target_bytes
+    {
+        return Ok(false);
+    }
+
+    let tmp_path = path.with_extension("seg.prealloc");
+    let c_tmp = CString::new(tmp_path.as_os_str().as_encoded_bytes())
+        .map_err(|_| ZenonError::InvalidArg("nul byte in wal prealloc path".into()))?;
+    let c_dst = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| ZenonError::InvalidArg("nul byte in wal segment path".into()))?;
+
+    // SAFETY: c_tmp is NUL-terminated; O_DIRECT avoids polluting OS page cache with pre-zeroed WAL extents.
+    let mut fd = unsafe {
+        libc::open(
+            c_tmp.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_DIRECT | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        // QUIRK: tmpfs/overlayfs reject O_DIRECT with EINVAL/EOPNOTSUPP; fall back to buffered pre-zero + fdatasync.
+        if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
+            // SAFETY: c_tmp is NUL-terminated.
+            fd = unsafe {
+                libc::open(
+                    c_tmp.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if fd < 0 {
+                return Err(ZenonError::Io(std::io::Error::last_os_error()));
             }
-            writer_wake.notify_always();
+        } else {
+            return Err(ZenonError::Io(err));
+        }
+    }
+    // SAFETY: fd is a freshly opened uniquely owned file descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let target_size = align_up(target_bytes as usize, SECTOR_SIZE) as u64;
+    // SAFETY: owned holds a valid open fd; mode 0 allocates physical extents and sets i_size.
+    let rc = unsafe { libc::fallocate(owned.as_raw_fd(), 0, 0, target_size as libc::off_t) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) {
+            // SAFETY: fallback to ftruncate when filesystem rejects fallocate.
+            if unsafe { libc::ftruncate(owned.as_raw_fd(), target_size as libc::off_t) } != 0 {
+                let terr = std::io::Error::last_os_error();
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ZenonError::Io(terr));
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ZenonError::Io(err));
+        }
+    }
+
+    let chunk_cap = prezero_buf.len().min(PRECONVERT_CHUNK_BYTES);
+    let mut off = 0u64;
+    while off < target_size {
+        let chunk = ((target_size - off) as usize).min(chunk_cap);
+        // SAFETY: owned is open and prezero_buf is 4 KiB-aligned with chunk <= prezero_buf.len().
+        let n = unsafe {
+            libc::pwrite(
+                owned.as_raw_fd(),
+                prezero_buf.as_ptr().cast::<libc::c_void>(),
+                chunk,
+                off as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ZenonError::Io(err));
+        }
+        if n == 0 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ZenonError::Io(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "short preconvert wal write",
+            )));
+        }
+        off += n as u64;
+    }
+
+    loop {
+        // SAFETY: owned is a valid open fd.
+        if unsafe { libc::fdatasync(owned.as_raw_fd()) } == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ZenonError::Io(err));
+        }
+    }
+    drop(owned);
+
+    // QUIRK: link(2) fails atomically with EEXIST if CoreWal already opened & populated `path`, preventing rename from clobbering a live WAL segment.
+    // SAFETY: c_tmp and c_dst are valid NUL-terminated paths.
+    let link_rc = unsafe { libc::link(c_tmp.as_ptr(), c_dst.as_ptr()) };
+    let link_err = if link_rc != 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp_path);
+
+    if let Some(err) = link_err {
+        if err.kind() == ErrorKind::AlreadyExists {
+            return Ok(false);
+        }
+        return Err(ZenonError::Io(err));
+    }
+
+    if let Some(parent) = path.parent() {
+        let _ = fsync_parent_dir(parent);
+    }
+    Ok(true)
+}
+
+fn fsync_parent_dir(dir: &Path) -> Result<()> {
+    let c_path = CString::new(dir.as_os_str().as_encoded_bytes())
+        .map_err(|_| ZenonError::InvalidArg("nul byte in dir path".into()))?;
+    // SAFETY: c_path is NUL-terminated.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(ZenonError::Io(std::io::Error::last_os_error()));
+    }
+    // SAFETY: fd is a freshly opened directory descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    loop {
+        // SAFETY: owned holds a valid directory fd.
+        if unsafe { libc::fsync(owned.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != ErrorKind::Interrupted {
+            return Err(ZenonError::Io(err));
         }
     }
 }

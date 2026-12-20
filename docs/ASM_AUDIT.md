@@ -814,3 +814,80 @@ probe_acquire_next_slot:
 ### Minor Low-Severity Observations
 1. **Low (`zenon-core/src/nt_copy.rs:5,28`)**: Both public `stream_sector_nt`/`stream_bytes_nt_aligned` and private `stream_sector_nt_avx2`/`stream_bytes_nt_avx2` carry `#[inline(never)]`, causing a 1-instruction tail-`jmp` between wrapper and kernel (replacing `#[inline(never)]` on the private `*_avx2` helpers with `#[inline]` merges them cleanly on `x86-64-v3`).
 2. **Low (`zenon-wal/src/ring_wal.rs:618,632`)**: `InOrderCommitBarrier::complete_out_of_order` emits `2x cmpq $8; jae panic_bounds_check` on `self.slots[idx]` / `self.slots[self.head]` (avoidable via `& 7` mask at index site) and per-item `RawVec::grow_one` checks on `out_durable.push(...)` (pre-reserving `out_durable.reserve(entry.tx_handles.len())` removes the inner-loop check and stack scratch copies).
+
+---
+
+## Phase 8 — CoreClock, Frontline/Logistics Lanes & PaxManifest x86-64-v3 ASM Audit
+
+### Reproduction Commands & Methodology
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-core --release --lib -- --emit asm
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-storage --release --lib -- --emit asm
+```
+Audited artifacts: `target/release/deps/zenon_core-*.s` (`clock::core_clock_coarse_ns_asm`, `clock::core_clock_rdtscp_asm`), `target/release/deps/zenon_storage-*.s` (`pax_store::decode_manifest`), and an out-of-tree isolated `#[inline(never)]` probe compiled with identical flags (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`) for `#[inline] lanes::FrontlineLaneHandle::dispatch`.
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | Cold Deallocs / Drops | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-core` | `clock::core_clock_rdtscp_asm` | 4 | 0 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `rdtscp`, `shlq $32`, `orq`, `retq` | **PASS** (4 insns `< 10`, 0 alloc, 0 spill, 0 `lock`) |
+| `zenon-core` | `clock::core_clock_coarse_ns_asm` | 26 | 0 | 0 | 0 | 1 *(vDSO `CLOCK_MONOTONIC_COARSE = 6`)* | 0 | 0 / 2 *(`timespec`)* | 1 / 0 | 0 / 0 | 0 | `movl $6, %edi; callq *clock_gettime`, BMI1 `andnq`, `mulq` | **PASS** (vDSO coarse clock, 0 alloc, 0 `lock`, 0 register spills) |
+| `zenon-core` | `lanes::FrontlineLaneHandle::dispatch` *(probe)* | 33 *(18 on fast path)* | 0 | 1 *(cold full-ring `PathBuf` drop)* | 0 | 0 | 0 | 0 / 0 | 0 / 2 *(32B AVX2 task copy)* | 0 / 0 | 0 | Pure TSO `movq` Acquire/Release, 1x 32B `vmovups` copy, 0 bounds checks | **PASS** (lock-free SPSC push, 0 alloc, 0 `lock`, 0 spill) |
+| `zenon-storage` | `pax_store::decode_manifest` | 292 | 7 *(6 cold `Err` + 1 `grow_one`)* | 0 | 0 | 0 | 0 | 9 / 15 | 0 / 18 | 0 / 0 | 0 | Inline `crc32q` (8B/iter) + `crc32b`, 0 `serde_json`, linear 40B scan | **PASS** (inline `crc32q`, 0 JSON parsing, bounded linear scan, 0 `div`, 0 `lock`) |
+
+*Note:* `audit_asm.py` reported `0` explicit `syscall` instructions across all 4 symbols. In `core_clock_coarse_ns_asm`, the `2R` stack reads are reading the `libc::timespec { tv_sec, tv_nsec }` out-struct filled by vDSO `clock_gettime(CLOCK_MONOTONIC_COARSE)` (`0` register spills). In `decode_manifest`, the `Vec<PaxManifestEntry>` is allocated upfront via `RawVecInner::try_allocate_in(entry_count)` alongside `6` cold `Err(ZenonError::Corruption(String))` allocs and `1` unreachable/cold `RawVec::grow_one` check.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `clock::core_clock_rdtscp_asm` (4 instructions total — exact `rdtscp` + `shlq $32` + `orq`)
+```asm
+_RNvNtCs3QOJn3IxQng_10zenon_core5clock21core_clock_rdtscp_asm:
+	rdtscp
+	shlq	$32, %rdx
+	orq	%rdx, %rax
+	retq
+```
+
+#### `lanes::FrontlineLaneHandle::dispatch` (18-insn fast path — lock-free SPSC, 0 `lock`, 0 bounds checks, 1x 32B AVX2 copy)
+```asm
+probe_frontline_dispatch:
+	movq	(%rdi), %rax               # Arc<SpscRing<LogisticsTask>>
+	movq	128(%rax), %rcx            # tail (Relaxed, cache line 2)
+	movq	64(%rax), %rdx             # head (Acquire, cache line 1)
+	movq	%rcx, %rdi
+	subq	%rdx, %rdi
+	movq	192(%rax), %rdx            # mask
+	leaq	1(%rdx), %r8               # capacity
+	cmpq	%r8, %rdi
+	jae	.LBB0_2                    # ring full (cold)
+	movq	200(%rax), %rdi            # buf.as_ptr() — zero bounds check
+	andq	%rcx, %rdx
+	shlq	$5, %rdx                   # idx * 32B
+	vmovups	(%rsi), %ymm0              # 32B AVX2 task copy
+	vmovups	%ymm0, (%rdi,%rdx)
+	incq	%rcx
+	movq	%rcx, 128(%rax)            # tail (Release) — pure TSO movq
+	movb	$1, %al
+	vzeroupper
+	retq
+```
+
+#### `pax_store::decode_manifest` — Inline Hardware `crc32q` / `crc32b` (0 GOT calls, 0 JSON)
+```asm
+.LBB223_6:
+	crc32q	(%rsi,%r9), %rcx           # 8B/iter hardware CRC32C
+	addq	$8, %r9
+	cmpq	%r9, %r8
+	jne	.LBB223_6
+...
+.LBB223_10:
+	xorl	%eax, %ecx                 # !(calc) ^ stored == 0xFFFF_FFFF
+	cmpl	$-1, %ecx
+	je	.LBB223_11
+```
+
+### Minor Low-Severity Observation (`zenon-storage/src/pax_store.rs:324-344`)
+- **Low (`decode_manifest`)**: The 40-byte entry decode loop indexes `payload[off..off+4]` through `payload[off+32..off+40]` as 6 separate slices, emitting 6 redundant bounds checks per entry (`.LBB223_22`) plus a cold `RawVec::grow_one` check. Iterating `payload[MANIFEST_HEADER_BYTES..].as_chunks::<40>().0` and `.collect()`ing removes all 6 per-entry bounds checks and the inner-loop `grow_one` check.

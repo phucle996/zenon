@@ -42,7 +42,7 @@ impl BootstrapHardwareProfile {
         let i = &self.isa;
         let n = &self.net;
         format!(
-            "linux {} ({:?}) uring[fixed={} pbuf={} zc={} multi={} sqpoll={} atomic={} zcrx={} bbr={} ktls={}] cpu[{}C/{}T numa={} frontline={} shadow={} cache={}K/{}K/{}K hp2m={}/{} thp={}] isa[sse42={} avx2={} avx512={} vaes={} rdtscp={} tsc={}] net[peer={:?} client={:?} rdma={} nics={} xdp={}]",
+            "linux {} ({:?}) uring[fixed={} pbuf={} zc={} multi={} sqpoll={} atomic={} zcrx={} bbr={} ktls={}] cpu[{}C/{}T numa={} frontline={} logistics={} cache={}K/{}K/{}K hp2m={}/{} thp={}] isa[sse42={} avx2={} avx512={} vaes={} rdtscp={} tsc={}] net[peer={:?} client={:?} rdma={} nics={} xdp={}]",
             k.version,
             k.generation,
             k.fixed_files,
@@ -58,7 +58,7 @@ impl BootstrapHardwareProfile {
             c.logical_cpus,
             c.numa_nodes,
             c.frontline_cores.len(),
-            c.shadow_cores.len(),
+            c.logistics_cores.len(),
             c.l1d_kib,
             c.l2_kib,
             c.l3_kib,

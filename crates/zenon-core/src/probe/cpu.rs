@@ -28,7 +28,7 @@ pub struct CorePlan {
     pub hugepages_2m_free: u64,
     pub thp_enabled: bool,
     pub frontline_cores: Vec<CoreId>,
-    pub shadow_cores: Vec<CoreId>,
+    pub logistics_cores: Vec<CoreId>,
 }
 
 pub fn probe_isa() -> CpuIsa {
@@ -128,7 +128,7 @@ pub fn probe_cpu() -> CorePlan {
 
     let mut visited = Vec::with_capacity(online_cpus.len());
     let mut frontline_cores = Vec::new();
-    let mut shadow_cores = Vec::new();
+    let mut logistics_cores = Vec::new();
     let mut physical_groups = 0u16;
 
     for &cpu in &online_cpus {
@@ -147,18 +147,18 @@ pub fn probe_cpu() -> CorePlan {
         physical_groups = physical_groups.saturating_add(1);
         frontline_cores.push(CoreId(siblings[0]));
         for &sib in &siblings[1..] {
-            shadow_cores.push(CoreId(sib));
+            logistics_cores.push(CoreId(sib));
         }
         visited.extend(siblings);
     }
 
-    if shadow_cores.is_empty() {
+    if logistics_cores.is_empty() {
         if frontline_cores.len() >= 2 {
-            let shadow_count = (frontline_cores.len() / 4).max(1);
-            let split_at = frontline_cores.len() - shadow_count;
-            shadow_cores = frontline_cores.split_off(split_at);
+            let logistics_count = (frontline_cores.len() / 4).max(1);
+            let split_at = frontline_cores.len() - logistics_count;
+            logistics_cores = frontline_cores.split_off(split_at);
         } else if let Some(&only) = frontline_cores.first() {
-            shadow_cores.push(only);
+            logistics_cores.push(only);
         }
     }
 
@@ -262,6 +262,6 @@ pub fn probe_cpu() -> CorePlan {
         hugepages_2m_free,
         thp_enabled,
         frontline_cores,
-        shadow_cores,
+        logistics_cores,
     }
 }

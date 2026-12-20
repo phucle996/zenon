@@ -5,7 +5,7 @@ use arc_swap::{ArcSwap, Guard};
 use hashbrown::HashMap;
 use zenon_core::{
     BucketId, LSN_NONE, Lsn, RaftTerm, Result, StorageEnv, TX_ID_NONE, TableId, TableSchema,
-    TabletId, TxId, ZenonError, hash_partition_bucket,
+    TabletId, TxId, ZenonError, encode_key_into, hash_partition_bucket,
 };
 use zenon_wal::{CoreWal, WalConfig, WalRecord, WalRecordKind};
 
@@ -198,6 +198,16 @@ impl Tablet {
 
     pub fn max_mutating_tx(&self) -> TxId {
         TxId(self.hot.max_tx_id().0.max(self.delta.overlay.max_tx_id().0))
+    }
+
+    pub fn install_cold_pax(&mut self, cold: Arc<ColdPaxTablet>, checkpoint_lsn: Lsn) {
+        let total = cold.total_rows;
+        self.min_key = cold.min_key.clone();
+        self.max_key = cold.max_key.clone();
+        self.cold = Some(cold);
+        self.delta = ColdDeltaOverlay::new(total);
+        self.hot.clear();
+        self.last_lsn = self.last_lsn.max(checkpoint_lsn);
     }
 
     pub fn repack_cold(
@@ -653,6 +663,102 @@ impl TableStore {
         tablet.delta = ColdDeltaOverlay::new(total);
         tablet.hot.clear();
         Ok(sealed)
+    }
+
+    pub fn install_cold_pax_tablets(
+        &mut self,
+        cold_tablets: Vec<ColdPaxTablet>,
+        checkpoint_lsn: Lsn,
+    ) -> Vec<TabletId> {
+        if cold_tablets.is_empty() {
+            return Vec::new();
+        }
+        let unsplit_match = cold_tablets.iter().all(|c| {
+            c.min_key.is_empty() && c.max_key.is_empty() && self.tablets.contains_key(&c.tablet_id)
+        });
+        if unsplit_match {
+            let mut installed = Vec::with_capacity(cold_tablets.len());
+            for cold in cold_tablets {
+                let tid = cold.tablet_id;
+                if let Some(tablet) = self.tablets.get_mut(&tid) {
+                    tablet.install_cold_pax(Arc::new(cold), checkpoint_lsn);
+                    installed.push(tid);
+                }
+            }
+            return installed;
+        }
+
+        let bucket_count = self.buckets.len().max(1);
+        let mut by_bucket: Vec<Vec<ColdPaxTablet>> = vec![Vec::new(); bucket_count];
+        let mut part_buf = Vec::with_capacity(32);
+        let mut part_vals = Vec::with_capacity(self.schema.layout.partition_cols.len());
+
+        for cold in cold_tablets {
+            let b_idx = if self.schema.pure_range {
+                0usize
+            } else if cold.total_rows > 0
+                && let Some(first_page) = cold.pages.iter().find(|p| p.row_count > 0)
+            {
+                if self.schema.layout.partition_cols == self.schema.layout.pk_cols {
+                    self.bucket_for_partition_key(&first_page.pk_keys[0]).0 as usize
+                } else {
+                    let row = first_page.decode_row(&self.schema, 0);
+                    part_vals.clear();
+                    for &c in &self.schema.layout.partition_cols {
+                        part_vals.push(row[c as usize].clone());
+                    }
+                    part_buf.clear();
+                    encode_key_into(&part_vals, &mut part_buf);
+                    self.bucket_for_partition_key(&part_buf).0 as usize
+                }
+            } else if cold.tablet_id.0 >= 1 && (cold.tablet_id.0 as usize) <= bucket_count {
+                (cold.tablet_id.0 - 1) as usize
+            } else if !cold.min_key.is_empty()
+                && self.schema.layout.partition_cols == self.schema.layout.pk_cols
+            {
+                self.bucket_for_partition_key(&cold.min_key).0 as usize
+            } else {
+                0usize
+            };
+            by_bucket[b_idx.min(bucket_count - 1)].push(cold);
+        }
+
+        let mut installed = Vec::new();
+        for (b_idx, mut bucket_tablets) in by_bucket.into_iter().enumerate() {
+            if bucket_tablets.is_empty() {
+                continue;
+            }
+            bucket_tablets.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+            for old_range in &self.buckets[b_idx].ranges {
+                self.tablets.remove(&old_range.tablet_id);
+            }
+            let mut new_ranges = Vec::with_capacity(bucket_tablets.len());
+            for cold in bucket_tablets {
+                let tid = cold.tablet_id;
+                let min_key = cold.min_key.clone();
+                let max_key = cold.max_key.clone();
+                self.next_tablet_id = self.next_tablet_id.max(tid.0.saturating_add(1));
+                let mut tablet = Tablet::new(
+                    tid,
+                    self.schema.id,
+                    BucketId(b_idx as u16),
+                    min_key.clone(),
+                    max_key.clone(),
+                    self.default_max_pages,
+                );
+                tablet.install_cold_pax(Arc::new(cold), checkpoint_lsn);
+                self.tablets.insert(tid, tablet);
+                new_ranges.push(RangeEntry {
+                    min_key,
+                    max_key,
+                    tablet_id: tid,
+                });
+                installed.push(tid);
+            }
+            self.buckets[b_idx].ranges = new_ranges;
+        }
+        self.publish_routing();
+        installed
     }
 
     pub fn coalesce_adjacent(

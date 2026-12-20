@@ -2,14 +2,14 @@ use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    BucketId, ColType, CoreId, LinuxKernelEnv, Lsn, RaftTerm, Result, TableId, TabletId, TxId,
-    Value, ZenonError,
+    BucketId, ColType, CoreClock, CoreId, LinuxKernelEnv, Lsn, RaftTerm, Result, TableId, TabletId,
+    TxId, Value, ZenonError,
 };
 use zenon_planner::OutputCol;
 use zenon_pool::{
@@ -39,21 +39,6 @@ const FORWARD_APPLY_WAIT_MS: u64 = 180;
 const FORWARD_POOL_LANE: usize = 0;
 const FORWARD_POOL_TENANT_ID: u32 = 1;
 const IDENTITY_OP_FWD_TAG: u8 = 0x5A;
-
-static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
-
-#[inline]
-pub(crate) fn monotonic_now_ns() -> u64 {
-    let base = *MONO_EPOCH.get_or_init(Instant::now);
-    1_000_000_000u64.saturating_add(base.elapsed().as_nanos() as u64)
-}
-
-#[inline]
-pub(crate) fn wall_clock_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| d.as_millis() as u64)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerSpec {
@@ -182,7 +167,7 @@ impl LocalRaftView {
             commit_index: AtomicU64::new(0),
             applied_index: AtomicU64::new(0),
             lease_deadline_ns: AtomicU64::new(u64::MAX),
-            last_leader_contact_ns: AtomicU64::new(monotonic_now_ns()),
+            last_leader_contact_ns: AtomicU64::new(CoreClock::now_ns()),
             lead_transferee: AtomicU32::new(0),
             voter_count: AtomicU32::new(1),
             is_local_voter: AtomicBool::new(true),
@@ -543,7 +528,7 @@ impl ClusterRuntime {
             ..cfg.raft_config
         };
         let mut raft = MultiRaftCore::new(local_node, raft_cfg)?;
-        let now_ns = monotonic_now_ns();
+        let now_ns = CoreClock::now_ns();
         raft.register_tablet(
             META_TABLET_ID,
             mode,
@@ -1124,7 +1109,7 @@ pub(crate) fn run_forwarder_thread(
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = pool.sync_topology(&watch);
-                let _ = pool.sweep_lane(FORWARD_POOL_LANE, wall_clock_ms());
+                let _ = pool.sweep_lane(FORWARD_POOL_LANE, CoreClock::wall_ms());
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1145,9 +1130,10 @@ pub(crate) fn run_forwarder_thread(
         );
 
         if res.is_ok() && mode == TopologyMode::Quorum {
-            let deadline = Instant::now() + Duration::from_millis(FORWARD_APPLY_WAIT_MS);
+            let deadline_ns =
+                CoreClock::coarse_ns().saturating_add(FORWARD_APPLY_WAIT_MS * 1_000_000);
             while view.applied_index().0 <= applied_before
-                && Instant::now() < deadline
+                && CoreClock::coarse_ns() < deadline_ns
                 && !shutdown.load(Ordering::Acquire)
             {
                 std::thread::sleep(Duration::from_millis(2));
@@ -1180,7 +1166,7 @@ fn forward_with_retries(
     sql: &str,
     params: &[Value],
 ) -> Result<ExecResult> {
-    let deadline = Instant::now() + Duration::from_millis(FORWARD_LEADER_WAIT_MS);
+    let deadline_ns = CoreClock::coarse_ns().saturating_add(FORWARD_LEADER_WAIT_MS * 1_000_000);
     let mut last_err = ZenonError::TxConflict("no raft leader available for forwarding".into());
 
     for attempt in 0..4usize {
@@ -1194,7 +1180,7 @@ fn forward_with_retries(
         };
 
         let Some((leader_id, addr)) = target else {
-            if Instant::now() >= deadline {
+            if CoreClock::coarse_ns() >= deadline_ns {
                 return Err(last_err);
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -1203,7 +1189,7 @@ fn forward_with_retries(
 
         let snap_epoch = watch.current().epoch.0;
         let key = key_tracker.key_for(pool, leader_id, snap_epoch);
-        let now_ms = wall_clock_ms();
+        let now_ms = CoreClock::wall_ms();
 
         let acquired = match pool.acquire_tx(FORWARD_POOL_LANE, &key, now_ms)? {
             Some(lease) if lease.addr == addr => Some(lease),
@@ -1232,7 +1218,7 @@ fn forward_with_retries(
                 }
                 Err(e) => {
                     last_err = e;
-                    if Instant::now() >= deadline {
+                    if CoreClock::coarse_ns() >= deadline_ns {
                         return Err(last_err);
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -1245,7 +1231,7 @@ fn forward_with_retries(
         match execute_forwarded_pg(&mut lease.stream, sql, params) {
             Ok(exec) => {
                 lease.mark_tx_clean();
-                lease.set_release_time_ms(wall_clock_ms());
+                lease.set_release_time_ms(CoreClock::wall_ms());
                 return Ok(exec);
             }
             Err(e @ (ZenonError::Io(_) | ZenonError::WireProtocol(_))) => {
@@ -1253,14 +1239,14 @@ fn forward_with_retries(
                 lease.mark_poisoned();
                 drop(lease);
                 last_err = e;
-                if Instant::now() >= deadline {
+                if CoreClock::coarse_ns() >= deadline_ns {
                     return Err(last_err);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
                 lease.mark_tx_clean();
-                lease.set_release_time_ms(wall_clock_ms());
+                lease.set_release_time_ms(CoreClock::wall_ms());
                 return Err(e);
             }
         }

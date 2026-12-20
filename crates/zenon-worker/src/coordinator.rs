@@ -9,9 +9,9 @@ use zenon_core::{
     decode_tuple, encode_key_into, encode_tuple_into,
 };
 use zenon_storage::{
-    CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES, HotBTree, RowVersionMeta, Snapshot, TableStore,
-    Tablet, UNDO_PTR_NONE, UndoLog, decode_wal_delete_payload, decode_wal_put_payload,
-    encode_wal_delete_payload, encode_wal_put_payload,
+    ColdPaxTablet, CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES, HotBTree, RowVersionMeta,
+    Snapshot, TableStore, Tablet, UNDO_PTR_NONE, UndoLog, decode_wal_delete_payload,
+    decode_wal_put_payload, encode_wal_delete_payload, encode_wal_put_payload,
 };
 use zenon_wal::{CoreWal, WalConfig, WalRecord, WalRecordKind};
 
@@ -149,12 +149,49 @@ impl<E: StorageEnv> TxManager<E> {
         wal_cfg: WalConfig,
         schemas: Vec<TableSchema>,
     ) -> Result<Self> {
+        Self::recover_with_pax(env, wal_dir, wal_cfg, schemas, Lsn(0), Vec::new())
+    }
+
+    pub fn recover_with_pax(
+        env: E,
+        wal_dir: impl Into<PathBuf>,
+        wal_cfg: WalConfig,
+        schemas: Vec<TableSchema>,
+        pax_checkpoint_lsn: Lsn,
+        pax_tablets: Vec<(TableId, ColdPaxTablet)>,
+    ) -> Result<Self> {
         let wall_ms = env.wall_unix_us() / 1_000;
         let (wal, records) = CoreWal::recover(env, wal_dir, wal_cfg)?;
         let mut mgr = Self::from_wal(wal, wall_ms);
 
         for schema in schemas {
             mgr.create_table(schema)?;
+        }
+
+        let mut pax_by_table: HashMap<TableId, Vec<ColdPaxTablet>> = HashMap::new();
+        for (table_id, cold) in pax_tablets {
+            pax_by_table.entry(table_id).or_default().push(cold);
+        }
+        let mut restored_tablets: HashSet<(TableId, TabletId)> = HashSet::new();
+        let mut restored_tables: HashSet<TableId> = HashSet::new();
+        for (table_id, tablets) in pax_by_table {
+            if let Some(store) = mgr.tables.get_mut(&table_id) {
+                for cold in &tablets {
+                    for page in &cold.pages {
+                        for &tx in &page.row_tx_ids {
+                            mgr.hlc.advance_to(tx);
+                            mgr.tx_table.commit(tx, tx);
+                        }
+                    }
+                }
+                let installed = store.install_cold_pax_tablets(tablets, pax_checkpoint_lsn);
+                if installed.len() == store.tablet_count() {
+                    restored_tables.insert(table_id);
+                }
+                for tid in installed {
+                    restored_tablets.insert((table_id, tid));
+                }
+            }
         }
 
         let mut intents_by_tx: HashMap<TxId, Vec<(Lsn, DecodedWalIntent)>> = HashMap::new();
@@ -211,6 +248,17 @@ impl<E: StorageEnv> TxManager<E> {
                 WalRecordKind::Put => {
                     let put = decode_wal_put_payload(&rec.payload)?;
                     if let Some(store) = mgr.tables.get_mut(&put.table_id) {
+                        let skip = pax_checkpoint_lsn.0 > 0
+                            && rec.tablet_lsn <= pax_checkpoint_lsn
+                            && (restored_tables.contains(&put.table_id)
+                                || restored_tablets.contains(&(
+                                    put.table_id,
+                                    store.route_tablet(put.partition_key, put.pk_bytes),
+                                )));
+                        if skip {
+                            mgr.hlc.advance_to(rec.tx_id);
+                            continue;
+                        }
                         let tid = store.put(
                             put.partition_key,
                             put.pk_bytes.to_vec(),
@@ -229,6 +277,17 @@ impl<E: StorageEnv> TxManager<E> {
                 WalRecordKind::Delete => {
                     let del = decode_wal_delete_payload(&rec.payload)?;
                     if let Some(store) = mgr.tables.get_mut(&del.table_id) {
+                        let skip = pax_checkpoint_lsn.0 > 0
+                            && rec.tablet_lsn <= pax_checkpoint_lsn
+                            && (restored_tables.contains(&del.table_id)
+                                || restored_tablets.contains(&(
+                                    del.table_id,
+                                    store.route_tablet(del.partition_key, del.pk_bytes),
+                                )));
+                        if skip {
+                            mgr.hlc.advance_to(rec.tx_id);
+                            continue;
+                        }
                         let (tid, _) = store.delete(del.partition_key, del.pk_bytes, rec.tx_id)?;
                         if let Some(t) = store.tablet_mut(tid) {
                             t.last_lsn = t.last_lsn.max(rec.tablet_lsn);
@@ -254,6 +313,19 @@ impl<E: StorageEnv> TxManager<E> {
                             match intent.index_id {
                                 None => {
                                     if let Some(store) = mgr.tables.get_mut(&intent.table_id) {
+                                        let skip = pax_checkpoint_lsn.0 > 0
+                                            && rec.tablet_lsn <= pax_checkpoint_lsn
+                                            && (restored_tables.contains(&intent.table_id)
+                                                || restored_tablets.contains(&(
+                                                    intent.table_id,
+                                                    store.route_tablet(
+                                                        &intent.part_bytes,
+                                                        &intent.key,
+                                                    ),
+                                                )));
+                                        if skip {
+                                            continue;
+                                        }
                                         let tid = match &intent.value {
                                             Some(val) => store.put(
                                                 &intent.part_bytes,
@@ -614,7 +686,10 @@ impl<E: StorageEnv> TxManager<E> {
         let tids: Vec<TabletId> = store
             .tablets_iter()
             .filter(|t| {
-                (!t.hot.is_empty() || t.cold.is_none())
+                (!t.hot.is_empty()
+                    || !t.delta.overlay.is_empty()
+                    || t.delta.dead_count() > 0
+                    || t.cold.is_none())
                     && (min_active_tx.0 == u64::MAX || t.max_mutating_tx().0 < min_active_tx.0)
             })
             .map(|t| t.id)
@@ -627,7 +702,78 @@ impl<E: StorageEnv> TxManager<E> {
         Ok(sealed)
     }
 
+    pub fn seal_single_tablet(&mut self, table_id: TableId, tablet_id: TabletId) -> Result<bool> {
+        let min_active_tx = self.tx_table.min_active_tx();
+        let Some(store) = self.tables.get_mut(&table_id) else {
+            return Ok(false);
+        };
+        let Some(tablet) = store.tablet(tablet_id) else {
+            return Ok(false);
+        };
+        if (tablet.hot.is_empty()
+            && tablet.delta.overlay.is_empty()
+            && tablet.delta.dead_count() == 0
+            && tablet.cold.is_some())
+            || (min_active_tx.0 != u64::MAX && tablet.max_mutating_tx().0 >= min_active_tx.0)
+        {
+            return Ok(false);
+        }
+        store.seal_tablet(tablet_id, min_active_tx)?;
+        Ok(true)
+    }
+
+    pub fn repack_single_tablet(&mut self, table_id: TableId, tablet_id: TabletId) -> Result<bool> {
+        let min_active_tx = self.tx_table.min_active_tx();
+        let Some(store) = self.tables.get_mut(&table_id) else {
+            return Ok(false);
+        };
+        let schema = store.schema.clone();
+        let Some(tablet) = store.tablet_mut(tablet_id) else {
+            return Ok(false);
+        };
+        if tablet.hot.has_unresolved_intents() || tablet.delta.overlay.has_unresolved_intents() {
+            return Ok(false);
+        }
+        Ok(tablet.repack_cold(&schema, min_active_tx)?.is_some())
+    }
+
     pub fn run_shadow_maintenance(&mut self) -> Result<MaintenanceReport> {
+        self.run_maintenance_inner(true)
+    }
+
+    pub fn run_maintenance_without_wal_gc(&mut self) -> Result<MaintenanceReport> {
+        self.run_maintenance_inner(false)
+    }
+
+    pub fn reclaim_wal_before(
+        &mut self,
+        checkpoint_lsn: Lsn,
+        persisted_tables: &[TableId],
+        persisted_tablets: &[(TableId, TabletId)],
+    ) -> Result<usize> {
+        if checkpoint_lsn.0 == 0 {
+            return Ok(0);
+        }
+        let table_set: HashSet<u32> = persisted_tables.iter().map(|t| t.0).collect();
+        let mut wal_checkpoints: Vec<(TabletId, Lsn)> = Vec::new();
+        for wal_tid in self.wal.indexed_tablets() {
+            let scope = (wal_tid.0 >> 32) as u32;
+            if (scope & GLOBAL_INDEX_TABLE_MASK) == 0 && table_set.contains(&scope) {
+                wal_checkpoints.push((wal_tid, checkpoint_lsn));
+            }
+        }
+        for &(table_id, tid) in persisted_tablets {
+            if !table_set.contains(&table_id.0) {
+                wal_checkpoints.push((wal_tablet_id(table_id, None, tid), checkpoint_lsn));
+            }
+        }
+        if wal_checkpoints.is_empty() {
+            return Ok(0);
+        }
+        self.wal.gc_before(&wal_checkpoints)
+    }
+
+    fn run_maintenance_inner(&mut self, gc_wal: bool) -> Result<MaintenanceReport> {
         let min_active_tx = self.tx_table.min_active_tx();
         let mut report = MaintenanceReport::default();
         let mut wal_checkpoints: Vec<(TabletId, Lsn)> = Vec::new();
@@ -644,7 +790,8 @@ impl<E: StorageEnv> TxManager<E> {
                         report.repacked_tablets += 1;
                     }
                     report.undo_gc_records += tablet.undo.gc_before(min_active_tx);
-                    if tablet.cold.is_some()
+                    if gc_wal
+                        && tablet.cold.is_some()
                         && tablet.hot.is_empty()
                         && tablet.delta.overlay.is_empty()
                         && tablet.delta.dead_count() == 0
@@ -681,7 +828,8 @@ impl<E: StorageEnv> TxManager<E> {
                         report.repacked_tablets += 1;
                     }
                     report.undo_gc_records += tablet.undo.gc_before(min_active_tx);
-                    if tablet.cold.is_some()
+                    if gc_wal
+                        && tablet.cold.is_some()
                         && tablet.hot.is_empty()
                         && tablet.delta.overlay.is_empty()
                         && tablet.delta.dead_count() == 0
@@ -709,7 +857,7 @@ impl<E: StorageEnv> TxManager<E> {
             report.undo_gc_records += undo.gc_before(min_active_tx);
         }
 
-        if !wal_checkpoints.is_empty() {
+        if gc_wal && !wal_checkpoints.is_empty() {
             report.wal_reclaimed_segments = self.wal.gc_before(&wal_checkpoints)?;
         }
 

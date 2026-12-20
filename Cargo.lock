@@ -623,6 +623,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "hashbrown",
+ "libc",
  "serde",
  "serde_json",
  "zenon-core",

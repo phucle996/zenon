@@ -1,10 +1,11 @@
 use std::ffi::CString;
 use std::os::fd::RawFd;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use io_uring::{IoUring, opcode, squeue, types};
 
+use crate::clock::CoreClock;
+use crate::lanes::configure_logistics_thread;
 use crate::nt_copy::{nt_sfence, stream_bytes_nt_aligned};
 use crate::probe::kernel::{KernelCapabilities, probe_kernel};
 use crate::storage_env::{BlockFileId, BlockIo, Clock, Rng};
@@ -19,10 +20,6 @@ const PREZERO_CHUNK_BYTES: usize = 512 * 1024;
 const PBUF_COUNT: u16 = 64;
 const PBUF_SIZE: usize = 4096;
 const PBUF_BGID: u16 = 1;
-
-const IOPRIO_WHO_PROCESS: libc::c_int = 1;
-const IOPRIO_CLASS_IDLE: libc::c_int = 3;
-const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
 
 pub fn probe_kernel_capabilities() -> Result<KernelCapabilities> {
     probe_kernel()
@@ -42,15 +39,7 @@ pub fn pin_thread_to_core(core: CoreId) -> Result<()> {
 }
 
 pub fn configure_shadow_thread(core: CoreId) -> Result<()> {
-    pin_thread_to_core(core)?;
-    // SAFETY: sched_param is POD; SCHED_IDLE sets lowest CPU priority without root.
-    unsafe {
-        let param = libc::sched_param { sched_priority: 0 };
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-        let ioprio = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
-        let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, ioprio);
-    }
-    Ok(())
+    configure_logistics_thread(core)
 }
 
 pub struct LinuxCoreRing {
@@ -735,25 +724,12 @@ impl BlockIo for LinuxCoreRing {
 impl Clock for LinuxCoreRing {
     #[inline]
     fn now_ns(&self) -> u64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: ts is valid writable timespec storage.
-        unsafe {
-            libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts);
-        }
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
+        CoreClock::now_ns()
     }
 
     #[inline]
     fn wall_unix_us(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0)
+        CoreClock::wall_us()
     }
 }
 

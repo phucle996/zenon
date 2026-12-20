@@ -211,7 +211,7 @@ impl PaxColumn {
         }
     }
 
-    fn encode_into(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Self::Bool { values, nulls } => {
                 out.push(1);
@@ -260,7 +260,7 @@ impl PaxColumn {
         }
     }
 
-    fn decode_from(src: &[u8], pos: &mut usize) -> Result<Self> {
+    pub(crate) fn decode_from(src: &[u8], pos: &mut usize) -> Result<Self> {
         let tag = read_u8(src, pos)?;
         match tag {
             1 => {
@@ -982,13 +982,13 @@ fn write_u64_slice(out: &mut Vec<u8>, vals: &[u64]) {
     }
 }
 
-fn write_bloom(out: &mut Vec<u8>, bf: &BloomFilter64) {
+pub(crate) fn write_bloom(out: &mut Vec<u8>, bf: &BloomFilter64) {
     for &w in &bf.words {
         write_u64(out, w);
     }
 }
 
-fn write_zone_map(out: &mut Vec<u8>, zm: &ZoneMap) {
+pub(crate) fn write_zone_map(out: &mut Vec<u8>, zm: &ZoneMap) {
     write_u32(out, zm.row_count);
     write_u32(out, zm.null_count);
     out.extend_from_slice(&zm.min_i64.to_le_bytes());
@@ -999,7 +999,7 @@ fn write_zone_map(out: &mut Vec<u8>, zm: &ZoneMap) {
     out.push(u8::from(zm.has_f64));
 }
 
-fn write_pre_agg(out: &mut Vec<u8>, agg: &PreAggregates) {
+pub(crate) fn write_pre_agg(out: &mut Vec<u8>, agg: &PreAggregates) {
     write_u64(out, agg.row_count);
     write_u64(out, agg.null_count);
     out.extend_from_slice(&agg.sum_i128.to_le_bytes());
@@ -1058,7 +1058,7 @@ fn read_u64_vec(src: &[u8], pos: &mut usize) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-fn read_bloom(src: &[u8], pos: &mut usize) -> Result<BloomFilter64> {
+pub(crate) fn read_bloom(src: &[u8], pos: &mut usize) -> Result<BloomFilter64> {
     let mut words = [0u64; 8];
     for w in &mut words {
         *w = read_u64(src, pos)?;
@@ -1066,7 +1066,7 @@ fn read_bloom(src: &[u8], pos: &mut usize) -> Result<BloomFilter64> {
     Ok(BloomFilter64 { words })
 }
 
-fn read_zone_map(src: &[u8], pos: &mut usize) -> Result<ZoneMap> {
+pub(crate) fn read_zone_map(src: &[u8], pos: &mut usize) -> Result<ZoneMap> {
     let row_count = read_u32(src, pos)?;
     let null_count = read_u32(src, pos)?;
     let min_i64 = i64::from_le_bytes(read_bytes(src, pos, 8)?.try_into().unwrap());
@@ -1087,7 +1087,7 @@ fn read_zone_map(src: &[u8], pos: &mut usize) -> Result<ZoneMap> {
     })
 }
 
-fn read_pre_agg(src: &[u8], pos: &mut usize) -> Result<PreAggregates> {
+pub(crate) fn read_pre_agg(src: &[u8], pos: &mut usize) -> Result<PreAggregates> {
     let row_count = read_u64(src, pos)?;
     let null_count = read_u64(src, pos)?;
     let sum_i128 = i128::from_le_bytes(read_bytes(src, pos, 16)?.try_into().unwrap());

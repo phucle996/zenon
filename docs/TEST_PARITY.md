@@ -151,3 +151,15 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-wal` unit (`zero_unlink_recycle_and_prezero_recovery`)** | `+1` | Pre-zeroed fixed-size segment recovery at offset 0 and Zero-Unlink recycled slot overwriting an older full segment with zero stale-tail replay | **4/4 PASS** |
 | **`zenon-wal` DST (`tests/ring_wal_dst.rs`)** | `+4` | **512 deterministic seeds** of out-of-order `QD=8` NVMe sector drops, hole injection, multi-sector torn writes (`> 4 KiB`), stale-generation wraparound, Multi-Raft `RaftTruncate`, `1.2 MiB` oversized `WalChunk` reassembly, 4-core HLC replay, and live Linux `io_uring` `RWF_DSYNC` + `vmovntdq` test | **4/4 PASS** (`0.38s`) |
 | **Workspace Total (13 Crates)** | **`110`** | **1,800+ DST/security/DER fuzz cases** + **360 Hot-vs-Cold checks** + **14 Formal Theorems** | **110/110 PASS**, **0 warnings** |
+
+---
+
+## Phase 8 Verification Addendum (`CoreClock`, `FrontlineLane`/`LogisticsLane` & `PaxDiskStore` Instant Recovery)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-core` (`clock` + `lanes`)** | `+3` | `CoreClock` monotonicity (4-insn `rdtscp`, 26-insn vDSO `CLOCK_MONOTONIC_COARSE`), 1-to-1 `build_lane_bindings`, `!Sync` SPSC `FrontlineLaneHandle -> LogisticsLaneInbox` dispatch (18-insn fast path, `0` lock) | **11/11 PASS** |
+| **`zenon-storage` (`pax_store`)** | `+4` | `ZPX1` Cold-PAX full bit-for-bit codec + CRC32C tamper rejection, `ZMN1` dual-manifest `manifest_a/b.bin` multi-gen & orphan GC, torn-manifest fallback, 20,000-row instant boot `< 20 ms` | **12/12 PASS** |
+| **`zenon-server` E2E (`e2e_logistics_pax`)** | `+3` | 20,000-row Cold-PAX checkpoint + instant restart + post-checkpoint WAL tail bit-exact recovery, torn `manifest_a`/`manifest_b` fallback with 0 data loss, 2-core `(FrontlineLane, LogisticsLane)` async WAL pre-conversion & `SIGHUP` reload (5/5 consecutive runs zero flakiness) | **3/3 PASS** |
+| **`zenon-sim` Theorem 15 (`phase8_pax_checkpoint_dst`)** | `+1` | **200 deterministic seeds × 6 generations (1,200 real `PaxDiskStore` checkpoints)** verifying torn-manifest fallback, orphan GC, Cold-PAX + WAL-tail vs full-WAL oracle equivalence, 1-bit WAL reclaim watermark, `CoreClock`, and SPSC backpressure | **1/1 PASS** (`0.37s`) |
+| **Workspace Total (13 Crates)** | **`121`** | **2,000+ DST/security/DER/manifest crash cases** + **360 Hot-vs-Cold checks** + **15 Formal Theorems** | **121/121 PASS**, **0 warnings** |
