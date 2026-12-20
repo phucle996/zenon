@@ -12,8 +12,7 @@ pub use wal::{CoreWal, WalConfig, WalLocation};
 mod tests {
     use std::path::PathBuf;
 
-    use zenon_core::{Lsn, RaftTerm, SECTOR_SIZE, TabletId, TxId};
-    use zenon_env::LinuxKernelEnv;
+    use zenon_core::{LinuxKernelEnv, Lsn, RaftTerm, SECTOR_SIZE, TabletId, TxId};
     use zenon_sim::SimulatedEnv;
 
     use super::*;

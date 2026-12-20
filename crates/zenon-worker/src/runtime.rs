@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use zenon_core::{CoreId, Result, SpscRing, Value, ZenonError, encode_key_into};
-use zenon_env::pin_thread_to_core;
+use zenon_core::{
+    CoreId, Result, SpscRing, Value, ZenonError, encode_key_into, pin_thread_to_core,
+};
 use zenon_planner::{ScatterTask, estimate_row_bytes};
 
 use crate::arena::{

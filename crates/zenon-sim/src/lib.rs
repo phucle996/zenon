@@ -13,8 +13,7 @@ pub use wal_dst::{WalDstConfig, WalDstReport, run_wal_dst};
 mod tests {
     use std::path::Path;
 
-    use zenon_core::{AlignedBuf, SECTOR_SIZE};
-    use zenon_env::{BlockIo, Clock, Rng};
+    use zenon_core::{AlignedBuf, BlockIo, Clock, Rng, SECTOR_SIZE};
 
     use super::*;
 

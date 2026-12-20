@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use zenon_core::{
-    AlignedBuf, Lsn, Result, SECTOR_SIZE, TabletId, WAL_SEGMENT_SIZE, ZenonError, align_up,
+    AlignedBuf, BlockFileId, Lsn, Result, SECTOR_SIZE, StorageEnv, TabletId, WAL_SEGMENT_SIZE,
+    ZenonError, align_up,
 };
-use zenon_env::{BlockFileId, StorageEnv};
 
 use crate::format::{
     BATCH_HEADER_SIZE, BatchCheck, WalRecord, check_batch, decode_record, encode_record_into,

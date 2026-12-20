@@ -2,12 +2,12 @@
 resolver = "3"
 members = [
     "crates/zenon-core",
-    "crates/zenon-env",
     "crates/zenon-wal",
     "crates/zenon-topology",
     "crates/zenon-pool",
     "crates/zenon-planner",
     "crates/zenon-worker",
+    "crates/zenon-transport",
     "crates/zenon-storage",
     "crates/zenon-wire",
     "crates/zenon-server",
@@ -22,12 +22,12 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 zenon-core = { path = "crates/zenon-core" }
-zenon-env = { path = "crates/zenon-env" }
 zenon-wal = { path = "crates/zenon-wal" }
 zenon-topology = { path = "crates/zenon-topology" }
 zenon-pool = { path = "crates/zenon-pool" }
 zenon-planner = { path = "crates/zenon-planner" }
 zenon-worker = { path = "crates/zenon-worker" }
+zenon-transport = { path = "crates/zenon-transport" }
 zenon-storage = { path = "crates/zenon-storage" }
 zenon-wire = { path = "crates/zenon-wire" }
 zenon-server = { path = "crates/zenon-server" }

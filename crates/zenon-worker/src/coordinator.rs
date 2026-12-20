@@ -5,10 +5,9 @@ use std::path::PathBuf;
 use hashbrown::{HashMap, HashSet};
 use zenon_core::{
     BucketId, ColDef, ColType, IndexDef, IndexId, IndexKind, Lsn, PreAggregates, RaftTerm, Result,
-    SpscRing, TX_ID_NONE, TableId, TableSchema, TabletId, TxId, Value, ZenonError, decode_tuple,
-    encode_key_into, encode_tuple_into,
+    SpscRing, StorageEnv, TX_ID_NONE, TableId, TableSchema, TabletId, TxId, Value, ZenonError,
+    decode_tuple, encode_key_into, encode_tuple_into,
 };
-use zenon_env::StorageEnv;
 use zenon_storage::{
     CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES, HotBTree, RowVersionMeta, Snapshot, TableStore,
     Tablet, UNDO_PTR_NONE, UndoLog, decode_wal_delete_payload, decode_wal_put_payload,

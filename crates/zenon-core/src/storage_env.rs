@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use zenon_core::{AlignedBuf, Result};
+use crate::{AlignedBuf, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockFileId(pub u32);

@@ -523,3 +523,76 @@ Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
 
 #### Minor Cold-Path Observation (`encode_chunk_frame`)
 - **Low (`zenon-worker/src/chunk.rs:51-65`)**: The two cold `format!(...)` error arms (`alloc::fmt::format::format_inner`) reserve a 56-byte stack frame (`subq $56, %rsp`) and emit 1 unconditional store on the happy path (`movq %r14, 48(%rsp)`) alongside 10 cold `format!` argument stores (`11W / 2R` total; the `2R` are incoming stack-argument reads for `out_slot`). Outlining error formatting into `#[cold] #[inline(never)]` helpers would remove the 56-byte stack frame and happy-path store if desired.
+
+---
+
+## Phase 4 — zenon-transport x86-64-v3 Hot-Path ASM Audit
+
+### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-transport --lib --release -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_transport-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-transport` | `proto::encode_l4_req` | 97 | 0 *(1 cold `format_inner`)* | 0 | 0 | 0 | 11 / 3 *(10W cold `format!`)* | 0 / 0 | 0 / 0 | 0 | 3x `crc32q` + 5x `crc32b` (inline, reg-only hdr) | **PASS** (inline `crc32q`, 0 happy-path allocs, 0 `div`, 0 `lock`) |
+| `zenon-transport` | `XdpBucketSteerer::classify_packet` | 31 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `btq` drop mask + direct 256-entry LUT `movzwl` | **PASS** (pure 31-insn leaf fn, 0 spills, 0 allocs, 0 `div`, 0 `lock`) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions for both symbols.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `XdpBucketSteerer::classify_packet` (31 insns, leaf function, 0 spills, 0 allocs, 0 `div`, 0 `lock`)
+```asm
+	movl	(%rsi), %ecx               # magic
+	movw	$1, %ax                    # default DropInvalidMagic
+	cmpl	$1514358859, %ecx          # CHUNK_MAGIC
+	je	.LBB3_9
+	cmpl	$1514943570, %ecx          # L4_REQ_MAGIC
+	jne	.LBB3_4
+	...
+	movzbl	8(%rsi), %eax              # bucket_id & 0xFF
+	movzwl	10(%rsi), %ecx             # tenant_id
+	cmpw	$63, %cx
+	ja	.LBB3_11
+	movq	512(%rdi), %rdx            # tenant_drop_mask
+	btq	%rcx, %rdx                 # hardware bit-test drop mask
+	jae	.LBB3_11
+	movw	$2, %ax                    # DropQuotaExceeded
+	retq
+.LBB3_11:
+	movzbl	%al, %eax
+	movzwl	(%rdi,%rax,2), %edx        # direct 256-entry bucket_to_core LUT
+	xorl	%eax, %eax                 # ForwardToCore
+	retq
+```
+
+#### `proto::encode_l4_req` (97 insns, register-SROA'd header + inline `crc32q`)
+```asm
+.LBB26_2:
+	...
+	movl	$4294967295, %r11d
+	crc32q	%rsi, %r11                 # header [0..8] directly from reg (zero stack spill)
+	...
+	crc32q	%rax, %r11                 # header [8..16] directly from reg
+	crc32b	%dl, %r11d                 # header [16..20] payload_len bytes
+	crc32b	%r10b, %r11d
+	xorl	%ecx, %ecx
+	crc32b	%cl, %r11d
+	crc32b	%cl, %r11d
+	...
+.LBB26_4:
+	crc32q	(%r9,%rdi), %r11           # payload 8B/iter
+	addq	$8, %rdi
+	cmpq	%rdi, %rcx
+	jne	.LBB26_4
+```
+
+### Minor Cold-Path Observation (`encode_l4_req`)
+- **Low (`zenon-transport/src/proto.rs:63-77`)**: No hot-path anomalies. Like `encode_chunk_frame`, the two cold `format!(...)` error arms (`alloc::fmt::format::format_inner`) reserve a 48-byte stack frame (`subq $48, %rsp`) and emit 1 unconditional store on the happy path (`movq %r14, 40(%rsp)`) alongside 10 cold `format!` argument stores (`11W / 3R` total; the `3R` are incoming stack-argument reads at `80/88/96(%rsp)`). Outlining error formatting into `#[cold] #[inline(never)]` helpers would eliminate the stack frame and happy-path store if desired.

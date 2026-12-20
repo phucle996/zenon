@@ -11,16 +11,20 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
-use zenon_core::{CoreId, Lsn, RaftTerm, Result, SpscRing, TenantId, TxId, Value, ZenonError};
-use zenon_env::{
-    KernelCapabilities, LinuxKernelEnv, NetListener, configure_shadow_thread, pin_thread_to_core,
-    probe_kernel_capabilities,
+use zenon_core::{
+    BootstrapHardwareProfile, CoreId, KernelCapabilities, LinuxKernelEnv, Lsn, RaftTerm, Result,
+    SpscRing, TenantId, TxId, Value, ZenonError, configure_shadow_thread, pin_thread_to_core,
+    probe::bootstrap_probe,
 };
 use zenon_planner::{OutputCol, PlanCache};
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager, set_current_thread_lane};
 use zenon_storage::CowSnapshotManifest;
 use zenon_topology::{
     EntryPayload, NodeId, RaftConfig, TopologyMode, TopologySnapshot, TopologyWatch,
+};
+use zenon_transport::{
+    L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqOp, SockListener, decode_l4_req,
+    tune_accepted_socket,
 };
 use zenon_wal::WalConfig;
 use zenon_wire::{
@@ -34,11 +38,15 @@ use zenon_wire::{
     encode_portal_suspended, encode_ready_for_query, new_tls_server_connection, resolve_format,
     write_ssl_response,
 };
-use zenon_worker::{ExecResult, IsolatedWorkerArena};
+use zenon_worker::{
+    CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_OK, CHUNK_FLAG_MORE, CHUNK_FLAG_PRIORITY_OLTP,
+    CHUNK_MAX_PAYLOAD, CHUNK_SLOT_BYTES, ExecResult, IsolatedWorkerArena, encode_chunk_frame,
+};
 
 use crate::backend::{
     EngineStats, LocalTryResult, ReadGate, ReadSnapshot, SqlClusterKind, WorkerReadMetrics,
-    ZenonEngine, col_type_from_pg_oid, prebaked_row_desc_cached, prepare_statement_on_snapshot,
+    ZenonEngine, col_type_from_pg_oid, encode_l4_exec_result, l4_agg_filtered_gt_i64, l4_agg_full,
+    l4_point_lookup_i64, prebaked_row_desc_cached, prepare_statement_on_snapshot,
     try_execute_local,
 };
 use crate::topology_runtime::{
@@ -73,6 +81,7 @@ pub enum AuthMode {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen_addr: SocketAddr,
+    pub l4_listen_addr: Option<SocketAddr>,
     pub data_dir: PathBuf,
     pub cores: usize,
     pub auth: AuthMode,
@@ -96,6 +105,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen_addr: "127.0.0.1:5432".parse().unwrap(),
+            l4_listen_addr: None,
             data_dir: PathBuf::from("./zenon_data"),
             cores: 1,
             auth: AuthMode::Trust,
@@ -401,6 +411,10 @@ pub(crate) enum ReplyMeta {
         result_formats: Vec<FormatCode>,
         max_rows: u32,
     },
+    L4 {
+        req_id: u32,
+        op: L4ReqOp,
+    },
 }
 
 enum WriteReq {
@@ -411,6 +425,15 @@ enum WriteReq {
         sql: String,
         params: Vec<Value>,
         meta: ReplyMeta,
+    },
+    UpdateI64 {
+        worker_id: usize,
+        handle: ConnHandle,
+        req_id: u32,
+        table_name: String,
+        pk: i64,
+        delta: i64,
+        col_idx: Option<u16>,
     },
     AbortTx {
         tx_id: TxId,
@@ -466,9 +489,10 @@ impl<'a> WorkerCtx<'a> {
 
 pub struct ZenonServer {
     listen_addr: SocketAddr,
+    l4_listen_addr: Option<SocketAddr>,
     peer_listen_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
-    kernel_caps: KernelCapabilities,
+    hardware: &'static BootstrapHardwareProfile,
     topology_watch: TopologyWatch,
     shutdown_flag: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<EngineCmd>,
@@ -483,16 +507,36 @@ pub struct ZenonServer {
 
 impl ZenonServer {
     pub fn start(cfg: ServerConfig) -> Result<Self> {
-        let kernel_caps = probe_kernel_capabilities()?;
+        let hardware = bootstrap_probe()?;
         let worker_count = cfg.cores.max(1);
 
-        let first_listener = NetListener::bind_reuseport(cfg.listen_addr, 1024)?;
+        let first_listener = SockListener::bind_reuseport(cfg.listen_addr, 1024)?;
         let listen_addr = first_listener.local_addr();
         let mut listeners = Vec::with_capacity(worker_count);
         listeners.push(first_listener);
         for _ in 1..worker_count {
-            listeners.push(NetListener::bind_reuseport(listen_addr, 1024)?);
+            listeners.push(SockListener::bind_reuseport(listen_addr, 1024)?);
         }
+
+        let (mut l4_listeners, l4_listen_addr) = match cfg.l4_listen_addr {
+            Some(req_l4) => {
+                let first_l4 = SockListener::bind_reuseport(req_l4, 1024)?;
+                let bound_l4 = first_l4.local_addr();
+                let mut vec = Vec::with_capacity(worker_count);
+                vec.push(Some(first_l4));
+                for _ in 1..worker_count {
+                    vec.push(Some(SockListener::bind_reuseport(bound_l4, 1024)?));
+                }
+                (vec, Some(bound_l4))
+            }
+            None => {
+                let mut vec = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    vec.push(None);
+                }
+                (vec, None)
+            }
+        };
 
         let (admin_listener, admin_addr) = match cfg.admin_addr {
             Some(addr) => {
@@ -674,6 +718,7 @@ impl ZenonServer {
         for (worker_id, (listener, worker_arena)) in
             listeners.into_iter().zip(worker_arenas).enumerate()
         {
+            let l4_listener = l4_listeners[worker_id].take();
             let core = CoreId((worker_id % avail_cpus) as u16);
             let w_cfg = cfg.clone();
             let w_shutdown = Arc::clone(&shutdown_flag);
@@ -693,6 +738,7 @@ impl ZenonServer {
                         worker_id,
                         core,
                         listener,
+                        l4_listener,
                         worker_arena,
                         w_cfg,
                         w_shutdown,
@@ -741,6 +787,7 @@ impl ZenonServer {
                         run_admin_http(
                             al,
                             listen_addr,
+                            hardware,
                             ad_shutdown,
                             ad_tx,
                             ad_wake,
@@ -755,9 +802,10 @@ impl ZenonServer {
 
         Ok(Self {
             listen_addr,
+            l4_listen_addr,
             peer_listen_addr,
             admin_addr,
-            kernel_caps,
+            hardware,
             topology_watch,
             shutdown_flag,
             cmd_tx,
@@ -777,6 +825,11 @@ impl ZenonServer {
     }
 
     #[inline(always)]
+    pub fn l4_listen_addr(&self) -> Option<SocketAddr> {
+        self.l4_listen_addr
+    }
+
+    #[inline(always)]
     pub fn peer_listen_addr(&self) -> Option<SocketAddr> {
         self.peer_listen_addr
     }
@@ -787,8 +840,13 @@ impl ZenonServer {
     }
 
     #[inline(always)]
+    pub fn hardware(&self) -> &'static BootstrapHardwareProfile {
+        self.hardware
+    }
+
+    #[inline(always)]
     pub fn kernel_caps(&self) -> KernelCapabilities {
-        self.kernel_caps
+        self.hardware.kernel
     }
 
     #[inline]
@@ -1160,6 +1218,102 @@ fn run_writer_core(
                         WriteReq::AbortTx { tx_id } => {
                             tx_buffered_stmts.remove(&tx_id);
                             engine.abort_tx(tx_id);
+                        }
+                        WriteReq::UpdateI64 {
+                            worker_id,
+                            handle,
+                            req_id,
+                            table_name,
+                            pk,
+                            delta,
+                            col_idx,
+                        } => {
+                            let meta = ReplyMeta::L4 {
+                                req_id,
+                                op: L4ReqOp::UpdateI64,
+                            };
+                            match engine.update_i64_to_sql(&table_name, pk, delta, col_idx) {
+                                Ok((sql, params)) => {
+                                    if !cl.is_data_leader() {
+                                        if let Some(ftx) = forward_tx.as_ref() {
+                                            let preferred_leader = cl.leader_client_addr();
+                                            let _ = ftx.send(ForwardReq {
+                                                worker_id,
+                                                handle,
+                                                sql,
+                                                params,
+                                                meta,
+                                                preferred_leader,
+                                            });
+                                        } else {
+                                            push_reply_to_worker(
+                                                worker_id,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx: None,
+                                                    tx_still_pending: false,
+                                                    result: Err(ZenonError::TxConflict(
+                                                        "not raft leader".into(),
+                                                    )),
+                                                },
+                                                &out_rings,
+                                                &out_efds,
+                                                &mut notify_workers,
+                                            );
+                                        }
+                                    } else {
+                                        let commit_ts =
+                                            engine.tx_manager().hlc().next_ts(wall_clock_ms());
+                                        let op = ReplicatedSqlOp {
+                                            commit_ts,
+                                            stmts: vec![ReplicatedStmt { sql, params }],
+                                        };
+                                        match cl.propose_sql(&op, now_ns) {
+                                            Ok((term, lsn)) => {
+                                                pending_proposals.push_back(PendingProposal {
+                                                    lsn,
+                                                    term,
+                                                    kind: PendingProposalKind::Autocommit,
+                                                    worker_id,
+                                                    handle,
+                                                    meta,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                push_reply_to_worker(
+                                                    worker_id,
+                                                    WriteReply {
+                                                        handle,
+                                                        meta,
+                                                        conn_tx: None,
+                                                        tx_still_pending: false,
+                                                        result: Err(e),
+                                                    },
+                                                    &out_rings,
+                                                    &out_efds,
+                                                    &mut notify_workers,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    push_reply_to_worker(
+                                        worker_id,
+                                        WriteReply {
+                                            handle,
+                                            meta,
+                                            conn_tx: None,
+                                            tx_still_pending: false,
+                                            result: Err(e),
+                                        },
+                                        &out_rings,
+                                        &out_efds,
+                                        &mut notify_workers,
+                                    );
+                                }
+                            }
                         }
                         WriteReq::Exec {
                             worker_id,
@@ -1920,6 +2074,52 @@ fn run_writer_core(
                     WriteReq::AbortTx { tx_id } => {
                         engine.abort_tx(tx_id);
                     }
+                    WriteReq::UpdateI64 {
+                        worker_id,
+                        handle,
+                        req_id,
+                        table_name,
+                        pk,
+                        delta,
+                        col_idx,
+                    } => {
+                        let meta = ReplyMeta::L4 {
+                            req_id,
+                            op: L4ReqOp::UpdateI64,
+                        };
+                        match engine.update_i64_deferred(&table_name, pk, delta, col_idx) {
+                            Ok(outcome) => {
+                                let relied_on_wal = outcome.wal_dirty;
+                                wal_dirty |= outcome.wal_dirty;
+                                full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                batch_dirty_keys.extend(outcome.dirty_keys);
+                                pending_replies.push((
+                                    worker_id,
+                                    relied_on_wal,
+                                    WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: None,
+                                        tx_still_pending: false,
+                                        result: Ok(outcome.result),
+                                    },
+                                ));
+                            }
+                            Err(e) => {
+                                pending_replies.push((
+                                    worker_id,
+                                    false,
+                                    WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: None,
+                                        tx_still_pending: false,
+                                        result: Err(e),
+                                    },
+                                ));
+                            }
+                        }
+                    }
                     WriteReq::Exec {
                         worker_id,
                         handle,
@@ -2017,11 +2217,127 @@ fn run_writer_core(
     let _ = engine.close();
 }
 
+struct L4Conn {
+    fd: RawFd,
+    generation: u32,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    awaiting_writer: bool,
+    closing: bool,
+}
+
+impl L4Conn {
+    #[inline(always)]
+    fn unread(&self) -> &[u8] {
+        &self.read_buf[self.read_pos..]
+    }
+
+    #[inline(always)]
+    fn consume_read(&mut self, n: usize) {
+        self.read_pos += n;
+        if self.read_pos >= self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 4096 {
+            self.read_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn has_pending_write(&self) -> bool {
+        self.write_pos < self.write_buf.len()
+    }
+}
+
+struct L4ConnSlab {
+    slots: Vec<Option<L4Conn>>,
+    free_list: Vec<u32>,
+    next_gen: u32,
+    active: usize,
+    max_conns: usize,
+}
+
+impl L4ConnSlab {
+    fn new(max_conns: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(max_conns.min(64)),
+            free_list: Vec::new(),
+            next_gen: 1,
+            active: 0,
+            max_conns,
+        }
+    }
+
+    #[inline(always)]
+    fn active_count(&self) -> usize {
+        self.active
+    }
+
+    fn allocate(&mut self, fd: RawFd) -> Option<ConnHandle> {
+        if self.active >= self.max_conns {
+            return None;
+        }
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let conn = L4Conn {
+            fd,
+            generation,
+            read_buf: Vec::with_capacity(CHUNK_SLOT_BYTES),
+            read_pos: 0,
+            write_buf: Vec::with_capacity(CHUNK_SLOT_BYTES),
+            write_pos: 0,
+            awaiting_writer: false,
+            closing: false,
+        };
+        let index = if let Some(idx) = self.free_list.pop() {
+            self.slots[idx as usize] = Some(conn);
+            idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(Some(conn));
+            idx
+        };
+        self.active += 1;
+        Some(ConnHandle { index, generation })
+    }
+
+    #[inline(always)]
+    fn get(&self, h: ConnHandle) -> Option<&L4Conn> {
+        self.slots
+            .get(h.index as usize)?
+            .as_ref()
+            .filter(|c| c.generation == h.generation)
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, h: ConnHandle) -> Option<&mut L4Conn> {
+        self.slots
+            .get_mut(h.index as usize)?
+            .as_mut()
+            .filter(|c| c.generation == h.generation)
+    }
+
+    fn release(&mut self, h: ConnHandle) -> Option<RawFd> {
+        let slot = self.slots.get_mut(h.index as usize)?;
+        if slot.as_ref().is_some_and(|c| c.generation == h.generation) {
+            let conn = slot.take()?;
+            self.active = self.active.saturating_sub(1);
+            self.free_list.push(h.index);
+            return Some(conn.fd);
+        }
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_frontline_worker(
     worker_id: usize,
     core: CoreId,
-    listener: NetListener,
+    listener: SockListener,
+    l4_listener: Option<SockListener>,
     mut worker_arena: IsolatedWorkerArena,
     cfg: ServerConfig,
     shutdown: Arc<AtomicBool>,
@@ -2037,15 +2353,17 @@ fn run_frontline_worker(
     let _ = pin_thread_to_core(core);
     set_current_thread_lane(worker_id);
 
-    let mut slab = ConnSlab::new(cfg.max_slab_conns.max(16), READ_BUF_CAP, WRITE_BUF_CAP);
+    let max_conns = cfg.max_slab_conns.max(16);
+    let mut slab = ConnSlab::new(max_conns, READ_BUF_CAP, WRITE_BUF_CAP);
     let mut aux_map: HashMap<u32, ConnAux> = HashMap::new();
     let mut active_handles: Vec<ConnHandle> = Vec::with_capacity(64);
-    let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(66);
+    let mut l4_slab = L4ConnSlab::new(max_conns);
+    let mut l4_active_handles: Vec<ConnHandle> = Vec::with_capacity(64);
+    let mut l4_session_vars: HashMap<String, String> = HashMap::new();
+    let mut l4_payload_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
+    let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(68);
     let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
     let mut row_desc_cache: HashMap<u64, PrebakedRowDesc> = HashMap::new();
-    let read_scratch = worker_arena
-        .alloc_scratch(READ_BUF_CAP, 64)
-        .expect("worker arena scratch capacity");
     let mut next_pid: i32 = 1000 + (worker_id as i32) * 100_000;
 
     let listen_fd = listener.as_raw_fd();
@@ -2067,6 +2385,17 @@ fn run_frontline_worker(
             events: libc::POLLIN,
             revents: 0,
         });
+        let l4_listen_poll_idx = l4_listener.as_ref().map(|l| {
+            let idx = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd: l.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+
+        let pg_poll_start = poll_fds.len();
         for &h in &active_handles {
             if let Some(slot) = slab.get(h) {
                 let aux = aux_map.get(&h.index);
@@ -2085,6 +2414,23 @@ fn run_frontline_worker(
                 });
             }
         }
+        let pg_poll_count = poll_fds.len() - pg_poll_start;
+
+        let l4_poll_start = poll_fds.len();
+        for &h in &l4_active_handles {
+            if let Some(conn) = l4_slab.get(h) {
+                let mut ev = libc::POLLIN;
+                if conn.has_pending_write() {
+                    ev |= libc::POLLOUT;
+                }
+                poll_fds.push(libc::pollfd {
+                    fd: conn.fd,
+                    events: ev,
+                    revents: 0,
+                });
+            }
+        }
+        let l4_poll_count = poll_fds.len() - l4_poll_start;
 
         // SAFETY: poll_fds is a valid contiguous array of pollfd structs.
         let ready = unsafe {
@@ -2106,6 +2452,7 @@ fn run_frontline_worker(
         }
 
         let mut to_close: Vec<ConnHandle> = Vec::new();
+        let mut l4_to_close: Vec<ConnHandle> = Vec::new();
         let mut ctx = WorkerCtx {
             worker_id,
             cfg: &cfg,
@@ -2123,7 +2470,19 @@ fn run_frontline_worker(
             reply_efd.drain();
             while let Some(reply) = reply_ring.try_pop() {
                 let h = reply.handle;
-                if handle_writer_reply(reply, &mut slab, &mut aux_map, &mut ctx) {
+                if matches!(reply.meta, ReplyMeta::L4 { .. }) {
+                    let chunk_slot = worker_arena.slot_mut(0).expect("l4 chunk slot 0");
+                    if handle_l4_writer_reply(
+                        reply,
+                        &mut l4_slab,
+                        chunk_slot,
+                        &mut l4_payload_scratch,
+                        &mut l4_session_vars,
+                        &mut ctx,
+                    ) {
+                        l4_to_close.push(h);
+                    }
+                } else if handle_writer_reply(reply, &mut slab, &mut aux_map, &mut ctx) {
                     to_close.push(h);
                 }
             }
@@ -2137,38 +2496,85 @@ fn run_frontline_worker(
                 &mut active_handles,
                 &mut next_pid,
             );
-            metrics
-                .active_connections
-                .store(slab.active_count(), Ordering::Relaxed);
+            metrics.active_connections.store(
+                slab.active_count() + l4_slab.active_count(),
+                Ordering::Relaxed,
+            );
         }
 
-        let conn_count = active_handles.len().min(poll_fds.len().saturating_sub(2));
-        for i in 0..conn_count {
-            let handle = active_handles[i];
-            let revents = poll_fds[i + 2].revents;
-            let force_close = aux_map.get(&handle.index).is_some_and(|a| {
-                a.closing
-                    && !a.awaiting_writer
-                    && slab.get(handle).is_some_and(|s| s.write_buf.is_empty())
-                    && !a.tls.as_ref().is_some_and(|t| t.wants_write())
-            });
-            if force_close {
-                to_close.push(handle);
-                continue;
-            }
-            if revents == 0 {
-                continue;
-            }
-            let close_now = drive_connection(
-                handle,
-                revents,
-                &mut slab,
-                &mut aux_map,
-                &mut ctx,
-                read_scratch,
+        if let (Some(l4_l), Some(idx)) = (l4_listener.as_ref(), l4_listen_poll_idx)
+            && (poll_fds[idx].revents & libc::POLLIN) != 0
+        {
+            accept_pending_l4(l4_l, &mut l4_slab, &mut l4_active_handles);
+            metrics.active_connections.store(
+                slab.active_count() + l4_slab.active_count(),
+                Ordering::Relaxed,
             );
-            if close_now {
-                to_close.push(handle);
+        }
+
+        if pg_poll_count > 0 {
+            worker_arena.reset_scratch();
+            let read_scratch = worker_arena
+                .alloc_scratch(READ_BUF_CAP, 64)
+                .expect("worker arena scratch capacity");
+            let conn_count = active_handles.len().min(pg_poll_count);
+            for i in 0..conn_count {
+                let handle = active_handles[i];
+                let revents = poll_fds[pg_poll_start + i].revents;
+                let force_close = aux_map.get(&handle.index).is_some_and(|a| {
+                    a.closing
+                        && !a.awaiting_writer
+                        && slab.get(handle).is_some_and(|s| s.write_buf.is_empty())
+                        && !a.tls.as_ref().is_some_and(|t| t.wants_write())
+                });
+                if force_close {
+                    to_close.push(handle);
+                    continue;
+                }
+                if revents == 0 {
+                    continue;
+                }
+                let close_now = drive_connection(
+                    handle,
+                    revents,
+                    &mut slab,
+                    &mut aux_map,
+                    &mut ctx,
+                    read_scratch,
+                );
+                if close_now {
+                    to_close.push(handle);
+                }
+            }
+        }
+
+        if l4_poll_count > 0 {
+            let l4_count = l4_active_handles.len().min(l4_poll_count);
+            for i in 0..l4_count {
+                let handle = l4_active_handles[i];
+                let revents = poll_fds[l4_poll_start + i].revents;
+                let force_close = l4_slab
+                    .get(handle)
+                    .is_some_and(|c| c.closing && !c.awaiting_writer && !c.has_pending_write());
+                if force_close {
+                    l4_to_close.push(handle);
+                    continue;
+                }
+                if revents == 0 {
+                    continue;
+                }
+                let close_now = drive_l4_connection(
+                    handle,
+                    revents,
+                    &mut l4_slab,
+                    &mut worker_arena,
+                    &mut l4_payload_scratch,
+                    &mut l4_session_vars,
+                    &mut ctx,
+                );
+                if close_now {
+                    l4_to_close.push(handle);
+                }
             }
         }
 
@@ -2189,9 +2595,30 @@ fn run_frontline_worker(
             if sent_abort {
                 writer_wake.notify();
             }
-            metrics
-                .active_connections
-                .store(slab.active_count(), Ordering::Relaxed);
+            metrics.active_connections.store(
+                slab.active_count() + l4_slab.active_count(),
+                Ordering::Relaxed,
+            );
+        }
+
+        if !l4_to_close.is_empty() {
+            for h in l4_to_close {
+                if let Some(fd) = l4_slab.release(h)
+                    && fd >= 0
+                {
+                    // SAFETY: fd was uniquely owned by this L4Conn slot.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+                if let Some(pos) = l4_active_handles.iter().position(|&x| x == h) {
+                    l4_active_handles.swap_remove(pos);
+                }
+            }
+            metrics.active_connections.store(
+                slab.active_count() + l4_slab.active_count(),
+                Ordering::Relaxed,
+            );
         }
 
         if row_desc_cache.len() > 1024 {
@@ -2203,6 +2630,16 @@ fn run_frontline_worker(
     for h in active_handles {
         if close_connection(h, &mut slab, &mut aux_map, &admission, &to_writer) {
             sent_abort = true;
+        }
+    }
+    for h in l4_active_handles {
+        if let Some(fd) = l4_slab.release(h)
+            && fd >= 0
+        {
+            // SAFETY: fd was uniquely owned by this L4Conn slot.
+            unsafe {
+                libc::close(fd);
+            }
         }
     }
     if sent_abort {
@@ -2321,6 +2758,7 @@ fn handle_writer_reply(
                 aux.extended_skip_until_sync = true;
             }
         },
+        ReplyMeta::L4 { .. } => return false,
     }
 
     if !aux.closing && !aux.awaiting_writer {
@@ -2360,7 +2798,7 @@ fn accept_pending(
             }
             break;
         }
-        zenon_env::linux::tune_accepted_socket(client_fd);
+        tune_accepted_socket(client_fd);
         let pid = *next_pid;
         *next_pid = next_pid.wrapping_add(1);
         let cancel_key = CancelKey {
@@ -3511,6 +3949,647 @@ fn is_rollback_or_end(sql: &str) -> bool {
         || first.eq_ignore_ascii_case("end")
 }
 
+fn accept_pending_l4(
+    listener: &SockListener,
+    l4_slab: &mut L4ConnSlab,
+    l4_active_handles: &mut Vec<ConnHandle>,
+) {
+    use std::os::fd::IntoRawFd as _;
+    while let Ok(Some((owned_fd, _peer))) = listener.accept_nonblocking() {
+        let raw_fd = owned_fd.into_raw_fd();
+        if let Some(handle) = l4_slab.allocate(raw_fd) {
+            l4_active_handles.push(handle);
+        } else {
+            // SAFETY: raw_fd is freshly accepted and not owned elsewhere.
+            unsafe {
+                libc::close(raw_fd);
+            }
+        }
+    }
+}
+
+fn drive_l4_connection(
+    handle: ConnHandle,
+    revents: i16,
+    l4_slab: &mut L4ConnSlab,
+    worker_arena: &mut IsolatedWorkerArena,
+    payload_scratch: &mut Vec<u8>,
+    session_vars: &mut HashMap<String, String>,
+    ctx: &mut WorkerCtx<'_>,
+) -> bool {
+    let Some(conn) = l4_slab.get_mut(handle) else {
+        return true;
+    };
+    if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return true;
+    }
+
+    let mut peer_eof = false;
+    if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+        let recv_slot = worker_arena.slot_mut(1).expect("l4 recv slot 1");
+        loop {
+            // SAFETY: conn.fd is valid and recv_slot is writable.
+            let n = unsafe {
+                libc::recv(
+                    conn.fd,
+                    recv_slot.as_mut_ptr().cast::<libc::c_void>(),
+                    recv_slot.len(),
+                    0,
+                )
+            };
+            if n == 0 {
+                peer_eof = true;
+                break;
+            }
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return true;
+            }
+            conn.read_buf.extend_from_slice(&recv_slot[..n as usize]);
+        }
+    }
+
+    if !conn.closing && !conn.awaiting_writer {
+        let chunk_slot = worker_arena.slot_mut(0).expect("l4 chunk slot 0");
+        if process_l4_frames(handle, conn, chunk_slot, payload_scratch, session_vars, ctx) {
+            return true;
+        }
+    }
+
+    if flush_l4_conn(conn).is_err() {
+        return true;
+    }
+
+    if conn.closing && !conn.awaiting_writer && !conn.has_pending_write() {
+        return true;
+    }
+
+    peer_eof && !conn.awaiting_writer && conn.unread().is_empty() && !conn.has_pending_write()
+}
+
+fn handle_l4_writer_reply(
+    reply: WriteReply,
+    l4_slab: &mut L4ConnSlab,
+    chunk_slot: &mut [u8],
+    payload_scratch: &mut Vec<u8>,
+    session_vars: &mut HashMap<String, String>,
+    ctx: &mut WorkerCtx<'_>,
+) -> bool {
+    let ReplyMeta::L4 { req_id, op } = reply.meta else {
+        return false;
+    };
+    let Some(conn) = l4_slab.get_mut(reply.handle) else {
+        return false;
+    };
+    conn.awaiting_writer = false;
+
+    let close_now = match op {
+        L4ReqOp::UpdateI64 => match reply.result {
+            Ok(exec) => {
+                let payload = exec.rows_affected.to_le_bytes();
+                send_l4_chunk_payload(
+                    conn,
+                    req_id,
+                    CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                    &payload,
+                    chunk_slot,
+                )
+            }
+            Err(e) => send_l4_error_chunk(
+                conn,
+                req_id,
+                CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                &e.to_string(),
+                chunk_slot,
+            ),
+        },
+        _ => match reply.result {
+            Ok(exec) => {
+                encode_l4_exec_result(&exec, payload_scratch);
+                send_l4_chunk_payload(conn, req_id, CHUNK_FLAG_EOS_OK, payload_scratch, chunk_slot)
+            }
+            Err(e) => send_l4_error_chunk(
+                conn,
+                req_id,
+                CHUNK_FLAG_EOS_ABORT,
+                &e.to_string(),
+                chunk_slot,
+            ),
+        },
+    };
+    if close_now {
+        conn.closing = true;
+        return true;
+    }
+
+    if !conn.closing
+        && !conn.awaiting_writer
+        && process_l4_frames(
+            reply.handle,
+            conn,
+            chunk_slot,
+            payload_scratch,
+            session_vars,
+            ctx,
+        )
+    {
+        conn.closing = true;
+        return true;
+    }
+
+    if flush_l4_conn(conn).is_err() {
+        conn.closing = true;
+        return true;
+    }
+    false
+}
+
+fn process_l4_frames(
+    handle: ConnHandle,
+    conn: &mut L4Conn,
+    chunk_slot: &mut [u8],
+    payload_scratch: &mut Vec<u8>,
+    session_vars: &mut HashMap<String, String>,
+    ctx: &mut WorkerCtx<'_>,
+) -> bool {
+    loop {
+        if conn.closing || conn.awaiting_writer {
+            return false;
+        }
+        let unread = conn.unread();
+        if unread.len() < L4_REQ_HEADER_SIZE {
+            return false;
+        }
+        let magic = u32::from_le_bytes([unread[0], unread[1], unread[2], unread[3]]);
+        if magic != L4_REQ_MAGIC {
+            let _ = send_l4_error_chunk(
+                conn,
+                0,
+                CHUNK_FLAG_EOS_ABORT,
+                &format!("invalid l4 magic: 0x{magic:08X}"),
+                chunk_slot,
+            );
+            conn.closing = true;
+            return false;
+        }
+        let payload_len =
+            u32::from_le_bytes([unread[16], unread[17], unread[18], unread[19]]) as usize;
+        if payload_len > L4_REQ_MAX_PAYLOAD {
+            let _ = send_l4_error_chunk(
+                conn,
+                0,
+                CHUNK_FLAG_EOS_ABORT,
+                "l4 payload exceeds max",
+                chunk_slot,
+            );
+            conn.closing = true;
+            return false;
+        }
+        let frame_len = L4_REQ_HEADER_SIZE + payload_len;
+        if unread.len() < frame_len {
+            return false;
+        }
+
+        let (hdr, payload) = match decode_l4_req(&unread[..frame_len]) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ =
+                    send_l4_error_chunk(conn, 0, CHUNK_FLAG_EOS_ABORT, &e.to_string(), chunk_slot);
+                conn.closing = true;
+                return false;
+            }
+        };
+        let req_id = hdr.req_id;
+        let op = L4ReqOp::from_u8(hdr.op).expect("validated by decode_l4_req");
+
+        let mut close_now = false;
+        let mut dispatched_writer = false;
+
+        match op {
+            L4ReqOp::Ping => {
+                close_now = send_l4_chunk_payload(
+                    conn,
+                    req_id,
+                    CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                    &[],
+                    chunk_slot,
+                );
+            }
+            L4ReqOp::CreditAck => {}
+            L4ReqOp::PointLookupI64 => {
+                let snap = ctx.read_snapshot.load();
+                let gate = ctx.read_gate();
+                match parse_l4_point_lookup(payload) {
+                    Ok((table_name, pk)) => {
+                        match l4_point_lookup_i64(
+                            &snap,
+                            ctx.metrics,
+                            gate,
+                            table_name,
+                            pk,
+                            payload_scratch,
+                        ) {
+                            Ok(()) => {
+                                close_now = send_l4_chunk_payload(
+                                    conn,
+                                    req_id,
+                                    CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                                    payload_scratch,
+                                    chunk_slot,
+                                );
+                            }
+                            Err(e) => {
+                                close_now = send_l4_error_chunk(
+                                    conn,
+                                    req_id,
+                                    CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                                    &e.to_string(),
+                                    chunk_slot,
+                                );
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        close_now = send_l4_error_chunk(
+                            conn,
+                            req_id,
+                            CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                            msg,
+                            chunk_slot,
+                        );
+                    }
+                }
+            }
+            L4ReqOp::AggFull => {
+                let snap = ctx.read_snapshot.load();
+                let gate = ctx.read_gate();
+                match parse_l4_agg_full(payload) {
+                    Ok((table_name, col_idx)) => {
+                        match l4_agg_full(
+                            &snap,
+                            ctx.metrics,
+                            gate,
+                            table_name,
+                            col_idx,
+                            payload_scratch,
+                        ) {
+                            Ok(()) => {
+                                close_now = send_l4_chunk_payload(
+                                    conn,
+                                    req_id,
+                                    CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                                    payload_scratch,
+                                    chunk_slot,
+                                );
+                            }
+                            Err(e) => {
+                                close_now = send_l4_error_chunk(
+                                    conn,
+                                    req_id,
+                                    CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                                    &e.to_string(),
+                                    chunk_slot,
+                                );
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        close_now = send_l4_error_chunk(
+                            conn,
+                            req_id,
+                            CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                            msg,
+                            chunk_slot,
+                        );
+                    }
+                }
+            }
+            L4ReqOp::AggFilteredGtI64 => {
+                let snap = ctx.read_snapshot.load();
+                let gate = ctx.read_gate();
+                match parse_l4_agg_filtered_gt(payload) {
+                    Ok((table_name, group_col, filter_col, threshold)) => {
+                        match l4_agg_filtered_gt_i64(
+                            &snap,
+                            ctx.metrics,
+                            gate,
+                            table_name,
+                            group_col,
+                            filter_col,
+                            threshold,
+                            payload_scratch,
+                        ) {
+                            Ok(()) => {
+                                close_now = send_l4_chunk_payload(
+                                    conn,
+                                    req_id,
+                                    CHUNK_FLAG_EOS_OK,
+                                    payload_scratch,
+                                    chunk_slot,
+                                );
+                            }
+                            Err(e) => {
+                                close_now = send_l4_error_chunk(
+                                    conn,
+                                    req_id,
+                                    CHUNK_FLAG_EOS_ABORT,
+                                    &e.to_string(),
+                                    chunk_slot,
+                                );
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        close_now = send_l4_error_chunk(
+                            conn,
+                            req_id,
+                            CHUNK_FLAG_EOS_ABORT,
+                            msg,
+                            chunk_slot,
+                        );
+                    }
+                }
+            }
+            L4ReqOp::UpdateI64 => {
+                if let Some((table_name, pk, delta, col_idx)) = parse_l4_update_i64(payload) {
+                    let table_owned = table_name.to_owned();
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::UpdateI64 {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            req_id,
+                            table_name: table_owned,
+                            pk,
+                            delta,
+                            col_idx,
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    dispatched_writer = true;
+                } else if let Ok(sql) = std::str::from_utf8(payload) {
+                    let sql_owned = sql.to_owned();
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::Exec {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            conn_tx: None,
+                            sql: sql_owned,
+                            params: Vec::new(),
+                            meta: ReplyMeta::L4 {
+                                req_id,
+                                op: L4ReqOp::UpdateI64,
+                            },
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    dispatched_writer = true;
+                } else {
+                    close_now = send_l4_error_chunk(
+                        conn,
+                        req_id,
+                        CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                        "invalid UpdateI64 payload",
+                        chunk_slot,
+                    );
+                }
+            }
+            L4ReqOp::SqlQuery => match std::str::from_utf8(payload) {
+                Ok(sql) => {
+                    let snap = ctx.read_snapshot.load();
+                    let gate = ctx.read_gate();
+                    match try_execute_local(
+                        &snap,
+                        ctx.plan_cache,
+                        session_vars,
+                        ctx.metrics,
+                        gate,
+                        sql,
+                        &[],
+                    ) {
+                        LocalTryResult::Handled(Ok(exec)) => {
+                            encode_l4_exec_result(&exec, payload_scratch);
+                            close_now = send_l4_chunk_payload(
+                                conn,
+                                req_id,
+                                CHUNK_FLAG_EOS_OK,
+                                payload_scratch,
+                                chunk_slot,
+                            );
+                        }
+                        LocalTryResult::Handled(Err(e)) => {
+                            close_now = send_l4_error_chunk(
+                                conn,
+                                req_id,
+                                CHUNK_FLAG_EOS_ABORT,
+                                &e.to_string(),
+                                chunk_slot,
+                            );
+                        }
+                        LocalTryResult::NeedsWriter => {
+                            let sql_owned = sql.to_owned();
+                            push_to_writer_ring(
+                                ctx.to_writer,
+                                WriteReq::Exec {
+                                    worker_id: ctx.worker_id,
+                                    handle,
+                                    conn_tx: None,
+                                    sql: sql_owned,
+                                    params: Vec::new(),
+                                    meta: ReplyMeta::L4 {
+                                        req_id,
+                                        op: L4ReqOp::SqlQuery,
+                                    },
+                                },
+                            );
+                            ctx.pushed_to_writer = true;
+                            dispatched_writer = true;
+                        }
+                    }
+                }
+                Err(_) => {
+                    close_now = send_l4_error_chunk(
+                        conn,
+                        req_id,
+                        CHUNK_FLAG_EOS_ABORT,
+                        "invalid utf-8 sql payload",
+                        chunk_slot,
+                    );
+                }
+            },
+        }
+
+        conn.consume_read(frame_len);
+        if close_now {
+            return true;
+        }
+        if dispatched_writer {
+            conn.awaiting_writer = true;
+            return false;
+        }
+    }
+}
+
+fn parse_l4_point_lookup(payload: &[u8]) -> std::result::Result<(&str, i64), &'static str> {
+    if payload.len() < 10 {
+        return Err("truncated PointLookupI64 payload");
+    }
+    let table_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if payload.len() != 2 + table_len + 8 {
+        return Err("invalid PointLookupI64 payload length");
+    }
+    let table =
+        std::str::from_utf8(&payload[2..2 + table_len]).map_err(|_| "invalid table utf8")?;
+    let off = 2 + table_len;
+    let pk = i64::from_le_bytes(payload[off..off + 8].try_into().unwrap());
+    Ok((table, pk))
+}
+
+fn parse_l4_agg_full(payload: &[u8]) -> std::result::Result<(&str, u16), &'static str> {
+    if payload.len() < 4 {
+        return Err("truncated AggFull payload");
+    }
+    let table_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if payload.len() != 2 + table_len + 2 {
+        return Err("invalid AggFull payload length");
+    }
+    let table =
+        std::str::from_utf8(&payload[2..2 + table_len]).map_err(|_| "invalid table utf8")?;
+    let off = 2 + table_len;
+    let col_idx = u16::from_le_bytes([payload[off], payload[off + 1]]);
+    Ok((table, col_idx))
+}
+
+fn parse_l4_agg_filtered_gt(
+    payload: &[u8],
+) -> std::result::Result<(&str, u16, u16, i64), &'static str> {
+    if payload.len() < 14 {
+        return Err("truncated AggFilteredGtI64 payload");
+    }
+    let table_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    if payload.len() != 2 + table_len + 12 {
+        return Err("invalid AggFilteredGtI64 payload length");
+    }
+    let table =
+        std::str::from_utf8(&payload[2..2 + table_len]).map_err(|_| "invalid table utf8")?;
+    let off = 2 + table_len;
+    let group_col = u16::from_le_bytes([payload[off], payload[off + 1]]);
+    let filter_col = u16::from_le_bytes([payload[off + 2], payload[off + 3]]);
+    let threshold = i64::from_le_bytes(payload[off + 4..off + 12].try_into().unwrap());
+    Ok((table, group_col, filter_col, threshold))
+}
+
+fn parse_l4_update_i64(payload: &[u8]) -> Option<(&str, i64, i64, Option<u16>)> {
+    if payload.len() < 18 {
+        return None;
+    }
+    let table_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let base_len = 2 + table_len + 16;
+    if payload.len() != base_len && payload.len() != base_len + 2 {
+        return None;
+    }
+    let table = std::str::from_utf8(&payload[2..2 + table_len]).ok()?;
+    let off = 2 + table_len;
+    let pk = i64::from_le_bytes(payload[off..off + 8].try_into().ok()?);
+    let delta = i64::from_le_bytes(payload[off + 8..off + 16].try_into().ok()?);
+    let col_idx = if payload.len() == base_len + 2 {
+        Some(u16::from_le_bytes([payload[off + 16], payload[off + 17]]))
+    } else {
+        None
+    };
+    Some((table, pk, delta, col_idx))
+}
+
+fn send_l4_error_chunk(
+    conn: &mut L4Conn,
+    req_id: u32,
+    flags: u16,
+    msg: &str,
+    chunk_slot: &mut [u8],
+) -> bool {
+    let bytes = msg.as_bytes();
+    let trimmed = &bytes[..bytes.len().min(CHUNK_MAX_PAYLOAD)];
+    send_l4_chunk_payload(conn, req_id, flags, trimmed, chunk_slot)
+}
+
+fn send_l4_chunk_payload(
+    conn: &mut L4Conn,
+    req_id: u32,
+    base_flags: u16,
+    payload: &[u8],
+    chunk_slot: &mut [u8],
+) -> bool {
+    if payload.len() <= CHUNK_MAX_PAYLOAD {
+        let Ok(frame_len) = encode_chunk_frame(req_id, 0, base_flags, payload, chunk_slot) else {
+            return true;
+        };
+        return write_l4_frame(conn, &chunk_slot[..frame_len]);
+    }
+    let mut offset = 0usize;
+    let mut seq = 0u32;
+    let non_eos_flags = (base_flags & !CHUNK_FLAG_EOS_OK) | CHUNK_FLAG_MORE;
+    while offset < payload.len() {
+        let end = (offset + CHUNK_MAX_PAYLOAD).min(payload.len());
+        let flags = if end < payload.len() {
+            non_eos_flags
+        } else {
+            base_flags
+        };
+        let Ok(frame_len) =
+            encode_chunk_frame(req_id, seq, flags, &payload[offset..end], chunk_slot)
+        else {
+            return true;
+        };
+        if write_l4_frame(conn, &chunk_slot[..frame_len]) {
+            return true;
+        }
+        offset = end;
+        seq = seq.wrapping_add(1);
+    }
+    false
+}
+
+fn write_l4_frame(conn: &mut L4Conn, frame: &[u8]) -> bool {
+    if !conn.has_pending_write() {
+        match write_fd_nonblocking(conn.fd, frame) {
+            Ok(written) => {
+                if written == frame.len() {
+                    return false;
+                }
+                conn.write_buf.clear();
+                conn.write_pos = 0;
+                conn.write_buf.extend_from_slice(&frame[written..]);
+                return false;
+            }
+            Err(_) => return true,
+        }
+    }
+    conn.write_buf.extend_from_slice(frame);
+    false
+}
+
+fn flush_l4_conn(conn: &mut L4Conn) -> Result<()> {
+    while conn.write_pos < conn.write_buf.len() {
+        let written = write_fd_nonblocking(conn.fd, &conn.write_buf[conn.write_pos..])?;
+        if written == 0 {
+            break;
+        }
+        conn.write_pos += written;
+    }
+    if conn.write_pos >= conn.write_buf.len() {
+        conn.write_buf.clear();
+        conn.write_pos = 0;
+    }
+    Ok(())
+}
+
 fn run_shadow_worker(
     core: CoreId,
     shutdown: Arc<AtomicBool>,
@@ -3541,9 +4620,11 @@ fn run_shadow_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_admin_http(
     listener: TcpListener,
     pg_addr: SocketAddr,
+    hardware: &'static BootstrapHardwareProfile,
     shutdown: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     writer_wake: Arc<WriterWake>,
@@ -3588,6 +4669,10 @@ fn run_admin_http(
             ("GET", "/health") => (
                 "200 OK",
                 format!("{{\"status\":\"ok\",\"listen\":\"{pg_addr}\"}}"),
+            ),
+            ("GET", "/hardware") => (
+                "200 OK",
+                serde_json::to_string(hardware).unwrap_or_else(|_| "{}".into()),
             ),
             ("GET", "/topology") => (
                 "200 OK",

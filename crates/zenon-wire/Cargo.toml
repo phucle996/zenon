@@ -6,7 +6,6 @@ rust-version.workspace = true
 
 [dependencies]
 zenon-core = { workspace = true }
-zenon-env = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }

@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use hashbrown::HashMap;
 use zenon_core::{
-    BucketId, ColDef, ColType, CoreId, DbId, IndexDef, IndexId, IndexKind, Lsn, PreAggregates,
-    RaftTerm, Result, SECTOR_SIZE, TableId, TableSchema, TabletId, TenantId, TxId,
-    VECTOR_BATCH_SIZE, Value, ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
+    BucketId, Clock, ColDef, ColType, CoreId, DbId, IndexDef, IndexId, IndexKind, Lsn,
+    PreAggregates, RaftTerm, Result, Rng, SECTOR_SIZE, TableId, TableSchema, TabletId, TenantId,
+    TxId, VECTOR_BATCH_SIZE, Value, ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
 };
-use zenon_env::{Clock, Rng};
 use zenon_planner::{
     CatalogProvider, DdlPlan, PartitionSpec, ScatterTask, TxControlPlan, compile_sql, plan_sql,
 };

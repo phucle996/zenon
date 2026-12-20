@@ -535,16 +535,9 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 name = "zenon-core"
 version = "0.1.0"
 dependencies = [
- "serde",
-]
-
-[[package]]
-name = "zenon-env"
-version = "0.1.0"
-dependencies = [
  "io-uring",
  "libc",
- "zenon-core",
+ "serde",
 ]
 
 [[package]]
@@ -580,11 +573,11 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-core",
- "zenon-env",
  "zenon-planner",
  "zenon-pool",
  "zenon-storage",
  "zenon-topology",
+ "zenon-transport",
  "zenon-wal",
  "zenon-wire",
  "zenon-worker",
@@ -596,7 +589,6 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "zenon-core",
- "zenon-env",
  "zenon-planner",
  "zenon-pool",
  "zenon-server",
@@ -616,7 +608,6 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-core",
- "zenon-env",
  "zenon-sim",
  "zenon-wal",
 ]
@@ -631,10 +622,20 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-core",
- "zenon-env",
  "zenon-sim",
  "zenon-storage",
  "zenon-wal",
+]
+
+[[package]]
+name = "zenon-transport"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "zenon-core",
+ "zenon-pool",
+ "zenon-worker",
 ]
 
 [[package]]
@@ -642,7 +643,6 @@ name = "zenon-wal"
 version = "0.1.0"
 dependencies = [
  "zenon-core",
- "zenon-env",
  "zenon-sim",
 ]
 
@@ -657,7 +657,6 @@ dependencies = [
  "rustls-pemfile",
  "rustls-pki-types",
  "zenon-core",
- "zenon-env",
 ]
 
 [[package]]
@@ -671,7 +670,6 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-core",
- "zenon-env",
  "zenon-planner",
  "zenon-sim",
  "zenon-storage",

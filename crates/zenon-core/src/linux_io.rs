@@ -1,13 +1,13 @@
 use std::ffi::CString;
-use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use io_uring::{IoUring, Probe, opcode, types};
-use zenon_core::{AlignedBuf, CoreId, Result, SECTOR_SIZE, ZenonError, align_up};
+use io_uring::{IoUring, opcode, types};
 
-use crate::traits::{BlockFileId, BlockIo, Clock, Rng};
+use crate::probe::kernel::{KernelCapabilities, probe_kernel};
+use crate::storage_env::{BlockFileId, BlockIo, Clock, Rng};
+use crate::{AlignedBuf, CoreId, Result, SECTOR_SIZE, ZenonError, align_up};
 
 const MAX_FIXED_FILES: usize = 256;
 const RING_ENTRIES: u32 = 256;
@@ -19,56 +19,8 @@ const IOPRIO_WHO_PROCESS: libc::c_int = 1;
 const IOPRIO_CLASS_IDLE: libc::c_int = 3;
 const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
 
-#[derive(Debug, Clone, Copy)]
-pub struct KernelCapabilities {
-    pub single_issuer: bool,
-    pub defer_taskrun: bool,
-    pub fixed_files: bool,
-    pub read_write_fixed: bool,
-    pub send_zc: bool,
-    pub accept_multi: bool,
-    pub recv_multi: bool,
-}
-
 pub fn probe_kernel_capabilities() -> Result<KernelCapabilities> {
-    let ring: IoUring = IoUring::builder()
-        .setup_single_issuer()
-        .setup_defer_taskrun()
-        .setup_coop_taskrun()
-        .build(32)
-        .map_err(|e| {
-            ZenonError::KernelUnsupported(format!(
-                "io_uring SINGLE_ISSUER|DEFER_TASKRUN|COOP_TASKRUN required (Linux 6.1+): {e}"
-            ))
-        })?;
-
-    let mut probe = Probe::new();
-    ring.submitter()
-        .register_probe(&mut probe)
-        .map_err(|e| ZenonError::KernelUnsupported(format!("io_uring register_probe: {e}")))?;
-
-    let read_write_fixed = probe.is_supported(opcode::ReadFixed::CODE)
-        && probe.is_supported(opcode::WriteFixed::CODE)
-        && probe.is_supported(opcode::Fsync::CODE);
-    let send_zc = probe.is_supported(opcode::SendZc::CODE);
-    let accept_multi = probe.is_supported(opcode::AcceptMulti::CODE);
-    let recv_multi = probe.is_supported(opcode::RecvMulti::CODE);
-
-    if !read_write_fixed || !send_zc || !accept_multi || !recv_multi {
-        return Err(ZenonError::KernelUnsupported(format!(
-            "missing required io_uring opcodes (fixed={read_write_fixed}, send_zc={send_zc}, accept_multi={accept_multi}, recv_multi={recv_multi})"
-        )));
-    }
-
-    Ok(KernelCapabilities {
-        single_issuer: true,
-        defer_taskrun: true,
-        fixed_files: true,
-        read_write_fixed,
-        send_zc,
-        accept_multi,
-        recv_multi,
-    })
+    probe_kernel()
 }
 
 pub fn pin_thread_to_core(core: CoreId) -> Result<()> {
@@ -94,143 +46,6 @@ pub fn configure_shadow_thread(core: CoreId) -> Result<()> {
         let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, ioprio);
     }
     Ok(())
-}
-
-pub struct NetListener {
-    fd: OwnedFd,
-    addr: SocketAddr,
-}
-
-impl NetListener {
-    pub fn bind_reuseport(addr: SocketAddr, backlog: i32) -> Result<Self> {
-        let domain = match addr {
-            SocketAddr::V4(_) => libc::AF_INET,
-            SocketAddr::V6(_) => libc::AF_INET6,
-        };
-        // SAFETY: standard Linux socket creation with non-blocking and CLOEXEC flags.
-        let raw = unsafe {
-            libc::socket(
-                domain,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        if raw < 0 {
-            return Err(ZenonError::Io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: raw is a newly created valid file descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-
-        set_sockopt_i32(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
-        set_sockopt_i32(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
-        set_sockopt_i32(fd.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)?;
-        let _ = set_sockopt_i32(fd.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1);
-        let _ = set_sockopt_i32(fd.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_FASTOPEN, 256);
-
-        let bind_res = match addr {
-            SocketAddr::V4(v4) => {
-                let sa = libc::sockaddr_in {
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: v4.port().to_be(),
-                    sin_addr: libc::in_addr {
-                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
-                    },
-                    sin_zero: [0; 8],
-                };
-                // SAFETY: sa is a valid sockaddr_in matching AF_INET.
-                unsafe {
-                    libc::bind(
-                        fd.as_raw_fd(),
-                        (&raw const sa).cast::<libc::sockaddr>(),
-                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-                    )
-                }
-            }
-            SocketAddr::V6(v6) => {
-                let sa = libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    sin6_port: v6.port().to_be(),
-                    sin6_flowinfo: v6.flowinfo(),
-                    sin6_addr: libc::in6_addr {
-                        s6_addr: v6.ip().octets(),
-                    },
-                    sin6_scope_id: v6.scope_id(),
-                };
-                // SAFETY: sa is a valid sockaddr_in6 matching AF_INET6.
-                unsafe {
-                    libc::bind(
-                        fd.as_raw_fd(),
-                        (&raw const sa).cast::<libc::sockaddr>(),
-                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                    )
-                }
-            }
-        };
-        if bind_res != 0 {
-            return Err(ZenonError::Io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: fd is bound and valid.
-        if unsafe { libc::listen(fd.as_raw_fd(), backlog.max(128)) } != 0 {
-            return Err(ZenonError::Io(std::io::Error::last_os_error()));
-        }
-
-        let bound_addr = getsockname(fd.as_raw_fd(), addr)?;
-        Ok(Self {
-            fd,
-            addr: bound_addr,
-        })
-    }
-
-    #[inline(always)]
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-
-    #[inline(always)]
-    pub fn local_addr(&self) -> SocketAddr {
-        self.addr
-    }
-}
-
-fn getsockname(fd: RawFd, fallback: SocketAddr) -> Result<SocketAddr> {
-    match fallback {
-        SocketAddr::V4(_) => {
-            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            // SAFETY: sa points to writable sockaddr_in storage.
-            if unsafe { libc::getsockname(fd, (&raw mut sa).cast::<libc::sockaddr>(), &mut len) }
-                != 0
-            {
-                return Err(ZenonError::Io(std::io::Error::last_os_error()));
-            }
-            let ip = std::net::Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
-            let port = u16::from_be(sa.sin_port);
-            Ok(SocketAddr::V4(std::net::SocketAddrV4::new(ip, port)))
-        }
-        SocketAddr::V6(_) => Ok(fallback),
-    }
-}
-
-fn set_sockopt_i32(fd: RawFd, level: i32, opt: i32, val: i32) -> Result<()> {
-    // SAFETY: val is a valid i32 pointer with size_of::<i32>().
-    let rc = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            opt,
-            (&raw const val).cast::<libc::c_void>(),
-            std::mem::size_of::<i32>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        return Err(ZenonError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-pub fn tune_accepted_socket(fd: RawFd) {
-    let _ = set_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
-    let _ = set_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1);
 }
 
 pub struct LinuxCoreRing {
@@ -263,7 +78,7 @@ impl LinuxCoreRing {
             iov_base: scratch_io.as_ptr() as *mut libc::c_void,
             iov_len: scratch_io.len(),
         };
-        // SAFETY: scratch_io outlives the IoUring (dropped after unregister or ring drop).
+        // SAFETY: scratch_io outlives the IoUring (unregistered in Drop before scratch_io drops).
         unsafe {
             ring.submitter()
                 .register_buffers(&[iov])
@@ -276,6 +91,7 @@ impl LinuxCoreRing {
             AlignedBuf::new_zeroed(pbuf_ring_bytes.max(SECTOR_SIZE), SECTOR_SIZE);
         let pbuf_pool = AlignedBuf::new_zeroed((PBUF_COUNT as usize) * PBUF_SIZE, SECTOR_SIZE);
 
+        // SAFETY: pbuf_ring_mem and pbuf_pool are page-aligned and outlive ring registration.
         let pbuf_ring_registered = unsafe {
             let res = ring.submitter().register_buf_ring_with_flags(
                 pbuf_ring_mem.as_ptr() as u64,
@@ -474,6 +290,7 @@ impl BlockIo for LinuxCoreRing {
             };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
+                // SAFETY: fd was opened above and is closed on error path.
                 unsafe {
                     libc::close(fd);
                 }
@@ -483,6 +300,7 @@ impl BlockIo for LinuxCoreRing {
         match self.alloc_fixed_slot(fd) {
             Ok(id) => Ok(id),
             Err(e) => {
+                // SAFETY: fd was opened above and failed slot registration.
                 unsafe {
                     libc::close(fd);
                 }
@@ -627,6 +445,7 @@ impl BlockIo for LinuxCoreRing {
 
     fn file_len(&mut self, file: BlockFileId) -> Result<u64> {
         let fd = self.raw_fd(file)?;
+        // SAFETY: libc::stat is a plain POD C struct zero-initialized before fstat.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: valid fd and writable stat buffer.
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
@@ -704,7 +523,7 @@ mod tests {
     use crate::hugepage::HugeSlab;
 
     #[test]
-    fn kernel_probe_and_direct_io() {
+    fn linux_direct_io_and_huge_slab() {
         let caps = probe_kernel_capabilities().unwrap();
         assert!(caps.single_issuer && caps.read_write_fixed && caps.send_zc);
 
@@ -715,7 +534,7 @@ mod tests {
         assert!(ring.pbuf_ring_active());
 
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test_direct_io");
+            .join("../../target/test_core_direct_io");
         ring.create_dir_all(&dir).unwrap();
         let file_path = dir.join("probe.dat");
         let _ = std::fs::remove_file(&file_path);

@@ -4,10 +4,9 @@ use std::sync::Arc;
 use arc_swap::{ArcSwap, Guard};
 use hashbrown::HashMap;
 use zenon_core::{
-    BucketId, LSN_NONE, Lsn, RaftTerm, Result, TX_ID_NONE, TableId, TableSchema, TabletId, TxId,
-    ZenonError, hash_partition_bucket,
+    BucketId, LSN_NONE, Lsn, RaftTerm, Result, StorageEnv, TX_ID_NONE, TableId, TableSchema,
+    TabletId, TxId, ZenonError, hash_partition_bucket,
 };
-use zenon_env::StorageEnv;
 use zenon_wal::{CoreWal, WalConfig, WalRecord, WalRecordKind};
 
 use crate::btree::{HotBTree, VisibleLookup};

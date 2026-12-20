@@ -1,10 +1,12 @@
 [package]
-name = "zenon-env"
+name = "zenon-transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 zenon-core = { workspace = true }
+zenon-pool = { workspace = true }
+zenon-worker = { workspace = true }
 libc = { workspace = true }
-io-uring = { workspace = true }
+serde = { workspace = true }

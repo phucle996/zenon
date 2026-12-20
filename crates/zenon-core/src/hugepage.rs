@@ -1,7 +1,7 @@
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
-use zenon_core::{Result, SECTOR_SIZE, ZenonError, align_up};
+use crate::{Result, SECTOR_SIZE, ZenonError, align_up};
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 

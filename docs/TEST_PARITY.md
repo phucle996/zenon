@@ -105,3 +105,14 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-worker` unit tests** | `11` | MMU Guard-Page `IsolatedWorkerArena`, Uniform `32 KiB` Chunk codec (77 insns, inline `crc32q`), `WorkerPool` SPSC triad + Credit Backpressure + DRR OLTP preemption + `LIMIT` early cancel, AVX2 SIMD, HLC, Hermitage SI, Parallel Commits 2PC DST | **11/11 PASS** |
 | **`zenon-sim` Theorem 10 (`phase3_invariants`)** | `2` | 100 randomized interleaved OLTP/Heavy `32 KiB` chunk streams (bounded credit, linear `slot_id` conservation, 1-quantum OLTP preemption) + 240 randomized pool/dirty-TX/failover events (0 leaks) | **2/2 PASS** (20/20 consecutive runs) |
 | **Workspace Total (11 Crates)** | **`70`** | `zenon-sql` & `zenon-tx` retired; **780 DST seeds** + **360 Hot-vs-Cold checks** + **10 Formal Theorems** | **70/70 PASS**, **0 warnings** |
+
+---
+
+## Phase 4 Verification Addendum (`zenon-core/probe` SOT + `zenon-transport`, Retiring `zenon-env`)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-core` unit tests (`probe/` + `linux_io`)** | `7` | `bootstrap_probe()` SOT (`Linux 6.1..7.0+`, CPU ISA/SMT/NUMA/Frontline+Shadow core plan, RDMA/XDP NICs), `HugeSlab`, `LinuxKernelEnv` `io_uring` `O_DIRECT` + `FALLOC_FL_KEEP_SIZE` + `fdatasync` | **7/7 PASS** |
+| **`zenon-transport` unit tests (`proto`/`sock`/`rdma`/`xdp`)** | `4` | 24B `L4ReqHeader` SSE4.2 `crc32q` codec (97 insns, 0 alloc), `SockListener` + `SockChunkLink` (`SO_REUSEPORT`/`TCP_NODELAY`/`QUICKACK`/conditional `BBR`/`PoolableResource`), `RdmaMemoryRegion` + `RdmaQueuePair` + fail-fast device probe, `XdpUmemArena` `8 × 4 KiB` + `XdpBucketSteerer` (31 insns, 0 alloc) | **4/4 PASS** |
+| **`zenon-server` E2E (`e2e_l4_transport`)** | `1` | Live `GET /hardware` Bootstrap SOT verification + `--l4-listen` Uniform `32 KiB` Binary Chunk Server (`Ping`, `PointLookupI64`, `AggFull`, `AggFilteredGtI64`, `UpdateI64`, `SqlQuery`) | **1/1 PASS** |
+| **Workspace Total (11 Crates)** | **`77`** | `zenon-env` retired; **780 DST seeds** + **360 Hot-vs-Cold checks** + **11 Formal Theorems** | **77/77 PASS**, **0 warnings** |

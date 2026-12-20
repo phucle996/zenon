@@ -31,6 +31,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                     "zenond — Zenon OLTP Database Server\n\n\
                      Options:\n\
                      \x20 --listen <addr>          PGv3 listen address (default 127.0.0.1:5432)\n\
+                     \x20 --l4-listen <addr>       Optional L4 32 KiB binary chunk listen address\n\
                      \x20 --data-dir <path>        Data directory (default ./zenon_data)\n\
                      \x20 --cores <n>              CPU core count (default 1)\n\
                      \x20 --auth <trust|scram>     Authentication mode (default trust)\n\
@@ -52,6 +53,13 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                 cfg.listen_addr = val
                     .parse::<SocketAddr>()
                     .map_err(|e| format!("invalid --listen '{val}': {e}"))?;
+            }
+            "--l4-listen" => {
+                let val = args.next().ok_or("--l4-listen requires an address")?;
+                let addr = val
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --l4-listen '{val}': {e}"))?;
+                cfg.l4_listen_addr = Some(addr);
             }
             "--data-dir" => {
                 let val = args.next().ok_or("--data-dir requires a path")?;
@@ -175,17 +183,11 @@ fn main() {
         }
     };
 
-    let caps = server.kernel_caps();
-    println!(
-        "zenond listening on {} (io_uring: single_issuer={} defer_taskrun={} fixed_files={} send_zc={} accept_multi={} recv_multi={})",
-        server.listen_addr(),
-        caps.single_issuer,
-        caps.defer_taskrun,
-        caps.fixed_files,
-        caps.send_zc,
-        caps.accept_multi,
-        caps.recv_multi,
-    );
+    println!("zenond hardware: {}", server.hardware().summary_line());
+    println!("zenond listening on {}", server.listen_addr());
+    if let Some(l4) = server.l4_listen_addr() {
+        println!("zenond L4 binary chunk listening on {l4}");
+    }
     if let Some(peer) = server.peer_listen_addr() {
         println!("zenond peer mesh listening on {peer}");
     }

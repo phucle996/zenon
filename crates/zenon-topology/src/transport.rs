@@ -3,9 +3,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 use hashbrown::HashMap;
-use zenon_core::{Result, ZenonError, crc32c, crc32c_append};
-use zenon_env::linux::tune_accepted_socket;
-use zenon_env::{LinuxCoreRing, NetListener};
+use zenon_core::{LinuxCoreRing, Result, ZenonError, crc32c, crc32c_append};
 
 use crate::mode::NodeId;
 
@@ -223,9 +221,155 @@ struct InboundConn {
     read_buf: Vec<u8>,
 }
 
+struct PeerListener {
+    fd: OwnedFd,
+    addr: SocketAddr,
+}
+
+impl PeerListener {
+    fn bind(addr: SocketAddr, backlog: i32) -> Result<Self> {
+        let domain = match addr {
+            SocketAddr::V4(_) => libc::AF_INET,
+            SocketAddr::V6(_) => libc::AF_INET6,
+        };
+        // SAFETY: standard Linux non-blocking TCP socket creation.
+        let raw = unsafe {
+            libc::socket(
+                domain,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if raw < 0 {
+            return Err(ZenonError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: raw is a valid newly allocated file descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let one: i32 = 1;
+        // SAFETY: one is a valid i32 pointer with size_of::<i32>().
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&raw const one).cast::<libc::c_void>(),
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&raw const one).cast::<libc::c_void>(),
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            );
+        }
+        tune_accepted_socket(fd.as_raw_fd());
+        let rc = match addr {
+            SocketAddr::V4(v4) => {
+                let sa = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: sa matches AF_INET.
+                unsafe {
+                    libc::bind(
+                        fd.as_raw_fd(),
+                        (&raw const sa).cast::<libc::sockaddr>(),
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                }
+            }
+            SocketAddr::V6(v6) => {
+                let sa = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                // SAFETY: sa matches AF_INET6.
+                unsafe {
+                    libc::bind(
+                        fd.as_raw_fd(),
+                        (&raw const sa).cast::<libc::sockaddr>(),
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                }
+            }
+        };
+        if rc != 0 {
+            return Err(ZenonError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: bound valid socket fd.
+        if unsafe { libc::listen(fd.as_raw_fd(), backlog.max(128)) } != 0 {
+            return Err(ZenonError::Io(std::io::Error::last_os_error()));
+        }
+        let bound = match addr {
+            SocketAddr::V4(_) => {
+                let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                // SAFETY: writable sockaddr_in storage.
+                if unsafe {
+                    libc::getsockname(
+                        fd.as_raw_fd(),
+                        (&raw mut sa).cast::<libc::sockaddr>(),
+                        &mut len,
+                    )
+                } != 0
+                {
+                    return Err(ZenonError::Io(std::io::Error::last_os_error()));
+                }
+                SocketAddr::V4(std::net::SocketAddrV4::new(
+                    std::net::Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes()),
+                    u16::from_be(sa.sin_port),
+                ))
+            }
+            SocketAddr::V6(_) => addr,
+        };
+        Ok(Self { fd, addr: bound })
+    }
+
+    #[inline(always)]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    #[inline(always)]
+    fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+fn tune_accepted_socket(fd: RawFd) {
+    let one: i32 = 1;
+    // SAFETY: one is a valid i32 pointer with size_of::<i32>().
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            (&raw const one).cast::<libc::c_void>(),
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            (&raw const one).cast::<libc::c_void>(),
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        );
+    }
+}
+
 pub struct LinuxPeerMesh<A: PeerAuthenticator> {
     local_node: NodeId,
-    listener: NetListener,
+    listener: PeerListener,
     auth: A,
     ring: LinuxCoreRing,
     peer_addrs: HashMap<NodeId, SocketAddr>,
@@ -237,7 +381,7 @@ pub struct LinuxPeerMesh<A: PeerAuthenticator> {
 
 impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
     pub fn new(local_node: NodeId, listen_addr: SocketAddr, auth: A, seed: u64) -> Result<Self> {
-        let listener = NetListener::bind_reuseport(listen_addr, 128)?;
+        let listener = PeerListener::bind(listen_addr, 128)?;
         let ring = LinuxCoreRing::new(seed)?;
         Ok(Self {
             local_node,

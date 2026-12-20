@@ -132,3 +132,40 @@ Three live `zenond` nodes (`Node 1: Voter`, `Node 2: HotStandby`, `Node 3: Voter
 | **Leader Lease Read (`point_select`, 16c, 0-RTT)** | **`66,020.9 QPS`** (`P50 199 µs`, `P99 783 µs`, `0` errors) | **2.45× faster than single-node PG17**; `0.21%` dTLB miss, `1.24%` branch miss |
 | **3-Node Quorum Replicated `oltp_update` (16c, RPO=0)** | **`366.3 TPS`** (`P50 44.1 ms`, `0` errors) | Strict Raft quorum `fdatasync` on Leader + Voter; pipelined multi-proposal Raft batching queued for next pass |
 | **Live `kill -9` Leader Failover Time** | **`140.77 ms`** (`Node 2` killed → `HotStandby Node 3` elected Leader in `Term 2`) | Round-1 Hot-Standby election with zero split-vote |
+
+---
+
+## 9. Phase 4 — Uniform `32 KiB` L4 Binary Transport (`zenon-transport`) vs PGv3 vs PostgreSQL 17.12
+
+Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-gw`, 4 pinned vCPUs, `host-passthrough`, `virtio-blk cache=none`, 20,000 rows, strict `fdatasync`, 0 errors) comparing **PostgreSQL 17.12**, **Zenon Phase 2 (PGv3)**, and **Zenon Phase 4 (`--l4-listen`, Uniform `32 KiB` L4 Binary Chunks over `SockChunkLink`)**.
+
+### 9.1 KVM Guest Bootstrap Hardware SOT (`GET /hardware`)
+
+```text
+linux 6.8.0 (V6_8) uring[fixed=true pbuf=false zc=true multi=true sqpoll=true atomic=false zcrx=false bbr=false ktls=false]
+cpu[2C/4T numa=1 frontline=2 shadow=2 cache=32K/4096K/16384K hp2m=0/0 thp=true]
+isa[sse42=true avx2=true avx512=true vaes=true rdtscp=true tsc=false]
+net[peer=SockIoUring client=AfXdp rdma=0 nics=2 xdp=true]
+```
+
+### 9.2 Throughput & Tail Latency Comparison (Directly Measured)
+
+| Workload (20,000 rows, 8s) | PostgreSQL 17.12 | Zenon Phase 2 (PGv3) | **Zenon Phase 4 (L4 `32 KiB` Binary)** | Speedup vs PG17 | Speedup vs PGv3 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`point_select` (16c)** | `26,908 QPS` (`P50 365 µs`, `P99 1,765 µs`) | `62,899 QPS` (`P50 205 µs`, `P99 897 µs`) | **`76,994 QPS`** (`P50 164 µs`, `P99 907 µs`) | **`2.86×`** (`2.23×` lower P50) | **`+22.4%`** |
+| **`point_select` (64c)** | `52,953 QPS` (`P50 1,184 µs`) | `96,636 QPS` (`P50 419 µs`) | **`183,080 QPS`** (`P50 294 µs`, `P99 1,146 µs`) | **`3.46×`** (`4.03×` lower P50) | **`1.89×`** |
+| **`agg_full` (16c, O(1) Cold-PAX)** | `1,893 QPS` | `74,529 QPS` (`P50 198 µs`) | **`105,234 QPS`** (`P50 142 µs`, `P99 329 µs`) | **`55.6×`** | **`1.41×`** |
+| **`agg_filtered` (16c, `WHERE > 500 GROUP BY`)** | `1,231 QPS` | `12,469 QPS` (`P50 920 µs`) | **`35,932 QPS`** (`P50 387 µs`, `P99 1,154 µs`) | **`29.2×`** | **`2.88×`** |
+| **`oltp_update` (16c, strict `fdatasync`)** | `8,000 TPS` | `3,474 TPS` | **`4,763 TPS`** (`P50 3.25 ms`, `P99 7.01 ms`) | `0.60×` (virtio-blk sync bound) | **`+37.1%`** |
+| **`mixed` (16c: 75% pt / 15% upd / 10% agg)** | `8,417 QPS` (`OLTP P99 25.41 ms`) | `17,553 QPS` (`OLTP P99 5.87 ms`) | **`26,474 QPS`** (`P50 102 µs`, `OLTP P99 4.19 ms`, `Scan P99 1.09 ms`) | **`3.15×`** (**`6.06×`** lower OLTP P99) | **`1.51×`** |
+
+### 9.3 Phase 4 Linux Kernel PMU Counters (`perf stat -p <zenond>`, 6s) & Footprint
+
+| Workload | `cycles:u` / `cycles:k` | `instructions:u` / `instructions:k` | Branch Miss | L1-dcache Miss | dTLB Miss | Context Switches |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`point_select` (16c)** | `2.55B` / `11.61B` (`82%` kernel TCP/virtio) | `0.95B` / `9.18B` | `1.28%` | `10.69%` | `0.25%` | `66,540` |
+| **`agg_filtered` (16c)** | `21.00B` / `9.57B` | `115.62B` / `4.76B` | **`0.13%`** | **`3.69%`** | **`0.01%`** | `7,651` |
+| **`oltp_update` (16c)** | `2.38B` / `2.04B` | `1.79B` / `1.13B` | `1.83%` | `8.68%` | — | `36,843` |
+
+- **Memory Footprint:** `VmRSS = 75.0 MiB` (`VmHWM = 75.1 MiB`), `Threads = 9`, `worker_guard_pages = true`, `repacked_tablets = 16`, `pre_agg_hits = 842,528`.
+- **Key Architectural Takeaway:** On `point_select` (16c), **82% of total CPU cycles** now sit inside kernel TCP/virtio-net (`cycles:k = 11.61B` vs `cycles:u = 2.55B`) — proving that Zenon's userspace hot path (`zenon-transport` 24B L4 binary header + `32 KiB` chunk framing + `IsolatedWorkerArena`) is already lighter than the Linux TCP stack itself, directly justifying the `rdma/` and `xdp/` bypass modules built in `zenon-transport`.

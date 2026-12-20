@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use zenon_core::{AlignedBuf, Result, SECTOR_SIZE, ZenonError, align_up};
-use zenon_env::{BlockFileId, BlockIo, Clock, Rng};
+use zenon_core::{
+    AlignedBuf, BlockFileId, BlockIo, Clock, Result, Rng, SECTOR_SIZE, ZenonError, align_up,
+};
 
 const DEFAULT_SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15;
 const XORSHIFT64_STAR_MULT: u64 = 0x2545_F491_4F6C_DD1D;

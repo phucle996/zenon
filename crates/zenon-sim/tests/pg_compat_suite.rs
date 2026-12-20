@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use zenon_core::{
-    BloomFilter64, BucketId, ColDef, ColType, DbId, Lsn, PreAggregates, RaftTerm, SECTOR_SIZE,
-    TableId, TableSchema, TabletId, TenantId, TxId, Value, ZenonError, ZoneMap, encode_tuple_into,
+    BloomFilter64, BucketId, ColDef, ColType, DbId, LinuxKernelEnv, Lsn, PreAggregates, RaftTerm,
+    SECTOR_SIZE, StorageEnv, TableId, TableSchema, TabletId, TenantId, TxId, Value, ZenonError,
+    ZoneMap, encode_tuple_into,
 };
-use zenon_env::LinuxKernelEnv;
 use zenon_server::ZenonEngine;
 use zenon_sim::SimulatedEnv;
 use zenon_storage::{ColdPaxTablet, TableStore};
@@ -48,7 +48,7 @@ fn fresh_test_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn exec_ok<E: zenon_env::StorageEnv>(
+fn exec_ok<E: StorageEnv>(
     engine: &mut ZenonEngine<E>,
     sess: &mut Option<TxId>,
     sql: &str,
@@ -58,7 +58,7 @@ fn exec_ok<E: zenon_env::StorageEnv>(
         .unwrap_or_else(|e| panic!("SQL failed:\n  {sql}\nerror: {e}"))
 }
 
-fn exec_params_ok<E: zenon_env::StorageEnv>(
+fn exec_params_ok<E: StorageEnv>(
     engine: &mut ZenonEngine<E>,
     sess: &mut Option<TxId>,
     sql: &str,
