@@ -195,3 +195,32 @@ Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-g
 
 - **Footprint & Binary Hygiene:** `VmRSS = 66.6 MiB` (`VmHWM = 66.6 MiB`), `Threads = 9`, `identity.bin = 166 bytes`, `grep -a -c 'zenon_p5' identity.bin == 0` (zero plaintext secrets on disk), `GET /identity/epoch -> {"epoch":1,"users":1,"global_roles":1}` (zero `role_level` exposure).
 - **Hot-Path Cost Verification:** On `point_select` (16c), total userspace execution including L4 binary decode, CRC32C verification, `ArcSwap::load()` epoch check, 6-instruction `andnq` `PermMask` validation, B-Tree lookup, and `32 KiB` chunk framing consumes only **`6.5%`** of total CPU cycles (`~2,438` user instructions/op, `< 0.9 µs` userspace CPU per request); **`93.5%`** remains inside kernel TCP/virtio-net.
+
+---
+
+## 11. Phase 6 — TLS 1.3 mTLS (`Cert-Identity`): Userspace `rustls` vs Linux `kTLS` Offload (`SOL_TLS`)
+
+Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-gw`, 4 pinned vCPUs, `host-passthrough`, `virtio-blk cache=none`, 20,000 rows, strict `fdatasync`, **0 errors**) with full **Mutual TLS 1.3 (`--tls-client-auth mtls-cert`, ECDSA-P256, `ALPN: zenon-l4/1`) + Live `zenon-identity` RBAC + `tls_epoch` checks** on every query.
+
+### 11.1 Userspace TLS 1.3 mTLS (`--no-ktls`) vs Linux `kTLS` Offload (`modprobe tls` + `--tls-ktls`) vs PG17 Plaintext
+
+| Workload (20,000 rows, 8s) | PostgreSQL 17.12 (Plaintext) | Zenon P6 Userspace TLS 1.3 mTLS (`ktls=0`) | **Zenon P6 Linux `kTLS` mTLS (`ktls=100%`)** | `kTLS` mTLS vs PG17 Plaintext |
+| :--- | ---: | ---: | ---: | ---: |
+| **`point_select` (16c)** | `26,908 QPS` (`P50 365 µs`) | `48,067 QPS` (`P50 261 µs`) | **`49,687 QPS`** (`P50 256 µs`, `16/16 kTLS`) | **`1.85×`** (`1.43×` lower P50) |
+| **`point_select` (64c)** | `52,953 QPS` (`P50 1,184 µs`) | **`111,245 QPS`** (`P50 329 µs`) | `96,478 QPS` (`P50 359 µs`, `64/64 kTLS`) | **`1.82×`** (`3.30×` lower P50) |
+| **`agg_full` (16c, O(1) Cold-PAX)** | `1,893 QPS` | **`71,562 QPS`** (`P50 212 µs`) | `70,149 QPS` (`P50 216 µs`, `16/16 kTLS`) | **`37.1×`** |
+| **`agg_filtered` (16c)** | `1,231 QPS` | **`28,922 QPS`** (`P50 497 µs`) | `28,660 QPS` (`P50 502 µs`, `16/16 kTLS`) | **`23.3×`** |
+| **`mixed` (16c: 75% pt / 15% upd / 10% agg)** | `8,417 QPS` (`OLTP P99 25.41 ms`) | `13,393 QPS` (`OLTP P99 31.76 ms`) | **`18,679 QPS`** (`OLTP P99 6.20 ms`, `16/16 kTLS`) | **`2.22×`** (**`4.10×`** lower OLTP P99) |
+
+### 11.2 Linux Kernel PMU Proof of `kTLS` Offload (`point_select` 16c, 6s) & Footprint
+
+| Metric | Userspace TLS 1.3 mTLS (`aws-lc-rs`) | **Linux `kTLS` Offload (`SOL_TLS`)** | Delta (`kTLS` vs Userspace) |
+| :--- | ---: | ---: | ---: |
+| **`instructions:u`** | `1.59B` | **`0.75B`** | **`-53.0%`** (**`2.13×`** fewer userspace insns) |
+| **`cycles:u`** | `1.21B` | **`0.98B`** | **`-18.9%`** userspace CPU cycles |
+| **`branch-misses`** | `1.38%` | **`1.12%`** | **`-0.26 pp`** |
+| **`dTLB-load-misses`** | `0.24%` | **`0.16%`** | **`-33.3%`** dTLB misses |
+| **`context-switches`** | `47,473` | **`44,824`** | **`-5.6%`** |
+| **`VmRSS` (after 64c burst)** | `74.3 MiB` | **`69.7 MiB`** | **`-4.6 MiB`** (`rustls` state dropped post-handshake) |
+
+- **Key Architectural Takeaway:** Even with full **Mutual TLS 1.3 encryption + live X.509 `Cert-Identity` + 64-bit RBAC `PermMask` + `tls_epoch`/`identity_epoch` checks**, Zenon remains **`1.85×–37.1×` faster than unencrypted Plaintext PostgreSQL 17.12**, and Linux `kTLS` cuts userspace instructions in half (`-53.0%`) while freeing per-connection `rustls` memory immediately upon handshake completion.

@@ -128,3 +128,15 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_identity`)** | `3` | Live PGv3 SCRAM-SHA-256 + negative security suite (peer invisibility, equal-rank & bitmask escalation blocked, table-level `GRANT`/`REVOKE`, live `DROP USER` kick, brute-force backoff, zero-plaintext `identity.bin` restart), L4 binary auth + live revocation, **3-Node Quorum Cluster Meta-Raft Tablet `0` replication & live Follower session kick** (5/5 consecutive runs zero flakiness) | **3/3 PASS** |
 | **`zenon-sim` Theorem 12 (`phase5_identity_invariants`)** | `1` | **220 deterministic randomized multi-tenant & global security seeds** verifying zero rank/bitmask escalation, zero peer visibility leaks, Root indestructibility, binary tamper detection, zero plaintext leakage, and `ZenonPoolManager` epoch poisoning | **1/1 PASS** |
 | **Workspace Total (12 Crates)** | **`94`** | **1,000 total DST/security seeds** (256 WAL + 24 2PC + 500 Quorum Raft + 220 RBAC security) + **360 Hot-vs-Cold checks** + **12 Formal Theorems** | **94/94 PASS**, **0 warnings** |
+
+---
+
+## Phase 6 Verification Addendum (`zenon-tls` TLS 1.3 / mTLS, Linux `kTLS` Offload & Cluster `MtlsPeerAuth`)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-tls` unit tests** | `5` | Pure-Rust ECDSA-P256 X.509 v3 PKI gen & zero-dep DER parser (`CertSerial`, `CN`, `SAN` `NodeId`/`username`), TLS 1.3-only + ALPN + mTLS untrusted-CA rejection, zero-downtime `reload_from_pem`, live `revoke_serial` + 6-insn `check_tls_epoch_asm`, `TlsHandshakeLimiter`, Linux `<linux/tls.h>` kTLS ABI & loopback test | **5/5 PASS** |
+| **`zenon-topology` mTLS Peer Mesh (`peer_mesh_mtls_spoofing_and_revocation`)** | `+1` | Non-blocking Mutual TLS 1.3 + kTLS peer links, cryptographic `NodeId` SAN binding rejecting spoofed `NodeId`s, live peer cert serial revocation | **1/1 PASS** |
+| **`zenon-server` E2E (`e2e_tls`)** | `3` | L4 Direct TLS 1.3 mTLS `Cert-Identity` + RBAC `PermMask` + zero-downtime hot cert reload + live serial revocation kick; L4 2-factor `MtlsWithScram` + PGv3 StartTLS mTLS; **3-Node Quorum Cluster mTLS Peer Mesh + rogue `NodeId` & revocation rejection** (5/5 runs zero flakiness) | **3/3 PASS** |
+| **`zenon-sim` Theorem 13 (`phase6_tls_invariants`)** | `1` | **300+ randomized malformed/truncated ASN.1 DER fuzz inputs** (0 panics), `NodeId` SAN spoofing rejection, `MtlsCertIdentity` + `IdentityEngine` zero-escalation checks, 54+ random serial revocations, 64-IP `TlsHandshakeLimiter` determinism | **1/1 PASS** |
+| **Workspace Total (13 Crates)** | **`104`** | **1,300+ DST/security/DER fuzz cases** + **360 Hot-vs-Cold checks** + **13 Formal Theorems** | **104/104 PASS**, **0 warnings** |

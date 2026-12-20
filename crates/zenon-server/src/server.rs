@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, mpsc};
@@ -26,6 +26,10 @@ use zenon_planner::{
 };
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager, set_current_thread_lane};
 use zenon_storage::CowSnapshotManifest;
+use zenon_tls::{
+    ClientAuthMode, KtlsUpgrade, TlsEngine, TlsHandshakeLimiter, TlsSessionMeta, TlsStream,
+    install_sighup_flag, parse_peer_cert_der, try_upgrade_server_to_ktls,
+};
 use zenon_topology::{
     EntryPayload, NodeId, RaftConfig, TopologyMode, TopologySnapshot, TopologyWatch,
 };
@@ -103,6 +107,9 @@ pub struct ServerConfig {
     pub cores: usize,
     pub auth: AuthMode,
     pub tls_config: Option<Arc<rustls::ServerConfig>>,
+    pub l4_tls: Option<Arc<TlsEngine>>,
+    pub peer_tls: Option<Arc<TlsEngine>>,
+    pub pg_tls: Option<Arc<TlsEngine>>,
     pub admin_addr: Option<SocketAddr>,
     pub wal_config: WalConfig,
     pub tenant_limits: TenantLimits,
@@ -127,6 +134,9 @@ impl Default for ServerConfig {
             cores: 1,
             auth: AuthMode::Trust,
             tls_config: None,
+            l4_tls: None,
+            peer_tls: None,
+            pg_tls: None,
             admin_addr: None,
             wal_config: WalConfig::default(),
             tenant_limits: TenantLimits::default(),
@@ -475,6 +485,9 @@ pub(crate) struct WriteReply {
 #[derive(Default)]
 struct ConnAux {
     tls: Option<rustls::ServerConnection>,
+    tls_meta: TlsSessionMeta,
+    tls_handshake_done: bool,
+    tls_cert_user: Option<String>,
     pending_user: Option<(UserId, String)>,
     stmt_output_cols: HashMap<String, Vec<OutputCol>>,
     session_vars: HashMap<String, String>,
@@ -493,6 +506,7 @@ struct WorkerCtx<'a> {
     raft_view: &'a LocalRaftView,
     identity: &'a IdentityEngine,
     rate_limiter: &'a Mutex<AuthRateLimiter>,
+    tls_limiter: &'a Mutex<TlsHandshakeLimiter>,
     forward_pool: &'a ZenonPoolManager<PgForwardConn>,
     metrics: &'a WorkerReadMetrics,
     to_writer: &'a SpscRing<WriteReq>,
@@ -520,6 +534,9 @@ pub struct ZenonServer {
     l4_listen_addr: Option<SocketAddr>,
     peer_listen_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
+    l4_tls: Option<Arc<TlsEngine>>,
+    peer_tls: Option<Arc<TlsEngine>>,
+    pg_tls: Option<Arc<TlsEngine>>,
     hardware: &'static BootstrapHardwareProfile,
     topology_watch: TopologyWatch,
     shutdown_flag: Arc<AtomicBool>,
@@ -631,6 +648,28 @@ impl ZenonServer {
             }
         };
         let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+        let tls_limiter = Arc::new(Mutex::new(TlsHandshakeLimiter::new()));
+        let l4_tls_ref = cfg.l4_tls.clone();
+        let peer_tls_ref = cfg.peer_tls.clone();
+        let pg_tls_ref = cfg.pg_tls.clone();
+        let mut shadow_tls_engines: Vec<Arc<TlsEngine>> = Vec::with_capacity(3);
+        for eng in [
+            l4_tls_ref.as_ref(),
+            peer_tls_ref.as_ref(),
+            pg_tls_ref.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !shadow_tls_engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
+                shadow_tls_engines.push(Arc::clone(eng));
+            }
+        }
+        let sighup_flag = if !shadow_tls_engines.is_empty() {
+            install_sighup_flag().ok()
+        } else {
+            None
+        };
 
         let init_peer_str = cfg
             .peer_listen_addr
@@ -770,6 +809,7 @@ impl ZenonServer {
             let w_view = Arc::clone(&local_raft_view);
             let w_identity = Arc::clone(&identity);
             let w_rate_limiter = Arc::clone(&rate_limiter);
+            let w_tls_limiter = Arc::clone(&tls_limiter);
             let w_pool = Arc::clone(&forward_pool);
             let w_to_writer = Arc::clone(&to_writer_rings[worker_id]);
             let w_reply_ring = Arc::clone(&reply_rings[worker_id]);
@@ -793,6 +833,7 @@ impl ZenonServer {
                         w_view,
                         w_identity,
                         w_rate_limiter,
+                        w_tls_limiter,
                         w_pool,
                         w_to_writer,
                         w_reply_ring,
@@ -820,6 +861,8 @@ impl ZenonServer {
                         sh_wake,
                         seal_threshold,
                         shadow_interval,
+                        sighup_flag,
+                        shadow_tls_engines,
                     );
                 })?;
 
@@ -856,6 +899,9 @@ impl ZenonServer {
             l4_listen_addr,
             peer_listen_addr,
             admin_addr,
+            l4_tls: l4_tls_ref,
+            peer_tls: peer_tls_ref,
+            pg_tls: pg_tls_ref,
             hardware,
             topology_watch,
             shutdown_flag,
@@ -888,6 +934,21 @@ impl ZenonServer {
     #[inline(always)]
     pub fn admin_addr(&self) -> Option<SocketAddr> {
         self.admin_addr
+    }
+
+    #[inline]
+    pub fn l4_tls(&self) -> Option<&Arc<TlsEngine>> {
+        self.l4_tls.as_ref()
+    }
+
+    #[inline]
+    pub fn peer_tls(&self) -> Option<&Arc<TlsEngine>> {
+        self.peer_tls.as_ref()
+    }
+
+    #[inline]
+    pub fn pg_tls(&self) -> Option<&Arc<TlsEngine>> {
+        self.pg_tls.as_ref()
     }
 
     #[inline(always)]
@@ -2873,8 +2934,40 @@ fn run_writer_core(
     let _ = engine.close();
 }
 
+enum L4ConnIo {
+    Plain(TcpStream),
+    TlsHandshaking {
+        sock: TcpStream,
+        conn: Box<rustls::ServerConnection>,
+        epoch: u64,
+    },
+    Tls(TlsStream),
+}
+
+impl L4ConnIo {
+    #[inline(always)]
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Plain(s) => s.as_raw_fd(),
+            Self::TlsHandshaking { sock, .. } => sock.as_raw_fd(),
+            Self::Tls(s) => s.as_raw_fd(),
+        }
+    }
+
+    #[inline(always)]
+    fn wants_tls_write(&self) -> bool {
+        match self {
+            Self::Plain(_) | Self::Tls(TlsStream::Ktls(_)) => false,
+            Self::TlsHandshaking { conn, .. } => conn.wants_write(),
+            Self::Tls(TlsStream::UserspaceServer(s)) => s.conn.wants_write(),
+            Self::Tls(TlsStream::UserspaceClient(s)) => s.conn.wants_write(),
+        }
+    }
+}
+
 struct L4Conn {
-    fd: RawFd,
+    io: L4ConnIo,
+    tls_meta: TlsSessionMeta,
     generation: u32,
     peer_ip: IpAddr,
     l4_identity: SessionIdentityCache,
@@ -2907,7 +3000,7 @@ impl L4Conn {
 
     #[inline(always)]
     fn has_pending_write(&self) -> bool {
-        self.write_pos < self.write_buf.len()
+        self.write_pos < self.write_buf.len() || self.io.wants_tls_write()
     }
 }
 
@@ -2937,7 +3030,7 @@ impl L4ConnSlab {
 
     fn allocate(
         &mut self,
-        fd: RawFd,
+        io: L4ConnIo,
         peer_ip: IpAddr,
         require_auth: bool,
         init_epoch: u64,
@@ -2948,7 +3041,8 @@ impl L4ConnSlab {
         let generation = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let conn = L4Conn {
-            fd,
+            io,
+            tls_meta: TlsSessionMeta::default(),
             generation,
             peer_ip,
             l4_identity: SessionIdentityCache::root(init_epoch),
@@ -2988,15 +3082,36 @@ impl L4ConnSlab {
             .filter(|c| c.generation == h.generation)
     }
 
-    fn release(&mut self, h: ConnHandle) -> Option<RawFd> {
-        let slot = self.slots.get_mut(h.index as usize)?;
+    fn release(&mut self, h: ConnHandle) -> bool {
+        let Some(slot) = self.slots.get_mut(h.index as usize) else {
+            return false;
+        };
         if slot.as_ref().is_some_and(|c| c.generation == h.generation) {
-            let conn = slot.take()?;
+            let _ = slot.take();
             self.active = self.active.saturating_sub(1);
             self.free_list.push(h.index);
-            return Some(conn.fd);
+            return true;
+        }
+        false
+    }
+
+    fn take_for_upgrade(&mut self, h: ConnHandle) -> Option<L4Conn> {
+        let slot = self.slots.get_mut(h.index as usize)?;
+        if slot.as_ref().is_some_and(|c| c.generation == h.generation) {
+            return slot.take();
         }
         None
+    }
+
+    fn restore_taken(&mut self, h: ConnHandle, conn: L4Conn) {
+        if let Some(slot) = self.slots.get_mut(h.index as usize) {
+            *slot = Some(conn);
+        }
+    }
+
+    fn finish_release_taken(&mut self, h: ConnHandle) {
+        self.active = self.active.saturating_sub(1);
+        self.free_list.push(h.index);
     }
 }
 
@@ -3014,6 +3129,7 @@ fn run_frontline_worker(
     raft_view: Arc<LocalRaftView>,
     identity: Arc<IdentityEngine>,
     rate_limiter: Arc<Mutex<AuthRateLimiter>>,
+    tls_limiter: Arc<Mutex<TlsHandshakeLimiter>>,
     forward_pool: Arc<ZenonPoolManager<PgForwardConn>>,
     to_writer: Arc<SpscRing<WriteReq>>,
     reply_ring: Arc<SpscRing<WriteReply>>,
@@ -3095,7 +3211,7 @@ fn run_frontline_worker(
                     ev |= libc::POLLOUT;
                 }
                 poll_fds.push(libc::pollfd {
-                    fd: conn.fd,
+                    fd: conn.io.as_raw_fd(),
                     events: ev,
                     revents: 0,
                 });
@@ -3132,6 +3248,7 @@ fn run_frontline_worker(
             raft_view: &raft_view,
             identity: &identity,
             rate_limiter: &rate_limiter,
+            tls_limiter: &tls_limiter,
             forward_pool: &forward_pool,
             metrics: &metrics,
             to_writer: &to_writer,
@@ -3183,7 +3300,8 @@ fn run_frontline_worker(
                 l4_l,
                 &mut l4_slab,
                 &mut l4_active_handles,
-                cfg.auth.is_identity(),
+                &cfg,
+                &tls_limiter,
                 identity.epoch(),
             );
             metrics.active_connections.store(
@@ -3283,14 +3401,7 @@ fn run_frontline_worker(
 
         if !l4_to_close.is_empty() {
             for h in l4_to_close {
-                if let Some(fd) = l4_slab.release(h)
-                    && fd >= 0
-                {
-                    // SAFETY: fd was uniquely owned by this L4Conn slot.
-                    unsafe {
-                        libc::close(fd);
-                    }
-                }
+                let _ = l4_slab.release(h);
                 if let Some(pos) = l4_active_handles.iter().position(|&x| x == h) {
                     l4_active_handles.swap_remove(pos);
                 }
@@ -3313,14 +3424,7 @@ fn run_frontline_worker(
         }
     }
     for h in l4_active_handles {
-        if let Some(fd) = l4_slab.release(h)
-            && fd >= 0
-        {
-            // SAFETY: fd was uniquely owned by this L4Conn slot.
-            unsafe {
-                libc::close(fd);
-            }
-        }
+        let _ = l4_slab.release(h);
     }
     if sent_abort {
         writer_wake.notify();
@@ -3551,7 +3655,7 @@ fn drive_connection(
 
     let mut peer_eof = false;
     if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-        match read_conn(slot, aux, read_scratch) {
+        match read_conn(slot, aux, ctx, read_scratch) {
             Ok(true) => peer_eof = true,
             Ok(false) => {}
             Err(_) => return true,
@@ -3577,7 +3681,12 @@ fn drive_connection(
     peer_eof && !aux.awaiting_writer && slot.unread().is_empty() && slot.write_buf.is_empty()
 }
 
-fn read_conn(slot: &mut ConnSlot, aux: &mut ConnAux, scratch: &mut [u8]) -> Result<bool> {
+fn read_conn(
+    slot: &mut ConnSlot,
+    aux: &mut ConnAux,
+    ctx: &WorkerCtx<'_>,
+    scratch: &mut [u8],
+) -> Result<bool> {
     let fd = slot.fd;
     loop {
         // SAFETY: fd is valid and scratch is writable.
@@ -3609,8 +3718,45 @@ fn read_conn(slot: &mut ConnSlot, aux: &mut ConnAux, scratch: &mut [u8]) -> Resu
             while (cursor.position() as usize) < got.len() {
                 tls.read_tls(&mut cursor)
                     .map_err(|e| ZenonError::WireProtocol(format!("tls read: {e}")))?;
-                tls.process_new_packets()
-                    .map_err(|e| ZenonError::WireProtocol(format!("tls handshake: {e}")))?;
+                if let Err(e) = tls.process_new_packets() {
+                    let mut alert = Vec::new();
+                    while tls.wants_write() && tls.write_tls(&mut alert).is_ok() {}
+                    if !alert.is_empty() {
+                        let _ = write_fd_nonblocking(fd, &alert);
+                    }
+                    if !aux.tls_handshake_done && ctx.cfg.pg_tls.is_some() {
+                        ctx.tls_limiter
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .record_failure(slot.peer_ip, wall_clock_ms());
+                    }
+                    return Err(ZenonError::WireProtocol(format!("tls handshake: {e}")));
+                }
+                if !aux.tls_handshake_done && !tls.is_handshaking() {
+                    aux.tls_handshake_done = true;
+                    if let Some(pg_tls) = &ctx.cfg.pg_tls {
+                        let parsed = match tls.peer_certificates().and_then(|c| c.first()) {
+                            Some(leaf) => Some(parse_peer_cert_der(leaf.as_ref())?),
+                            None => None,
+                        };
+                        if let Some(ref pc) = parsed {
+                            if pg_tls.is_serial_revoked(&pc.serial) {
+                                ctx.tls_limiter
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner())
+                                    .record_failure(slot.peer_ip, wall_clock_ms());
+                                return Err(ZenonError::AuthFailed("certificate revoked".into()));
+                            }
+                            aux.tls_meta =
+                                TlsSessionMeta::new(aux.tls_meta.cached_tls_epoch, Some(pc));
+                            aux.tls_cert_user = pc.extract_identity_username().map(str::to_owned);
+                        }
+                        ctx.tls_limiter
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .record_success(slot.peer_ip);
+                    }
+                }
                 let mut plain = [0u8; 4096];
                 loop {
                     match tls.reader().read(&mut plain) {
@@ -3986,7 +4132,39 @@ fn handle_startup_packet(
 ) {
     match pkt {
         StartupPacket::SslRequest => {
-            if let Some(tls_cfg) = &ctx.cfg.tls_config {
+            if let Some(pg_tls) = &ctx.cfg.pg_tls {
+                let rate_ok = ctx
+                    .tls_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .check_and_record_attempt(slot.peer_ip, wall_clock_ms());
+                if rate_ok.is_err() {
+                    write_ssl_response(false, &mut slot.write_buf);
+                    aux.closing = true;
+                    return;
+                }
+                match pg_tls.new_nonblocking_server_conn() {
+                    Ok((conn, epoch)) => {
+                        write_ssl_response(true, &mut slot.write_buf);
+                        let _ = flush_conn(slot, aux);
+                        aux.tls = Some(conn);
+                        aux.tls_meta = TlsSessionMeta::new(epoch, None);
+                        aux.tls_handshake_done = false;
+                        aux.tls_cert_user = None;
+                        slot.tls_upgraded = true;
+                    }
+                    Err(e) => {
+                        encode_error_response(
+                            "FATAL",
+                            SqlState::from_zenon_error(&e),
+                            &e.to_string(),
+                            None,
+                            &mut slot.write_buf,
+                        );
+                        aux.closing = true;
+                    }
+                }
+            } else if let Some(tls_cfg) = &ctx.cfg.tls_config {
                 write_ssl_response(true, &mut slot.write_buf);
                 let _ = flush_conn(slot, aux);
                 match new_tls_server_connection(Arc::clone(tls_cfg)) {
@@ -4046,6 +4224,90 @@ fn handle_startup_auth(
     slot.user = params.user;
     slot.database = params.database;
     slot.application_name = params.application_name;
+
+    if let Some(pg_tls) = &ctx.cfg.pg_tls {
+        let mode = pg_tls.client_auth_mode();
+        if mode != ClientAuthMode::None && (!slot.tls_upgraded || !aux.tls_meta.has_peer_cert) {
+            encode_error_response(
+                "FATAL",
+                SqlState::InvalidAuthorizationSpecification,
+                "mTLS client certificate required",
+                None,
+                &mut slot.write_buf,
+            );
+            aux.closing = true;
+            return;
+        }
+        if slot.tls_upgraded && pg_tls.check_tls_session(&mut aux.tls_meta).is_err() {
+            encode_error_response(
+                "FATAL",
+                SqlState::InvalidPassword,
+                "certificate revoked",
+                None,
+                &mut slot.write_buf,
+            );
+            aux.closing = true;
+            return;
+        }
+        if mode == ClientAuthMode::MtlsCertIdentity {
+            let Some(cert_user) = aux.tls_cert_user.as_deref() else {
+                encode_error_response(
+                    "FATAL",
+                    SqlState::InvalidPassword,
+                    "missing identity in client certificate",
+                    None,
+                    &mut slot.write_buf,
+                );
+                aux.closing = true;
+                return;
+            };
+            if !slot.user.is_empty() && slot.user != cert_user {
+                encode_error_response(
+                    "FATAL",
+                    SqlState::InvalidAuthorizationSpecification,
+                    "certificate identity mismatch",
+                    None,
+                    &mut slot.write_buf,
+                );
+                aux.closing = true;
+                return;
+            }
+            if slot.user.is_empty() {
+                slot.user = cert_user.to_owned();
+            }
+            let id_snap = ctx.identity.snapshot_guard();
+            let resolved = id_snap
+                .authenticate_user_lookup(cert_user)
+                .and_then(|(uid, _, _, _, _, _)| id_snap.refresh_session(uid).ok());
+            let Some(cache) = resolved else {
+                encode_error_response(
+                    "FATAL",
+                    SqlState::InvalidPassword,
+                    "authentication failed",
+                    None,
+                    &mut slot.write_buf,
+                );
+                aux.closing = true;
+                return;
+            };
+            let new_tid = TenantId(cache.tenant_id);
+            if slot.admitted && slot.tenant_id != new_tid {
+                ctx.admission.release_connection(slot.tenant_id);
+                if let Err(adm_err) = ctx.admission.admit_connection(new_tid) {
+                    slot.admitted = false;
+                    adm_err.write_error_response(&mut slot.write_buf);
+                    aux.closing = true;
+                    return;
+                }
+                slot.tenant_id = new_tid;
+            }
+            slot.identity = cache;
+            let (auth_sess, _) = AuthSession::start(AuthCredential::Trust, &mut slot.write_buf);
+            slot.auth = auth_sess;
+            finish_authentication(slot);
+            return;
+        }
+    }
 
     let cred = match &ctx.cfg.auth {
         AuthMode::Trust => {
@@ -4170,6 +4432,23 @@ fn authorize_pg_sql(
     ctx: &WorkerCtx<'_>,
     sql: &str,
 ) -> PgAuthzAction {
+    if let Some(pg_tls) = &ctx.cfg.pg_tls
+        && slot.tls_upgraded
+        && pg_tls.check_tls_session(&mut aux.tls_meta).is_err()
+    {
+        ctx.forward_pool
+            .on_identity_epoch_change(ctx.identity.epoch(), Some(slot.identity.tenant_id));
+        encode_error_response(
+            "FATAL",
+            SqlState::InvalidPassword,
+            "certificate revoked",
+            None,
+            &mut slot.write_buf,
+        );
+        aux.closing = true;
+        return PgAuthzAction::Revoked;
+    }
+
     let enforce = ctx.cfg.auth.is_identity();
     if enforce {
         let id_snap = ctx.identity.snapshot_guard();
@@ -5031,19 +5310,38 @@ fn accept_pending_l4(
     listener: &SockListener,
     l4_slab: &mut L4ConnSlab,
     l4_active_handles: &mut Vec<ConnHandle>,
-    require_auth: bool,
+    cfg: &ServerConfig,
+    tls_limiter: &Mutex<TlsHandshakeLimiter>,
     init_epoch: u64,
 ) {
-    use std::os::fd::IntoRawFd as _;
     while let Ok(Some((owned_fd, peer))) = listener.accept_nonblocking() {
         let raw_fd = owned_fd.into_raw_fd();
-        if let Some(handle) = l4_slab.allocate(raw_fd, peer.ip(), require_auth, init_epoch) {
-            l4_active_handles.push(handle);
-        } else {
-            // SAFETY: raw_fd is freshly accepted and not owned elsewhere.
-            unsafe {
-                libc::close(raw_fd);
+        // SAFETY: raw_fd is a newly accepted non-blocking TCP socket exclusively owned here.
+        let sock = unsafe { TcpStream::from_raw_fd(raw_fd) };
+        let (io, require_auth) = if let Some(l4_tls) = &cfg.l4_tls {
+            let rate_ok = tls_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_record_attempt(peer.ip(), wall_clock_ms());
+            if rate_ok.is_err() {
+                continue;
             }
+            let Ok((tls_conn, epoch)) = l4_tls.new_nonblocking_server_conn() else {
+                continue;
+            };
+            (
+                L4ConnIo::TlsHandshaking {
+                    sock,
+                    conn: Box::new(tls_conn),
+                    epoch,
+                },
+                true,
+            )
+        } else {
+            (L4ConnIo::Plain(sock), cfg.auth.is_identity())
+        };
+        if let Some(handle) = l4_slab.allocate(io, peer.ip(), require_auth, init_epoch) {
+            l4_active_handles.push(handle);
         }
     }
 }
@@ -5075,41 +5373,207 @@ fn drive_l4_connection(
     session_vars: &mut HashMap<String, String>,
     ctx: &mut WorkerCtx<'_>,
 ) -> bool {
-    let Some(conn) = l4_slab.get_mut(handle) else {
-        return true;
-    };
     if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
         return true;
     }
 
-    let mut peer_eof = false;
-    if (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-        let recv_slot = worker_arena.slot_mut(1).expect("l4 recv slot 1");
-        loop {
-            // SAFETY: conn.fd is valid and recv_slot is writable.
-            let n = unsafe {
-                libc::recv(
-                    conn.fd,
-                    recv_slot.as_mut_ptr().cast::<libc::c_void>(),
-                    recv_slot.len(),
-                    0,
-                )
-            };
-            if n == 0 {
-                peer_eof = true;
-                break;
-            }
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::WouldBlock {
-                    break;
-                }
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
+    let is_handshaking = matches!(
+        l4_slab.get(handle).map(|c| &c.io),
+        Some(L4ConnIo::TlsHandshaking { .. })
+    );
+    if is_handshaking {
+        let mut hs_done = false;
+        let mut hs_failed = false;
+        let peer_ip;
+        {
+            let Some(conn) = l4_slab.get_mut(handle) else {
                 return true;
+            };
+            peer_ip = conn.peer_ip;
+            if let L4ConnIo::TlsHandshaking {
+                sock,
+                conn: tls_conn,
+                ..
+            } = &mut conn.io
+            {
+                loop {
+                    while tls_conn.wants_write() {
+                        match tls_conn.write_tls(sock) {
+                            Ok(0) => {
+                                hs_failed = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                hs_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if hs_failed {
+                        break;
+                    }
+                    if !tls_conn.is_handshaking() && !tls_conn.wants_write() {
+                        hs_done = true;
+                        break;
+                    }
+                    if !tls_conn.wants_read() {
+                        break;
+                    }
+                    match tls_conn.read_tls(sock) {
+                        Ok(0) => {
+                            hs_failed = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            if tls_conn.process_new_packets().is_err() {
+                                let _ = tls_conn.write_tls(sock);
+                                hs_failed = true;
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            hs_failed = true;
+                            break;
+                        }
+                    }
+                }
             }
-            conn.read_buf.extend_from_slice(&recv_slot[..n as usize]);
+        }
+        if hs_failed {
+            ctx.tls_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(peer_ip, wall_clock_ms());
+            return true;
+        }
+        if !hs_done {
+            return false;
+        }
+        let Some(l4_tls) = &ctx.cfg.l4_tls else {
+            return true;
+        };
+        let Some(mut owned) = l4_slab.take_for_upgrade(handle) else {
+            return true;
+        };
+        let L4ConnIo::TlsHandshaking {
+            sock,
+            conn: tls_conn,
+            epoch,
+        } = owned.io
+        else {
+            l4_slab.restore_taken(handle, owned);
+            return true;
+        };
+
+        let peer_cert = match tls_conn.peer_certificates().and_then(|c| c.first()) {
+            Some(leaf) => match parse_peer_cert_der(leaf.as_ref()) {
+                Ok(parsed) => Some(parsed),
+                Err(_) => {
+                    ctx.tls_limiter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_failure(peer_ip, wall_clock_ms());
+                    l4_slab.finish_release_taken(handle);
+                    return true;
+                }
+            },
+            None => None,
+        };
+        if let Some(ref pc) = peer_cert
+            && l4_tls.is_serial_revoked(&pc.serial)
+        {
+            ctx.tls_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(peer_ip, wall_clock_ms());
+            l4_slab.finish_release_taken(handle);
+            return true;
+        }
+
+        match l4_tls.client_auth_mode() {
+            ClientAuthMode::MtlsCertIdentity => {
+                let username = peer_cert
+                    .as_ref()
+                    .and_then(|c| c.extract_identity_username());
+                let resolved = username.and_then(|u| {
+                    let id_snap = ctx.identity.snapshot_guard();
+                    id_snap
+                        .authenticate_user_lookup(u)
+                        .and_then(|(uid, _, _, _, _, _)| id_snap.refresh_session(uid).ok())
+                });
+                let Some(cache) = resolved else {
+                    ctx.tls_limiter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_failure(peer_ip, wall_clock_ms());
+                    l4_slab.finish_release_taken(handle);
+                    return true;
+                };
+                owned.l4_identity = cache;
+                owned.l4_authenticated = true;
+            }
+            ClientAuthMode::MtlsWithScram => {
+                if peer_cert.is_none() {
+                    ctx.tls_limiter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_failure(peer_ip, wall_clock_ms());
+                    l4_slab.finish_release_taken(handle);
+                    return true;
+                }
+                owned.l4_authenticated = false;
+            }
+            ClientAuthMode::None => {
+                owned.l4_authenticated = !ctx.cfg.auth.is_identity();
+            }
+        }
+
+        let upgraded = if l4_tls.ktls_enabled() {
+            match try_upgrade_server_to_ktls(sock, *tls_conn) {
+                Ok(KtlsUpgrade::Offloaded(tcp)) => Ok(TlsStream::Ktls(tcp)),
+                Ok(KtlsUpgrade::Fallback(tcp, c)) => Ok(TlsStream::UserspaceServer(Box::new(
+                    rustls::StreamOwned::new(c, tcp),
+                ))),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(TlsStream::UserspaceServer(Box::new(
+                rustls::StreamOwned::new(*tls_conn, sock),
+            )))
+        };
+        let Ok(tls_stream) = upgraded else {
+            ctx.tls_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(peer_ip, wall_clock_ms());
+            l4_slab.finish_release_taken(handle);
+            return true;
+        };
+
+        ctx.tls_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_success(peer_ip);
+        owned.tls_meta = TlsSessionMeta::new(epoch, peer_cert.as_ref());
+        owned.io = L4ConnIo::Tls(tls_stream);
+        l4_slab.restore_taken(handle, owned);
+    }
+
+    let Some(conn) = l4_slab.get_mut(handle) else {
+        return true;
+    };
+
+    let mut peer_eof = false;
+    if is_handshaking || (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+        let recv_slot = worker_arena.slot_mut(1).expect("l4 recv slot 1");
+        match read_l4_io(&mut conn.io, recv_slot, &mut conn.read_buf) {
+            Ok(eof) => peer_eof = eof,
+            Err(()) => return true,
         }
     }
 
@@ -5129,6 +5593,75 @@ fn drive_l4_connection(
     }
 
     peer_eof && !conn.awaiting_writer && conn.unread().is_empty() && !conn.has_pending_write()
+}
+
+fn read_l4_io(
+    io: &mut L4ConnIo,
+    recv_slot: &mut [u8],
+    out: &mut Vec<u8>,
+) -> std::result::Result<bool, ()> {
+    match io {
+        L4ConnIo::Plain(tcp) | L4ConnIo::Tls(TlsStream::Ktls(tcp)) => {
+            let fd = tcp.as_raw_fd();
+            loop {
+                // SAFETY: fd is a valid non-blocking socket and recv_slot is writable.
+                let n = unsafe {
+                    libc::recv(
+                        fd,
+                        recv_slot.as_mut_ptr().cast::<libc::c_void>(),
+                        recv_slot.len(),
+                        0,
+                    )
+                };
+                if n == 0 {
+                    return Ok(true);
+                }
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == ErrorKind::WouldBlock {
+                        return Ok(false);
+                    }
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(());
+                }
+                out.extend_from_slice(&recv_slot[..n as usize]);
+            }
+        }
+        L4ConnIo::Tls(TlsStream::UserspaceServer(s)) => {
+            loop {
+                match s.conn.reader().read(recv_slot) {
+                    Ok(0) => return Ok(true),
+                    Ok(m) => out.extend_from_slice(&recv_slot[..m]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => return Err(()),
+                }
+            }
+            loop {
+                match s.conn.read_tls(&mut s.sock) {
+                    Ok(0) => return Ok(true),
+                    Ok(_) => {
+                        if s.conn.process_new_packets().is_err() {
+                            return Err(());
+                        }
+                        loop {
+                            match s.conn.reader().read(recv_slot) {
+                                Ok(0) => return Ok(true),
+                                Ok(m) => out.extend_from_slice(&recv_slot[..m]),
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                Err(_) => return Err(()),
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(()),
+                }
+            }
+        }
+        L4ConnIo::Tls(TlsStream::UserspaceClient(_)) | L4ConnIo::TlsHandshaking { .. } => Ok(false),
+    }
 }
 
 fn handle_l4_writer_reply(
@@ -5277,6 +5810,23 @@ fn process_l4_frames(
 
         let mut close_now = false;
         let mut dispatched_writer = false;
+
+        if let Some(l4_tls) = &ctx.cfg.l4_tls
+            && l4_tls.check_tls_session(&mut conn.tls_meta).is_err()
+        {
+            ctx.forward_pool
+                .on_identity_epoch_change(ctx.identity.epoch(), Some(conn.l4_identity.tenant_id));
+            close_now = send_l4_error_chunk(
+                conn,
+                req_id,
+                CHUNK_FLAG_EOS_ABORT | CHUNK_FLAG_PRIORITY_OLTP,
+                "certificate revoked",
+                chunk_slot,
+            );
+            conn.closing = true;
+            conn.consume_read(frame_len);
+            return close_now;
+        }
 
         let enforce_identity = ctx.cfg.auth.is_identity();
         if enforce_identity
@@ -5893,31 +6443,70 @@ fn send_l4_chunk_payload(
 }
 
 fn write_l4_frame(conn: &mut L4Conn, frame: &[u8]) -> bool {
-    if !conn.has_pending_write() {
-        match write_fd_nonblocking(conn.fd, frame) {
-            Ok(written) => {
-                if written == frame.len() {
-                    return false;
+    match &conn.io {
+        L4ConnIo::Plain(tcp) | L4ConnIo::Tls(TlsStream::Ktls(tcp)) => {
+            if !conn.has_pending_write() {
+                match write_fd_nonblocking(tcp.as_raw_fd(), frame) {
+                    Ok(written) => {
+                        if written == frame.len() {
+                            return false;
+                        }
+                        conn.write_buf.clear();
+                        conn.write_pos = 0;
+                        conn.write_buf.extend_from_slice(&frame[written..]);
+                        return false;
+                    }
+                    Err(_) => return true,
                 }
-                conn.write_buf.clear();
-                conn.write_pos = 0;
-                conn.write_buf.extend_from_slice(&frame[written..]);
-                return false;
             }
-            Err(_) => return true,
+            conn.write_buf.extend_from_slice(frame);
+            false
         }
+        L4ConnIo::Tls(TlsStream::UserspaceServer(_)) => {
+            conn.write_buf.extend_from_slice(frame);
+            flush_l4_conn(conn).is_err()
+        }
+        L4ConnIo::Tls(TlsStream::UserspaceClient(_)) | L4ConnIo::TlsHandshaking { .. } => true,
     }
-    conn.write_buf.extend_from_slice(frame);
-    false
 }
 
 fn flush_l4_conn(conn: &mut L4Conn) -> Result<()> {
-    while conn.write_pos < conn.write_buf.len() {
-        let written = write_fd_nonblocking(conn.fd, &conn.write_buf[conn.write_pos..])?;
-        if written == 0 {
-            break;
+    match &mut conn.io {
+        L4ConnIo::Plain(tcp) | L4ConnIo::Tls(TlsStream::Ktls(tcp)) => {
+            let fd = tcp.as_raw_fd();
+            while conn.write_pos < conn.write_buf.len() {
+                let written = write_fd_nonblocking(fd, &conn.write_buf[conn.write_pos..])?;
+                if written == 0 {
+                    break;
+                }
+                conn.write_pos += written;
+            }
         }
-        conn.write_pos += written;
+        L4ConnIo::Tls(TlsStream::UserspaceServer(s)) => loop {
+            while s.conn.wants_write() {
+                match s.conn.write_tls(&mut s.sock) {
+                    Ok(0) => {
+                        return Err(ZenonError::Io(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "l4 tls socket closed during write",
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(ZenonError::Io(e)),
+                }
+            }
+            if s.conn.wants_write() || conn.write_pos >= conn.write_buf.len() {
+                break;
+            }
+            let n = s.conn.writer().write(&conn.write_buf[conn.write_pos..])?;
+            if n == 0 {
+                break;
+            }
+            conn.write_pos += n;
+        },
+        L4ConnIo::Tls(TlsStream::UserspaceClient(_)) | L4ConnIo::TlsHandshaking { .. } => {}
     }
     if conn.write_pos >= conn.write_buf.len() {
         conn.write_buf.clear();
@@ -5926,6 +6515,7 @@ fn flush_l4_conn(conn: &mut L4Conn) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_shadow_worker(
     core: CoreId,
     shutdown: Arc<AtomicBool>,
@@ -5933,6 +6523,8 @@ fn run_shadow_worker(
     writer_wake: Arc<WriterWake>,
     seal_threshold: usize,
     interval: Duration,
+    sighup_flag: Option<&'static AtomicBool>,
+    tls_engines: Vec<Arc<TlsEngine>>,
 ) {
     let _ = configure_shadow_thread(core);
     let step = Duration::from_millis(25);
@@ -5942,6 +6534,13 @@ fn run_shadow_worker(
         thread::sleep(step);
         if shutdown.load(Ordering::Acquire) {
             break;
+        }
+        if let Some(flag) = sighup_flag
+            && flag.swap(false, Ordering::AcqRel)
+        {
+            for eng in &tls_engines {
+                let _ = eng.reload_from_files();
+            }
         }
         if last_run.elapsed() >= interval {
             last_run = Instant::now();

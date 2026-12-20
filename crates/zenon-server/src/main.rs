@@ -2,12 +2,17 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use zenon_core::probe::bootstrap_probe;
 use zenon_server::{
     AuthMode, NodeId, ServerConfig, ZenonServer, parse_peer_specs, parse_topology_mode,
+};
+use zenon_tls::{
+    ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths,
 };
 use zenon_wire::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 
@@ -23,6 +28,16 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
     let mut user = String::from("zenon");
     let mut password = String::new();
     let mut root_password: Option<String> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_client_ca: Option<PathBuf> = None;
+    let mut tls_client_auth = ClientAuthMode::None;
+    let mut enable_ktls = bootstrap_probe()
+        .map(|p| p.kernel.ktls_available)
+        .unwrap_or(false);
+    let mut peer_tls_cert: Option<PathBuf> = None;
+    let mut peer_tls_key: Option<PathBuf> = None;
+    let mut peer_tls_ca: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -46,7 +61,16 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --peer-listen <addr>     Peer mesh TCP listen address\n\
                      \x20 --peers <specs>          Peers: id=peer_addr:client_addr:role,...\n\
                      \x20 --peer-psk <secret>      Optional pre-shared key for peer authentication\n\
-                     \x20 --max-staleness-ms <ms>  Bounded staleness for follower/learner reads (default 5000)"
+                     \x20 --max-staleness-ms <ms>  Bounded staleness for follower/learner reads (default 5000)\n\
+                     \x20 --tls-cert <path>        Server TLS 1.3 certificate PEM path (L4 + PGv3)\n\
+                     \x20 --tls-key <path>         Server TLS 1.3 private key PEM path\n\
+                     \x20 --tls-client-ca <path>   Client CA PEM path for mTLS\n\
+                     \x20 --tls-client-auth <mode> Client auth: none|mtls-scram|mtls-cert (default none)\n\
+                     \x20 --tls-ktls               Enable Linux kTLS offload (auto-detected by default)\n\
+                     \x20 --no-ktls                Disable Linux kTLS offload\n\
+                     \x20 --peer-tls-cert <path>   Peer mesh mTLS certificate PEM path\n\
+                     \x20 --peer-tls-key <path>    Peer mesh mTLS private key PEM path\n\
+                     \x20 --peer-tls-ca <path>     Cluster CA PEM path for peer mesh mTLS"
                 );
                 process::exit(0);
             }
@@ -140,8 +164,101 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                     .parse::<u64>()
                     .map_err(|e| format!("invalid --max-staleness-ms '{val}': {e}"))?;
             }
+            "--tls-cert" => {
+                let val = args.next().ok_or("--tls-cert requires a path")?;
+                tls_cert = Some(PathBuf::from(val));
+            }
+            "--tls-key" => {
+                let val = args.next().ok_or("--tls-key requires a path")?;
+                tls_key = Some(PathBuf::from(val));
+            }
+            "--tls-client-ca" => {
+                let val = args.next().ok_or("--tls-client-ca requires a path")?;
+                tls_client_ca = Some(PathBuf::from(val));
+            }
+            "--tls-client-auth" => {
+                let val = args
+                    .next()
+                    .ok_or("--tls-client-auth requires none|mtls-scram|mtls-cert")?
+                    .to_ascii_lowercase();
+                tls_client_auth = match val.as_str() {
+                    "none" => ClientAuthMode::None,
+                    "mtls-scram" => ClientAuthMode::MtlsWithScram,
+                    "mtls-cert" => ClientAuthMode::MtlsCertIdentity,
+                    other => {
+                        return Err(format!(
+                            "unsupported --tls-client-auth '{other}' (expected none|mtls-scram|mtls-cert)"
+                        ));
+                    }
+                };
+            }
+            "--tls-ktls" => {
+                enable_ktls = true;
+            }
+            "--no-ktls" => {
+                enable_ktls = false;
+            }
+            "--peer-tls-cert" => {
+                let val = args.next().ok_or("--peer-tls-cert requires a path")?;
+                peer_tls_cert = Some(PathBuf::from(val));
+            }
+            "--peer-tls-key" => {
+                let val = args.next().ok_or("--peer-tls-key requires a path")?;
+                peer_tls_key = Some(PathBuf::from(val));
+            }
+            "--peer-tls-ca" => {
+                let val = args.next().ok_or("--peer-tls-ca requires a path")?;
+                peer_tls_ca = Some(PathBuf::from(val));
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+
+    if tls_cert.is_some() || tls_key.is_some() {
+        let cert_path = tls_cert.ok_or("--tls-cert is required when --tls-key is set")?;
+        let key_path = tls_key.ok_or("--tls-key is required when --tls-cert is set")?;
+        let paths = TlsFilePaths {
+            cert_path,
+            key_path,
+            client_ca_path: tls_client_ca,
+            peer_ca_path: None,
+        };
+        let l4_engine = TlsEngine::from_files(
+            paths.clone(),
+            tls_client_auth,
+            vec![ALPN_ZENON_L4.to_vec()],
+            enable_ktls,
+        )
+        .map_err(|e| format!("failed to initialize L4 TLS engine: {e}"))?;
+        let pg_engine = TlsEngine::from_files(
+            paths,
+            tls_client_auth,
+            vec![ALPN_POSTGRESQL.to_vec()],
+            enable_ktls,
+        )
+        .map_err(|e| format!("failed to initialize PGv3 TLS engine: {e}"))?;
+        cfg.l4_tls = Some(Arc::new(l4_engine));
+        cfg.pg_tls = Some(Arc::new(pg_engine));
+    }
+
+    if peer_tls_cert.is_some() || peer_tls_key.is_some() || peer_tls_ca.is_some() {
+        let cert_path = peer_tls_cert.ok_or("--peer-tls-cert is required for peer mTLS")?;
+        let key_path = peer_tls_key.ok_or("--peer-tls-key is required for peer mTLS")?;
+        let ca_path = peer_tls_ca.ok_or("--peer-tls-ca is required for peer mTLS")?;
+        let paths = TlsFilePaths {
+            cert_path,
+            key_path,
+            client_ca_path: Some(ca_path.clone()),
+            peer_ca_path: Some(ca_path),
+        };
+        let peer_engine = TlsEngine::from_files(
+            paths,
+            ClientAuthMode::MtlsCertIdentity,
+            vec![ALPN_ZENON_PEER.to_vec()],
+            enable_ktls,
+        )
+        .map_err(|e| format!("failed to initialize peer TLS engine: {e}"))?;
+        cfg.peer_tls = Some(Arc::new(peer_engine));
     }
 
     cfg.auth = match auth_kind.as_str() {

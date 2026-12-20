@@ -8,8 +8,10 @@ rust-version.workspace = true
 zenon-core = { workspace = true }
 zenon-wal = { workspace = true }
 zenon-topology = { workspace = true }
+zenon-tls = { workspace = true }
 
 [dev-dependencies]
+rustls-pemfile = { workspace = true }
 serde_json = { workspace = true }
 zenon-storage = { workspace = true }
 zenon-identity = { workspace = true }

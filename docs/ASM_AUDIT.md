@@ -663,3 +663,75 @@ _RNvNtCs23m2oNsKI0v_14zenon_identity5store19check_base_perm_asm:
 ### Minor Optimization Observations (`zenon-identity/src/store.rs`)
 1. **Low (`check_perm_asm`) — Unconditional 6-register callee-saved prologue on Tier-1 fast path**: Because the Tier-2 `table_perms` binary search and two cold `Err(ZenonError::AuthFailed(String))` allocs (`17B` + `23B`) live inline in `check_perm_asm`, even a Tier-1 `base_mask` hit executes `pushq`/`popq` of 6 callee-saved registers (`rbp, r15..r12, rbx`). Outlining the Tier-2 lookup / cold error builders as `#[cold] #[inline(never)]` would make the Tier-1 fast path a shrink-wrapped leaf path.
 2. **Low (`IdentitySnapshot::table_mask`, L180)** — Redundant bounds check after `binary_search_by_key`: `self.table_perms[idx].table_mask` emits 1 cold `cmpq; jae panic_bounds_check` in both `check_perm_asm` (`.LBB164_26`) and `effective_mask` (`.LBB0_31`); `self.table_perms.get(idx)?.table_mask` avoids the panic stub.
+
+---
+
+## Phase 6 — zenon-tls x86-64-v3 Hot-Path ASM Audit
+
+### Reproduction Command & Methodology
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-tls --release --lib -- --emit asm
+```
+Audited artifacts: `target/release/deps/zenon_tls-*.s` (`check_tls_epoch_asm`, `TlsEngine::check_tls_session`) and an out-of-tree isolated `#[inline(never)]` probe compiled with identical flags (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`) for `#[inline] TlsEngine::is_serial_revoked`.
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | Cold Deallocs / Drops | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-tls` | `engine::check_tls_epoch_asm` | 6 | 0 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `cmpq`, `movzbl`, `sete`, `xorb`, `orb` | **PASS** (6 insns `< 10`, 100% branchless, 0 alloc, 0 spill, 0 lock, 0 bounds) |
+| `zenon-tls` | `TlsEngine::check_tls_session` | 128 | 1 *(cold `Err` only)* | 1 *(`Arc::drop_slow`)* | 0 | 0 | 0 | 8 / 8 *(slow path)* | 0 / 3 | 0 / 0 | 2 *(0 on fast path; slow `ArcSwap` drop)* | Pure TSO `movq` Acquire + `cmpq; je` fast path; AVX `vpxor`/`vpor`/`vptest` on slow path | **PASS** (epoch match skips `ArcSwap` & bsearch completely, 0 happy-path allocs, 0 fast-path locks) |
+| `zenon-tls` | `TlsEngine::is_serial_revoked` *(probe)* | 143 | 0 | 1 *(`Arc::drop_slow`)* | 0 | 0 | 0 | 8 / 5 | 0 / 2 | 0 / 0 | 2 *(`ArcSwap` hybrid guard drop)* | Contiguous 21B stride `CertSerial` `cmovneq` bsearch + AVX `vmovdqu`/`vpxor`/`vpor`/`vptest` | **PASS** (contiguous sorted `CertSerial` bsearch, 0 allocs, 0 mutex/spinlocks) |
+
+*Note:* `audit_asm.py` reported `0` explicit `syscall` instructions across all 3 symbols. In `check_tls_session` and `is_serial_revoked`, the `2` `lock` instructions (`lock cmpxchgq %rcx, (%rdx)` + fallback `lock decq`) belong strictly to `arc_swap`'s lock-free `HybridProtection` guard release when reading `ArcSwap<Vec<CertSerial>>` (bypassed entirely on `check_tls_session`'s epoch-match fast path).
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `check_tls_epoch_asm` (6 instructions total, 100% branchless, 0 spills, 0 allocs, 0 locks)
+```asm
+_RNvNtCshuUq38Ww25p_9zenon_tls6engine19check_tls_epoch_asm:
+	cmpq	%rsi, (%rdi)           # meta.cached_tls_epoch == current_epoch
+	movzbl	29(%rdi), %eax         # meta.has_peer_cert
+	sete	%cl                    # epoch_match
+	xorb	$1, %al                # !has_peer_cert
+	orb	%cl, %al               # !has_peer_cert || epoch_match
+	retq
+```
+
+#### `TlsEngine::check_tls_session` — Fast-Path Epoch Match Short-Circuit (0 `lock`s, 0 allocs, skips `ArcSwap` & binary search)
+```asm
+	cmpb	$0, 29(%rdx)           # !meta.has_peer_cert
+	je	.LBB82_1               # -> Ok(()) immediately
+	movq	136(%rsi), %r12        # self.epoch.load(Ordering::Acquire) -> pure TSO movq
+	cmpq	%r12, (%rdx)           # == meta.cached_tls_epoch
+	je	.LBB82_1               # -> Ok(()) immediately (skips ArcSwap + binary search)
+```
+
+#### `TlsEngine::is_serial_revoked` — Contiguous 21-Byte Sorted `CertSerial` Binary Search + AVX Final Match
+```asm
+.LBB3_24:                              # binary search over contiguous &[CertSerial] (stride 21B)
+	movq	%rbx, %r14
+	shrq	%r14
+	leaq	(%r14,%r15), %r12
+	leaq	(%r12,%r12,4), %rax
+	leaq	(%r12,%rax,4), %rdi    # idx * 21
+	cmpb	%bpl, (%r13,%rdi)      # compare serial.len
+	seta	%al
+	jne	.LBB3_26
+	...
+.LBB3_19:                              # final 20-byte AVX equality check
+	vmovdqu	1(%r13), %xmm0
+	vmovd	17(%r13), %xmm1
+	movq	56(%rsp), %rax
+	vmovd	17(%rax), %xmm2
+	vpxor	%xmm2, %xmm1, %xmm1
+	vpxor	1(%rax), %xmm0, %xmm0
+	vpor	%xmm0, %xmm1, %xmm0
+	vptest	%xmm0, %xmm0
+	sete	%bl
+```
+
+### Minor Low-Severity Observation (`zenon-tls/src/engine.rs:399-412`)
+- **Low (`TlsEngine::check_tls_session`) — Unconditional 6-register prologue on fast path**: Because the slow revocation check (`ArcSwap::load` + `CertSerial` binary search + cold 19B `"certificate revoked"` error alloc) is inlined into `check_tls_session`, the epoch-match fast path executes `pushq`/`popq` of 6 callee-saved regs + `subq $72, %rsp`. Outlining lines 407–410 into a `#[cold] #[inline(never)]` helper would let the fast path shrink-wrap to a zero-frame leaf path.

@@ -1,0 +1,16 @@
+[package]
+name = "zenon-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+arc-swap = { workspace = true }
+hashbrown = { workspace = true }
+libc = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
+base64 = { workspace = true }

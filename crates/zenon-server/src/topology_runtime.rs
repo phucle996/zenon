@@ -15,6 +15,7 @@ use zenon_planner::OutputCol;
 use zenon_pool::{
     PoolMode, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager, set_current_thread_lane,
 };
+use zenon_tls::TlsEngine;
 use zenon_topology::{
     AllowAllAuth, ConfChangeOp, FailureDomain, LinuxPeerMesh, LogEntry, META_TABLET_ID,
     MetaCommand, MetaState, MultiRaftCore, NodeId, NodeInfo, PeerMsgType, PlacementDriver,
@@ -386,22 +387,25 @@ impl PeerTransport {
         listen_addr: SocketAddr,
         psk: Option<&[u8]>,
         seed: u64,
+        peer_tls: Option<Arc<TlsEngine>>,
     ) -> Result<Self> {
         match psk {
             Some(secret) => {
                 let auth = PreSharedKeyAuth::new(secret)?;
-                Ok(Self::Psk(LinuxPeerMesh::new(
+                Ok(Self::Psk(LinuxPeerMesh::new_with_tls(
                     local_node,
                     listen_addr,
                     auth,
                     seed,
+                    peer_tls,
                 )?))
             }
-            None => Ok(Self::AllowAll(LinuxPeerMesh::new(
+            None => Ok(Self::AllowAll(LinuxPeerMesh::new_with_tls(
                 local_node,
                 listen_addr,
                 AllowAllAuth,
                 seed,
+                peer_tls,
             )?)),
         }
     }
@@ -488,6 +492,7 @@ impl ClusterRuntime {
             listen_peer_addr,
             cfg.peer_psk.as_deref(),
             seed.wrapping_add(1),
+            cfg.peer_tls.clone(),
         )?;
         let actual_peer_addr = transport.local_addr();
 

@@ -885,6 +885,164 @@ mod tests {
     }
 
     #[test]
+    fn peer_mesh_mtls_spoofing_and_revocation() {
+        use std::sync::Arc;
+        use zenon_core::bootstrap_probe;
+        use zenon_tls::{ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsPemBundle, pki_gen};
+
+        let enable_ktls = bootstrap_probe()
+            .map(|p| p.kernel.ktls_available)
+            .unwrap_or(false);
+        let ca = pki_gen::generate_ca("zenon-mesh-ca").unwrap();
+        let node1 = pki_gen::issue_leaf(
+            &ca,
+            1001,
+            "node-1",
+            &["node-1.zenon.internal", "localhost"],
+            &["spiffe://zenon/node/1"],
+            true,
+        )
+        .unwrap();
+        let node2 = pki_gen::issue_leaf(
+            &ca,
+            1002,
+            "node-2",
+            &["node-2.zenon.internal", "localhost"],
+            &["spiffe://zenon/node/2"],
+            true,
+        )
+        .unwrap();
+        let rogue99 = pki_gen::issue_leaf(
+            &ca,
+            1099,
+            "node-99",
+            &["node-99.zenon.internal", "localhost"],
+            &["spiffe://zenon/node/99"],
+            true,
+        )
+        .unwrap();
+
+        let mk_engine = |leaf: &pki_gen::GeneratedLeaf| {
+            Arc::new(
+                TlsEngine::from_pem(
+                    &TlsPemBundle {
+                        cert_pem: leaf.cert_pem.clone(),
+                        key_pem: leaf.key_pem.clone(),
+                        client_ca_pem: Some(ca.cert_pem.clone()),
+                        peer_ca_pem: Some(ca.cert_pem.clone()),
+                    },
+                    ClientAuthMode::MtlsCertIdentity,
+                    vec![ALPN_ZENON_PEER.to_vec()],
+                    enable_ktls,
+                )
+                .unwrap(),
+            )
+        };
+
+        let tls1 = mk_engine(&node1);
+        let tls2 = mk_engine(&node2);
+        let tls_rogue = mk_engine(&rogue99);
+
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let mut mesh1 =
+            LinuxPeerMesh::new_with_tls(NodeId(1), loopback, AllowAllAuth, 11, Some(tls1)).unwrap();
+        let mut mesh2 = LinuxPeerMesh::new_with_tls(
+            NodeId(2),
+            loopback,
+            AllowAllAuth,
+            12,
+            Some(Arc::clone(&tls2)),
+        )
+        .unwrap();
+        let mut mesh_rogue =
+            LinuxPeerMesh::new_with_tls(NodeId(1), loopback, AllowAllAuth, 13, Some(tls_rogue))
+                .unwrap();
+
+        mesh1.register_peer(NodeId(2), mesh2.local_addr());
+        mesh2.register_peer(NodeId(1), mesh1.local_addr());
+        mesh_rogue.register_peer(NodeId(2), mesh2.local_addr());
+
+        let mut frame = Vec::new();
+        encode_peer_frame(PeerMsgType::RaftMsg, NodeId(1), b"mtls-raft", &mut frame).unwrap();
+        mesh1.send_to(NodeId(2), &frame).unwrap();
+
+        let mut rogue_frame = Vec::new();
+        encode_peer_frame(
+            PeerMsgType::RaftMsg,
+            NodeId(1),
+            b"spoofed",
+            &mut rogue_frame,
+        )
+        .unwrap();
+        let _ = mesh_rogue.send_to(NodeId(2), &rogue_frame);
+
+        let mut recv2 = Vec::new();
+        let mut recv1 = Vec::new();
+        let mut recv_r = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while recv2.is_empty() && Instant::now() < deadline {
+            let _ = mesh1.poll_incoming(&mut recv1);
+            let _ = mesh_rogue.poll_incoming(&mut recv_r);
+            mesh2.poll_incoming(&mut recv2).unwrap();
+            if recv2.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(recv2.len(), 1);
+        assert_eq!(recv2[0].0, NodeId(1));
+        let (hdr, payload, _) = decode_peer_frame(&recv2[0].1).unwrap();
+        assert_eq!(hdr.from_node, NodeId(1));
+        assert_eq!(payload, b"mtls-raft");
+
+        let mut bad_from = Vec::new();
+        encode_peer_frame(PeerMsgType::RaftMsg, NodeId(3), b"bad-node", &mut bad_from).unwrap();
+        let _ = mesh1.send_to(NodeId(2), &bad_from);
+        for _ in 0..10 {
+            let _ = mesh1.poll_incoming(&mut recv1);
+            mesh2.poll_incoming(&mut recv2).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(recv2.len(), 1);
+
+        mesh1.register_peer(NodeId(2), mesh2.local_addr());
+        let mut frame2 = Vec::new();
+        encode_peer_frame(
+            PeerMsgType::RaftMsg,
+            NodeId(1),
+            b"before-revoke",
+            &mut frame2,
+        )
+        .unwrap();
+        mesh1.send_to(NodeId(2), &frame2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while recv2.len() < 2 && Instant::now() < deadline {
+            let _ = mesh1.poll_incoming(&mut recv1);
+            mesh2.poll_incoming(&mut recv2).unwrap();
+            if recv2.len() < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(recv2.len(), 2);
+
+        tls2.revoke_serial(node1.serial);
+        let mut frame3 = Vec::new();
+        encode_peer_frame(
+            PeerMsgType::RaftMsg,
+            NodeId(1),
+            b"after-revoke",
+            &mut frame3,
+        )
+        .unwrap();
+        let _ = mesh1.send_to(NodeId(2), &frame3);
+        for _ in 0..15 {
+            let _ = mesh1.poll_incoming(&mut recv1);
+            mesh2.poll_incoming(&mut recv2).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(recv2.len(), 2);
+    }
+
+    #[test]
     fn meta_raft_identity_op() {
         let cfg = RaftConfig::default();
         let reps = vec![

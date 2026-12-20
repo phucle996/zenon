@@ -1,11 +1,13 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use zenon_core::{crc32c, crc32c_append};
+use zenon_tls::{ALPN_ZENON_L4, ClientAuthMode, TlsEngine, TlsPemBundle, TlsStream, pki_gen};
 
 const L4_REQ_MAGIC: u32 = 0x5A4C_3452;
 const L4_REQ_HEADER_SIZE: usize = 24;
@@ -26,21 +28,61 @@ const OP_AUTH_PASSWORD: u8 = 8;
 
 const BENCH_TABLE: &[u8] = b"bench_oltp";
 
+enum L4Io {
+    Plain(TcpStream),
+    Tls(TlsStream),
+}
+
+impl Read for L4Io {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for L4Io {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
 struct L4Conn {
-    stream: TcpStream,
+    stream: L4Io,
+    ktls_active: bool,
     next_req_id: u32,
     req_buf: Vec<u8>,
     resp_buf: Vec<u8>,
 }
 
 impl L4Conn {
-    fn connect(addr: &str) -> std::io::Result<Self> {
+    fn connect(addr: &str, tls: Option<&TlsEngine>, sni: &str) -> std::io::Result<Self> {
         let stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        let (io, ktls_active) = if let Some(engine) = tls {
+            let accepted = engine
+                .connect_blocking(stream, sni)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            (L4Io::Tls(accepted.stream), accepted.ktls_active)
+        } else {
+            (L4Io::Plain(stream), false)
+        };
         Ok(Self {
-            stream,
+            stream: io,
+            ktls_active,
             next_req_id: 1,
             req_buf: vec![0u8; CHUNK_SLOT_BYTES],
             resp_buf: vec![0u8; CHUNK_SLOT_BYTES],
@@ -401,6 +443,12 @@ fn main() {
     let mut duration_s = 10u64;
     let mut workload = "point_select".to_string();
     let mut proto = "pgv3".to_string();
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_sni = "zenon-gw.local".to_string();
+    let mut tls_ktls = false;
+    let mut gen_pki_dir: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -446,10 +494,92 @@ fn main() {
                 i += 1;
                 proto = args[i].to_ascii_lowercase();
             }
+            "--tls-ca" => {
+                i += 1;
+                tls_ca = Some(PathBuf::from(&args[i]));
+            }
+            "--tls-cert" => {
+                i += 1;
+                tls_cert = Some(PathBuf::from(&args[i]));
+            }
+            "--tls-key" => {
+                i += 1;
+                tls_key = Some(PathBuf::from(&args[i]));
+            }
+            "--tls-sni" => {
+                i += 1;
+                tls_sni = args[i].clone();
+            }
+            "--tls-ktls" => {
+                tls_ktls = true;
+            }
+            "--gen-bench-pki" => {
+                i += 1;
+                gen_pki_dir = Some(PathBuf::from(&args[i]));
+            }
             _ => {}
         }
         i += 1;
     }
+
+    if let Some(dir) = gen_pki_dir {
+        std::fs::create_dir_all(&dir).expect("create pki dir");
+        let ca = pki_gen::generate_ca("zenon-bench-ca").expect("gen ca");
+        let srv = pki_gen::issue_leaf(
+            &ca,
+            10,
+            "zenon-gw.local",
+            &["zenon-gw.local", "localhost"],
+            &["spiffe://zenon/node/1"],
+            false,
+        )
+        .expect("gen server cert");
+        let cli = pki_gen::issue_leaf(
+            &ca,
+            20,
+            "root",
+            &["localhost"],
+            &["spiffe://zenon/user/root"],
+            true,
+        )
+        .expect("gen client cert");
+        std::fs::write(dir.join("ca.pem"), &ca.cert_pem).expect("write ca.pem");
+        std::fs::write(dir.join("server.pem"), &srv.cert_pem).expect("write server.pem");
+        std::fs::write(dir.join("server.key"), &srv.key_pem).expect("write server.key");
+        std::fs::write(dir.join("client.pem"), &cli.cert_pem).expect("write client.pem");
+        std::fs::write(dir.join("client.key"), &cli.key_pem).expect("write client.key");
+        println!("{{\"pki_generated\":\"{}\"}}", dir.display());
+        return;
+    }
+
+    let l4_tls_engine: Option<Arc<TlsEngine>> = if let Some(ref ca_path) = tls_ca {
+        let ca_pem = std::fs::read(ca_path).expect("read --tls-ca");
+        let cert_pem = std::fs::read(
+            tls_cert
+                .as_ref()
+                .expect("--tls-cert required with --tls-ca"),
+        )
+        .expect("read --tls-cert");
+        let key_pem = std::fs::read(tls_key.as_ref().expect("--tls-key required with --tls-ca"))
+            .expect("read --tls-key");
+        let bundle = TlsPemBundle {
+            cert_pem,
+            key_pem,
+            client_ca_pem: None,
+            peer_ca_pem: Some(ca_pem),
+        };
+        Some(Arc::new(
+            TlsEngine::from_pem(
+                &bundle,
+                ClientAuthMode::None,
+                vec![ALPN_ZENON_L4.to_vec()],
+                tls_ktls,
+            )
+            .expect("build l4 client tls engine"),
+        ))
+    } else {
+        None
+    };
 
     let use_l4 = match proto.as_str() {
         "pgv3" => false,
@@ -464,7 +594,8 @@ fn main() {
     if workload == "setup" {
         let t0 = Instant::now();
         if use_l4 {
-            let mut conn = L4Conn::connect(&addr).expect("connect l4");
+            let mut conn =
+                L4Conn::connect(&addr, l4_tls_engine.as_deref(), &tls_sni).expect("connect l4");
             if let Some(ref pw) = password {
                 conn.auth_password(&user, pw).expect("l4 auth");
             }
@@ -527,6 +658,7 @@ fn main() {
     let stop = Arc::new(AtomicBool::new(false));
     let total_ops = Arc::new(AtomicU64::new(0));
     let total_errs = Arc::new(AtomicU64::new(0));
+    let ktls_conns = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::with_capacity(conns);
 
     let start = Instant::now();
@@ -536,9 +668,12 @@ fn main() {
         let database = database.clone();
         let password = password.clone();
         let workload = workload.clone();
+        let l4_tls_engine = l4_tls_engine.clone();
+        let tls_sni = tls_sni.clone();
         let stop = Arc::clone(&stop);
         let total_ops = Arc::clone(&total_ops);
         let total_errs = Arc::clone(&total_errs);
+        let ktls_conns = Arc::clone(&ktls_conns);
 
         handles.push(thread::spawn(move || {
             let mut lats = Vec::with_capacity(65_536);
@@ -546,8 +681,11 @@ fn main() {
             let mut scan_lats = Vec::with_capacity(4_096);
 
             if use_l4 {
-                let mut conn = match L4Conn::connect(&addr) {
+                let mut conn = match L4Conn::connect(&addr, l4_tls_engine.as_deref(), &tls_sni) {
                     Ok(mut c) => {
+                        if c.ktls_active {
+                            ktls_conns.fetch_add(1, Ordering::Relaxed);
+                        }
                         if let Some(ref pw) = password
                             && c.auth_password(&user, pw).is_err()
                         {
@@ -699,12 +837,13 @@ fn main() {
     let elapsed = start.elapsed().as_secs_f64();
     let ops = total_ops.load(Ordering::Relaxed);
     let errs = total_errs.load(Ordering::Relaxed);
+    let ktls = ktls_conns.load(Ordering::Relaxed);
     all_lats.sort_unstable();
     all_oltp.sort_unstable();
     all_scan.sort_unstable();
 
     println!(
-        "{{\"workload\":\"{workload}\",\"conns\":{conns},\"rows\":{rows},\"elapsed_s\":{elapsed:.3},\"ops\":{ops},\"errors\":{errs},\"qps\":{:.1},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p999_us\":{},\"oltp_p99_us\":{},\"scan_p99_us\":{}}}",
+        "{{\"workload\":\"{workload}\",\"conns\":{conns},\"rows\":{rows},\"ktls_conns\":{ktls},\"elapsed_s\":{elapsed:.3},\"ops\":{ops},\"errors\":{errs},\"qps\":{:.1},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p999_us\":{},\"oltp_p99_us\":{},\"scan_p99_us\":{}}}",
         (ops as f64) / elapsed,
         percentile_us(&all_lats, 0.50),
         percentile_us(&all_lats, 0.95),
