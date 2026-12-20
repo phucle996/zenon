@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
@@ -13,21 +13,23 @@ use zenon_core::{
     encode_key_into, hash_partition_bucket,
 };
 use zenon_env::StorageEnv;
-use zenon_sql::{
-    AggFuncAst, BatchCursor, BinOpAst, BoundExpr, CatalogProvider, ColumnVector, CompiledPlan,
-    DdlPlan, EvaluatedZonePred, ExecResult, InsertOutcome, NullMask, OutputCol, PartitionSpec,
-    PhysicalPlan, PlanCache, QueryBackend, TxControlPlan, TxExecResult, VectorBatch, ZoneOp,
-    eval_expr, execute_plan, plan_sql_cached, simd_filter_between_i64, simd_filter_eq_i64,
-    simd_filter_ge_i64, simd_filter_gt_i64, simd_filter_lt_i64,
+use zenon_planner::{
+    AggFuncAst, BinOpAst, BoundExpr, BoundOnConflict, CatalogProvider, CompiledPlan, DdlPlan,
+    OutputCol, PartitionSpec, PhysicalPlan, PlanCache, TxControlPlan, ZoneOp, plan_sql_cached,
 };
 use zenon_storage::{
     BucketRangeTable, ColdPaxPage, ColdPaxTablet, CowSnapshotManifest, PAX_PAGE_ROWS, PaxColumn,
     TableStore, Tablet, hash_bytes_u64,
 };
 use zenon_topology::RaftRole;
-use zenon_tx::{MaintenanceReport, RollupDef, TxManager, TxState};
 use zenon_wal::WalConfig;
 use zenon_wire::{FormatCode, PrebakedRowDesc, RowDescField, resolve_format};
+use zenon_worker::{
+    BatchCursor, ColumnVector, EvaluatedZonePred, ExecResult, InsertOutcome, MaintenanceReport,
+    NullMask, QueryBackend, RollupDef, TxExecResult, TxManager, TxState, VectorBatch, eval_expr,
+    execute_plan, simd_filter_between_i64, simd_filter_eq_i64, simd_filter_ge_i64,
+    simd_filter_gt_i64, simd_filter_lt_i64,
+};
 
 use crate::topology_runtime::{LocalRaftView, monotonic_now_ns};
 
@@ -78,6 +80,7 @@ pub(crate) struct WorkerReadMetrics {
     pub(crate) pre_agg_hits: AtomicU64,
     pub(crate) pages_pruned: AtomicU64,
     pub(crate) batches_yielded: AtomicU64,
+    pub(crate) guard_pages_active: AtomicBool,
 }
 
 pub(crate) struct DeferredExecOutcome {
@@ -3972,7 +3975,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                     collect_expr_params(e, out);
                 }
             }
-            if let Some(zenon_sql::BoundOnConflict::DoUpdate { assignments }) = on_conflict {
+            if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
                 for (_, e) in assignments {
                     collect_expr_params(e, out);
                 }

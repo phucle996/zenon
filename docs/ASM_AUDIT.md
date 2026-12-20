@@ -408,3 +408,118 @@ Each row below was measured by matching the exact single mangled function symbol
 ### Phase 2 Post-Audit Micro-Architectural Fixes Applied
 1. **`encode_peer_frame` (`zenon-topology/src/transport.rs`)**: Assembled the 16-byte frame header on the stack (`[u8; 16]`) and computed `crc32c(&hdr[0..12])` before issuing two contiguous `extend_from_slice` calls after `out.reserve(16 + payload.len())`, eliminating 6 per-field `Vec` growth stubs and the `&out[0..12]` bounds check.
 2. **`try_decode_peer_frame` (`zenon-topology/src/transport.rs`)**: Added `#[inline]` to eliminate the `GOTPCREL` indirect call and 48B return-value double copy inside `decode_peer_frame`.
+
+---
+
+## Phase 3 — zenon-pool x86-64-v3 Hot-Path ASM Audit
+
+### Methodology & Reproduction
+Both `CorePool<K, R>::try_acquire` (`#[inline(never)]`) and `MultiplexedPool<K, R>::try_acquire_stream` (`#[inline(never)]`) are generic over `<K, R>`, so library-only `--lib` emission does not monomorphize them. To audit their exact emitted machine code without modifying any Zenon source file, `crates/zenon-pool/src/lib.rs` and a thin monomorphization probe (`CorePool<ZenonPoolKey, ProbeConn>` and `MultiplexedPool<ZenonPoolKey, ProbeConn>`) were compiled with `rustc 1.98.0 (88d9e12ae 2026-08-18)`, `--edition 2024`, `-C opt-level=3`, `-C codegen-units=1`, `-C panic=abort`, `-C target-cpu=x86-64-v3`, linked against the workspace's `libzenon_core` and `libzenon_topology` rlibs (`cargo rustc -p zenon-pool` was temporarily blocked at audit time by an in-progress `crates/zenon-worker/Cargo.toml` member entry in root `Cargo.toml`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 monomorphized function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | Cold Deallocs / Drops | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics (`audit_asm.py`) | Hardware Bit-Scan Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-pool` | `CorePool::<ZenonPoolKey, ProbeConn>::try_acquire` | 179 | 0 | 0 | 0 | 0 | 0 | 2 / 3 | 0 / 2 | 0 / 1 *(cold `yield_now`)* | 5 *(2 on uncontended hit)* | `tzcntq`, `btrq` | **PASS** (`tzcntq` on `ready_mask`, 0 allocs, 0 `div`) / **OPT** (bounds checks, 7-branch key eq, metrics `lock`) |
+| `zenon-pool` | `MultiplexedPool::<ZenonPoolKey, ProbeConn>::try_acquire_stream` | 184 | 0 | 1 *(`Arc::drop_slow`)* | 0 | 0 | 0 | 1 / 0 | 0 / 0 | 0 / 1 *(cold `yield_now`)* | 8 *(+5 slow-path `lock andq`/`orq`; 5 executed on hit)* | `andnq`, 2x `tzcntq`, `blsrq`, `shlxq`, `btrq` | **PASS** (`tzcntq` + lock-free CAS on `MuxBitmap`, 0 allocs) / **WARN** (redundant `Arc` refcount churn: 2x `lock incq` + `lock decq`) |
+
+*Note on `lock` counts:* `audit_asm.py` matches `lock {cmpxchg,dec,inc,xadd,xchg,add,sub}*` (`8` instructions in `try_acquire_stream`). Raw `.s` inspection also identifies `5` cold/boundary-path `lock andq`/`lock orq` updates to `conn_avail_mask`/`conn_goaway_mask` (0 executed on a non-exhausting healthy stream hit). Both functions have `0` explicit `syscall` instructions.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `CorePool::<ZenonPoolKey, ProbeConn>::try_acquire` — BMI1 `tzcntq` + `btrq` on `ready_mask`
+```asm
+.LBB0_26:
+	xorl	%eax, %eax
+	tzcntq	%rcx, %rax             # BMI1 trailing_zeros() on KeyBucket::ready_mask
+	btrq	%rax, %rcx             # clear selected slot bit
+	movq	%rcx, (%rsi,%r9)       # store updated ready_mask
+	shll	$5, %eax               # slot_idx * 32B
+```
+
+#### `MultiplexedPool::<ZenonPoolKey, ProbeConn>::try_acquire_stream` — Lock-Free `MuxBitmap` Scan & CAS Bit Clear
+```asm
+	movq	(%rsi), %rax           # MuxBitmap::conn_avail_mask (Acquire, offset +0)
+	movq	16(%rsi), %rdx         # MuxBitmap::conn_goaway_mask (Acquire, offset +16)
+	andnq	%rax, %rdx, %rdi       # BMI1 ANDN: avail = conn_avail_mask & !conn_goaway_mask
+	...
+.LBB1_24:
+	xorl	%r10d, %r10d
+	tzcntq	%rdi, %r10             # BMI1 trailing_zeros() -> conn idx c
+	blsrq	%rdi, %rdi             # BMI1 avail &= avail - 1
+	shlxq	%r10, %r8, %r9         # BMI2 c_bit = 1u64 << c
+	movq	64(%rsi,%r10,8), %rax  # stream_free_masks[c] (Acquire, cache line 1 = offset +64)
+	.p2align	4
+.LBB1_25:
+	testq	%rax, %rax
+	je	.LBB1_26
+	xorl	%r14d, %r14d
+	tzcntq	%rax, %r14             # BMI1 trailing_zeros() -> stream idx s
+	movq	%rax, %r15
+	btrq	%r14, %r15             # next = free & !(1u64 << s)
+	lock		cmpxchgq	%r15, 64(%rsi,%r10,8)  # lock-free atomic bit clear
+	jne	.LBB1_25
+```
+
+### Phase 3 Concrete Optimization Findings & Anomalies
+
+| # | Severity | Location | Exact Finding in Emitted ASM | Recommended Fix |
+| :-: | :--- | :--- | :--- | :--- |
+| **P3-1** | **High (Hot Path)** | `zenon-pool/src/mux.rs:178,216,532-538` (`MultiplexedPool::try_acquire_stream` -> `MuxGroup::try_acquire_stream`) | Every stream acquisition hit executes **3 `lock` RMW refcount ops** on the shared `Arc<MuxGroup<R>>`: `lock incq (%rcx)` (L333, `Arc::clone` in `MultiplexedPool::try_acquire_stream`), a second `lock incq (%rcx)` (L442, `Arc::clone(self)` inside `MuxGroup::try_acquire_stream`), and an immediate `lock decq (%rcx)` (L450, dropping the temporary `Arc` on return, plus cold `Arc::drop_slow` stub). | Change `MuxGroup::try_acquire_stream(self: &Arc<Self>)` to take `self: Arc<Self>` by value and move `self` directly into `MuxSlotGuard { group: self, ... }`. Eliminates both the redundant `lock incq` and `lock decq` on every hit (dropping uncontended hit `lock` ops from **5 → 3**). |
+| **P3-2** | **Medium (Hot Path)** | `zenon-pool/src/lane.rs:474-490` (`CorePool::try_acquire`) | `hits`/`misses`/`evictions` are updated via `lock incq` / `lock addq` *after* releasing `core_lane.lock_state`, so an uncontended hit performs **2 `lock` RMWs** (`lock cmpxchgb` + `lock incq`) even though `CoreLane` already held exclusive ownership under `lock_state`. | Update `hits`/`misses`/`evictions` inside the already-held `CoreLane` guard with single-writer `load(Relaxed) + add + store(Relaxed)` (compiles to plain `incq`/`addq` without `lock` prefix), reducing uncontended hit `lock` ops from **2 → 1**. |
+| **P3-3** | **Low-Medium** | `zenon-pool/src/lane.rs:448,234`, `zenon-pool/src/mux.rs:528` (`lane()`, `shard()`, `buckets[idx]`) | Safe slice indexing emits `2x panic_bounds_check` in both `try_acquire` (`lanes[lane & mask]`, `buckets[bucket_idx]`) and `try_acquire_stream` (`shards[lane & mask]`, `groups[idx]`) despite power-of-two `mask == len - 1` and lockstep slab lengths. | Use `get_unchecked` with documented invariants (matching Phase 1 `SpscRing` fix). |
+| **P3-4** | **Low-Medium** | `zenon-pool/src/key.rs:45` (`ZenonPoolKey` `PartialEq`) | Derived 7-field `PartialEq` compiles to **7 sequential compares + 7 branches per key** (`cmpl`/`cmpw`/`cmpb`/`cmpb`/`cmpl`/`cmpl`/`cmpq`) in both `CorePool::try_acquire` (L91-L104) and `MultiplexedPool::try_acquire_stream` (L314-L327). | Implement `PartialEq` over the 24-byte `#[repr(C)]` layout as three `u64` comparisons (or branchless XOR+OR across 3 `u64` words) to collapse 7 branches into 1 per probed bucket. |
+| **P3-5** | **Low (Contended Path)** | `zenon-pool/src/lane.rs:390`, `zenon-pool/src/mux.rs` (`CoreLane::lock`, `MuxShard::lock`) | Spin retry loop executes `pause; lock cmpxchgb` directly without a read-only `load(Relaxed) == 0` check (TAS instead of TTAS), causing unnecessary RFO traffic under contention. | Add `while self.lock_state.load(Ordering::Relaxed) != 0 { hint::spin_loop(); }` inside the retry loop before attempting `compare_exchange_weak`. |
+
+### Phase 3 `zenon-pool` Post-Audit Micro-Architectural Fixes Applied
+1. **`MuxGroup::try_acquire_stream(self: Arc<Self>)` (`zenon-pool/src/mux.rs`)**: Takes `Arc<Self>` by value and moves it straight into `MuxSlotGuard`, removing 2 redundant `lock incq`/`lock decq` refcount RMWs on every stream hit (uncontended hit `lock` ops: `5 → 3`).
+2. **`CorePool::try_acquire` (`zenon-pool/src/lane.rs`)**: Updates `LaneMetrics` (`hits`/`misses`/`evictions`) via plain `load(Relaxed) + add + store(Relaxed)` while holding exclusive `core_lane.lock()`, reducing uncontended hit `lock` ops from `2 → 1`, and uses power-of-two `get_unchecked(lane & mask)`.
+3. **`ZenonPoolKey::eq` (`zenon-pool/src/key.rs`)**: Replaced derived 7-branch field compare with branchless 3× `u64` word XOR+OR comparison (`(a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) == 0`).
+
+---
+
+### Phase 3 — zenon-worker x86-64-v3 Hot-Path ASM Audit
+
+#### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-worker --lib --release -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_worker-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+#### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-worker` | `chunk::encode_chunk_frame` | 77 | 0 *(1 cold `format_inner`)* | 0 | 0 | 0 | 11 / 2 *(10W cold `format!`)* | 0 / 0 | 0 / 0 | 0 | 3x `crc32q` + 1x `crc32b` (inline) | **PASS** (inline `crc32q`, 0 happy-path allocs, 0 `div`, 0 `lock`) |
+| `zenon-worker` | `simd::simd_filter_gt_i64` | 58 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 | `vmovdqu`, `vpcmpgtq`, `vmovmskpd`, `popcntl` | **PASS** (zero regression, 0 trampolines, 0 spills) |
+| `zenon-worker` | `simd::simd_sum_i64` | 99 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 | `vmovdqu`, `vpblendd`, `vpsrad`, `vpshufd`, `vpaddq` | **PASS** (zero regression, 0 trampolines, 0 spills) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions across all 3 symbols. No separate `avx2_filter_gt_i64` or `avx2_sum_i64` symbols exist — both AVX2 kernels are directly inlined into their public `simd_*` entrypoints (zero trampoline overhead).
+
+#### Key Verified Excerpt (`encode_chunk_frame` — Unrolled 16B Header `crc32q` + 8B/iter Payload Loop)
+```asm
+.LBB189_5:
+	movq	80(%rsp), %rdi
+	movl	$1514358859, (%rdi)        # CHUNK_MAGIC
+	movl	%esi, 4(%rdi)              # req_id
+	movl	%edx, 8(%rdi)              # chunk_seq
+	movw	%cx, 12(%rdi)              # flags
+	movw	%r9w, 14(%rdi)             # payload_len
+	movl	$4294967295, %eax
+	crc32q	(%rdi), %rax               # header [0..8] inline
+	crc32q	8(%rdi), %rax              # header [8..16] inline
+	...
+.LBB189_7:
+	crc32q	(%r8,%rsi), %rax           # payload 8B/iter
+	addq	$8, %rsi
+	cmpq	%rsi, %rcx
+	jne	.LBB189_7
+```
+
+#### Minor Cold-Path Observation (`encode_chunk_frame`)
+- **Low (`zenon-worker/src/chunk.rs:51-65`)**: The two cold `format!(...)` error arms (`alloc::fmt::format::format_inner`) reserve a 56-byte stack frame (`subq $56, %rsp`) and emit 1 unconditional store on the happy path (`movq %r14, 48(%rsp)`) alongside 10 cold `format!` argument stores (`11W / 2R` total; the `2R` are incoming stack-argument reads for `out_slot`). Outlining error formatting into `#[cold] #[inline(never)]` helpers would remove the 56-byte stack frame and happy-path store if desired.

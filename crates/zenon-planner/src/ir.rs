@@ -637,6 +637,18 @@ pub fn normalize_sql_fingerprint(sql: &str) -> String {
     out
 }
 
+pub fn sql_fingerprint_hash(sql: &str) -> u64 {
+    let fp = normalize_sql_fingerprint(sql);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in fp.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
 pub(crate) fn canonical_cache_key(sql: &str) -> String {
     let Ok(tokens) = tokenize(sql) else {
         return sql.trim().to_string();

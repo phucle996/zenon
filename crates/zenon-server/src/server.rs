@@ -16,7 +16,8 @@ use zenon_env::{
     KernelCapabilities, LinuxKernelEnv, NetListener, configure_shadow_thread, pin_thread_to_core,
     probe_kernel_capabilities,
 };
-use zenon_sql::{ExecResult, OutputCol, PlanCache};
+use zenon_planner::{OutputCol, PlanCache};
+use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager, set_current_thread_lane};
 use zenon_storage::CowSnapshotManifest;
 use zenon_topology::{
     EntryPayload, NodeId, RaftConfig, TopologyMode, TopologySnapshot, TopologyWatch,
@@ -33,6 +34,7 @@ use zenon_wire::{
     encode_portal_suspended, encode_ready_for_query, new_tls_server_connection, resolve_format,
     write_ssl_response,
 };
+use zenon_worker::{ExecResult, IsolatedWorkerArena};
 
 use crate::backend::{
     EngineStats, LocalTryResult, ReadGate, ReadSnapshot, SqlClusterKind, WorkerReadMetrics,
@@ -40,8 +42,9 @@ use crate::backend::{
     try_execute_local,
 };
 use crate::topology_runtime::{
-    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, PeerSpec, ReplicatedSqlOp,
-    ReplicatedStmt, format_topology_json, monotonic_now_ns, run_forwarder_thread, wall_clock_ms,
+    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, PeerSpec, PgForwardConn,
+    ReplicatedSqlOp, ReplicatedStmt, format_topology_json, monotonic_now_ns, run_forwarder_thread,
+    wall_clock_ms,
 };
 
 const READ_BUF_CAP: usize = 8192;
@@ -114,6 +117,34 @@ impl Default for ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolStatsSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub releases: u64,
+    pub evictions: u64,
+    pub poisoned_drops: u64,
+    pub idle_conns: usize,
+    pub mux_conns: usize,
+    pub mux_active_streams: u32,
+}
+
+impl From<PoolStats> for PoolStatsSnapshot {
+    #[inline]
+    fn from(s: PoolStats) -> Self {
+        Self {
+            hits: s.hits,
+            misses: s.misses,
+            releases: s.releases,
+            evictions: s.evictions,
+            poisoned_drops: s.poisoned_drops,
+            idle_conns: s.idle_conns,
+            mux_conns: s.mux_conns,
+            mux_active_streams: s.mux_active_streams,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct AdminStats {
     pub active_connections: usize,
@@ -123,6 +154,8 @@ pub struct AdminStats {
     pub wal_reclaimed_segments: u64,
     pub undo_gc_records: u64,
     pub sealed_tablets: u64,
+    pub pool_stats: PoolStatsSnapshot,
+    pub worker_guard_pages: bool,
 }
 
 struct EventFd {
@@ -486,16 +519,33 @@ impl ZenonServer {
         let mut reply_rings = Vec::with_capacity(worker_count);
         let mut worker_reply_efds = Vec::with_capacity(worker_count);
         let mut worker_metrics = Vec::with_capacity(worker_count);
+        let mut worker_arenas = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
+            let arena = IsolatedWorkerArena::with_defaults()?;
+            if !arena.has_guard_pages()
+                || arena.front_guard_ptr() >= arena.base_ptr()
+                || arena.base_ptr() >= arena.rear_guard_ptr()
+            {
+                return Err(ZenonError::Io(std::io::Error::other(
+                    "worker arena MMU guard pages inactive",
+                )));
+            }
+            let metrics = Arc::new(WorkerReadMetrics::default());
+            metrics.guard_pages_active.store(true, Ordering::Release);
             to_writer_rings.push(Arc::new(SpscRing::with_capacity(ring_cap)));
             reply_rings.push(Arc::new(SpscRing::with_capacity(ring_cap)));
             worker_reply_efds.push(Arc::new(EventFd::new()?));
-            worker_metrics.push(Arc::new(WorkerReadMetrics::default()));
+            worker_metrics.push(metrics);
+            worker_arenas.push(arena);
         }
 
         let writer_wake = Arc::new(WriterWake::new()?);
         let read_snapshot = Arc::new(ArcSwap::from_pointee(ReadSnapshot::empty()));
         let admission = Arc::new(SharedAdmission::new(cfg.tenant_limits));
+        let forward_pool = Arc::new(ZenonPoolManager::<PgForwardConn>::new(
+            1,
+            PoolConfig::default(),
+        ));
 
         let init_peer_str = cfg
             .peer_listen_addr
@@ -535,6 +585,7 @@ impl ZenonServer {
                 let fw_shutdown = Arc::clone(&shutdown_flag);
                 let fw_watch = topology_watch.clone();
                 let fw_view = Arc::clone(&local_raft_view);
+                let fw_pool = Arc::clone(&forward_pool);
                 let fw_auth = cfg.auth.clone();
                 let fw_node = cfg.node_id;
                 let fw_mode = cfg.topology_mode;
@@ -549,6 +600,7 @@ impl ZenonServer {
                             fw_shutdown,
                             fw_watch,
                             fw_view,
+                            fw_pool,
                             frx,
                             rtx,
                             fw_wake,
@@ -564,6 +616,7 @@ impl ZenonServer {
         let wr_snap = Arc::clone(&read_snapshot);
         let wr_watch = topology_watch.clone();
         let wr_view = Arc::clone(&local_raft_view);
+        let wr_pool = Arc::clone(&forward_pool);
         let wr_in_rings = to_writer_rings.clone();
         let wr_out_rings = reply_rings.clone();
         let wr_out_efds = worker_reply_efds.clone();
@@ -582,6 +635,7 @@ impl ZenonServer {
                         wr_snap,
                         wr_watch,
                         wr_view,
+                        wr_pool,
                         forward_tx,
                         forwarded_reply_rx,
                         wr_in_rings,
@@ -617,7 +671,9 @@ impl ZenonServer {
         };
 
         let mut worker_handles = Vec::with_capacity(worker_count);
-        for (worker_id, listener) in listeners.into_iter().enumerate() {
+        for (worker_id, (listener, worker_arena)) in
+            listeners.into_iter().zip(worker_arenas).enumerate()
+        {
             let core = CoreId((worker_id % avail_cpus) as u16);
             let w_cfg = cfg.clone();
             let w_shutdown = Arc::clone(&shutdown_flag);
@@ -637,6 +693,7 @@ impl ZenonServer {
                         worker_id,
                         core,
                         listener,
+                        worker_arena,
                         w_cfg,
                         w_shutdown,
                         w_adm,
@@ -895,6 +952,7 @@ fn run_writer_core(
     read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
     topology_watch: TopologyWatch,
     local_raft_view: Arc<LocalRaftView>,
+    forward_pool: Arc<ZenonPoolManager<PgForwardConn>>,
     forward_tx: Option<mpsc::Sender<ForwardReq>>,
     forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
     in_rings: Vec<Arc<SpscRing<WriteReq>>>,
@@ -1000,6 +1058,7 @@ fn run_writer_core(
                 EngineCmd::GetStats(reply) => {
                     let mut es = engine.stats();
                     let mut active_conns = 0usize;
+                    let mut all_guard_pages = !worker_metrics.is_empty();
                     for wm in &worker_metrics {
                         active_conns += wm.active_connections.load(Ordering::Relaxed);
                         es.queries_executed += wm.queries_executed.load(Ordering::Relaxed);
@@ -1009,6 +1068,7 @@ fn run_writer_core(
                         es.pre_agg_hits += wm.pre_agg_hits.load(Ordering::Relaxed);
                         es.pages_pruned += wm.pages_pruned.load(Ordering::Relaxed);
                         es.batches_yielded += wm.batches_yielded.load(Ordering::Relaxed);
+                        all_guard_pages &= wm.guard_pages_active.load(Ordering::Acquire);
                     }
                     let st = AdminStats {
                         active_connections: active_conns,
@@ -1018,6 +1078,8 @@ fn run_writer_core(
                         wal_reclaimed_segments: shadow_stats.wal_reclaimed_segments,
                         undo_gc_records: shadow_stats.undo_gc_records,
                         sealed_tablets: shadow_stats.sealed_tablets,
+                        pool_stats: PoolStatsSnapshot::from(forward_pool.stats()),
+                        worker_guard_pages: all_guard_pages,
                     };
                     let _ = reply.send(st);
                 }
@@ -1442,8 +1504,7 @@ fn run_writer_core(
                                 SqlClusterKind::Mutating => {
                                     if !cl.is_data_leader() {
                                         if let Some(ftx) = forward_tx.as_ref() {
-                                            let preferred_addr =
-                                                cl.leader_client_addr().map(|(_, a)| a);
+                                            let preferred_leader = cl.leader_client_addr();
                                             if ftx
                                                 .send(ForwardReq {
                                                     worker_id,
@@ -1451,7 +1512,7 @@ fn run_writer_core(
                                                     sql,
                                                     params,
                                                     meta,
-                                                    preferred_addr,
+                                                    preferred_leader,
                                                 })
                                                 .is_err()
                                             {
@@ -1961,6 +2022,7 @@ fn run_frontline_worker(
     worker_id: usize,
     core: CoreId,
     listener: NetListener,
+    mut worker_arena: IsolatedWorkerArena,
     cfg: ServerConfig,
     shutdown: Arc<AtomicBool>,
     admission: Arc<SharedAdmission>,
@@ -1973,6 +2035,7 @@ fn run_frontline_worker(
     metrics: Arc<WorkerReadMetrics>,
 ) {
     let _ = pin_thread_to_core(core);
+    set_current_thread_lane(worker_id);
 
     let mut slab = ConnSlab::new(cfg.max_slab_conns.max(16), READ_BUF_CAP, WRITE_BUF_CAP);
     let mut aux_map: HashMap<u32, ConnAux> = HashMap::new();
@@ -1980,7 +2043,9 @@ fn run_frontline_worker(
     let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(66);
     let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
     let mut row_desc_cache: HashMap<u64, PrebakedRowDesc> = HashMap::new();
-    let mut read_scratch = [0u8; 8192];
+    let read_scratch = worker_arena
+        .alloc_scratch(READ_BUF_CAP, 64)
+        .expect("worker arena scratch capacity");
     let mut next_pid: i32 = 1000 + (worker_id as i32) * 100_000;
 
     let listen_fd = listener.as_raw_fd();
@@ -2100,7 +2165,7 @@ fn run_frontline_worker(
                 &mut slab,
                 &mut aux_map,
                 &mut ctx,
-                &mut read_scratch,
+                read_scratch,
             );
             if close_now {
                 to_close.push(handle);
@@ -2329,7 +2394,7 @@ fn drive_connection(
     slab: &mut ConnSlab,
     aux_map: &mut HashMap<u32, ConnAux>,
     ctx: &mut WorkerCtx<'_>,
-    read_scratch: &mut [u8; 8192],
+    read_scratch: &mut [u8],
 ) -> bool {
     let Some(slot) = slab.get_mut(handle) else {
         return true;
@@ -2368,7 +2433,7 @@ fn drive_connection(
     peer_eof && !aux.awaiting_writer && slot.unread().is_empty() && slot.write_buf.is_empty()
 }
 
-fn read_conn(slot: &mut ConnSlot, aux: &mut ConnAux, scratch: &mut [u8; 8192]) -> Result<bool> {
+fn read_conn(slot: &mut ConnSlot, aux: &mut ConnAux, scratch: &mut [u8]) -> Result<bool> {
     let fd = slot.fd;
     loop {
         // SAFETY: fd is valid and scratch is writable.

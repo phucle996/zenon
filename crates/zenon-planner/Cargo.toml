@@ -1,11 +1,12 @@
 [package]
-name = "zenon-sql"
+name = "zenon-planner"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 zenon-core = { workspace = true }
+zenon-topology = { workspace = true }
 hashbrown = { workspace = true }
 ahash = { workspace = true }
 serde = { workspace = true }

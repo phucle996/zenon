@@ -93,3 +93,15 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_pgwire` + `e2e_topology`)** | `6` | 4-core Group Commit + Zero-Copy PAX, 3-Node Quorum replication + Follower forwarding + `POST /transfer-leader` + Leader-kill failover, `LocalAsync` Primary + Edge Learner | **6/6 PASS** (5/5 consecutive runs zero flakiness) |
 | **`zenon-sim` Multi-Node Network DST (`topology_dst`)** | `3` | **500/500** seeded Quorum chaos runs (asymmetric partitions, 3.5% drops, ±50ms clock skew, node power-loss + WAL recovery, Hot-Standby kills) + Meta-Raft rebalance + `LocalAsync` + Elle SI cycle checker | **3/3 PASS** (`2.88s`, **0 violations**) |
 | **Workspace Total (10 Crates)** | **`59`** | **780 total DST crash/chaos seeds** (256 WAL + 24 2PC + 500 Multi-Node Quorum) + 360 Hot-vs-Cold oracle checks | **59/59 PASS**, **0 warnings** |
+
+---
+
+## Phase 3 Verification Addendum (`zenon-pool` + `zenon-planner` + `zenon-worker`, Retiring `zenon-sql` & `zenon-tx`)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-pool` unit tests** | `5` | 24B `ZenonPoolKey` (3-word branchless eq/hash), `PageAlignedSlab`, `CoreLane` `tzcnt` `< 10 ns`, `MuxBitmap` 64B, Dirty-TX drop guard, `TopologyWatch` proactive failover drain, per-tenant quotas | **5/5 PASS** |
+| **`zenon-planner` unit tests** | `4` | Full SQL parser, Pre-Bound planner & `PlanCache`, `CompiledProgram` Flat Op-Tape + TX Fast-Path/2PC classification, `TopologySnapshot` Scatter & Partial-Agg Gather | **4/4 PASS** |
+| **`zenon-worker` unit tests** | `11` | MMU Guard-Page `IsolatedWorkerArena`, Uniform `32 KiB` Chunk codec (77 insns, inline `crc32q`), `WorkerPool` SPSC triad + Credit Backpressure + DRR OLTP preemption + `LIMIT` early cancel, AVX2 SIMD, HLC, Hermitage SI, Parallel Commits 2PC DST | **11/11 PASS** |
+| **`zenon-sim` Theorem 10 (`phase3_invariants`)** | `2` | 100 randomized interleaved OLTP/Heavy `32 KiB` chunk streams (bounded credit, linear `slot_id` conservation, 1-quantum OLTP preemption) + 240 randomized pool/dirty-TX/failover events (0 leaks) | **2/2 PASS** (20/20 consecutive runs) |
+| **Workspace Total (11 Crates)** | **`70`** | `zenon-sql` & `zenon-tx` retired; **780 DST seeds** + **360 Hot-vs-Cold checks** + **10 Formal Theorems** | **70/70 PASS**, **0 warnings** |

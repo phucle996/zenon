@@ -736,8 +736,12 @@ fn e2e_simple_and_extended_query_and_restart_durability() {
 
     let (m_status, m_body) = http_request(admin_addr, "GET", "/metrics");
     assert_eq!(m_status, 200);
+    assert!(m_body.contains("\"worker_guard_pages\":true"), "{m_body}");
+    assert!(m_body.contains("\"pool_stats\":"), "{m_body}");
     let stats: AdminStats = serde_json::from_str(&m_body).unwrap();
     assert!(stats.engine.pre_agg_hits >= 4);
+    assert!(stats.worker_guard_pages);
+    assert_eq!(stats.pool_stats.poisoned_drops, 0);
 
     assert!(
         client
@@ -1156,6 +1160,7 @@ fn e2e_multicore_group_commit_and_zero_copy_pax() {
     assert!(st.engine.pre_agg_hits >= 4);
     assert!(st.engine.pages_pruned > 0);
     assert!(st.engine.queries_executed > 0);
+    assert!(st.worker_guard_pages);
 
     setup.terminate();
     server.shutdown();

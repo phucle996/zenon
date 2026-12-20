@@ -11,7 +11,10 @@ use zenon_core::{
     BucketId, ColType, CoreId, Lsn, RaftTerm, Result, TableId, TabletId, TxId, Value, ZenonError,
 };
 use zenon_env::LinuxKernelEnv;
-use zenon_sql::{ExecResult, OutputCol};
+use zenon_planner::OutputCol;
+use zenon_pool::{
+    PoolMode, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager, set_current_thread_lane,
+};
 use zenon_topology::{
     AllowAllAuth, ConfChangeOp, FailureDomain, LinuxPeerMesh, LogEntry, META_TABLET_ID,
     MetaCommand, MetaState, MultiRaftCore, NodeId, NodeInfo, PeerMsgType, PlacementDriver,
@@ -21,6 +24,7 @@ use zenon_topology::{
 };
 use zenon_wal::{CoreWal, WalConfig};
 use zenon_wire::{FormatCode, PROTOCOL_V3_0, decode_param_value};
+use zenon_worker::ExecResult;
 
 use crate::backend::col_type_from_pg_oid;
 use crate::server::{AuthMode, ServerConfig, WriterWake};
@@ -31,6 +35,8 @@ const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const FORWARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const FORWARD_LEADER_WAIT_MS: u64 = 1500;
 const FORWARD_APPLY_WAIT_MS: u64 = 180;
+const FORWARD_POOL_LANE: usize = 0;
+const FORWARD_POOL_TENANT_ID: u32 = 1;
 
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -940,7 +946,7 @@ pub(crate) struct ForwardReq {
     pub(crate) sql: String,
     pub(crate) params: Vec<Value>,
     pub(crate) meta: crate::server::ReplyMeta,
-    pub(crate) preferred_addr: Option<SocketAddr>,
+    pub(crate) preferred_leader: Option<(NodeId, SocketAddr)>,
 }
 
 pub(crate) struct ForwardedReply {
@@ -948,9 +954,85 @@ pub(crate) struct ForwardedReply {
     pub(crate) reply: crate::server::WriteReply,
 }
 
-struct PooledLeaderConn {
+#[derive(Debug)]
+pub(crate) struct PgForwardConn {
     addr: SocketAddr,
     stream: TcpStream,
+    healthy: bool,
+    tx_clean: bool,
+    created_ms: u64,
+    last_used_ms: u64,
+}
+
+impl PoolableResource for PgForwardConn {
+    #[inline]
+    fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+
+    #[inline]
+    fn is_tx_clean(&self) -> bool {
+        self.tx_clean
+    }
+
+    #[inline]
+    fn reset_session(&mut self) -> bool {
+        self.healthy && self.tx_clean
+    }
+
+    fn close(&mut self) {
+        self.healthy = false;
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    #[inline]
+    fn created_at_ms(&self) -> u64 {
+        self.created_ms
+    }
+
+    #[inline]
+    fn last_used_at_ms(&self) -> u64 {
+        self.last_used_ms
+    }
+
+    #[inline]
+    fn touch_at_ms(&mut self, now_ms: u64) {
+        self.last_used_ms = now_ms;
+    }
+}
+
+#[derive(Default)]
+struct LeaderKeyTracker {
+    last_leader: Option<NodeId>,
+    key_epoch: u64,
+}
+
+impl LeaderKeyTracker {
+    fn key_for(
+        &mut self,
+        pool: &ZenonPoolManager<PgForwardConn>,
+        leader: NodeId,
+        snap_epoch: u64,
+    ) -> ZenonPoolKey {
+        if self.last_leader != Some(leader) {
+            self.last_leader = Some(leader);
+            self.key_epoch = snap_epoch.max(self.key_epoch.saturating_add(1));
+        }
+        let mut key = ZenonPoolKey::new(
+            leader.0,
+            0,
+            TargetRole::Leader,
+            PoolMode::Transaction,
+            FORWARD_POOL_TENANT_ID,
+            0,
+            self.key_epoch,
+        );
+        if pool.core().is_bucket_draining(FORWARD_POOL_LANE, &key) {
+            self.key_epoch = snap_epoch.max(self.key_epoch.saturating_add(1));
+            key = key.with_epoch(self.key_epoch);
+        }
+        key
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -961,27 +1043,36 @@ pub(crate) fn run_forwarder_thread(
     shutdown: Arc<AtomicBool>,
     watch: TopologyWatch,
     view: Arc<LocalRaftView>,
+    pool: Arc<ZenonPoolManager<PgForwardConn>>,
     req_rx: mpsc::Receiver<ForwardReq>,
     reply_tx: mpsc::Sender<ForwardedReply>,
     writer_wake: Arc<WriterWake>,
 ) {
-    let mut cached: Option<PooledLeaderConn> = None;
+    set_current_thread_lane(FORWARD_POOL_LANE);
+    let _ = pool.sync_topology(&watch);
+    let mut key_tracker = LeaderKeyTracker::default();
 
     while !shutdown.load(Ordering::Acquire) {
         let req = match req_rx.recv_timeout(Duration::from_millis(25)) {
             Ok(r) => r,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = pool.sync_topology(&watch);
+                let _ = pool.sweep_lane(FORWARD_POOL_LANE, wall_clock_ms());
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
+        let _ = pool.sync_topology(&watch);
         let applied_before = view.applied_index().0;
         let res = forward_with_retries(
             local_node,
             &auth,
             &watch,
             &view,
-            req.preferred_addr,
-            &mut cached,
+            &pool,
+            &mut key_tracker,
+            req.preferred_leader,
             &req.sql,
             &req.params,
         );
@@ -1016,8 +1107,9 @@ fn forward_with_retries(
     auth: &AuthMode,
     watch: &TopologyWatch,
     view: &LocalRaftView,
-    preferred_addr: Option<SocketAddr>,
-    cached: &mut Option<PooledLeaderConn>,
+    pool: &ZenonPoolManager<PgForwardConn>,
+    key_tracker: &mut LeaderKeyTracker,
+    preferred_leader: Option<(NodeId, SocketAddr)>,
     sql: &str,
     params: &[Value],
 ) -> Result<ExecResult> {
@@ -1025,13 +1117,16 @@ fn forward_with_retries(
     let mut last_err = ZenonError::TxConflict("no raft leader available for forwarding".into());
 
     for attempt in 0..4usize {
-        let target_addr = if attempt == 0 {
-            preferred_addr.or_else(|| resolve_leader_addr(local_node, watch, view))
+        let _ = pool.sync_topology(watch);
+        let target = if attempt == 0 {
+            preferred_leader
+                .filter(|(id, _)| *id != local_node)
+                .or_else(|| resolve_leader_target(local_node, watch, view))
         } else {
-            resolve_leader_addr(local_node, watch, view)
+            resolve_leader_target(local_node, watch, view)
         };
 
-        let Some(addr) = target_addr else {
+        let Some((leader_id, addr)) = target else {
             if Instant::now() >= deadline {
                 return Err(last_err);
             }
@@ -1039,13 +1134,34 @@ fn forward_with_retries(
             continue;
         };
 
-        if cached.as_ref().is_some_and(|c| c.addr != addr) {
-            *cached = None;
-        }
-        if cached.is_none() {
-            match connect_pg_leader(addr, auth) {
+        let snap_epoch = watch.current().epoch.0;
+        let key = key_tracker.key_for(pool, leader_id, snap_epoch);
+        let now_ms = wall_clock_ms();
+
+        let acquired = match pool.acquire_tx(FORWARD_POOL_LANE, &key, now_ms)? {
+            Some(lease) if lease.addr == addr => Some(lease),
+            Some(mut stale) => {
+                stale.healthy = false;
+                stale.mark_poisoned();
+                drop(stale);
+                None
+            }
+            None => None,
+        };
+
+        let mut lease = match acquired {
+            Some(l) => l,
+            None => match connect_pg_leader(addr, auth) {
                 Ok(stream) => {
-                    *cached = Some(PooledLeaderConn { addr, stream });
+                    let conn = PgForwardConn {
+                        addr,
+                        stream,
+                        healthy: true,
+                        tx_clean: true,
+                        created_ms: now_ms,
+                        last_used_ms: now_ms,
+                    };
+                    pool.wrap_tx(FORWARD_POOL_LANE, key, conn, now_ms)?
                 }
                 Err(e) => {
                     last_err = e;
@@ -1055,32 +1171,42 @@ fn forward_with_retries(
                     std::thread::sleep(Duration::from_millis(25));
                     continue;
                 }
-            }
-        }
+            },
+        };
 
-        let conn = cached.as_mut().unwrap();
-        match execute_forwarded_pg(&mut conn.stream, sql, params) {
-            Ok(exec) => return Ok(exec),
-            Err(ZenonError::Io(e)) => {
-                *cached = None;
-                last_err = ZenonError::Io(e);
+        lease.mark_in_tx();
+        match execute_forwarded_pg(&mut lease.stream, sql, params) {
+            Ok(exec) => {
+                lease.mark_tx_clean();
+                lease.set_release_time_ms(wall_clock_ms());
+                return Ok(exec);
+            }
+            Err(e @ (ZenonError::Io(_) | ZenonError::WireProtocol(_))) => {
+                lease.healthy = false;
+                lease.mark_poisoned();
+                drop(lease);
+                last_err = e;
                 if Instant::now() >= deadline {
                     return Err(last_err);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                lease.mark_tx_clean();
+                lease.set_release_time_ms(wall_clock_ms());
+                return Err(e);
+            }
         }
     }
 
     Err(last_err)
 }
 
-fn resolve_leader_addr(
+fn resolve_leader_target(
     local_node: NodeId,
     watch: &TopologyWatch,
     view: &LocalRaftView,
-) -> Option<SocketAddr> {
+) -> Option<(NodeId, SocketAddr)> {
     let snap = watch.current();
     let leader = view
         .leader_id()
@@ -1088,8 +1214,10 @@ fn resolve_leader_addr(
     if leader == local_node {
         return None;
     }
-    snap.node(leader)
-        .and_then(|n| n.client_addr.parse::<SocketAddr>().ok())
+    let addr = snap
+        .node(leader)
+        .and_then(|n| n.client_addr.parse::<SocketAddr>().ok())?;
+    Some((leader, addr))
 }
 
 fn connect_pg_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {

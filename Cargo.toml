@@ -5,9 +5,10 @@ members = [
     "crates/zenon-env",
     "crates/zenon-wal",
     "crates/zenon-topology",
+    "crates/zenon-pool",
+    "crates/zenon-planner",
+    "crates/zenon-worker",
     "crates/zenon-storage",
-    "crates/zenon-tx",
-    "crates/zenon-sql",
     "crates/zenon-wire",
     "crates/zenon-server",
     "crates/zenon-sim",
@@ -24,9 +25,10 @@ zenon-core = { path = "crates/zenon-core" }
 zenon-env = { path = "crates/zenon-env" }
 zenon-wal = { path = "crates/zenon-wal" }
 zenon-topology = { path = "crates/zenon-topology" }
+zenon-pool = { path = "crates/zenon-pool" }
+zenon-planner = { path = "crates/zenon-planner" }
+zenon-worker = { path = "crates/zenon-worker" }
 zenon-storage = { path = "crates/zenon-storage" }
-zenon-tx = { path = "crates/zenon-tx" }
-zenon-sql = { path = "crates/zenon-sql" }
 zenon-wire = { path = "crates/zenon-wire" }
 zenon-server = { path = "crates/zenon-server" }
 zenon-sim = { path = "crates/zenon-sim" }

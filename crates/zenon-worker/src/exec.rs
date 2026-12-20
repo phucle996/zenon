@@ -8,10 +8,13 @@ use zenon_core::{
     Value, ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
 };
 
-use crate::ast::{AggFuncAst, BinOpAst, JoinType, UnaryOpAst};
+use zenon_planner::{
+    AggFuncAst, AggSpec, BinOpAst, BoundExpr, BoundOnConflict, CatalogProvider, CompiledProgram,
+    DdlPlan, JoinType, OutputCol, PhysicalPlan, PreAggSpec, ScalarFuncKind, TxControlPlan,
+    UnaryOpAst, ZoneOp, format_explain,
+};
+
 use crate::batch::{ColumnVector, VectorBatch};
-use crate::ir::*;
-use crate::planner::CatalogProvider;
 use crate::simd::{
     simd_filter_between_i64, simd_filter_eq_i64, simd_filter_ge_i64, simd_filter_gt_i64,
     simd_filter_lt_i64, simd_min_max_i64, simd_sum_f64, simd_sum_i64,
@@ -139,6 +142,21 @@ pub struct ExecResult {
 struct ExecCtx {
     ctes: Vec<Vec<Vec<Value>>>,
     batches_yielded: u64,
+}
+
+pub fn execute_program<B: QueryBackend>(
+    backend: &mut B,
+    program: &CompiledProgram,
+    params: &[Value],
+) -> Result<ExecResult> {
+    if program.schema_epoch != 0 && backend.schema_epoch() != program.schema_epoch {
+        return Err(ZenonError::InvalidArg(format!(
+            "compiled program schema epoch {} is stale (current {})",
+            program.schema_epoch,
+            backend.schema_epoch()
+        )));
+    }
+    execute_plan(backend, &program.plan, params)
 }
 
 pub fn execute_plan<B: QueryBackend>(

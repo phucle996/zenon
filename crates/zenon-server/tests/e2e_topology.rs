@@ -186,6 +186,12 @@ fn fetch_topology(admin_addr: SocketAddr) -> JsonValue {
     serde_json::from_str(&body).unwrap()
 }
 
+fn fetch_metrics(admin_addr: SocketAddr) -> JsonValue {
+    let (status, body) = http_request(admin_addr, "GET", "/metrics");
+    assert_eq!(status, 200, "GET /metrics failed: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
 fn reserve_ports(count: usize) -> Vec<u16> {
     let listeners: Vec<TcpListener> = (0..count)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
@@ -374,7 +380,21 @@ fn e2e_3node_quorum_replication_and_leader_failover() {
     let fwd_ins = follower_client.query("INSERT INTO accounts VALUES (4, 'dave', 400)");
     assert!(fwd_ins.error_sqlstate.is_none(), "{:?}", fwd_ins.error_msg);
     assert_eq!(fwd_ins.tags, vec!["INSERT 0 1"]);
+    let fwd_upd = follower_client.query("UPDATE accounts SET balance = 400 WHERE id = 4");
+    assert!(fwd_upd.error_sqlstate.is_none(), "{:?}", fwd_upd.error_msg);
+    assert_eq!(fwd_upd.tags, vec!["UPDATE 1"]);
     follower_client.terminate();
+
+    let fwd_metrics = fetch_metrics(admin_addrs[follower_idx]);
+    assert_eq!(fwd_metrics["worker_guard_pages"], true);
+    assert!(
+        fwd_metrics["pool_stats"]["misses"].as_u64().unwrap_or(0) >= 1,
+        "{fwd_metrics}"
+    );
+    assert!(
+        fwd_metrics["pool_stats"]["hits"].as_u64().unwrap_or(0) >= 1,
+        "{fwd_metrics}"
+    );
 
     let expected_after_fwd = vec![
         vec![Some("1".into()), Some("alice".into()), Some("100".into())],
@@ -413,6 +433,16 @@ fn e2e_3node_quorum_replication_and_leader_failover() {
     assert!(
         transferred,
         "leader transfer to hot_standby did not complete"
+    );
+
+    let drained_on_transfer = wait_until(Duration::from_secs(2), || {
+        let m = fetch_metrics(admin_addrs[follower_idx]);
+        m["pool_stats"]["evictions"].as_u64().unwrap_or(0) >= 1
+            && m["pool_stats"]["idle_conns"].as_u64().unwrap_or(1) == 0
+    });
+    assert!(
+        drained_on_transfer,
+        "follower forward pool did not proactively drain stale leader connection on transfer"
     );
 
     let killed_idx = active_leader_idx;

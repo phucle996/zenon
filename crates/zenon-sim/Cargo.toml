@@ -13,7 +13,8 @@ zenon-topology = { workspace = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 zenon-storage = { workspace = true }
-zenon-tx = { workspace = true }
-zenon-sql = { workspace = true }
+zenon-pool = { workspace = true }
+zenon-planner = { workspace = true }
+zenon-worker = { workspace = true }
 zenon-wire = { workspace = true }
 zenon-server = { workspace = true }

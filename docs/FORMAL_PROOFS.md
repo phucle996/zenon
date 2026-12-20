@@ -1,6 +1,6 @@
 # Zenon — Formal Mathematical Proofs of Core Invariants
 
-This document establishes formal correctness proofs for the six foundational safety, durability, concurrency, partitioning, and analytical-storage invariants of **Zenon** (Phase 1 single-node core and Phase 2 Raft-ready primitives). Every definition, transition relation, and inductive invariant is mapped directly to its exact Rust symbols in the workspace.
+This document establishes formal correctness proofs for the foundational safety, durability, concurrency, partitioning, analytical-storage, consensus, streaming-backpressure, and connection-pooling invariants of **Zenon** (Phase 1 single-node core, Phase 2 Multi-Raft cluster primitives, and Phase 3 zero-copy scatter-gather worker runtime & pooling). Every definition, transition relation, and inductive invariant is mapped directly to its exact Rust symbols in the workspace.
 
 ---
 
@@ -10,6 +10,12 @@ This document establishes formal correctness proofs for the six foundational saf
 - **Transaction Timestamps:** $\mathcal{T} = \{0, \dots, 2^{64}-1\}$ (`zenon_core::TxId`), with sentinel `TX_ID_NONE` $= 0$.
 - **Sector Alignment:** $S = 4096$ bytes (`zenon_core::SECTOR_SIZE`), $\operatorname{align}_S(n) = \lceil n / S \rceil \cdot S$ (`zenon_core::align_up`).
 - **Checksum:** Hardware/software Castagnoli CRC32C $H: \{0,\dots,255\}^* \to \{0,\dots,2^{32}-1\}$ (`zenon_core::crc32c`, `crc32c_append`). Proofs treat CRC32C collision probability under accidental sector tears as negligible ($\le 2^{-32}$ per corrupted frame, with burst-error detection guaranteed for all bursts $\le 32$ bits and Hamming distance $d \ge 4$ over 4 KB sectors).
+
+> [!NOTE]
+> **Phase 3 Crate Migration Map (`zenon-sql` / `zenon-tx` $\to$ `zenon-planner` / `zenon-worker`):** In Phase 3, the monolithic SQL and transaction crates referenced in Theorems 2–9 were split along the planner/executor boundary while preserving all proven algorithms and invariants verbatim:
+> - `zenon-sql/src/{lexer,parser,ast,ir,planner}.rs` $\to$ `zenon-planner/src/{lexer,parser,ast,ir,planner,program,scatter}.rs` (`plan_sql`, `compile_sql`, `PlanCache`, `PhysicalPlan`, `ScatterTask`, `GatherPlan`).
+> - `zenon-sql/src/{batch,simd,exec}.rs` $\to$ `zenon-worker/src/{batch,simd,exec}.rs` (`VectorBatch`, `EvaluatedZonePred`, `ExecResult`, `execute_plan`, `execute_program`).
+> - `zenon-tx/src/{hlc,tx_table,coordinator,rollup}.rs` $\to$ `zenon-worker/src/{hlc,tx_table,coordinator,rollup}.rs` (`HlcClock`, `pack_hlc`, `hlc_physical_ms`, `TxTable`, `TxState`, `TxManager`, `RollupStore`).
 
 ---
 
@@ -492,3 +498,77 @@ All 6 soundness bugs uncovered by formal audit of Theorems 7–8 and empirically
 4. **Theorem 8 (Leader Transfer Lease Overlap — RESOLVED):** `initiate_transfer_leader` and `on_append_resp` immediately revoke `lease_deadline_ns = 0` (and `is_lease_valid` rejects whenever `lead_transferee.is_some()`) before emitting `TimeoutNow`.
 5. **Theorem 8 (Post-Crash Voter Blackout Window & Config Guard — RESOLVED):** `recover_raft_state` and `mark_recovered` stamp `recovered_at_ns` so `on_pre_vote_req` / `on_vote_req` enforce the `lease_duration_ns + max_clock_skew_ns` lease-safety blackout window after restart, and `RaftConfig::validate()` enforces `standby_election_timeout_ns > lease_duration_ns + max_clock_skew_ns`.
 6. **Theorem 8 (Raft §8 No-Op Lease Read & `ReadIndex` Barrier, caught on DST Seed 95 — RESOLVED):** `TabletRaftGroup` tracks `committed_in_current_term` (reset to `false` on multi-voter `become_leader` until the current-term `Noop` or entry commits on a quorum), gating both `is_lease_valid` and `complete_pending_reads` so a newly elected leader never serves stale `Lsn(0)` 0-RTT lease reads prior to learning prior-term commits.
+
+---
+
+## Theorem 10 — Uniform 32 KiB Credit-Based Backpressure, Linear `SEND_ZC` Slot Ownership Safety & Dirty-TX Lease Non-Leakage
+
+### Code Symbol Mapping
+| Formal Object | Rust Symbol & Location |
+| :--- | :--- |
+| Guard-paged 32 KiB worker arena | `IsolatedWorkerArena::{new, slot_slice, slot_mut, shared_slot_mut}`, `CHUNK_SLOT_BYTES` (`32 KiB`), `GUARD_PAGE_BYTES` (`4 KiB`) ([arena.rs:5-241](file:///home/phucle/Desktop/zenon/crates/zenon-worker/src/arena.rs#L5-L241)) |
+| 32 KiB chunk wire codec & flags | `ChunkHeader` (20 B), `ChunkSlotRef`, `CHUNK_MAGIC`, `CHUNK_MAX_PAYLOAD` (`32748 B`), `CHUNK_FLAG_{MORE,EOS_OK,EOS_ABORT,CREDIT_ACK,PRIORITY_OLTP}`, `encode_chunk_frame`, `decode_chunk_frame` ([chunk.rs:9-132](file:///home/phucle/Desktop/zenon/crates/zenon-worker/src/chunk.rs#L9-L132)) |
+| Credit window & DRR scheduler | `CreditTracker::{register, try_consume_credit, replenish, in_flight}`, `DrrChunkScheduler::{enqueue, dequeue, cancel_req}` ([chunk.rs:142-328](file:///home/phucle/Desktop/zenon/crates/zenon-worker/src/chunk.rs#L142-L328)) |
+| Worker pool SPSC slot protocol | `WorkerPool::{dispatch_scatter, cancel_request, poll_responses, next_scheduled_chunk, read_chunk_frame, complete_chunk, recycle_slot, replenish_credits}`, `worker_loop`, `step_job`, `try_dec_credit` ([runtime.rs:153-616](file:///home/phucle/Desktop/zenon/crates/zenon-worker/src/runtime.rs#L153-L616)) |
+| Per-core connection lane & key isolation | `ZenonPoolKey` (24 B `#[repr(C)]`), `CorePool::{try_acquire, release_to_lane, mark_goaway_matching, sweep_idle}`, `CoreTable::{push_warm, pop_ready, drain_bucket}` ([key.rs:43-112](file:///home/phucle/Desktop/zenon/crates/zenon-pool/src/key.rs#L43-L112), [lane.rs:117-336, 420-593](file:///home/phucle/Desktop/zenon/crates/zenon-pool/src/lane.rs#L117-L336)) |
+| Lock-free multiplexed peer bitmap pool | `MuxBitmap`, `MuxGroup::{try_acquire_stream, release_stream, mark_goaway, mark_all_goaway, reclaim_draining_under_lock}`, `MuxSlotGuard`, `MultiplexedPool` ([mux.rs:27-380, 495-652](file:///home/phucle/Desktop/zenon/crates/zenon-pool/src/mux.rs#L27-L380)) |
+| RAII dirty-TX drop guards & permits | `TenantPermit`, `TxLease::{mark_in_tx, mark_tx_clean, mark_poisoned, mark_draining, Drop}`, `SessionLease::Drop`, `PeerStreamLease::Drop` ([lease.rs:11-433](file:///home/phucle/Desktop/zenon/crates/zenon-pool/src/lease.rs#L11-L433)) |
+| Pool manager & failover topology drain | `TenantQuotaTable`, `ZenonPoolManager::{acquire_tx, wrap_tx, acquire_session, wrap_session, register_peer_conn, acquire_peer_stream, sweep_lane, sync_topology}` ([manager.rs:60-448](file:///home/phucle/Desktop/zenon/crates/zenon-pool/src/manager.rs#L60-L448)) |
+| Phase 3 invariant verification suite | `theorem10_credit_backpressure_and_slot_conservation`, `theorem10_dirty_tx_lease_non_leakage_and_failover_drain` ([phase3_invariants.rs](file:///home/phucle/Desktop/zenon/crates/zenon-sim/tests/phase3_invariants.rs)) |
+
+### Definitions & State Space
+
+1. **Uniform Chunk & Credit Window:** Fix uniform slot size $B = \texttt{CHUNK\_SLOT\_BYTES} = 32{,}768$ bytes (`32 KiB`), header size $H_c = \texttt{CHUNK\_HEADER\_SIZE} = 20$ bytes, and maximum payload $P_{\max} = B - H_c = 32{,}748$ bytes. Each dispatched stream $r \in \mathbb{N}$ carries an initial credit grant $C_r \in [1, \texttt{MAX\_INITIAL\_CREDITS}]$ stored in both `RequestControl::max_credits` and `CreditTracker`. At any instant, let:
+   - $c_w(r)$ be worker-visible `RequestControl::credits` (`AtomicU32`),
+   - $n_{\text{resp}}(r)$ be data chunks of $r$ currently buffered in `resp_ring`,
+   - $n_{\text{sched}}(r)$ be data chunks of $r$ queued in `DrrChunkScheduler`,
+   - $n_{\text{zc}}(r)$ be data chunks of $r$ dequeued and held by the frontend / kernel `io_uring SEND_ZC` prior to `complete_chunk`.
+
+2. **Linear Arena Slot State Machine:** Worker $w \in \{0, \dots, W-1\}$ owns an `IsolatedWorkerArena` with $S = \texttt{slot\_count}$ disjoint 32 KiB slots sandwiched between two `PROT_NONE` 4 KiB guard pages. Each slot $(w, s)$ ($s \in [0, S)$) occupies a unique ownership state in the partition:
+   $$\mathcal{O}(w, s) \in \{\texttt{WorkerFree},\ \texttt{WorkerWrite},\ \texttt{RespRing},\ \texttt{Scheduler},\ \texttt{FrontendZc},\ \texttt{FreeRing}\}.$$
+
+3. **Pool Key & Dirty-Connection Predicate:** Every pooled connection $c$ is keyed by the 7-tuple
+   $$k(c) = (\texttt{node\_id}, \texttt{core\_id}, \texttt{role}, \texttt{pool\_mode}, \texttt{tenant\_id}, \texttt{db\_id}, \texttt{topology\_epoch}) \in \texttt{ZenonPoolKey}.$$
+   A leased connection $(L, c)$ is **dirty** iff:
+   $$\operatorname{Dirty}(L, c) \iff L.\texttt{in\_tx} \lor L.\texttt{poisoned} \lor L.\texttt{draining} \lor \neg c.\texttt{is\_tx\_clean}() \lor \neg c.\texttt{is\_healthy}() \lor \big(L \text{ is } \texttt{SessionLease} \land \neg c.\texttt{reset\_session}()\big).$$
+
+### Theorem 10 Statement
+1. **(Bounded 32 KiB Credit Backpressure):** For every non-cancelled stream $r$ with initial credit window $C_r$, at every reachable state of `WorkerPool` + `CreditTracker`, total in-flight chunks and in-flight arena bytes satisfy:
+   $$N_{\text{in-flight}}(r) = n_{\text{resp}}(r) + n_{\text{sched}}(r) + n_{\text{zc}}(r) \le C_r, \qquad \text{Bytes}_{\text{in-flight}}(r) \le C_r \cdot 32\text{ KiB},$$
+   and every emitted frame satisfies $\texttt{frame\_len} \le 32\text{ KiB}$ with verified CRC32C integrity.
+2. **(Linear `SEND_ZC` Slot Ownership Safety & Conservation):**
+   - *(Zero Aliasing / Zero Premature Overwrite):* For every worker $w$ and slot $s \in [0, S)$, worker $w$ holds mutable access (`shared_slot_mut(s)`) **iff** $\mathcal{O}(w, s) = \texttt{WorkerWrite}$, which is mutually exclusive with frontend/kernel read access (`RespRing`, `Scheduler`, `FrontendZc`). No slot is ever reused by worker $w$ prior to explicit `complete_chunk`/`recycle_slot` completion.
+   - *(Exact Conservation):* Under linear consumer completion (every dequeued `ChunkSlotRef` passed to `complete_chunk`/`recycle_slot` once), every slot ID $s \in [0, S)$ exists in **exactly one** ownership container at every instant — zero double-free, zero duplicate allocation, and zero leaked slots upon drain/shutdown.
+   - *(OLTP Preemption Bound):* Any chunk tagged `CHUNK_FLAG_PRIORITY_OLTP` preempts all queued heavy DRR streams in both `worker_loop` and `DrrChunkScheduler::dequeue`, bounding head-of-line queuing delay to at most **1 chunk quantum** ($32\text{ KiB}$).
+3. **(Dirty-TX Lease Non-Leakage, Tenant Isolation & Failover Epoch Drain):** Across arbitrary interleaved `TxLease`, `SessionLease`, and `PeerStreamLease` acquisitions, commits, mid-transaction disconnects, session-reset failures, and `TopologyWatch` leader failovers:
+   - **Zero Dirty Re-Lease:** No connection $c$ for which $\operatorname{Dirty}(L, c)$ holds at drop (or whose `is_healthy()` / `is_tx_clean()` becomes `false`) is ever returned to `CorePool` or re-leased from `CorePool` or `MultiplexedPool`.
+   - **Strict Tenant & Epoch Isolation:** No connection created for tenant $t_1$ or topology epoch $e_1$ is ever leased to tenant $t_2 \ne t_1$ or to a lookup targeting epoch $e_2 \ne e_1$.
+   - **Proactive Failover Drain & Permit Conservation:** Upon `sync_topology(&watch)` advancing to a snapshot where node $n$ is dead or demoted from role $\rho$, every idle connection for $(n, \rho)$ in `CorePool` is immediately closed, every bucket for $(n, \rho)$ is marked `draining = true` (forcing any still-in-flight lease for $(n, \rho)$ to close on drop), every matching `MultiplexedPool` connection has `conn_goaway_mask` set and `conn_avail_mask` cleared (blocking all new stream acquisitions and closing once active streams reach $0$), and every `TenantPermit` is strictly conserved (`active_conns_for_tenant(t) == 0` when all leases drop).
+
+### Proof
+
+**Proof of (1) Credit-Based Backpressure:**
+Consider the per-stream conservation invariant $\mathcal{I}_{\text{cred}}(r)$:
+$$c_w(r) + n_{\text{resp}}(r) + n_{\text{sched}}(r) + n_{\text{zc}}(r) \le C_r \quad \land \quad 0 \le c_w(r) \le C_r.$$
+- *Base Case (`dispatch_scatter`, `runtime.rs:262-275`):* $c_w(r) = C_r$, $n_{\text{resp}} = n_{\text{sched}} = n_{\text{zc}} = 0$, so LHS $= C_r \le C_r$.
+- *Worker Emission (`step_job`, `runtime.rs:523-595`):* Before writing a non-cancelled data chunk, `try_dec_credit(&job.credits)` (`runtime.rs:607-616`) executes CAS `cur -> cur - 1` only when `cur > 0` (parking via `credit_parks` when `cur == 0`). If `free_slots.pop()` returns `None` or `resp_ring.try_push` fails, `job.credits.fetch_add(1, Release)` restores the exact decremented credit before yielding. On success, $c_w(r)$ decreases by $1$ and $n_{\text{resp}}(r)$ increases by $1$, preserving the sum. `encode_chunk_frame` (`chunk.rs:51-76`) rejects any payload $> P_{\max} = 32{,}748\text{ B}$, ensuring $\texttt{frame\_len} \le B = 32\text{ KiB}$.
+- *Frontend Poll & Dequeue (`poll_responses` / `next_scheduled_chunk`, `runtime.rs:308-323`):* Moves a chunk from `resp_ring` to `scheduler` (`n_resp - 1, n_sched + 1`) and then to frontend (`n_sched - 1, n_zc + 1`), preserving the sum identically.
+- *Explicit Completion (`complete_chunk(slot_ref, true)`, `runtime.rs:337-385`):* Decrements $n_{\text{zc}}(r)$ by $1$ and CAS-increments $c_w(r)$ to $\min(c_w(r) + 1, C_r)$, preserving $\text{LHS} \le C_r$ and $c_w(r) \le C_r$. (For a cancelled stream, `step_job` emits at most one 20-byte `CHUNK_FLAG_EOS_ABORT` trailer and returns `StepOutcome::Done`, terminating cleanly even when $c_w(r) = 0$.)
+Since $c_w(r) \ge 0$, $\mathcal{I}_{\text{cred}}(r)$ implies $N_{\text{in-flight}}(r) \le C_r$ and $\text{Bytes}_{\text{in-flight}}(r) = N_{\text{in-flight}}(r) \cdot 32\text{ KiB} \le C_r \cdot 32\text{ KiB}$.
+
+**Proof of (2) Linear `SEND_ZC` Slot Ownership, Conservation & OLTP Preemption:**
+- *Guard Pages & Spatial Disjointness (`arena.rs:28-107, 159-203`):* `IsolatedWorkerArena::new` maps `GUARD_PAGE_BYTES + usable_bytes + GUARD_PAGE_BYTES` bytes and calls `mprotect(..., PROT_NONE)` on the leading and trailing 4 KiB pages, guaranteeing hardware `SIGSEGV` on any out-of-bounds underflow/overflow. For distinct $s_1 \ne s_2 \in [0, S)$, slot ranges $[s_1 B, (s_1 + 1) B)$ and $[s_2 B, (s_2 + 1) B)$ are pairwise disjoint subsets of `[usable_ptr, usable_ptr + S \cdot B)`.
+- *Linear Ownership Transitions & Zero Aliasing:* At worker startup (`worker_loop`, `runtime.rs:434`), `free_slots` is initialized to `(0..S).rev()`, placing every $s \in [0, S)$ in state `WorkerFree` with multiplicity $1$. Every transition is a single-producer, single-consumer (SPSC) handoff:
+  $$\texttt{WorkerFree} \xrightarrow{\text{free\_slots.pop}} \texttt{WorkerWrite} \xrightarrow{\text{resp\_ring.try\_push (Rel)}} \texttt{RespRing} \xrightarrow{\text{try\_pop (Acq)}} \texttt{Scheduler} \xrightarrow{\text{dequeue}} \texttt{FrontendZc} \xrightarrow{\text{free\_ring.try\_push (Rel)}} \texttt{FreeRing} \xrightarrow{\text{try\_pop (Acq)}} \texttt{WorkerFree}$$
+  (with `cancel_request` executing the direct shortcut $\texttt{Scheduler} \to \texttt{FreeRing}$ without passing through `FrontendZc`). Because each SPSC ring (`resp_ring`, `free_ring`) establishes a Release-Acquire happens-before edge, worker $w$'s writes in `WorkerWrite` strictly precede every frontend/`SEND_ZC` read in `FrontendZc`, and every frontend/`SEND_ZC` completion strictly precedes `free_ring.try_push`, which strictly precedes worker $w$'s next `free_slots.pop` of that `slot_id`. By induction over transitions, every slot ID maintains multiplicity $1$ across the 6 disjoint sets, proving zero aliasing, zero premature overwrite, zero double-free, and zero slot leaks.
+- *OLTP Preemption Bound:* In `worker_loop` (`runtime.rs:457-499`), each iteration executes at most one `step_job` (emitting $\le 1$ chunk) and unconditionally checks `priority_jobs.pop_front()` before `normal_jobs`. In `DrrChunkScheduler::dequeue` (`chunk.rs:256-284`), `self.priority_lane.pop_front()` is checked unconditionally before `self.active_order`. Consequently, zero queued heavy chunks can be emitted or dequeued ahead of a ready `CHUNK_FLAG_PRIORITY_OLTP` chunk; the worst-case wait is bounded strictly by the single already-in-progress 32 KiB chunk quantum.
+
+**Proof of (3) Dirty-TX Lease Non-Leakage, Tenant Isolation & Failover Drain:**
+- *Tenant & Epoch Bucket Disjointness:* `ZenonPoolKey::eq` (`key.rs:58-73`) evaluates `((a0 ^ b0) | (a1 ^ b1) | (self.topology_epoch ^ other.topology_epoch)) == 0`, which equals `true` iff all 7 fields — including `tenant_id`, `db_id`, `node_id`, `role`, and `topology_epoch` — match identically. Both `CoreTable::find_index` (`lane.rs:135-137`) and `MuxTable::get` (`mux.rs:396-399`) match solely on exact `ZenonPoolKey` equality, making cross-tenant and cross-epoch bucket collisions structurally impossible.
+- *Dirty-TX Non-Leakage (`CorePool` & `MultiplexedPool`):*
+  - On `TxLease::drop` (`lease.rs:147-165`) and `SessionLease::drop` (`lease.rs:285-304`), if $\operatorname{Dirty}(L, c)$ evaluates to `true`, the guard executes `resource.close()`, records `poisoned_drops`, and returns immediately without invoking `CorePool::release_to_lane`. Even for clean drops, `CorePool::release_to_lane` (`lane.rs:504`) and `CoreTable::pop_ready` (`lane.rs:253`) re-verify `is_healthy() && is_tx_clean()`, closing any degraded connection immediately.
+  - On `PeerStreamLease::drop` (`lease.rs:415-433`), if $\operatorname{Dirty}(L, c)$ holds, `guard.mark_goaway()` atomically sets `conn_goaway_mask |= 1 << c` and clears `conn_avail_mask &= !(1 << c)` under `SeqCst` ordering (`mux.rs:138-143`) prior to releasing the stream bit. In `MuxGroup::try_acquire_stream` (`mux.rs:180-211`), any concurrent acquirer that clears a stream bit re-loads `conn_goaway_mask` and `is_healthy()`; if either fails, it immediately releases the stream bit without returning a guard. In `MuxGroup::release_stream` (`mux.rs:161-175`), re-setting `conn_avail_mask` when `prev == 0` performs a `SeqCst` re-check of `conn_goaway_mask` and clears `conn_avail_mask` if a concurrent `mark_goaway` raced with it. Thus no future `acquire_peer_stream` can ever lease a poisoned multiplexed connection. Reclamation (`reclaim_draining_under_lock`, `mux.rs:261-296`) succeeds only when `stream_free_masks[c].compare_exchange(init, 0, ...)` succeeds, proving zero live `MuxSlotGuard`s remain before closing `resource`.
+- *Failover Epoch Drain & Permit Conservation:* When `ZenonPoolManager::sync_topology(&watch)` (`manager.rs:337-429`) observes `snap.epoch > last_epoch`, it builds the stale predicate `is_stale_key` (dead nodes and demoted `Leader`/`Voter`/`Learner` roles) and atomically executes:
+  1. `core.mark_goaway_matching(is_stale_key)` (`lane.rs:155-178, 300-311`): under each `CoreLane` spinlock, sets `bucket.draining = true` and closes every idle connection in `ready_mask`. Any still-in-flight `TxLease`/`SessionLease` for a drained bucket that later drops calls `push_warm` (`lane.rs:183-186`), sees `bucket.draining == true`, and immediately executes `resource.close()`, preventing resurrection of stale-leader connections.
+  2. `mux.mark_goaway_by_predicate(is_stale_key)` + `mux.reclaim_draining()` (`mux.rs:568-604`): fences off all stale peer connections via `conn_goaway_mask` and reclaims idle ones immediately.
+  3. Every lease holds an RAII `TenantPermit` (`lease.rs:11-27`) minted by `TenantQuotaTable::try_acquire` (`manager.rs:89-104`); Rust's deterministic drop semantics guarantee every `fetch_add`/CAS `+1` is paired with exactly one `fetch_sub(1, Release)` on drop or error, ensuring zero leaked permits across clean drops, dirty drops, and failovers. $\blacksquare$

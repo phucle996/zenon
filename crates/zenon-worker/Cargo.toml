@@ -1,5 +1,5 @@
 [package]
-name = "zenon-tx"
+name = "zenon-worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,10 +9,14 @@ zenon-core = { workspace = true }
 zenon-env = { workspace = true }
 zenon-wal = { workspace = true }
 zenon-storage = { workspace = true }
+zenon-topology = { workspace = true }
+zenon-planner = { workspace = true }
 hashbrown = { workspace = true }
+ahash = { workspace = true }
+arc-swap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-arc-swap = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
 zenon-sim = { workspace = true }

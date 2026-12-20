@@ -14,7 +14,7 @@ use zenon_topology::{
     NodeInfo, PlacementDriver, RaftConfig, RebalanceStep, ReplicaDesc, ReplicaRole, TopologyEpoch,
     TopologyMode, TopologySnapshot, TopologyWatch,
 };
-use zenon_tx::HlcClock;
+use zenon_worker::HlcClock;
 
 fn mk_replica(node: u32, role: ReplicaRole) -> ReplicaDesc {
     ReplicaDesc {

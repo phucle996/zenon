@@ -18,8 +18,9 @@ zenon-env = { workspace = true }
 zenon-wal = { workspace = true }
 zenon-topology = { workspace = true }
 zenon-storage = { workspace = true }
-zenon-tx = { workspace = true }
-zenon-sql = { workspace = true }
+zenon-pool = { workspace = true }
+zenon-planner = { workspace = true }
+zenon-worker = { workspace = true }
 zenon-wire = { workspace = true }
 hashbrown = { workspace = true }
 arc-swap = { workspace = true }
