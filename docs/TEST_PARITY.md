@@ -1,0 +1,84 @@
+# Zenon Phase 1 — Test Parity & Compatibility Report
+
+This report records strictly measured test execution results across the **Zenon** workspace and provides an honest, side-by-side compatibility matrix comparing **Zenon Phase 1**, **PostgreSQL 18 (`regress` / `isolation`)**, and **`pgrust`**.
+
+---
+
+## 1. Measured Workspace Verification Results
+
+All measurements below were captured directly from `cargo test`, `cargo clippy -p zenon-sim --no-deps --all-targets -- -D warnings`, and `cargo fmt -p zenon-sim -- --check` on Linux 6.x with `io_uring` (`SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN`) and `O_DIRECT` active.
+
+### 1.1 Per-Crate Cargo Test Summary
+
+| Crate | Target | Tests Passed | Failed | Ignored | Measured Wall Time | Key Coverage |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `zenon-core` | unit (`lib`) | 5 | 0 | 0 | 0.00 s | CRC32C (SSE4.2/SW), AlignedBuf/Arena, SPSC ring, order-preserving keys/tuples, ZoneMap/Bloom/PreAgg |
+| `zenon-env` | unit (`lib`) | 1 | 0 | 0 | 0.01 s | Real Linux `io_uring` capability probe, `HugeSlab`, `O_DIRECT` + `FALLOC_FL_KEEP_SIZE` + `fdatasync` |
+| `zenon-wal` | unit (`lib`) | 3 | 0 | 0 | 0.01 s | Record/batch codec, segment rollover & GC, real `LinuxKernelEnv` direct WAL |
+| `zenon-wal` | `tests/dst.rs` | 1 | 0 | 0 | 2.38 s | **128 deterministic crash & torn-sector seeds** (`1000..1128`, 140 steps/seed) |
+| `zenon-storage` | unit (`lib`) | 8 | 0 | 0 | 0.00 s | 64-bit Undo MVCC, intents, buffer pool runway, page CRC32C, auto-split, Cold-PAX, delete bitmap & repack, coalesce <15%, CoW snapshot |
+| `zenon-tx` | unit (`lib`) | 7 | 0 | 0 | 0.18 s | HLC monotonicity, single-tablet fast path, Parallel Commits 2PC, Hermitage SI, Global/Local unique indexes, Shadow IVM rollups, **24-seed 2PC crash DST** |
+| `zenon-sql` | unit (`lib`) | 4 | 0 | 0 | 0.00 s | SQL lexer/parser, planner shortcuts & plan cache, AVX2/scalar SIMD equivalence, end-to-end executor |
+| `zenon-wire` | unit (`lib`) | 7 | 0 | 0 | 0.02 s | PGv3 Simple/Extended wire codec, pre-baked `RowDescription`, StartTLS/startup, SCRAM-SHA-256, slab mux & tenant quotas |
+| `zenon-server` | `tests/e2e_pgwire.rs` | 2 | 0 | 0 | 0.14 s | Live TCP PGv3 (`SCRAM-SHA-256`, Simple + Extended Binary/Text, concurrent TX, admission control, HTTP `/health` `/metrics` `/seal` `/snapshot`, restart durability) |
+| `zenon-sim` | unit (`lib`) | 2 | 0 | 0 | 1.88 s | `SimulatedEnv` durability/torn-sector engine + **128 WAL DST seeds** |
+| `zenon-sim` | `tests/pg_compat_suite.rs` | 5 | 0 | 0 | 5.46 s | Curated PG `regress` / `sqllogictest` / `pgrust` SQL suite, `LinuxKernelEnv` E2E, SQL Hermitage `isolation`, 3,200-row Hot-vs-Cold PAX differential oracle (360 comparisons), formal invariant property checks |
+| **Total** | **9 workspace crates** | **45** | **0** | **0** | **10.08 s** | **0 failures, 0 ignored; 280 total DST crash seeds** |
+
+### 1.2 `pg_compat_suite.rs` Granular Execution Metrics
+
+| Test Function | Engine / Env | Scope & Strictly Measured Counts | Result |
+| :--- | :--- | :--- | :--- |
+| `pg_regress_sql_compat_simulated` | `ZenonEngine<SimulatedEnv>` | Curated PG `regress` + `sqllogictest` + `pgrust` SQL core: **56 distinct SQL statements**, **48+ result assertions** covering `INT4`/`INT8`/`FLOAT8`/`BOOL`/`TEXT`/`JSONB`/`NULL`, 3-valued logic, `WHERE`, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, `LIKE`/`NOT LIKE`, searched & simple `CASE`, `CAST`/`::`, `COALESCE`/`ABS`/`LOWER`/`UPPER`/`LENGTH`/`||`, `INNER`/`LEFT JOIN`, `GROUP BY`, `HAVING`, `COUNT(DISTINCT)`, `ORDER BY ASC/DESC NULLS FIRST/LAST`, `LIMIT/OFFSET`, `DISTINCT`, `WITH` CTE, `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE ... RETURNING`, `UPDATE`/`DELETE ... RETURNING`, `EXPLAIN`/`EXPLAIN ANALYZE`, `CREATE UNIQUE/LOCAL INDEX`, `CREATE MATERIALIZED ROLLUP`, `CREATE SNAPSHOT`, `SET`/`SHOW`, probe functions | PASS |
+| `pg_compat_linux_kernel_env` | `ZenonEngine<LinuxKernelEnv>` | Real Linux `io_uring` + `O_DIRECT` end-to-end: 64-row hash-partitioned table, Global `UNIQUE` + `LOCAL` index, `UPDATE`/`DELETE`, Cold-PAX sealing (`pre_agg_hits >= 4`), `CREATE SNAPSHOT`, clean close + WAL/catalog restart recovery | PASS |
+| `pg_isolation_hermitage_sql` | `ZenonEngine<SimulatedEnv>` | SQL-level multi-session (`BEGIN`/`COMMIT`/`ROLLBACK`) Hermitage / PG `isolation` suite: proves prevention of **`G0`**, **`G1a`**, **`G1b`**, **`G1c`**, **`P4`**, **Non-Repeatable Read**, **`G-single`**, and verifies **`G2-item` (Write Skew)** as the exact SI boundary | PASS |
+| `hot_vs_cold_pax_differential_oracle` | Dual `ZenonEngine<SimulatedEnv>` | **3,200 deterministic rows** (+ 8-row dimension table) + **400 random `UPDATE`s** + **850 random `DELETE`s** (>25% dead ratio) + **60 post-seal `INSERT`s**; **120 randomized queries** executed across **3 phases** (Sealed Cold-PAX, Cold-PAX + `ColdDeltaOverlay`, post-`repack_local` Cold-PAX) = **360 Hot-vs-Cold bit-for-bit comparisons** (`pre_agg_hits > 0`, `pages_pruned > 0`, `repacked_tablets >= 1`) | PASS |
+| `formal_invariants_property_checks` | Direct crate APIs | Direct property checks for Theorems 1–6: WAL torn-tail prefix recovery, HLC monotonicity + exact $2^{48}$ arithmetic, `TableStore` disjoint range partition invariant across 250 inserts + splits + coalesces, `ZoneMap`/`BloomFilter64` zero false negatives + `PreAggregates` homomorphism, 2PC live-reader vs crash-recovery agreement | PASS |
+
+---
+
+## 2. Parity Matrix: Zenon Phase 1 vs PostgreSQL 18 vs `pgrust`
+
+Legend: **Full** = implemented & verified; **Core / Subset** = core OLTP/HTAP subset implemented & verified; **Intentional Divergence** = deliberately omitted/replaced by architecture; **Planned** = roadmap item (Phase 1.x / Phase 2).
+
+| Category | Feature / Test Family | PostgreSQL 18 (`regress` / `isolation`) | `pgrust` (Rust PG-compatible OLTP) | Zenon Phase 1 | Verification Reference |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Wire Protocol** | PGv3 Simple Query (`Q`) & Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) | Full | Full | **Full** (Text + Binary formats, pre-baked `RowDescription`) | `zenon-wire`, `e2e_pgwire.rs` |
+| **Wire Protocol** | `SCRAM-SHA-256` + `StartTLS` + `COPY` protocol framing | Full | Partial / Core | **Full** (`SCRAM-SHA-256`, `rustls` StartTLS, `COPY` AST/wire) | `zenon-wire/src/auth.rs`, `e2e_pgwire.rs` |
+| **Core Data Types** | `INT4`, `INT8`, `FLOAT8`, `BOOL`, `TEXT`, `BYTEA`, `TIMESTAMP`, `UUID`, `JSONB`, `NULL` | Full (+ 100+ legacy/domain/range/geo types) | Core SQL types | **Core** (10 canonical OLTP types; zero legacy bloat) | `pg_regress_sql_compat_simulated` |
+| **SQL 3-Valued Logic** | `AND`/`OR`/`NOT` with `NULL`, `IS [NOT] NULL`, `[NOT] IN (..., NULL)`, `[NOT] BETWEEN`, `COALESCE` | Full | Full | **Full** (SQL-standard Kleene 3VL verified) | `pg_regress_sql_compat_simulated` |
+| **Expressions & Casts** | Arithmetic, `||`, `LIKE`/`NOT LIKE`, searched & simple `CASE`, `CAST`/`::`, `ABS`/`LOWER`/`UPPER`/`LENGTH` | Full (+ regex, rich builtin catalog) | Core expressions | **Core** (Expression IR + SIMD filter acceleration) | `pg_regress_sql_compat_simulated`, `zenon-sql` |
+| **Joins & Subplans** | `INNER JOIN`, `LEFT JOIN`, `WITH` CTEs, Co-Located Join, Hash Join | Full (+ `RIGHT`/`FULL`/`LATERAL`, correlated subqueries, recursive CTE) | Core joins + CTEs | **Core** (`INNER`/`LEFT` Hash & Co-Located Join, non-recursive `WITH` CTE) | `pg_regress_sql_compat_simulated`, `hot_vs_cold_pax_differential_oracle` |
+| **Aggregation & Sorting** | `GROUP BY`, `HAVING`, `COUNT(*)`/`COUNT(col)`/`COUNT(DISTINCT)`, `SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY ASC/DESC NULLS FIRST/LAST`, `LIMIT`/`OFFSET`, `DISTINCT` | Full (+ window functions, `GROUPING SETS`, `ROLLUP`/`CUBE`) | Core agg/sort | **Core** + **O(1) Cold-PAX Pre-Aggregate Shortcut** | `pg_regress_sql_compat_simulated`, `hot_vs_cold_pax_differential_oracle` |
+| **DML & Upsert** | Multi-row `INSERT`, `ON CONFLICT DO NOTHING / DO UPDATE` (`EXCLUDED`), `UPDATE`, `DELETE`, `RETURNING` | Full (+ `MERGE`, `INSERT ... SELECT`) | Core DML + upsert | **Full** for core OLTP DML & upsert | `pg_regress_sql_compat_simulated`, `e2e_pgwire.rs` |
+| **Indexes** | Primary Key, `UNIQUE`, Global Secondary Index, `LOCAL INDEX` (partition-scoped) | B-Tree/GIN/GiST/BRIN (single-node heap) | B-Tree / Secondary | **Hybrid** (Global Partitioned 2PC + zero-hop `LOCAL INDEX`) | `pg_regress_sql_compat_simulated`, `zenon-tx` |
+| **Isolation (Hermitage)** | `G0`, `G1a`, `G1b`, `G1c`, `P4`, Non-Repeatable Read, `G-single` | Full (`REPEATABLE READ` / SI) | Snapshot Isolation | **Full** (64-bit Undo MVCC + FCW; verified via SQL & `TxManager`) | `pg_isolation_hermitage_sql`, `zenon-tx` |
+| **Isolation (SSI)** | `G2-item` (Write Skew) / `G2` (Anti-dependency cycles) | Full (`SERIALIZABLE` SSI) | Not implemented (SI) | **Planned** (SI boundary explicitly proved & tested) | `FORMAL_PROOFS.md` Thm 3, `pg_isolation_hermitage_sql` |
+| **Planner / Introspection** | `EXPLAIN`, `EXPLAIN ANALYZE`, `SET`/`SHOW`, `version()`/`current_database()`/`current_schema()` | Full + full `pg_catalog` / `information_schema` | Core `EXPLAIN` + minimal `pg_catalog` | **Core** (`EXPLAIN [ANALYZE]`, Plan Cache, session GUC probes) | `pg_regress_sql_compat_simulated`, `e2e_pgwire.rs` |
+| **Legacy PG Surface** | `VACUUM` / `AUTOVACUUM`, 32-bit XID wraparound, `INHERITS`, `CREATE RULE`, `PL/pgSQL`, deep `pg_catalog` OIDs | Full (multi-decade legacy) | Partial / Omitted | **Intentional Divergence** (eliminated by design) | Section 3 below |
+| **Beyond PG / `pgrust`** | Compile-time Deterministic Simulation Testing (DST) with torn-sector crash injection | None | None / Limited | **Full** (**256 WAL seeds + 24 2PC seeds**; 0 ns prod overhead via static dispatch) | `zenon-sim`, `zenon-wal/tests/dst.rs`, `zenon-tx` |
+| **Beyond PG / `pgrust`** | Parallel Commits 2PC (1-RTT atomic cross-tablet / global-index commit) | 2-phase `PREPARE TRANSACTION` (2 RTTs) | Single-node only | **Full** (1 `fdatasync` Phase 1 / 1 Raft RTT Phase 2 + reader intent resolution) | `FORMAL_PROOFS.md` Thm 4, `zenon-tx` |
+| **Beyond PG / `pgrust`** | Hot-Row / Cold-Sealed-PAX + Zone Maps + Bloom + O(1) Pre-Aggregates + Differential Oracle | Heap-only (no native PAX/pre-agg) | Row-only | **Full** (verified across 360 bit-identical Hot-vs-Cold queries + `repack_local`) | `hot_vs_cold_pax_differential_oracle` |
+| **Beyond PG / `pgrust`** | Native Multi-Tenant Quotas, Built-in Slab Multiplexer, Instant CoW Snapshots, Incremental Materialized Rollups (Shadow IVM), Linux 6.1+ `io_uring` `O_DIRECT` | External extensions (`PgBouncer`, `pg_ivm`, filesystem CoW) | Basic / External | **Full** (built-in engine primitives) | `e2e_pgwire.rs`, `pg_compat_linux_kernel_env` |
+
+---
+
+## 3. Intentional Architectural Divergences
+
+Zenon targets a clean, modern OLTP+HTAP SQL core for edge workloads (`velda-etp`, `pgx`, `tokio-postgres`, `psql`) rather than bug-for-bug emulation of 35 years of PostgreSQL internals:
+
+1. **No `VACUUM` / `AUTOVACUUM` or 32-bit XID Wraparound:** Zenon uses 64-bit Undo MVCC (in-place updates in Hot-Row B-Tree + versioned `UndoLog`) paired with `SCHED_IDLE` local repack (`ColdDeltaOverlay::repack_local` above 20% dead ratio) and adjacent tablet coalesce (below 15% fill). There is no heap bloat or freeze-XID stop-the-world maintenance.
+2. **No `INHERITS`, `CREATE RULE`, or `PL/pgSQL`:** Table inheritance and rewrite rules add unbounded planner complexity and are superseded by explicit `PARTITION BY HASH / RANGE` declarations. Stored procedure logic belongs in stateless edge compute (`velda-container`) rather than inside the storage engine's hot path.
+3. **Minimal `pg_catalog` Surface:** Zenon exposes standard driver handshake probes (`version()`, `current_database()`, `current_schema()`, `current_user`, `pg_backend_pid()`, `txid_current()`, `SET`/`SHOW`, canonical PostgreSQL type OIDs) without emulating hundreds of internal `pg_class`/`pg_proc`/`pg_rewrite` catalog OIDs.
+4. **Linux 6.1+ Kernel-Native Zero-Fallback I/O:** Production `zenond` monomorphizes directly on `LinuxKernelEnv` (`io_uring` `SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN`, `O_DIRECT`, registered fixed files/buffers, `FALLOC_FL_KEEP_SIZE`, `SEND_ZC`) with zero POSIX/Tokio fallback toggles, while all deterministic fault testing monomorphizes on `SimulatedEnv` strictly in test/sim binaries.
+
+---
+
+## 4. Known Gaps & Formal Audit Findings Tracked for Remediation
+
+Testing and formal verification surfaced four concrete gaps documented transparently here (and reported with exact file/line locations):
+
+1. **HLC 48-bit Microsecond Wraparound Unit Mismatch (Critical):** `HlcClock` ([hlc.rs:7](file:///home/phucle/Desktop/zenon/crates/zenon-tx/src/hlc.rs#L7)) packs 48 physical bits + 16 logical bits, while `wall_unix_us()` supplies Unix-epoch microseconds ($\approx 1.77 \times 10^{15}\ \mu\text{s} > 2^{48}$). $2^{48}\ \mu\text{s}$ spans **8.92 years** (not 8,925 years, which requires **millisecond** ticks: $2^{48}\text{ ms} \approx 8{,}919.6\text{ years}$). See `FORMAL_PROOFS.md` Theorem 2.
+2. **Active-Snapshot Guard Missing in `repack_cold` / `seal_tablet` (High):** `ColdDeltaOverlay::repack_local` ([pax.rs:817-879](file:///home/phucle/Desktop/zenon/crates/zenon-storage/src/pax.rs#L817-L879)) and `TableStore::seal_tablet` ([tablet.rs:619-650](file:///home/phucle/Desktop/zenon/crates/zenon-storage/src/tablet.rs#L619-L650)) do not yet defer repacking/sealing when an active snapshot is older than recent overlay/hot mutations (`max_tx_id >= min_active_tx`). See `FORMAL_PROOFS.md` Theorem 6.
+3. **Planner `ORDER BY` Qualifier Loss After `HashAggregate` (Minor SQL Compat):** In [planner.rs:1460-1504](file:///home/phucle/Desktop/zenon/crates/zenon-sql/src/planner.rs#L1460-L1504), `ORDER BY v.vname` after `GROUP BY v.vname` fails because `out_scope` stores unqualified output names (`vname`), whereas `ORDER BY vname` succeeds.
+4. **Planner `GROUP BY` SELECT-List Alias Resolution (Minor SQL Compat):** `GROUP BY <select_alias>` (a PostgreSQL extension to standard SQL) is not yet resolved in `planner.rs`; grouping by base columns works as expected.

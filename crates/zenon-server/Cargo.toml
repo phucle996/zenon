@@ -1,0 +1,31 @@
+[package]
+name = "zenon-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zenon_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zenond"
+path = "src/main.rs"
+
+[dependencies]
+zenon-core = { workspace = true }
+zenon-env = { workspace = true }
+zenon-wal = { workspace = true }
+zenon-storage = { workspace = true }
+zenon-tx = { workspace = true }
+zenon-sql = { workspace = true }
+zenon-wire = { workspace = true }
+hashbrown = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }
+rustls = { workspace = true }
+
+[dev-dependencies]
+ring = { workspace = true }
+base64 = { workspace = true }

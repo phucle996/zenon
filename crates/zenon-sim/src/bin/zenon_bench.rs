@@ -1,0 +1,439 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct PgConn {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl PgConn {
+    fn connect(
+        addr: &str,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+    ) -> std::io::Result<Self> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        let mut conn = Self {
+            stream,
+            buf: Vec::with_capacity(8192),
+        };
+        conn.startup(user, database, password)?;
+        Ok(conn)
+    }
+
+    fn startup(
+        &mut self,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+    ) -> std::io::Result<()> {
+        let mut body = Vec::with_capacity(128);
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(&196_608u32.to_be_bytes());
+        body.extend_from_slice(b"user\0");
+        body.extend_from_slice(user.as_bytes());
+        body.push(0);
+        body.extend_from_slice(b"database\0");
+        body.extend_from_slice(database.as_bytes());
+        body.push(0);
+        body.push(0);
+        let len = body.len() as u32;
+        body[0..4].copy_from_slice(&len.to_be_bytes());
+        self.stream.write_all(&body)?;
+        self.stream.flush()?;
+
+        loop {
+            let (tag, payload) = self.read_msg()?;
+            match tag {
+                b'R' => {
+                    let code = i32::from_be_bytes(payload[0..4].try_into().unwrap_or([0; 4]));
+                    if code == 3 {
+                        let pw = password.unwrap_or("");
+                        let mut p = Vec::with_capacity(pw.len() + 1);
+                        p.extend_from_slice(pw.as_bytes());
+                        p.push(0);
+                        self.write_msg(b'p', &p)?;
+                    } else if code != 0 {
+                        return Err(std::io::Error::other(format!(
+                            "unsupported auth code {code}"
+                        )));
+                    }
+                }
+                b'Z' => return Ok(()),
+                b'E' => {
+                    return Err(std::io::Error::other(format!(
+                        "pg startup error: {}",
+                        String::from_utf8_lossy(&payload)
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn write_msg(&mut self, tag: u8, payload: &[u8]) -> std::io::Result<()> {
+        let len = (4 + payload.len()) as u32;
+        let mut hdr = [tag, 0, 0, 0, 0];
+        hdr[1..5].copy_from_slice(&len.to_be_bytes());
+        self.stream.write_all(&hdr)?;
+        if !payload.is_empty() {
+            self.stream.write_all(payload)?;
+        }
+        self.stream.flush()
+    }
+
+    fn read_msg(&mut self) -> std::io::Result<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 5];
+        self.stream.read_exact(&mut hdr)?;
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let payload_len = len.saturating_sub(4);
+        let mut payload = vec![0u8; payload_len];
+        if payload_len > 0 {
+            self.stream.read_exact(&mut payload)?;
+        }
+        Ok((hdr[0], payload))
+    }
+
+    fn simple_query(&mut self, sql: &str) -> std::io::Result<usize> {
+        self.buf.clear();
+        let len = (4 + sql.len() + 1) as u32;
+        self.buf.push(b'Q');
+        self.buf.extend_from_slice(&len.to_be_bytes());
+        self.buf.extend_from_slice(sql.as_bytes());
+        self.buf.push(0);
+        self.stream.write_all(&self.buf)?;
+        self.stream.flush()?;
+
+        let mut rows = 0usize;
+        let mut err: Option<String> = None;
+        loop {
+            let (tag, payload) = self.read_msg()?;
+            match tag {
+                b'D' => rows += 1,
+                b'E' => err = Some(String::from_utf8_lossy(&payload).into_owned()),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        if let Some(e) = err {
+            return Err(std::io::Error::other(e));
+        }
+        Ok(rows)
+    }
+
+    fn prepare(&mut self, name: &str, sql: &str, param_oids: &[u32]) -> std::io::Result<()> {
+        self.buf.clear();
+        let mut parse_body = Vec::with_capacity(name.len() + sql.len() + 16);
+        parse_body.extend_from_slice(name.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(sql.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(&(param_oids.len() as u16).to_be_bytes());
+        for &oid in param_oids {
+            parse_body.extend_from_slice(&oid.to_be_bytes());
+        }
+        push_frame(&mut self.buf, b'P', &parse_body);
+        push_frame(&mut self.buf, b'S', &[]);
+        self.stream.write_all(&self.buf)?;
+        self.stream.flush()?;
+
+        let mut err: Option<String> = None;
+        loop {
+            let (tag, payload) = self.read_msg()?;
+            match tag {
+                b'E' => err = Some(String::from_utf8_lossy(&payload).into_owned()),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        if let Some(e) = err {
+            return Err(std::io::Error::other(e));
+        }
+        Ok(())
+    }
+
+    fn exec_prepared_i64(&mut self, stmt_name: &str, param: i64) -> std::io::Result<usize> {
+        self.buf.clear();
+        let pstr = param.to_string();
+        let mut bind = Vec::with_capacity(stmt_name.len() + pstr.len() + 24);
+        bind.push(0);
+        bind.extend_from_slice(stmt_name.as_bytes());
+        bind.push(0);
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&1u16.to_be_bytes());
+        bind.extend_from_slice(&(pstr.len() as i32).to_be_bytes());
+        bind.extend_from_slice(pstr.as_bytes());
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        push_frame(&mut self.buf, b'B', &bind);
+
+        let mut exec = Vec::with_capacity(8);
+        exec.push(0);
+        exec.extend_from_slice(&0i32.to_be_bytes());
+        push_frame(&mut self.buf, b'E', &exec);
+        push_frame(&mut self.buf, b'S', &[]);
+        self.stream.write_all(&self.buf)?;
+        self.stream.flush()?;
+
+        let mut rows = 0usize;
+        let mut err: Option<String> = None;
+        loop {
+            let (tag, payload) = self.read_msg()?;
+            match tag {
+                b'D' => rows += 1,
+                b'E' => err = Some(String::from_utf8_lossy(&payload).into_owned()),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        if let Some(e) = err {
+            return Err(std::io::Error::other(e));
+        }
+        Ok(rows)
+    }
+
+    fn close(mut self) {
+        let _ = self.write_msg(b'X', &[]);
+    }
+}
+
+fn push_frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    let len = (4 + body.len()) as u32;
+    out.push(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn percentile_us(sorted: &[u64], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * pct).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn main() {
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 5432u16;
+    let mut user = "postgres".to_string();
+    let mut database = "postgres".to_string();
+    let mut password: Option<String> = None;
+    let mut rows = 10_000i64;
+    let mut conns = 16usize;
+    let mut duration_s = 10u64;
+    let mut workload = "point_select".to_string();
+
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                i += 1;
+                host = args[i].clone();
+            }
+            "--port" => {
+                i += 1;
+                port = args[i].parse().expect("valid port");
+            }
+            "--user" => {
+                i += 1;
+                user = args[i].clone();
+            }
+            "--database" => {
+                i += 1;
+                database = args[i].clone();
+            }
+            "--password" => {
+                i += 1;
+                password = Some(args[i].clone());
+            }
+            "--rows" => {
+                i += 1;
+                rows = args[i].parse().expect("valid rows");
+            }
+            "--conns" => {
+                i += 1;
+                conns = args[i].parse().expect("valid conns");
+            }
+            "--duration" => {
+                i += 1;
+                duration_s = args[i].parse().expect("valid duration");
+            }
+            "--workload" => {
+                i += 1;
+                workload = args[i].clone();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let addr = format!("{host}:{port}");
+    if workload == "setup" {
+        let t0 = Instant::now();
+        let mut conn =
+            PgConn::connect(&addr, &user, &database, password.as_deref()).expect("connect");
+        let _ = conn.simple_query("DROP TABLE IF EXISTS bench_oltp");
+        conn.simple_query(
+            "CREATE TABLE bench_oltp (id BIGINT PRIMARY KEY, bucket INT NOT NULL, val BIGINT NOT NULL, note TEXT NOT NULL)",
+        )
+        .expect("create table");
+        let batch = 100i64;
+        let mut id = 1i64;
+        while id <= rows {
+            let end = (id + batch - 1).min(rows);
+            let mut sql = String::with_capacity(4096);
+            sql.push_str("INSERT INTO bench_oltp (id, bucket, val, note) VALUES ");
+            for k in id..=end {
+                if k > id {
+                    sql.push(',');
+                }
+                let bucket = (k % 32) as i32;
+                let val = (k * 37) % 1000;
+                sql.push_str(&format!("({k},{bucket},{val},'row_{k}')"));
+            }
+            conn.simple_query(&sql).expect("insert batch");
+            id = end + 1;
+        }
+        conn.close();
+        println!(
+            "{{\"workload\":\"setup\",\"rows\":{rows},\"elapsed_ms\":{:.2}}}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        return;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let total_ops = Arc::new(AtomicU64::new(0));
+    let total_errs = Arc::new(AtomicU64::new(0));
+    let mut handles = Vec::with_capacity(conns);
+
+    let start = Instant::now();
+    for tid in 0..conns {
+        let addr = addr.clone();
+        let user = user.clone();
+        let database = database.clone();
+        let password = password.clone();
+        let workload = workload.clone();
+        let stop = Arc::clone(&stop);
+        let total_ops = Arc::clone(&total_ops);
+        let total_errs = Arc::clone(&total_errs);
+
+        handles.push(thread::spawn(move || {
+            let mut lats = Vec::with_capacity(65_536);
+            let mut oltp_lats = Vec::with_capacity(65_536);
+            let mut scan_lats = Vec::with_capacity(4_096);
+            let mut conn = match PgConn::connect(&addr, &user, &database, password.as_deref()) {
+                Ok(c) => c,
+                Err(_) => {
+                    total_errs.fetch_add(1, Ordering::Relaxed);
+                    return (lats, oltp_lats, scan_lats);
+                }
+            };
+
+            if workload == "point_select" || workload == "mixed" {
+                let _ = conn.prepare(
+                    "s_pt",
+                    "SELECT id, val, note FROM bench_oltp WHERE id = $1",
+                    &[20],
+                );
+            }
+            if workload == "oltp_update" || workload == "mixed" {
+                let _ = conn.prepare(
+                    "s_upd",
+                    "UPDATE bench_oltp SET val = val + 1 WHERE id = $1",
+                    &[20],
+                );
+            }
+
+            let mut rng = (tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            while !stop.load(Ordering::Relaxed) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let id = ((rng % (rows as u64)) + 1) as i64;
+                let t0 = Instant::now();
+                let res = match workload.as_str() {
+                    "point_select" => conn.exec_prepared_i64("s_pt", id),
+                    "oltp_update" => conn.exec_prepared_i64("s_upd", id),
+                    "agg_full" => {
+                        conn.simple_query("SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM bench_oltp")
+                    }
+                    "agg_filtered" => conn.simple_query(
+                        "SELECT bucket, COUNT(*), SUM(val) FROM bench_oltp WHERE val > 500 GROUP BY bucket",
+                    ),
+                    "mixed" => {
+                        let pick = rng % 20;
+                        if pick < 15 {
+                            let r = conn.exec_prepared_i64("s_pt", id);
+                            oltp_lats.push(t0.elapsed().as_micros() as u64);
+                            r
+                        } else if pick < 18 {
+                            let r = conn.exec_prepared_i64("s_upd", id);
+                            oltp_lats.push(t0.elapsed().as_micros() as u64);
+                            r
+                        } else {
+                            let r = conn.simple_query(
+                                "SELECT bucket, COUNT(*), SUM(val) FROM bench_oltp WHERE val > 500 GROUP BY bucket",
+                            );
+                            scan_lats.push(t0.elapsed().as_micros() as u64);
+                            r
+                        }
+                    }
+                    _ => conn.simple_query("SELECT 1"),
+                };
+                let us = t0.elapsed().as_micros() as u64;
+                match res {
+                    Ok(_) => {
+                        total_ops.fetch_add(1, Ordering::Relaxed);
+                        if lats.len() < 250_000 {
+                            lats.push(us);
+                        }
+                    }
+                    Err(_) => {
+                        total_errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            conn.close();
+            (lats, oltp_lats, scan_lats)
+        }));
+    }
+
+    thread::sleep(Duration::from_secs(duration_s));
+    stop.store(true, Ordering::Relaxed);
+
+    let mut all_lats = Vec::new();
+    let mut all_oltp = Vec::new();
+    let mut all_scan = Vec::new();
+    for h in handles {
+        let (l, o, s) = h.join().unwrap_or_default();
+        all_lats.extend(l);
+        all_oltp.extend(o);
+        all_scan.extend(s);
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let ops = total_ops.load(Ordering::Relaxed);
+    let errs = total_errs.load(Ordering::Relaxed);
+    all_lats.sort_unstable();
+    all_oltp.sort_unstable();
+    all_scan.sort_unstable();
+
+    println!(
+        "{{\"workload\":\"{workload}\",\"conns\":{conns},\"rows\":{rows},\"elapsed_s\":{elapsed:.3},\"ops\":{ops},\"errors\":{errs},\"qps\":{:.1},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"p999_us\":{},\"oltp_p99_us\":{},\"scan_p99_us\":{}}}",
+        (ops as f64) / elapsed,
+        percentile_us(&all_lats, 0.50),
+        percentile_us(&all_lats, 0.95),
+        percentile_us(&all_lats, 0.99),
+        percentile_us(&all_lats, 0.999),
+        percentile_us(&all_oltp, 0.99),
+        percentile_us(&all_scan, 0.99),
+    );
+}

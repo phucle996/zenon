@@ -1,0 +1,304 @@
+use zenon_core::ColType;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    CreateTable(CreateTableStmt),
+    DropTable(DropTableStmt),
+    CreateIndex(CreateIndexStmt),
+    DropIndex(DropIndexStmt),
+    CreateRollup(CreateRollupStmt),
+    CreateSnapshot(CreateSnapshotStmt),
+    Insert(InsertStmt),
+    Update(UpdateStmt),
+    Delete(DeleteStmt),
+    Query(QueryStmt),
+    Explain { analyze: bool, stmt: Box<Statement> },
+    Begin { isolation: Option<IsolationLevel> },
+    Commit,
+    Rollback,
+    Set { key: String, value: String },
+    Show { key: String },
+    Copy(CopyStmt),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationLevel {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartitionSpec {
+    Hash {
+        cols: Vec<String>,
+        buckets: Option<u16>,
+    },
+    Range,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDefAst {
+    pub name: String,
+    pub col_type: ColType,
+    pub not_null: bool,
+    pub primary_key: bool,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTableStmt {
+    pub if_not_exists: bool,
+    pub name: String,
+    pub columns: Vec<ColumnDefAst>,
+    pub primary_key: Vec<String>,
+    pub partition: Option<PartitionSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropTableStmt {
+    pub if_exists: bool,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateIndexStmt {
+    pub unique: bool,
+    pub local: bool,
+    pub if_not_exists: bool,
+    pub name: String,
+    pub table: String,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropIndexStmt {
+    pub if_exists: bool,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RollupAggAst {
+    pub func: AggFuncAst,
+    pub col: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateRollupStmt {
+    pub if_not_exists: bool,
+    pub name: String,
+    pub table: String,
+    pub group_cols: Vec<String>,
+    pub aggs: Vec<RollupAggAst>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateSnapshotStmt {
+    pub name: String,
+    pub table: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyDirection {
+    FromStdin,
+    ToStdout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyStmt {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub direction: CopyDirection,
+    pub options: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnConflictAction {
+    DoNothing,
+    DoUpdate { assignments: Vec<(String, Expr)> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflictClause {
+    pub target_cols: Vec<String>,
+    pub action: OnConflictAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertStmt {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub values: Vec<Vec<Expr>>,
+    pub on_conflict: Option<OnConflictClause>,
+    pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateStmt {
+    pub table: String,
+    pub assignments: Vec<(String, Expr)>,
+    pub filter: Option<Expr>,
+    pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteStmt {
+    pub table: String,
+    pub filter: Option<Expr>,
+    pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CteDef {
+    pub name: String,
+    pub col_aliases: Vec<String>,
+    pub query: Box<QueryStmt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinType {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableRef {
+    pub name: String,
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinClause {
+    pub join_type: JoinType,
+    pub table: TableRef,
+    pub on: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    Wildcard,
+    QualifiedWildcard(String),
+    Expr { expr: Expr, alias: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderByItem {
+    pub expr: Expr,
+    pub desc: bool,
+    pub nulls_first: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryStmt {
+    pub ctes: Vec<CteDef>,
+    pub distinct: bool,
+    pub projection: Vec<SelectItem>,
+    pub from: Option<TableRef>,
+    pub joins: Vec<JoinClause>,
+    pub filter: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
+    pub order_by: Vec<OrderByItem>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOpAst {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOpAst {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFuncAst {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiteralAst {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Literal(LiteralAst),
+    Param(u16),
+    Column {
+        table: Option<String>,
+        name: String,
+    },
+    Binary {
+        op: BinOpAst,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Unary {
+        op: UnaryOpAst,
+        expr: Box<Expr>,
+    },
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
+    InList {
+        expr: Box<Expr>,
+        list: Vec<Expr>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<Expr>,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+    },
+    Case {
+        operand: Option<Box<Expr>>,
+        when_then: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
+    },
+    Cast {
+        expr: Box<Expr>,
+        target: ColType,
+    },
+    Aggregate {
+        func: AggFuncAst,
+        arg: Option<Box<Expr>>,
+        distinct: bool,
+    },
+    Function {
+        name: String,
+        args: Vec<Expr>,
+    },
+}

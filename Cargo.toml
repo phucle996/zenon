@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zenon-core",
+    "crates/zenon-env",
+    "crates/zenon-wal",
+    "crates/zenon-storage",
+    "crates/zenon-tx",
+    "crates/zenon-sql",
+    "crates/zenon-wire",
+    "crates/zenon-server",
+    "crates/zenon-sim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+zenon-core = { path = "crates/zenon-core" }
+zenon-env = { path = "crates/zenon-env" }
+zenon-wal = { path = "crates/zenon-wal" }
+zenon-storage = { path = "crates/zenon-storage" }
+zenon-tx = { path = "crates/zenon-tx" }
+zenon-sql = { path = "crates/zenon-sql" }
+zenon-wire = { path = "crates/zenon-wire" }
+zenon-server = { path = "crates/zenon-server" }
+zenon-sim = { path = "crates/zenon-sim" }
+
+libc = "0.2"
+io-uring = "0.7"
+arc-swap = "1.9"
+hashbrown = "0.17"
+ahash = "0.8"
+ring = "0.17"
+rustls = "0.23"
+rustls-pemfile = "2.2"
+rustls-pki-types = "1.16"
+base64 = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.bench]
+inherits = "release"
+debug = true

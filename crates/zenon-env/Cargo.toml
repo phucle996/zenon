@@ -1,0 +1,10 @@
+[package]
+name = "zenon-env"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+libc = { workspace = true }
+io-uring = { workspace = true }

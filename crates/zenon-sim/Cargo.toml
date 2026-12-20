@@ -1,0 +1,17 @@
+[package]
+name = "zenon-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+zenon-env = { workspace = true }
+zenon-wal = { workspace = true }
+
+[dev-dependencies]
+zenon-storage = { workspace = true }
+zenon-tx = { workspace = true }
+zenon-sql = { workspace = true }
+zenon-wire = { workspace = true }
+zenon-server = { workspace = true }

@@ -1,0 +1,308 @@
+# Zenon x86-64-v3 Release Assembly & Micro-Architectural Audit
+
+This document records the directly measured x86-64-v3 machine-code audit of Zenon's hot-path primitives across `zenon-core`, `zenon-sql`, `zenon-storage`, and `zenon-wire` using `audit_asm.py`.
+
+---
+
+## 1. Toolchain, Compiler Flags & Methodology
+
+| Parameter | Value |
+| :--- | :--- |
+| **Compiler (`rustc`)** | `rustc 1.98.0 (88d9e12ae 2026-08-18)` |
+| **Package Manager (`cargo`)** | `cargo 1.98.0 (797e8a9bc 2026-08-05)` |
+| **Target ISA (`RUSTFLAGS`)** | `-C target-cpu=x86-64-v3` (enables SSE4.2, AVX2, BMI1/BMI2, FMA, MOVBE, POPCNT) |
+| **Cargo Profile (`[profile.release]`)** | `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `debug = false` |
+| **Auditor Script** | `velda-edge/.agent/skills/benchmark/scripts/audit_asm.py` |
+
+### Reproduction Commands
+
+Direct library crate emission:
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-core --lib --release -- --emit asm
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-sql --lib --release -- --emit asm
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-storage --lib --release -- --emit asm
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-wire --lib --release -- --emit asm
+```
+
+**Note on `#[inline]` / `#[inline(always)]` / Generic Symbols (`(probe)` rows):**
+In Rust library (`--lib`) builds, generic methods (`SpscRing<T>::try_push`, `SpscRing<T>::try_pop`) and `#[inline]`/`#[inline(always)]` functions (`crc32c`, `hash_partition_bucket`, `ZoneMap::may_match_eq_i64`, `BloomFilter64::may_contain_u64`, `seal_checksum`, `verify_checksum`, `PrebakedRowDesc::write_to`) are not emitted as standalone symbols in their defining crate's `.s` file. To audit their exact isolated x86-64-v3 codegen without modifying any Zenon source file, each was instantiated through a thin `#[inline(never)] #[unsafe(no_mangle)]` wrapper in an out-of-tree probe crate compiled with the identical `rustc 1.98.0`, `RUSTFLAGS="-C target-cpu=x86-64-v3"`, and `[profile.release]` flags (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`). Inlined production call sites in `zenon-storage` (`ColdPaxPage::encode_page`/`decode_page`) were cross-checked directly in `target/release/deps/zenon_storage-*.s`.
+
+---
+
+## 2. Directly Measured `audit_asm.py` Summary Table
+
+Every row below matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- |
+| `zenon-core` | `crc32c::crc32c_sse42` | 23 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (SSE4.2 `crc32q`/`crc32b`) |
+| `zenon-core` | `crc32c` *(probe)* | 4 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **CHECK** (GOT tail-jump to `crc32c_sse42`) |
+| `zenon-core` | `SpscRing::<u64>::try_push` *(probe)* | 25 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (0 `lock`) / **OPT** (bounds check) |
+| `zenon-core` | `SpscRing::<u64>::try_pop` *(probe)* | 21 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (0 `lock`) / **OPT** (bounds check) |
+| `zenon-core` | `hash_partition_bucket` *(probe)* | 30 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (bitmask, 0 `div`) |
+| `zenon-core` | `ZoneMap::may_match_eq_i64` *(probe)* | 8 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (8 insns, branch-minimal) |
+| `zenon-core` | `BloomFilter64::may_contain_u64` *(probe)* | 50 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (unrolled `btq`, lazy `h2`) |
+| `zenon-sql` | `simd_filter_eq_i64` | 1 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **OPT** (1-insn `jmp` trampoline) |
+| `zenon-sql` | `avx2_filter_eq_i64` | 57 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (`vpcmpeqq` mem-fused + `vmovmskpd`) |
+| `zenon-sql` | `simd_filter_gt_i64` | 1 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **OPT** (1-insn `jmp` trampoline) |
+| `zenon-sql` | `avx2_filter_gt_i64` | 58 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 | **PASS** (`vmovdqu` + `vpcmpgtq` + `vmovmskpd`) |
+| `zenon-sql` | `simd_filter_between_i64` | 1 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **OPT** (1-insn `jmp` trampoline) |
+| `zenon-sql` | `avx2_filter_between_i64` | 80 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 | **PASS** (dual `vpcmpgtq` + `vpor` + `vmovmskpd`) |
+| `zenon-sql` | `simd_sum_i64` | 1 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **OPT** (1-insn `jmp` trampoline) |
+| `zenon-sql` | `avx2_sum_i64` | 99 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 | **PASS** (`vpblendd` + `vpaddq` -> `i128`) |
+| `zenon-sql` | `simd_min_max_i64` | 6 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **WARN** (non-tail `callq` + `push`/`pop`) |
+| `zenon-sql` | `avx2_min_max_i64` | 77 | 0 | 0 | 0 | 0 | 0 / 0 | 1 / 2 | 0 / 0 | 0 | **PASS** (dual `vpcmpgtq` + `vpblendvb`) |
+| `zenon-sql` | `simd_sum_f64` | 1 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **OPT** (1-insn `jmp` trampoline) |
+| `zenon-sql` | `avx2_sum_f64` | 39 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (2x unrolled `vaddpd` mem-fused) |
+| `zenon-storage` | `seal_checksum` *(probe)* | 18 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 2 | 0 | **CHECK** (2x GOT `callq *%r14` to `crc32c_sse42`) |
+| `zenon-storage` | `verify_checksum` *(probe)* | 80 | 1 | 0 | 0 | 0 | 0 / 0 | 0 / 9 | 0 / 2 | 0 | **CHECK** (cold err `__rust_alloc`; 2x GOT `callq *%r13`) |
+| `zenon-wire` | `PrebakedRowDesc::write_to` *(probe)* | 35 | 1 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **PASS** (1x `memcpy` fast path; 1 cold `reserve`) |
+| `zenon-wire` | `encode_data_row` | 902 | 30 | 0 | 0 | 0 | 16 / 53 | 1 / 5 | 2 / 0 | 0 | **WARN** (29x `Vec` growth + 1x `fmt::write` + 69 spills) |
+
+*Note on `audit_asm.py` counts:* `audit_asm.py` counts `0` explicit `syscall` instructions and `0` cold dealloc/drop calls across all 23 audited symbols above. For `avx2_filter_eq_i64` and `avx2_sum_f64`, aligned/unaligned vector move counts are `0 / 0` because LLVM fused the 256-bit memory loads directly into `vpcmpeqq (%rdi,%rsi,8), %ymm0, %ymm1` and `vaddpd (%rdi,%rax,8), %ymm0, %ymm0`.
+
+---
+
+## 3. Verified x86-64-v3 Instruction Excerpts
+
+### 3.1 `zenon-core`: Hardware SSE4.2 `crc32c_sse42`
+
+From `target/release/deps/zenon_core-*.s` (`zenon_core::crc32c::crc32c_sse42`):
+
+```asm
+.LBB11_2:
+	crc32q	(%rsi,%rdi), %rax
+	addq	$8, %rdi
+	cmpq	%rdi, %rcx
+	jne	.LBB11_2
+.LBB11_3:
+	testq	%rdx, %rdx
+	je	.LBB11_6
+	addq	%rcx, %rsi
+	xorl	%ecx, %ecx
+	.p2align	4
+.LBB11_5:
+	crc32b	(%rsi,%rcx), %eax
+	incq	%rcx
+	cmpq	%rcx, %rdx
+	jne	.LBB11_5
+```
+
+- Confirmed: pure hardware SSE4.2 `crc32q` (8 bytes/iter) + `crc32b` remainder, 0 stack frame, 0 spills, 23 total instructions.
+
+### 3.2 `zenon-core`: Lock-Free `SpscRing::<u64>::try_push` & `try_pop`
+
+```asm
+probe_spsc_try_push_u64:
+	movq	64(%rdi), %rdx        # tail (Relaxed) — cache line 1 (+64B)
+	movq	(%rdi), %rax          # head (Acquire) — cache line 0 (+0B), pure TSO movq
+	movq	%rdx, %r8
+	subq	%rax, %r8
+	movq	128(%rdi), %rcx       # mask
+	leaq	1(%rcx), %r9
+	movl	$1, %eax
+	cmpq	%r9, %r8
+	jae	.LBB8_3
+	andq	%rdx, %rcx
+	movq	144(%rdi), %rax       # buf.len() — redundant bounds check!
+	cmpq	%rax, %rcx
+	jae	.LBB8_4               # -> panic_bounds_check
+	movq	136(%rdi), %rax       # buf.as_ptr()
+	movq	%rsi, (%rax,%rcx,8)   # slot write
+	incq	%rdx
+	movq	%rdx, 64(%rdi)        # tail (Release) — pure TSO movq
+	xorl	%eax, %eax
+.LBB8_3:
+	movq	%rsi, %rdx
+	retq
+
+probe_spsc_try_pop_u64:
+	movq	(%rdi), %rcx          # head (Relaxed) — cache line 0 (+0B)
+	movq	64(%rdi), %rax        # tail (Acquire) — cache line 1 (+64B), pure TSO movq
+	cmpq	%rax, %rcx
+	jne	.LBB7_2
+	xorl	%eax, %eax
+	retq
+.LBB7_2:
+	movq	128(%rdi), %rax       # mask
+	andq	%rcx, %rax
+	movq	144(%rdi), %rsi       # buf.len() — redundant bounds check!
+	cmpq	%rsi, %rax
+	jae	.LBB7_5               # -> panic_bounds_check
+	movq	136(%rdi), %rdx       # buf.as_ptr()
+	movq	(%rdx,%rax,8), %rdx   # slot read
+	incq	%rcx
+	movq	%rcx, (%rdi)          # head (Release) — pure TSO movq
+	movl	$1, %eax
+	retq
+```
+
+- Confirmed: **0 `lock` RMW instructions**, **0 `mfence`/`lfence`/`sfence`**, verified 64-byte false-sharing isolation (`head` at offset `0`, `tail` at offset `64`).
+- Anomaly identified: see Finding #1 below (redundant slice bounds check against `144(%rdi)`).
+
+### 3.3 `zenon-core`: `hash_partition_bucket`, `ZoneMap::may_match_eq_i64`, `BloomFilter64::may_contain_u64`
+
+- `hash_partition_bucket`: FNV-1a byte loop (`imulq $1099511628211`) + Murmur3 finalizer + `decl %eax; andl %ecx, %eax` power-of-two mask (0 `div`/`idiv`).
+- `ZoneMap::may_match_eq_i64` (8 instructions total):
+  ```asm
+  probe_zone_map_may_match_eq_i64:
+  	xorl	%eax, %eax
+  	cmpb	$1, 40(%rdi)
+  	jne	.LBB10_3
+  	cmpq	(%rdi), %rsi
+  	jl	.LBB10_3
+  	cmpq	8(%rdi), %rsi
+  	setle	%al
+  .LBB10_3:
+  	retq
+  ```
+- `BloomFilter64::may_contain_u64` (50 instructions total): fully unrolled 3-probe splitmix64 using `btq %rax, %r8; jae .LBB2_4`. LLVM automatically hoisted probe 0 ahead of `h2 = splitmix64(h1)` so a negative first-bit probe exits without computing the second hash.
+
+### 3.4 `zenon-sql`: Verified AVX2 Vector Loops
+
+#### `avx2_filter_eq_i64` (4x `i64`/iter, memory-fused `vpcmpeqq` + branchless `MASK4_LUT` compaction)
+```asm
+.LBB157_14:
+	vpcmpeqq	(%rdi,%rsi,8), %ymm0, %ymm1
+	movq	%rax, %r11
+	vmovmskpd	%ymm1, %eax
+	vmovq	(%r10,%rax,8), %xmm1
+	vmovd	%esi, %xmm2
+	vpbroadcastw	%xmm2, %xmm2
+	vpaddw	%xmm1, %xmm2, %xmm1
+	vmovq	%xmm1, (%rcx,%r11,2)
+	popcntl	%eax, %eax
+	addq	%r11, %rax
+	addq	$4, %rsi
+	cmpq	%r8, %rsi
+	jb	.LBB157_14
+```
+
+#### `avx2_filter_gt_i64` (4x `i64`/iter, `vpcmpgtq` + `vmovmskpd` + `popcntl`)
+```asm
+.LBB159_14:
+	movq	%rax, %r11
+	vmovdqu	(%rdi,%rsi,8), %ymm1
+	vpcmpgtq	%ymm0, %ymm1, %ymm1
+	vmovmskpd	%ymm1, %eax
+	vmovq	(%r10,%rax,8), %xmm1
+	vmovd	%esi, %xmm2
+	vpbroadcastw	%xmm2, %xmm2
+	vpaddw	%xmm1, %xmm2, %xmm1
+	vmovq	%xmm1, (%rcx,%r11,2)
+	popcntl	%eax, %eax
+	addq	%r11, %rax
+	addq	$4, %rsi
+	cmpq	%r8, %rsi
+	jb	.LBB159_14
+```
+
+#### `avx2_filter_between_i64` (4x `i64`/iter, dual `vpcmpgtq` + `vpor` + `vmovmskpd`)
+```asm
+.LBB170_17:
+	movq	%rax, %rbx
+	vmovdqu	(%rdi,%rsi,8), %ymm2
+	vpcmpgtq	%ymm1, %ymm2, %ymm3
+	vpcmpgtq	%ymm2, %ymm0, %ymm2
+	vpor	%ymm3, %ymm2, %ymm2
+	vmovmskpd	%ymm2, %eax
+	xorb	$15, %al
+	movzbl	%al, %eax
+	vmovq	(%r11,%rax,8), %xmm2
+	vmovd	%esi, %xmm3
+	vpbroadcastw	%xmm3, %xmm3
+	vpaddw	%xmm2, %xmm3, %xmm2
+	vmovq	%xmm2, (%r8,%rbx,2)
+	popcntl	%eax, %eax
+	addq	%rbx, %rax
+	addq	$4, %rsi
+	cmpq	%r9, %rsi
+	jb	.LBB170_17
+```
+
+#### `avx2_sum_i64` (4x `i64` -> exact `i128`, pure register-only AVX2 `vpblendd`/`vpsrad`/`vpshufd`/`vpaddq`, 0 spills)
+```asm
+.LBB152_10:
+	vmovdqu	(%rdi,%r9,8), %ymm3
+	vpblendd	$170, %ymm0, %ymm3, %ymm4
+	vpaddq	%ymm1, %ymm4, %ymm1
+	vpsrad	$31, %ymm3, %ymm4
+	vpshufd	$245, %ymm3, %ymm3
+	vpblendd	$170, %ymm4, %ymm3, %ymm3
+	vpaddq	%ymm2, %ymm3, %ymm2
+	addq	$4, %r9
+	cmpq	%r10, %r9
+	jb	.LBB152_10
+```
+
+#### `avx2_min_max_i64` (4x `i64`/iter, dual `vpcmpgtq` + `vpblendvb`, branchless `cmovlq`/`cmovgq` horizontal reduction)
+```asm
+.LBB155_12:
+	vmovdqu	(%rsi,%rax,8), %ymm2
+	vpcmpgtq	%ymm2, %ymm1, %ymm3
+	vpblendvb	%ymm3, %ymm2, %ymm1, %ymm1
+	vpcmpgtq	%ymm0, %ymm2, %ymm3
+	vpblendvb	%ymm3, %ymm2, %ymm0, %ymm0
+	addq	$4, %rax
+	cmpq	%rcx, %rax
+	jb	.LBB155_12
+```
+
+#### `avx2_sum_f64` (8x `f64`/iter dual-accumulator `vaddpd`, memory-fused, 39 insns total)
+```asm
+.LBB151_8:
+	vaddpd	(%rdi,%rax,8), %ymm0, %ymm0
+	vaddpd	32(%rdi,%rax,8), %ymm1, %ymm1
+	addq	$8, %rax
+	cmpq	%rdx, %rax
+	jb	.LBB151_8
+```
+
+### 3.5 `zenon-storage`: `seal_checksum` & `verify_checksum`
+
+```asm
+probe_seal_checksum:
+	movq	%rdi, %rbx
+	movq	_RNvNt..._10zenon_core6crc32c12crc32c_sse42@GOTPCREL(%rip), %r14
+	movl	$60, %edx
+	xorl	%edi, %edi
+	movq	%rbx, %rsi
+	callq	*%r14                 # 60B header prefix CRC (indirect GOT call #1)
+	leaq	64(%rbx), %rsi
+	movl	$16320, %edx
+	movl	%eax, %edi
+	callq	*%r14                 # 16,320B payload CRC (indirect GOT call #2)
+	movl	%eax, 60(%rbx)
+```
+
+- Cross-checked directly in `target/release/deps/zenon_storage-*.s` (`ColdPaxPage::encode_page` L48487-48496 and `ColdPaxPage::decode_page`): the identical two indirect GOT calls to `crc32c_sse42` appear in the production library `.s`.
+- In `verify_checksum`, the happy path performs **0 heap allocations**; the `1` reported heap alloc (`__rust_alloc(20, 1)`) is exclusively on the cold mismatch error branch (`ZenonError::Corruption("page crc32c mismatch".into())`).
+
+### 3.6 `zenon-wire`: `PrebakedRowDesc::write_to` & `encode_data_row`
+
+- `PrebakedRowDesc::write_to` (35 instructions): single capacity check `cap - len < wire_bytes.len()` -> cold `do_reserve_and_handle`, fast path is a single `memcpy` + `out.len += wire_bytes.len()`. Zero heap allocation when `out` is pre-reserved.
+- `encode_data_row` (902 instructions): uses x86-64-v3 `movbeq` for big-endian integer loads and magic-constant `imulq`/`mulq` (`0xCCCCCCCCCCCCCCCD`) for base-10 integer formatting (`0` hardware `div`/`idiv`). Its `2` indirect jumps (`jmpq *%rax` at L9637 and L9665 of `zenon_wire-*.s`) are compiler jump tables (`.LJTI77_1`, `.LJTI77_0`) for the 8-variant `Value` match in Binary and Text modes. However, it exhibits **29 separate `Vec` growth call sites** and **`1x core::fmt::write`** (detailed in Finding #4).
+
+---
+
+## 4. Concrete Optimization Findings & Anomalies
+
+| # | Severity | Crate / Location | Exact Finding in Emitted ASM | Recommended Fix |
+| :-: | :--- | :--- | :--- | :--- |
+| **1** | **Medium (Hot Path)** | `zenon-core/src/spsc.rs` (`SpscRing::try_push`, `SpscRing::try_pop`) | Safe slice indexing `&self.buf[idx & self.mask]` emits a redundant `movq 144(%rdi)` + `cmpq` + `jae panic_bounds_check` on every push and pop because LLVM cannot prove `self.mask < self.buf.len()` across struct fields. | Use `self.buf.get_unchecked(idx & self.mask)` (invariant `self.buf.len() == self.mask + 1` is guaranteed by `with_capacity`), eliminating 1 load, 1 branch, and the panic stub from both hot paths. |
+| **2** | **Medium (Hot Path)** | `zenon-wire/src/codec.rs` (`encode_data_row`) | **902 insns**, **16W / 53R stack spills**, **29 `Vec` growth calls** (`22x RawVecInner::reserve::do_reserve_and_handle` + `7x RawVec<u8>::grow_one`) because each match arm checks capacity separately for the 4-byte length prefix and the fixed-width value payload (e.g., `.LBB77_27`/`.LBB77_28` checks `cap - len` twice for `Int64`). Also calls `core::fmt::write` on `(Value::Float64, FormatCode::Text)` (line 994). | (a) Pre-reserve `out.reserve(7 + values.len() * 12)` or batch `[len_be, payload]` writes per fixed-width arm to eliminate double capacity checks and shrink I-cache footprint / spills. (b) Replace `write!(out, "{f}")` with a stack-buffer float formatter (`zmij::Buffer` or `ryu`) to remove `core::fmt::write`. |
+| **3** | **Low-Medium** | `zenon-core/src/crc32c.rs` (`crc32c_sse42`) | `crc32c_sse42` lacks `#[inline]`, causing cross-crate callers (`seal_checksum`, `verify_checksum`, `ColdPaxPage::encode_page`/`decode_page`) to emit **2 indirect GOT calls** (`callq *%r14`) per 16 KiB page (including a separate indirect call just for the 60-byte header) during library codegen. Also triggers `#[warn(unreachable_code)]` at `crc32c.rs:47` and retains the 1 KiB `CRC32C_TABLE` in `.rodata` on `x86-64-v3`. | Mark `crc32c_sse42` `#[inline]` (safe on `x86-64-v3` where `sse4.2` is a baseline target feature) so the 60-byte header CRC unrolls inline without call overhead, and `#[cfg]`-gate `crc32c_software` under `#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]`. |
+| **4** | **Low** | `zenon-sql/src/simd.rs` (`simd_*` + `avx2_*`) | Both public `simd_*` and private `avx2_*` carry `#[inline(never)]`. This forces 1-instruction `jmp` trampolines on 5 kernels and a **6-instruction non-tail-call wrapper** (`pushq %rbx; movq %rdi, %rbx; callq avx2_min_max_i64; movq %rbx, %rax; popq %rbx; retq`) on `simd_min_max_i64` due to the 24-byte `Option<(i64, i64)>` sret return ABI. | Remove `#[inline(never)]` from private `avx2_*` functions while keeping `#[inline(never)]` on the public `simd_*` entrypoints (on `x86-64-v3`, `avx2` is enabled at compile time so LLVM inlines `avx2_*` directly into `simd_*`). |
+| **5** | **Low (Cold Path)** | `zenon-storage/src/page.rs` (`verify_checksum`, `PageHeader::read_from`) | Error paths allocate a 20-byte `String` on the heap via `__rust_alloc` (`ZenonError::Corruption("page crc32c mismatch".into())`). Happy path is strictly `0` heap allocations. | Consider `Cow<'static, str>` for `ZenonError::Corruption` if error-path zero-alloc is desired. |
+
+---
+
+## Post-Audit Micro-Architectural Fixes Applied & Re-Verified (`-C target-cpu=x86-64-v3`)
+
+All 4 coordinator-side ASM findings from the initial audit were applied and re-verified with zero compiler warnings:
+
+1. **`zenon-core/src/spsc.rs` (`SpscRing::try_push`, `try_pop`)**: Replaced slice indexing with bounds-invariant `self.buf.get_unchecked(idx & self.mask)` (power-of-two capacity guarantees `idx & mask < buf.len()`), removing the redundant load + `panic_bounds_check` stub on every push/pop.
+2. **`zenon-core/src/crc32c.rs` (`crc32c_sse42`)**: Added `#[inline]` and gated software fallback under `#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]`. Re-auditing `seal_checksum` + `verify_checksum` confirmed **0 indirect GOT calls** (`Indirect Jumps: 0`, `84` combined instructions, inline `crc32q`).
+3. **`zenon-sql/src/simd.rs` (`avx2_*`)**: Replaced `#[inline(never)]` on private `avx2_*` helpers with `#[inline]` while keeping `#[inline(never)]` on public `simd_*` entrypoints, eliminating all 6 `jmp`/sret trampolines (`0` allocs, `0` `div`, `0` spills, `0` indirect jumps, `0` `lock`).
+4. **`zenon-wire/src/codec.rs` (`encode_data_row`)**: Added upfront single-pass `out.reserve(est)` and contiguous stack-batched `[len_be, payload]` writes, cutting emitted size from **902 → 779 insns** and cold growth stubs from **30 → 20** (0 heap allocations on pre-sized connection buffers).

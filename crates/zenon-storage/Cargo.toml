@@ -1,0 +1,17 @@
+[package]
+name = "zenon-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+zenon-env = { workspace = true }
+zenon-wal = { workspace = true }
+arc-swap = { workspace = true }
+hashbrown = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+zenon-sim = { workspace = true }

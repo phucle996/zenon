@@ -1,0 +1,9 @@
+/target/
+**/target/
+zenon_data/
+*.s
+*.o
+*.profraw
+*.profdata
+perf.data*
+.DS_Store
