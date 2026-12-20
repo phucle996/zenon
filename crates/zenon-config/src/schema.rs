@@ -11,7 +11,6 @@ use crate::toml_parser::{TomlEntry, TomlValue, parse_toml};
 pub struct NodeConfig {
     pub node_id: u32,
     pub data_dir: PathBuf,
-    pub cores: usize,
     pub uds_socket: Option<PathBuf>,
     pub admin_http: Option<String>,
 }
@@ -21,7 +20,6 @@ impl Default for NodeConfig {
         Self {
             node_id: 1,
             data_dir: PathBuf::from("./zenon_data"),
-            cores: 1,
             uds_socket: None,
             admin_http: None,
         }
@@ -110,6 +108,9 @@ impl Default for WalFileConfig {
 pub struct StorageConfig {
     pub seal_threshold: usize,
     pub logistics_interval_ms: u64,
+    pub max_namespaces: usize,
+    pub max_active_namespaces: usize,
+    pub ns_idle_evict_ms: u64,
 }
 
 impl Default for StorageConfig {
@@ -117,6 +118,9 @@ impl Default for StorageConfig {
         Self {
             seal_threshold: 4096,
             logistics_interval_ms: 2000,
+            max_namespaces: 100_000,
+            max_active_namespaces: 256,
+            ns_idle_evict_ms: 300_000,
         }
     }
 }
@@ -279,7 +283,6 @@ impl ZenonConfig {
                         match entry.key.as_str() {
                             "node_id" => cfg.node.node_id = expect_u32(entry)?,
                             "data_dir" => cfg.node.data_dir = PathBuf::from(expect_str(entry)?),
-                            "cores" => cfg.node.cores = expect_usize(entry)?,
                             "uds_socket" => cfg.node.uds_socket = expect_opt_path(entry)?,
                             "admin_http" => cfg.node.admin_http = expect_opt_str(entry)?,
                             unknown => {
@@ -344,6 +347,15 @@ impl ZenonConfig {
                             "seal_threshold" => cfg.storage.seal_threshold = expect_usize(entry)?,
                             "logistics_interval_ms" => {
                                 cfg.storage.logistics_interval_ms = expect_u64(entry)?;
+                            }
+                            "max_namespaces" => {
+                                cfg.storage.max_namespaces = expect_usize(entry)?;
+                            }
+                            "max_active_namespaces" => {
+                                cfg.storage.max_active_namespaces = expect_usize(entry)?;
+                            }
+                            "ns_idle_evict_ms" => {
+                                cfg.storage.ns_idle_evict_ms = expect_u64(entry)?;
                             }
                             unknown => {
                                 return Err(ZenonError::InvalidArg(format!(
@@ -438,9 +450,6 @@ impl ZenonConfig {
                 "node.data_dir must not be empty".into(),
             ));
         }
-        if self.node.cores < 1 {
-            return Err(ZenonError::InvalidArg("node.cores must be >= 1".into()));
-        }
         if let Some(ref addr) = self.node.admin_http {
             validate_socket_addr("node.admin_http", addr)?;
         }
@@ -469,6 +478,16 @@ impl ZenonConfig {
         if self.storage.logistics_interval_ms == 0 {
             return Err(ZenonError::InvalidArg(
                 "storage.logistics_interval_ms must be >= 1".into(),
+            ));
+        }
+        if self.storage.max_namespaces < 1 {
+            return Err(ZenonError::InvalidArg(
+                "storage.max_namespaces must be >= 1".into(),
+            ));
+        }
+        if self.storage.max_active_namespaces < 1 {
+            return Err(ZenonError::InvalidArg(
+                "storage.max_active_namespaces must be >= 1".into(),
             ));
         }
 

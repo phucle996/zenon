@@ -127,8 +127,6 @@ pub fn probe_cpu() -> CorePlan {
     }
 
     let mut visited = Vec::with_capacity(online_cpus.len());
-    let mut frontline_cores = Vec::new();
-    let mut logistics_cores = Vec::new();
     let mut physical_groups = 0u16;
 
     for &cpu in &online_cpus {
@@ -145,22 +143,11 @@ pub fn probe_cpu() -> CorePlan {
             siblings.push(cpu);
         }
         physical_groups = physical_groups.saturating_add(1);
-        frontline_cores.push(CoreId(siblings[0]));
-        for &sib in &siblings[1..] {
-            logistics_cores.push(CoreId(sib));
-        }
         visited.extend(siblings);
     }
 
-    if logistics_cores.is_empty() {
-        if frontline_cores.len() >= 2 {
-            let logistics_count = (frontline_cores.len() / 4).max(1);
-            let split_at = frontline_cores.len() - logistics_count;
-            logistics_cores = frontline_cores.split_off(split_at);
-        } else if let Some(&only) = frontline_cores.first() {
-            logistics_cores.push(only);
-        }
-    }
+    let frontline_cores: Vec<CoreId> = online_cpus.iter().map(|&id| CoreId(id)).collect();
+    let logistics_cores = frontline_cores.clone();
 
     let mut numa_nodes = 0u16;
     if let Ok(entries) = fs::read_dir("/sys/devices/system/node") {

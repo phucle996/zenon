@@ -22,6 +22,7 @@ pub enum CtlOp {
     TlsRevoke = 11,
     WalStats = 12,
     Shutdown = 13,
+    Namespaces = 14,
 }
 
 impl CtlOp {
@@ -41,6 +42,7 @@ impl CtlOp {
             11 => Some(Self::TlsRevoke),
             12 => Some(Self::WalStats),
             13 => Some(Self::Shutdown),
+            14 => Some(Self::Namespaces),
             _ => None,
         }
     }
@@ -61,6 +63,7 @@ impl CtlOp {
             Self::TlsRevoke => "tls-revoke",
             Self::WalStats => "wal-stats",
             Self::Shutdown => "shutdown",
+            Self::Namespaces => "namespaces",
         }
     }
 }

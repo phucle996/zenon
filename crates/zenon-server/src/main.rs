@@ -31,7 +31,6 @@ struct CliOverrides {
     listen_addr: Option<SocketAddr>,
     l4_listen_addr: Option<SocketAddr>,
     data_dir: Option<PathBuf>,
-    cores: Option<usize>,
     uds_socket: Option<PathBuf>,
     admin_addr: Option<SocketAddr>,
     seal_threshold: Option<usize>,
@@ -70,7 +69,6 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --listen <addr>          PGv3 listen address (default 127.0.0.1:5432)\n\
                      \x20 --l4-listen <addr>       Optional L4 32 KiB binary chunk listen address\n\
                      \x20 --data-dir <path>        Data directory (default ./zenon_data)\n\
-                     \x20 --cores <n>              CPU core count (default 1)\n\
                      \x20 --auth <mode>            Authentication mode: trust|cleartext|scram|identity (default trust)\n\
                      \x20 --user <name>            Username for auth (default zenon)\n\
                      \x20 --password <pass>        Password for scram/cleartext/identity auth\n\
@@ -123,14 +121,6 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
             "--data-dir" => {
                 let val = args.next().ok_or("--data-dir requires a path")?;
                 cli.data_dir = Some(PathBuf::from(val));
-            }
-            "--cores" => {
-                let val = args.next().ok_or("--cores requires a number")?;
-                cli.cores = Some(
-                    val.parse::<usize>()
-                        .map_err(|e| format!("invalid --cores '{val}': {e}"))?
-                        .max(1),
-                );
             }
             "--auth" => {
                 cli.auth_kind = Some(
@@ -305,9 +295,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
     if let Some(dir) = cli.data_dir {
         cfg.data_dir = dir;
     }
-    if let Some(cores) = cli.cores {
-        cfg.cores = cores;
-    }
+    cfg.cores = hw.cpu.frontline_cores.len().max(1);
     if let Some(sock) = cli.uds_socket {
         cfg.uds_socket = Some(sock);
     }

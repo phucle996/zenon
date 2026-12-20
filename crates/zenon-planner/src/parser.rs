@@ -149,7 +149,13 @@ impl Parser {
                 | Keyword::Role
                 | Keyword::User
                 | Keyword::Password
-                | Keyword::Permissions => Ok(format!("{kw:?}").to_ascii_lowercase()),
+                | Keyword::Permissions
+                | Keyword::Namespace
+                | Keyword::Namespaces
+                | Keyword::Use => Ok(format!("{kw:?}").to_ascii_lowercase()),
+                Keyword::MaxRamMb => Ok("max_ram_mb".into()),
+                Keyword::MaxDiskMb => Ok("max_disk_mb".into()),
+                Keyword::MaxConns => Ok("max_conns".into()),
                 _ => Err(ZenonError::InvalidSql(format!(
                     "expected identifier, got keyword {:?} at offset {}",
                     kw, tok.pos
@@ -179,6 +185,17 @@ impl Parser {
             TokenKind::IntLit(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
             other => Err(ZenonError::InvalidSql(format!(
                 "expected u32 integer, got {:?} at offset {}",
+                other, tok.pos
+            ))),
+        }
+    }
+
+    fn expect_u64(&mut self) -> Result<u64> {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::IntLit(v) if v >= 0 => Ok(v as u64),
+            other => Err(ZenonError::InvalidSql(format!(
+                "expected u64 integer, got {:?} at offset {}",
                 other, tok.pos
             ))),
         }
@@ -229,10 +246,20 @@ impl Parser {
         Ok(perms)
     }
 
+    #[inline]
+    fn is_namespace_role_scope(&self) -> bool {
+        if !self.is_kw(Keyword::Namespace) {
+            return false;
+        }
+        matches!(self.peek_at(1), TokenKind::Keyword(Keyword::Role))
+            || (matches!(self.peek_at(1), TokenKind::IntLit(_))
+                && matches!(self.peek_at(2), TokenKind::Keyword(Keyword::Role)))
+    }
+
     fn parse_role_scope(&mut self) -> Result<(bool, Option<u32>)> {
         if self.consume_kw(Keyword::Global) {
             Ok((false, None))
-        } else if self.consume_kw(Keyword::Tenant) {
+        } else if self.consume_kw(Keyword::Tenant) || self.consume_kw(Keyword::Namespace) {
             let tenant_id = if matches!(self.peek_kind(), TokenKind::IntLit(_)) {
                 Some(self.expect_u32()?)
             } else {
@@ -269,6 +296,9 @@ impl Parser {
             TokenKind::Keyword(Keyword::Set) => self.parse_set(),
             TokenKind::Keyword(Keyword::Show) => {
                 self.advance();
+                if self.consume_kw(Keyword::Namespaces) {
+                    return Ok(Statement::ShowNamespaces);
+                }
                 if let TokenKind::Ident(s) = self.peek_kind() {
                     if s.eq_ignore_ascii_case("roles") {
                         self.advance();
@@ -282,13 +312,15 @@ impl Parser {
                 let key = self.expect_ident()?;
                 Ok(Statement::Show { key })
             }
+            TokenKind::Keyword(Keyword::Use) => {
+                self.advance();
+                self.expect_kw(Keyword::Namespace)?;
+                let name = self.expect_ident()?;
+                Ok(Statement::UseNamespace { name })
+            }
             TokenKind::Keyword(Keyword::Copy) => Ok(Statement::Copy(self.parse_copy()?)),
-            TokenKind::Keyword(Keyword::Grant) => {
-                Ok(Statement::Grant(self.parse_grant_revoke(true)?))
-            }
-            TokenKind::Keyword(Keyword::Revoke) => {
-                Ok(Statement::Revoke(self.parse_grant_revoke(false)?))
-            }
+            TokenKind::Keyword(Keyword::Grant) => self.parse_grant_or_bind(),
+            TokenKind::Keyword(Keyword::Revoke) => self.parse_revoke_or_unbind(),
             TokenKind::Keyword(Keyword::Alter) => self.parse_alter(),
             other => Err(ZenonError::InvalidSql(format!(
                 "unexpected token {:?} at start of statement (offset {})",
@@ -438,7 +470,15 @@ impl Parser {
         if self.consume_kw(Keyword::User) {
             return Ok(Statement::CreateUser(self.parse_create_user()?));
         }
-        if self.is_kw(Keyword::Global) || self.is_kw(Keyword::Tenant) || self.is_kw(Keyword::Role) {
+        if self.is_kw(Keyword::Namespace) && !self.is_namespace_role_scope() {
+            self.advance();
+            return Ok(Statement::CreateNamespace(self.parse_create_namespace()?));
+        }
+        if self.is_kw(Keyword::Global)
+            || self.is_kw(Keyword::Tenant)
+            || self.is_kw(Keyword::Namespace)
+            || self.is_kw(Keyword::Role)
+        {
             return Ok(Statement::CreateRole(self.parse_create_role()?));
         }
         let unique = self.consume_kw(Keyword::Unique);
@@ -452,6 +492,35 @@ impl Parser {
             "unsupported CREATE target {:?}",
             self.peek_kind()
         )))
+    }
+
+    fn parse_create_namespace(&mut self) -> Result<CreateNamespaceStmt> {
+        let name = self.expect_ident()?;
+        let mut ns_id = None;
+        let mut max_ram_mb = None;
+        let mut max_disk_mb = None;
+        let mut max_conns = None;
+        loop {
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("id")) {
+                self.advance();
+                ns_id = Some(self.expect_u32()?);
+            } else if self.consume_kw(Keyword::MaxRamMb) {
+                max_ram_mb = Some(self.expect_u64()?);
+            } else if self.consume_kw(Keyword::MaxDiskMb) {
+                max_disk_mb = Some(self.expect_u64()?);
+            } else if self.consume_kw(Keyword::MaxConns) {
+                max_conns = Some(self.expect_u32()?);
+            } else {
+                break;
+            }
+        }
+        Ok(CreateNamespaceStmt {
+            name,
+            ns_id,
+            max_ram_mb,
+            max_disk_mb,
+            max_conns,
+        })
     }
 
     fn parse_create_role(&mut self) -> Result<CreateRoleStmt> {
@@ -494,12 +563,37 @@ impl Parser {
         })
     }
 
-    fn parse_grant_revoke(&mut self, is_grant: bool) -> Result<GrantRevokeStmt> {
-        if is_grant {
-            self.expect_kw(Keyword::Grant)?;
-        } else {
-            self.expect_kw(Keyword::Revoke)?;
+    fn parse_grant_or_bind(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Grant)?;
+        if self.consume_kw(Keyword::Namespace) {
+            let ns_name = self.expect_ident()?;
+            self.expect_kw(Keyword::Role)?;
+            let role_name = self.expect_ident()?;
+            self.expect_kw(Keyword::To)?;
+            self.expect_kw(Keyword::User)?;
+            let username = self.expect_ident()?;
+            return Ok(Statement::BindUserNamespace {
+                ns_name,
+                role_name,
+                username,
+            });
         }
+        Ok(Statement::Grant(self.parse_grant_revoke_body(true)?))
+    }
+
+    fn parse_revoke_or_unbind(&mut self) -> Result<Statement> {
+        self.expect_kw(Keyword::Revoke)?;
+        if self.consume_kw(Keyword::Namespace) {
+            let ns_name = self.expect_ident()?;
+            self.expect_kw(Keyword::From)?;
+            self.expect_kw(Keyword::User)?;
+            let username = self.expect_ident()?;
+            return Ok(Statement::UnbindUserNamespace { ns_name, username });
+        }
+        Ok(Statement::Revoke(self.parse_grant_revoke_body(false)?))
+    }
+
+    fn parse_grant_revoke_body(&mut self, is_grant: bool) -> Result<GrantRevokeStmt> {
         let perms = self.parse_perm_list()?;
         let table = if self.consume_kw(Keyword::On) {
             self.expect_kw(Keyword::Table)?;
@@ -723,8 +817,19 @@ impl Parser {
         } else if self.consume_kw(Keyword::User) {
             let username = self.expect_ident()?;
             Ok(Statement::DropUser { username })
+        } else if self.is_kw(Keyword::Namespace) && !self.is_namespace_role_scope() {
+            self.advance();
+            let if_exists = if self.consume_kw(Keyword::If) {
+                self.expect_kw(Keyword::Exists)?;
+                true
+            } else {
+                false
+            };
+            let name = self.expect_ident()?;
+            Ok(Statement::DropNamespace { name, if_exists })
         } else if self.is_kw(Keyword::Global)
             || self.is_kw(Keyword::Tenant)
+            || self.is_kw(Keyword::Namespace)
             || self.is_kw(Keyword::Role)
         {
             let (is_tenant, tenant_id) = self.parse_role_scope()?;
@@ -737,7 +842,7 @@ impl Parser {
             }))
         } else {
             Err(ZenonError::InvalidSql(
-                "DROP requires TABLE, INDEX, ROLE, or USER".into(),
+                "DROP requires TABLE, INDEX, NAMESPACE, ROLE, or USER".into(),
             ))
         }
     }
@@ -1015,7 +1120,12 @@ impl Parser {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
-        let name = self.expect_ident()?;
+        let mut name = self.expect_ident()?;
+        if self.consume_kind(&TokenKind::Dot) {
+            let sub = self.expect_ident()?;
+            name.push('.');
+            name.push_str(&sub);
+        }
         let alias = if self.consume_kw(Keyword::As)
             || matches!(
                 self.peek_kind(),
@@ -1471,7 +1581,13 @@ impl Parser {
                 | Keyword::Role
                 | Keyword::User
                 | Keyword::Password
-                | Keyword::Permissions,
+                | Keyword::Permissions
+                | Keyword::Namespace
+                | Keyword::Namespaces
+                | Keyword::Use
+                | Keyword::MaxRamMb
+                | Keyword::MaxDiskMb
+                | Keyword::MaxConns,
             ) => {
                 let name = self.expect_ident()?;
                 if self.consume_kind(&TokenKind::Dot) {

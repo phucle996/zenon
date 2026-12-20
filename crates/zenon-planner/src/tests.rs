@@ -1092,3 +1092,177 @@ fn classify_required_permission() {
         (PermMask::NONE, None)
     );
 }
+
+#[test]
+fn parse_namespace_ddl() {
+    use zenon_identity::PermMask;
+
+    let full =
+        parse_sql("CREATE NAMESPACE acme ID 42 MAX_RAM_MB 512 MAX_DISK_MB 4096 MAX_CONNS 64")
+            .unwrap();
+    assert_eq!(
+        full,
+        Statement::CreateNamespace(CreateNamespaceStmt {
+            name: "acme".into(),
+            ns_id: Some(42),
+            max_ram_mb: Some(512),
+            max_disk_mb: Some(4096),
+            max_conns: Some(64),
+        })
+    );
+    assert_eq!(required_permission(&full), (PermMask::SYSTEM_ADMIN, None));
+
+    let minimal = parse_sql("create namespace tenant_a").unwrap();
+    assert_eq!(
+        minimal,
+        Statement::CreateNamespace(CreateNamespaceStmt {
+            name: "tenant_a".into(),
+            ns_id: None,
+            max_ram_mb: None,
+            max_disk_mb: None,
+            max_conns: None,
+        })
+    );
+
+    let drop_if = parse_sql("DROP NAMESPACE IF EXISTS acme").unwrap();
+    assert_eq!(
+        drop_if,
+        Statement::DropNamespace {
+            name: "acme".into(),
+            if_exists: true,
+        }
+    );
+    assert_eq!(
+        required_permission(&drop_if),
+        (PermMask::SYSTEM_ADMIN, None)
+    );
+
+    assert_eq!(
+        parse_sql("DROP NAMESPACE acme").unwrap(),
+        Statement::DropNamespace {
+            name: "acme".into(),
+            if_exists: false,
+        }
+    );
+
+    let show_ns = parse_sql("SHOW NAMESPACES").unwrap();
+    assert_eq!(show_ns, Statement::ShowNamespaces);
+    assert_eq!(required_permission(&show_ns), (PermMask::NONE, None));
+
+    let use_ns = parse_sql("use namespace acme").unwrap();
+    assert_eq!(
+        use_ns,
+        Statement::UseNamespace {
+            name: "acme".into(),
+        }
+    );
+    assert_eq!(required_permission(&use_ns), (PermMask::NONE, None));
+
+    assert_eq!(
+        parse_sql("CREATE NAMESPACE 42 ROLE app_rw LEVEL 50 WITH PERMISSIONS select").unwrap(),
+        Statement::CreateRole(CreateRoleStmt {
+            name: "app_rw".into(),
+            is_tenant: true,
+            tenant_id: Some(42),
+            level: Some(50),
+            perms: vec!["select".into()],
+        })
+    );
+    assert_eq!(
+        parse_sql("CREATE NAMESPACE ROLE app_ro").unwrap(),
+        Statement::CreateRole(CreateRoleStmt {
+            name: "app_ro".into(),
+            is_tenant: true,
+            tenant_id: None,
+            level: None,
+            perms: Vec::new(),
+        })
+    );
+    assert_eq!(
+        parse_sql("DROP NAMESPACE 42 ROLE app_rw").unwrap(),
+        Statement::DropRole(DropRoleStmt {
+            name: "app_rw".into(),
+            is_tenant: true,
+            tenant_id: Some(42),
+        })
+    );
+    assert_eq!(
+        parse_sql("CREATE USER bob PASSWORD 'pw' ROLE NAMESPACE 7 analyst").unwrap(),
+        Statement::CreateUser(CreateUserStmt {
+            username: "bob".into(),
+            password: "pw".into(),
+            role_name: "analyst".into(),
+            is_tenant: true,
+            tenant_id: Some(7),
+        })
+    );
+    assert_eq!(
+        parse_sql("GRANT SELECT ON TABLE orders TO NAMESPACE 7 ROLE analyst").unwrap(),
+        Statement::Grant(GrantRevokeStmt {
+            perms: vec!["select".into()],
+            table: Some("orders".into()),
+            role_name: "analyst".into(),
+            is_tenant: true,
+            tenant_id: Some(7),
+        })
+    );
+    assert_eq!(
+        parse_sql("REVOKE SELECT FROM NAMESPACE ROLE analyst").unwrap(),
+        Statement::Revoke(GrantRevokeStmt {
+            perms: vec!["select".into()],
+            table: None,
+            role_name: "analyst".into(),
+            is_tenant: true,
+            tenant_id: None,
+        })
+    );
+
+    let ident_check = parse_sql(
+        "SELECT namespace, namespaces, use, max_ram_mb, max_disk_mb, max_conns FROM system.namespaces",
+    )
+    .unwrap();
+    assert!(matches!(
+        ident_check,
+        Statement::Query(QueryStmt {
+            from: Some(TableRef { ref name, .. }),
+            ..
+        }) if name == "system.namespaces"
+    ));
+
+    let bind_stmt = parse_sql("GRANT NAMESPACE ns_alpha ROLE ns_admin TO USER alice").unwrap();
+    assert_eq!(
+        bind_stmt,
+        Statement::BindUserNamespace {
+            ns_name: "ns_alpha".into(),
+            role_name: "ns_admin".into(),
+            username: "alice".into(),
+        }
+    );
+    assert_eq!(
+        required_permission(&bind_stmt),
+        (PermMask::USER_ADMIN, None)
+    );
+
+    let bind_sys = parse_sql("GRANT NAMESPACE system ROLE auditor TO USER alice").unwrap();
+    assert_eq!(
+        bind_sys,
+        Statement::BindUserNamespace {
+            ns_name: "system".into(),
+            role_name: "auditor".into(),
+            username: "alice".into(),
+        }
+    );
+
+    let unbind_stmt = parse_sql("REVOKE NAMESPACE ns_beta FROM USER alice").unwrap();
+    assert_eq!(
+        unbind_stmt,
+        Statement::UnbindUserNamespace {
+            ns_name: "ns_beta".into(),
+            username: "alice".into(),
+        }
+    );
+    assert_eq!(
+        required_permission(&unbind_stmt),
+        (PermMask::USER_ADMIN, None)
+    );
+}

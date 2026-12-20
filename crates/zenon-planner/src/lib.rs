@@ -7,12 +7,12 @@ pub mod program;
 pub mod scatter;
 
 pub use ast::{
-    AggFuncAst, BinOpAst, ColumnDefAst, CopyDirection, CopyStmt, CreateIndexStmt, CreateRoleStmt,
-    CreateRollupStmt, CreateSnapshotStmt, CreateTableStmt, CreateUserStmt, CteDef, DeleteStmt,
-    DropIndexStmt, DropRoleStmt, DropTableStmt, Expr, GrantRevokeStmt, InsertStmt, IsolationLevel,
-    JoinClause, JoinType, LiteralAst, OnConflictAction, OnConflictClause, OrderByItem,
-    PartitionSpec, QueryStmt, RollupAggAst, SelectItem, Statement, TableRef, UnaryOpAst,
-    UpdateStmt,
+    AggFuncAst, BinOpAst, ColumnDefAst, CopyDirection, CopyStmt, CreateIndexStmt,
+    CreateNamespaceStmt, CreateRoleStmt, CreateRollupStmt, CreateSnapshotStmt, CreateTableStmt,
+    CreateUserStmt, CteDef, DeleteStmt, DropIndexStmt, DropRoleStmt, DropTableStmt, Expr,
+    GrantRevokeStmt, InsertStmt, IsolationLevel, JoinClause, JoinType, LiteralAst,
+    OnConflictAction, OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst,
+    SelectItem, Statement, TableRef, UnaryOpAst, UpdateStmt,
 };
 pub use ir::{
     AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CtePlan, DdlPlan, OutputCol, ParamIdx,

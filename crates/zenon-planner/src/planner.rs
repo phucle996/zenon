@@ -62,7 +62,15 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         Statement::Grant(_) => (PermMask::GRANT_PERM, None),
         Statement::Revoke(_) => (PermMask::REVOKE_PERM, None),
         Statement::ResetPassword { .. } => (PermMask::RESET_PASSWORD, None),
-        Statement::ShowRoles
+        Statement::CreateNamespace(_) | Statement::DropNamespace { .. } => {
+            (PermMask::SYSTEM_ADMIN, None)
+        }
+        Statement::BindUserNamespace { .. } | Statement::UnbindUserNamespace { .. } => {
+            (PermMask::USER_ADMIN, None)
+        }
+        Statement::ShowNamespaces
+        | Statement::UseNamespace { .. }
+        | Statement::ShowRoles
         | Statement::ShowUsers
         | Statement::Begin { .. }
         | Statement::Commit
@@ -78,6 +86,9 @@ pub trait CatalogProvider {
     fn schema_epoch(&self) -> u64 {
         0
     }
+    fn namespace_id(&self) -> u32 {
+        1
+    }
 }
 
 pub fn plan_sql<C: CatalogProvider>(catalog: &C, sql: &str) -> Result<PhysicalPlan> {
@@ -91,7 +102,13 @@ pub fn plan_sql_cached<C: CatalogProvider>(
     sql: &str,
 ) -> Result<CompiledPlan> {
     let epoch = catalog.schema_epoch();
-    let cache_key = canonical_cache_key(sql);
+    let ns_id = catalog.namespace_id();
+    let base_key = canonical_cache_key(sql);
+    let cache_key = if ns_id == 1 {
+        base_key
+    } else {
+        format!("ns{ns_id}:{base_key}")
+    };
     if let Some(hit) = cache.get(&cache_key, epoch) {
         return Ok(hit.clone());
     }
@@ -158,6 +175,14 @@ pub fn plan_statement<C: CatalogProvider>(catalog: &C, stmt: &Statement) -> Resu
         | Statement::ShowRoles
         | Statement::ShowUsers => Err(ZenonError::InvalidSql(
             "RBAC DDL statements must be executed by the identity coordinator".into(),
+        )),
+        Statement::CreateNamespace(_)
+        | Statement::DropNamespace { .. }
+        | Statement::ShowNamespaces
+        | Statement::UseNamespace { .. }
+        | Statement::BindUserNamespace { .. }
+        | Statement::UnbindUserNamespace { .. } => Err(ZenonError::InvalidSql(
+            "namespace DDL statements must be executed by the namespace coordinator".into(),
         )),
     }
 }

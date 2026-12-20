@@ -562,7 +562,7 @@ fn read_manifest_slot(path: &Path) -> Result<Option<Result<PaxManifest>>> {
     }
 }
 
-fn manifest_slot_path(dir: &Path, manifest_gen: u64) -> PathBuf {
+pub(crate) fn manifest_slot_path(dir: &Path, manifest_gen: u64) -> PathBuf {
     if manifest_gen.is_multiple_of(2) {
         dir.join(MANIFEST_A_NAME)
     } else {
@@ -570,7 +570,7 @@ fn manifest_slot_path(dir: &Path, manifest_gen: u64) -> PathBuf {
     }
 }
 
-fn pax_file_path(dir: &Path, pax_file_id: u64) -> PathBuf {
+pub(crate) fn pax_file_path(dir: &Path, pax_file_id: u64) -> PathBuf {
     dir.join(format!(
         "{PAX_FILE_PREFIX}{pax_file_id:016x}{PAX_FILE_SUFFIX}"
     ))
@@ -693,7 +693,7 @@ fn pwrite_all_and_fdatasync(fd: &OwnedFd, buf: &[u8]) -> Result<()> {
     }
 }
 
-fn fsync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
     let c_path = CString::new(dir.as_os_str().as_encoded_bytes())
         .map_err(|_| ZenonError::InvalidArg("nul byte in pax dir path".into()))?;
     // SAFETY: c_path is NUL-terminated.

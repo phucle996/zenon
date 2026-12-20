@@ -14,10 +14,12 @@ pub use codec::{
 pub use store::{
     IdentityEngine, IdentitySnapshot, RoleSlot, TablePermEntry, UserSlot, VisibleRoleSummary,
     VisibleUserSummary, check_base_perm_asm, check_base_perm_fast, check_perm_asm, check_perm_fast,
+    resolve_ns_binding_binary_search_asm,
 };
 pub use types::{
-    ActorContext, INDEX_MASK, PermMask, ROOT_LEVEL, ROOT_ROLE_ID, ROOT_USER_ID, RoleId,
-    SessionIdentityCache, TENANT_SCOPE_BIT, UserId,
+    ActorContext, INDEX_MASK, NS_SCOPE_BIT, PermMask, ROOT_LEVEL, ROOT_ROLE_ID, ROOT_USER_ID,
+    RoleId, SessionIdentityCache, TENANT_SCOPE_BIT, UserId, UserNsBinding,
+    role_id_is_ns_scoped_asm,
 };
 
 #[cfg(test)]
@@ -47,11 +49,15 @@ mod tests {
         assert_eq!(g.slot_index(), 42);
         assert_eq!(g.0, 42);
 
-        let t = RoleId::new_tenant(42).unwrap();
+        let t = RoleId::new_namespaced(42).unwrap();
+        assert!(t.is_ns_scoped());
+        assert!(role_id_is_ns_scoped_asm(t));
+        assert!(!role_id_is_ns_scoped_asm(g));
         assert!(t.is_tenant());
         assert!(!t.is_global());
         assert_eq!(t.slot_index(), 42);
-        assert_eq!(t.0, 0x8000 | 42);
+        assert_eq!(t.0, NS_SCOPE_BIT | 42);
+        assert_eq!(RoleId::new_tenant(42), Some(t));
 
         assert!(RoleId::new_global(0x7FFF).is_some());
         assert!(RoleId::new_tenant(0x7FFF).is_some());
@@ -73,6 +79,8 @@ mod tests {
 
         let cache = SessionIdentityCache::root(7);
         assert_eq!(cache.to_actor(), ActorContext::root());
+        assert_eq!(cache.ns_id(), zenon_core::NamespaceId::SYSTEM);
+        assert_eq!(cache.to_actor().ns_id(), zenon_core::NamespaceId::SYSTEM);
         assert_eq!(cache.cached_epoch, 7);
     }
 
@@ -538,5 +546,226 @@ mod tests {
             follower.apply_replicated_op(&bad_op),
             Err(ZenonError::Corruption(_))
         ));
+    }
+
+    #[test]
+    fn bind_user_multi_namespace() {
+        let eng = IdentityEngine::new_with_root("root-pw", None).unwrap();
+        let root = ActorContext::root();
+
+        let (alpha_admin, _) = eng
+            .create_role(
+                &root,
+                "alpha_admin",
+                true,
+                2,
+                Some(200),
+                PermMask::SELECT | PermMask::INSERT | PermMask::USER_ADMIN,
+            )
+            .unwrap();
+        let (alpha_ro, _) = eng
+            .create_role(&root, "alpha_ro", true, 2, Some(50), PermMask::SELECT)
+            .unwrap();
+        let (beta_ro, _) = eng
+            .create_role(&root, "beta_ro", true, 3, Some(50), PermMask::SELECT)
+            .unwrap();
+
+        let (alice, ep0) = eng
+            .create_user(&root, "alice", "pw", alpha_admin, 2)
+            .unwrap();
+        let ep1 = eng.bind_user_namespace(&root, alice, 3, beta_ro).unwrap();
+        assert!(ep1 > ep0);
+
+        let snap = eng.snapshot();
+        assert_eq!(
+            snap.list_user_namespaces(alice),
+            vec![(2, alpha_admin), (3, beta_ro)]
+        );
+        assert!(!snap.can_access_system(alice));
+        assert!(snap.can_access_system(UserId::ROOT_USER_ID));
+
+        let c_alpha = snap.resolve_session_for_namespace(alice, 2).unwrap();
+        assert_eq!(c_alpha.tenant_id, 2);
+        assert_eq!(c_alpha.role_id, alpha_admin);
+        assert_eq!(c_alpha.role_level, 200);
+        assert!(c_alpha.base_mask.contains_all(PermMask::INSERT));
+
+        let c_beta = snap.resolve_session_for_namespace(alice, 3).unwrap();
+        assert_eq!(c_beta.tenant_id, 3);
+        assert_eq!(c_beta.role_id, beta_ro);
+        assert_eq!(c_beta.role_level, 50);
+        assert!(!c_beta.base_mask.contains_all(PermMask::INSERT));
+        assert!(matches!(
+            snap.resolve_session_for_namespace(alice, 9),
+            Err(ZenonError::NotFound(_))
+        ));
+
+        let ep2 = eng.bind_user_namespace(&root, alice, 2, alpha_ro).unwrap();
+        assert!(ep2 > ep1);
+        let snap2 = eng.snapshot();
+        assert_eq!(
+            snap2.list_user_namespaces(alice),
+            vec![(2, alpha_ro), (3, beta_ro)]
+        );
+        assert_eq!(
+            snap2
+                .resolve_session_for_namespace(alice, 2)
+                .unwrap()
+                .role_id,
+            alpha_ro
+        );
+
+        let ep3 = eng.unbind_user_namespace(&root, alice, 3).unwrap();
+        assert!(ep3 > ep2);
+        let snap3 = eng.snapshot();
+        assert_eq!(snap3.list_user_namespaces(alice), vec![(2, alpha_ro)]);
+        assert!(matches!(
+            snap3.resolve_session_for_namespace(alice, 3),
+            Err(ZenonError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_session_for_namespace_hierarchy() {
+        let eng = IdentityEngine::new_with_root("root-pw", None).unwrap();
+        let root = ActorContext::root();
+
+        let (sys_mgr, _) = eng
+            .create_role(
+                &root,
+                "sys_mgr",
+                false,
+                0,
+                Some(500),
+                PermMask::SELECT | PermMask::USER_ADMIN,
+            )
+            .unwrap();
+        let (ns2_admin, _) = eng
+            .create_role(
+                &root,
+                "ns2_admin",
+                true,
+                2,
+                Some(100),
+                PermMask::SELECT | PermMask::USER_ADMIN,
+            )
+            .unwrap();
+        let (ns2_peer, _) = eng
+            .create_role(&root, "ns2_peer", true, 2, Some(100), PermMask::SELECT)
+            .unwrap();
+        let (ns2_sub, _) = eng
+            .create_role(&root, "ns2_sub", true, 2, Some(50), PermMask::SELECT)
+            .unwrap();
+        let (ns3_sub, _) = eng
+            .create_role(&root, "ns3_sub", true, 3, Some(50), PermMask::SELECT)
+            .unwrap();
+
+        let (sys_u, _) = eng.create_user(&root, "sys_u", "pw", sys_mgr, 0).unwrap();
+        let (admin2_u, _) = eng
+            .create_user(&root, "admin2_u", "pw", ns2_admin, 2)
+            .unwrap();
+        let (peer2_u, _) = eng
+            .create_user(&root, "peer2_u", "pw", ns2_peer, 2)
+            .unwrap();
+        let (sub2_u, _) = eng.create_user(&root, "sub2_u", "pw", ns2_sub, 2).unwrap();
+
+        let snap = eng.snapshot();
+        assert!(snap.can_access_system(sys_u));
+        assert!(snap.resolve_session_for_namespace(sys_u, 0).is_ok());
+        assert!(matches!(
+            snap.resolve_session_for_namespace(sys_u, 2),
+            Err(ZenonError::NotFound(_))
+        ));
+        assert!(matches!(
+            snap.resolve_session_for_namespace(UserId::ROOT_USER_ID, 2),
+            Err(ZenonError::NotFound(_))
+        ));
+
+        let admin2_actor = snap
+            .resolve_session_for_namespace(admin2_u, 2)
+            .unwrap()
+            .to_actor();
+        assert!(matches!(
+            eng.bind_user_namespace(&admin2_actor, sub2_u, 3, ns3_sub),
+            Err(ZenonError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            eng.bind_user_namespace(&admin2_actor, sub2_u, 2, sys_mgr),
+            Err(ZenonError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            eng.bind_user_namespace(&admin2_actor, peer2_u, 2, ns2_sub),
+            Err(ZenonError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            eng.bind_user_namespace(&admin2_actor, sub2_u, 2, ns2_peer),
+            Err(ZenonError::AuthFailed(_))
+        ));
+        assert!(matches!(
+            eng.bind_user_namespace(&root, sub2_u, 2, RoleId::ROOT),
+            Err(ZenonError::AuthFailed(_))
+        ));
+
+        eng.bind_user_namespace(&admin2_actor, sub2_u, 2, ns2_sub)
+            .unwrap();
+        eng.bind_user_namespace(&root, sys_u, 2, ns2_sub).unwrap();
+        assert_eq!(
+            eng.snapshot()
+                .resolve_session_for_namespace(sys_u, 2)
+                .unwrap()
+                .role_id,
+            ns2_sub
+        );
+    }
+
+    #[test]
+    fn zid1_roundtrip_with_bindings() {
+        let path = temp_identity_path("bindings_roundtrip");
+        let secret = "Zid1RootSecret!9";
+
+        let (uid, r_a, r_b) = {
+            let eng = IdentityEngine::new_with_root(secret, Some(path.clone())).unwrap();
+            let root = ActorContext::root();
+            let (ra, _) = eng
+                .create_role(
+                    &root,
+                    "ra",
+                    true,
+                    10,
+                    Some(80),
+                    PermMask::SELECT | PermMask::INSERT,
+                )
+                .unwrap();
+            let (rb, _) = eng
+                .create_role(&root, "rb", true, 11, Some(40), PermMask::SELECT)
+                .unwrap();
+            let (u, _) = eng
+                .create_user(&root, "multi", "user_pw_42", ra, 10)
+                .unwrap();
+            eng.bind_user_namespace(&root, u, 11, rb).unwrap();
+            (u, ra, rb)
+        };
+
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(&raw[0..4], &IDENTITY_MAGIC);
+        assert!(!raw.windows(secret.len()).any(|w| w == secret.as_bytes()));
+
+        let reloaded = IdentityEngine::new_with_root("ignored", Some(path.clone())).unwrap();
+        let snap = reloaded.snapshot();
+        assert_eq!(snap.list_user_namespaces(uid), vec![(10, r_a), (11, r_b)]);
+        assert_eq!(
+            snap.resolve_session_for_namespace(uid, 10).unwrap().role_id,
+            r_a
+        );
+        assert_eq!(
+            snap.resolve_session_for_namespace(uid, 11).unwrap().role_id,
+            r_b
+        );
+        assert!(matches!(
+            snap.resolve_session_for_namespace(uid, 0),
+            Err(ZenonError::NotFound(_))
+        ));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

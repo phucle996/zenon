@@ -277,3 +277,18 @@ Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-g
 | **`L4 oltp_update` (64c, strict durability)** | **`19,675 TPS`** (`P50 2.68 ms`, `0` errors) | **`+23.4%`** over Phase 7 (`15,948 TPS`) |
 | **`L4 mixed` (16c: 75% pt / 15% upd / 10% agg)** | **`18,289 QPS`** (`P50 216 µs`, `0` errors) | **`+19.2%`** over Phase 7 (`15,345 QPS`) |
 | **Memory Footprint (`VmRSS`)** | **`99.5 MiB`** (`-11.0 MiB` vs Phase 7 `110.5 MiB`) | 11 total threads (`worker_guard_pages = true`) |
+
+---
+
+## 14. Phase 10 — Hard Namespace Isolation, Zero-Fallback `UserNsBinding` & 100k-NS Scale Verification
+
+Directly verified on KVM (`velda-gw`, `Linux 6.8.0`, 4 vCPUs auto-probed from `BootstrapHardwareProfile` with **zero `cores` knob**, `virtio-blk cache=none`, `auth_mode = "identity"`) and release `x86-64-v3` scale harness:
+
+| Verification Dimension | Directly Measured Result | Notes |
+| :--- | ---: | :--- |
+| **Auto-Probed Core Lanes (Zero `cores` Knob)** | **`4 × zenon-frontline (TS)` + `4 × zenon-logistics (IDL)`** | 100% online CPUs from `BootstrapHardwareProfile`; `cores` removed from `zenon.toml` & `zenond` CLI |
+| **100,000-NS Cold Boot (`registry.bin` = `6.77 MiB`)** | **`13.99 ms`** (`0` active PAX slots, `0` per-NS FDs) | Single sequential `ZNS1` + hardware SSE4.2 `crc32q` read |
+| **65,536-Bucket 2-Level Hex Fanout (100k NS)** | **`min = 1`, `max = 2` dirs/bucket** | Exact theoretical bound $\lceil 100{,}000 / 65{,}536 \rceil = 2$; `4`-insn `shrl $8` |
+| **Hard Multi-NS Isolation (Live KVM)** | `ns_alpha.orders` (`6 rows, sum=2100`) vs `ns_beta.orders` (`2 rows, sum=18500`) | Independent `namespaces/00/02/ns_00000002/pax` & `00/03/ns_00000003/pax`; untouched `ns_gamma` uses `0` dirs / `0 B` RAM |
+| **Zero-Fallback `UserNsBinding` (Live KVM)** | `alice` (`ns_alpha` Admin, `ns_beta` RO, `system` Auditor) → `ns_gamma` **`28P01` rejected** | Zero implicit fallback from `ns_0`; `system.roles` hides `role_level`; `52`-insn zero-alloc binary search |
+| **`LogisticsLane` Auto-Hibernation (Live KVM)** | `ns_alpha` (`ram=0`, `pax=2873 B`), `ns_beta` (`ram=0`, `pax=2236 B`) → **`Dormant`** | Lazy reactivation returns bit-exact `[['6', '2100']]`; `DROP NAMESPACE` cleans physical hex dir; `zenonctl` `672 KiB` |

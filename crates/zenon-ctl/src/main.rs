@@ -22,6 +22,7 @@ fn usage_text() -> &'static str {
      \x20 metrics                    Full AdminStats JSON\n\
      \x20 topology                   Cluster topology & Raft view JSON\n\
      \x20 identity                   Identity epoch & user/role counts\n\
+     \x20 namespaces                 Namespace registry, states, and RAM/PAX usage\n\
      \x20 wal                        WAL & PAX checkpoint stats\n\
      \x20 seal                       Force synchronous Cold-PAX seal & checkpoint\n\
      \x20 snapshot <name>            Capture CoW snapshot\n\
@@ -35,7 +36,7 @@ fn usage_text() -> &'static str {
 
 fn repl_help_text() -> &'static str {
     "Commands:\n\
-     \x20 ping | status | hardware | metrics | topology | identity | wal\n\
+     \x20 ping | status | hardware | metrics | topology | identity | namespaces | wal\n\
      \x20 seal | snapshot <name> | transfer-leader <node_id>\n\
      \x20 tls reload | tls revoke <hex_serial> | shutdown\n\
      \x20 config validate <path> | help | quit | exit"
@@ -61,7 +62,7 @@ fn validate_config_file(path: &Path) -> Result<String, String> {
         "OK node_id={} mode={} cores={} pg={} l4={} uds={}",
         cfg.node.node_id,
         cfg.topology.mode,
-        cfg.node.cores,
+        hw.cpu.frontline_cores.len().max(1),
         cfg.transport.pg_listen,
         l4,
         cfg.effective_uds_socket().display()
@@ -76,6 +77,7 @@ fn parse_ctl_command(tokens: &[&str]) -> Result<(CtlOp, Vec<u8>), String> {
         ["metrics"] => Ok((CtlOp::Metrics, Vec::new())),
         ["topology"] => Ok((CtlOp::Topology, Vec::new())),
         ["identity"] => Ok((CtlOp::IdentityEpoch, Vec::new())),
+        ["namespaces"] => Ok((CtlOp::Namespaces, Vec::new())),
         ["wal"] => Ok((CtlOp::WalStats, Vec::new())),
         ["seal"] => Ok((CtlOp::Seal, Vec::new())),
         ["snapshot", name] => {

@@ -1,5 +1,7 @@
 use std::mem::{align_of, size_of};
 
+use zenon_core::NamespaceId;
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PoolMode {
@@ -122,5 +124,10 @@ impl ZenonPoolKey {
     #[inline(always)]
     pub const fn mode(&self) -> Option<PoolMode> {
         PoolMode::from_u8(self.pool_mode)
+    }
+
+    #[inline(always)]
+    pub const fn ns_id(&self) -> NamespaceId {
+        NamespaceId(self.tenant_id)
     }
 }

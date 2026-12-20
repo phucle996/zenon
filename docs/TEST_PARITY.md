@@ -176,3 +176,16 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_config_uds_ctl`)** | `+3` | Boot from `zenon.toml` without `zenonctl`, LKG fallback on corrupt TOML, `UdsListener` on `LogisticsLane[0]` (`0o600` + `SO_PEERCRED`) serving all 13 `CtlOp`s including live `TlsReload` epoch bump, live `TlsRevoke` kicking open mTLS L4 session, and graceful `Shutdown` (5/5 runs zero flakiness) | **3/3 PASS** |
 | **`zenon-sim` Theorem 16 (`phase9_config_uds_invariants`)** | `+1` | **570 randomized fuzz checks** (300 malformed TOML + 120 `ZCF1` LKG + 150 `ZCTL` UDS frames, `0` panics), 5-gen LKG fallback recovery, `UdsListener` regular-file/symlink refusal & `SO_PEERCRED` check | **1/1 PASS** (`0.00s`) |
 | **Workspace Total (15 Crates)** | **`134`** | **2,570+ DST/security/DER/manifest/TOML fuzz cases** + **360 Hot-vs-Cold checks** + **16 Formal Theorems** | **134/134 PASS**, **0 warnings** |
+
+---
+
+## Phase 10 Verification Addendum (Hard Namespace Isolation, Zero-Fallback `UserNsBinding` & 100k-NS Hibernation)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-identity` (`UserNsBinding` + `ZID1` v2)** | `+3` | Uniform multi-namespace `UserNsBinding(user_id, ns_id) -> role_id`, strict **zero-fallback** exact `(user_id, target_ns_id)` binary search (`52 insns`, `0` alloc), single-valued `role_level` per namespace, `ZID1` v2 CRC32C roundtrip | **11/11 PASS** |
+| **`zenon-storage` (`namespace.rs`)** | `+4` | 2-level hex fanout (`4 insns`, `0 div`), `ZNS1` `registry.bin` CRC32C codec, `NamespaceLifecycleManager` lazy mount / `Dormant` auto-hibernate / `<1ms` hardlink CoW snapshots, branchless RAM quota (`6 insns`), **100,000-NS registry boot (`0` per-NS FDs)** | **16/16 PASS** |
+| **`zenon-planner` (`Namespace DDL` + `PlanCache`)** | `+1` | `CREATE/DROP/SHOW/USE NAMESPACE`, `GRANT/REVOKE NAMESPACE ... TO/FROM USER ...`, `system.*` schema-qualified table refs, `ns_id`-prefixed `PlanCache` keys | **7/7 PASS** |
+| **`zenon-server` E2E (`e2e_namespaces`)** | `+3` | Hard table/PAX/hex-dir/quota isolation (`ns_alpha.orders` vs `ns_beta.orders`), multi-namespace `alice` + zero-fallback rejection (`SQLSTATE 28P01`/`42P01`) despite `system` binding, `ns_0`-gated `system.*` views, `Dormant ↔ Active` hibernation + `<1ms` hardlink CoW + `DROP NAMESPACE` cleanup + `zenonctl namespaces` UDS | **3/3 PASS** |
+| **`zenon-sim` Theorem 17 (`phase10_namespace_scale_dst`)** | `+2` | **100,000-NS release boot in `13.99 ms`** (`6.77 MiB` `registry.bin`, `0` active PAX slots, hex bucket depth `min=1, max=2`) + **200-seed DST** (`2,400` zero-fallback binding checks, `800` quota checks, `200` hibernation + CoW snapshot cycles, `0.89s` release) | **2/2 PASS** |
+| **Workspace Total (15 Crates)** | **`147`** | **2,770+ DST/security/DER/manifest/TOML/namespace cases** + **360 Hot-vs-Cold checks** + **17 Formal Theorems** | **147/147 PASS**, **0 warnings** |

@@ -87,7 +87,6 @@ arr = ["x,y", "z]w", 42, true,]
 [node]
 node_id = 2
 data_dir = "/var/lib/zenon/n2"
-cores = 2
 uds_socket = "/run/zenon/n2.sock"
 admin_http = "127.0.0.1:9080"
 
@@ -136,6 +135,9 @@ batch_buf_kb = 512
 [storage]
 seal_threshold = 8_192
 logistics_interval_ms = 1_500
+max_namespaces = 50_000
+max_active_namespaces = 128
+ns_idle_evict_ms = 60_000
 
 [identity]
 auth_mode = "scram"
@@ -165,6 +167,9 @@ peer_ca_path = "/etc/zenon/cluster-ca.crt"
         assert_eq!(cfg.transport.l4_listen, None);
         assert_eq!(cfg.topology.peers.len(), 3);
         assert_eq!(cfg.topology.peers[2].role, "learner");
+        assert_eq!(cfg.storage.max_namespaces, 50_000);
+        assert_eq!(cfg.storage.max_active_namespaces, 128);
+        assert_eq!(cfg.storage.ns_idle_evict_ms, 60_000);
     }
 
     #[test]
@@ -181,7 +186,7 @@ peer_ca_path = "/etc/zenon/cluster-ca.crt"
         let err = ZenonConfig::from_toml_str("[node]\ndata_dir = \"unterminated\n").unwrap_err();
         assert!(matches!(err, ZenonError::InvalidArg(ref m) if m.contains("zenon.toml:2:")));
 
-        let err = ZenonConfig::from_toml_str("[node]\ncores = 1__2\n").unwrap_err();
+        let err = ZenonConfig::from_toml_str("[node]\nnode_id = 1__2\n").unwrap_err();
         assert!(matches!(err, ZenonError::InvalidArg(ref m) if m.contains("zenon.toml:2:")));
 
         let mut hw = bootstrap_probe().unwrap().clone();
@@ -224,6 +229,20 @@ peer_ca_path = "/etc/zenon/cluster-ca.crt"
             bad_wal.validate_against_sot(&hw),
             Err(ZenonError::InvalidArg(_))
         ));
+
+        let mut bad_max_ns = ZenonConfig::default();
+        bad_max_ns.storage.max_namespaces = 0;
+        assert!(matches!(
+            bad_max_ns.validate_against_sot(&hw),
+            Err(ZenonError::InvalidArg(_))
+        ));
+
+        let mut bad_active_ns = ZenonConfig::default();
+        bad_active_ns.storage.max_active_namespaces = 0;
+        assert!(matches!(
+            bad_active_ns.validate_against_sot(&hw),
+            Err(ZenonError::InvalidArg(_))
+        ));
     }
 
     #[test]
@@ -249,7 +268,7 @@ peer_ca_path = "/etc/zenon/cluster-ca.crt"
             Err(ZenonError::Corruption(_))
         ));
 
-        let valid_toml = "[node]\nnode_id = 7\ncores = 1\n[wal]\nsegment_size_mb = 128\n";
+        let valid_toml = "[node]\nnode_id = 7\n[wal]\nsegment_size_mb = 128\n";
         fs::write(&toml_path, valid_toml).unwrap();
         let (loaded, used_lkg) = load_with_lkg_fallback(&toml_path, &lkg_path, hw).unwrap();
         assert!(!used_lkg);

@@ -3,13 +3,15 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
 use hashbrown::HashMap;
-use zenon_core::{Result, ZenonError};
+use zenon_core::{NamespaceId, Result, ZenonError};
 
 use crate::auth::{DEFAULT_SCRAM_ITERATIONS, ScramCredentialRecord, derive_scram_record};
 use crate::codec::{
     IdentityOp, decode_identity_op, encode_identity_op, load_identity_file, save_identity_file,
 };
-use crate::types::{ActorContext, PermMask, ROOT_LEVEL, RoleId, SessionIdentityCache, UserId};
+use crate::types::{
+    ActorContext, PermMask, ROOT_LEVEL, RoleId, SessionIdentityCache, UserId, UserNsBinding,
+};
 
 const MAX_NAME_LEN: usize = 255;
 
@@ -50,6 +52,13 @@ pub struct VisibleRoleSummary {
     pub base_mask: PermMask,
 }
 
+impl VisibleRoleSummary {
+    #[inline(always)]
+    pub const fn ns_id(&self) -> NamespaceId {
+        NamespaceId(self.tenant_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleUserSummary {
     pub user_id: UserId,
@@ -58,9 +67,17 @@ pub struct VisibleUserSummary {
     pub username: String,
 }
 
+impl VisibleUserSummary {
+    #[inline(always)]
+    pub const fn ns_id(&self) -> NamespaceId {
+        NamespaceId(self.tenant_id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct IdentitySnapshot {
     pub epoch: u64,
+    pub ns_bindings: Vec<UserNsBinding>,
     pub(crate) global_roles: Vec<Option<RoleSlot>>,
     pub(crate) tenant_roles: HashMap<u32, Vec<Option<RoleSlot>>>,
     pub(crate) table_perms: Vec<TablePermEntry>,
@@ -92,6 +109,19 @@ fn is_target_role_visible(actor: &ActorContext, target: &RoleSlot) -> bool {
 #[inline(always)]
 fn normalize_role_tenant(role_id: RoleId, tenant_id: u32) -> u32 {
     if role_id.is_global() { 0 } else { tenant_id }
+}
+
+#[inline(never)]
+pub fn resolve_ns_binding_binary_search_asm(
+    bindings: &[UserNsBinding],
+    user_id: UserId,
+    target_ns_id: u32,
+) -> Option<RoleId> {
+    let key = (user_id.0, target_ns_id);
+    let idx = bindings
+        .binary_search_by_key(&key, |b| (b.user_id.0, b.ns_id))
+        .ok()?;
+    bindings.get(idx).map(|b| b.role_id)
 }
 
 #[inline(always)]
@@ -215,6 +245,80 @@ impl IdentitySnapshot {
             cached_epoch: self.epoch,
             base_mask: role.base_mask,
         })
+    }
+
+    pub fn resolve_session_for_namespace(
+        &self,
+        user_id: UserId,
+        target_ns_id: u32,
+    ) -> Result<SessionIdentityCache> {
+        if self.user_slot(user_id).is_none() {
+            return Err(ZenonError::NotFound("namespace not found".into()));
+        }
+        let role_id =
+            resolve_ns_binding_binary_search_asm(&self.ns_bindings, user_id, target_ns_id)
+                .ok_or_else(|| ZenonError::NotFound("namespace not found".into()))?;
+        let role_tenant = normalize_role_tenant(role_id, target_ns_id);
+        let role = self
+            .role_slot(role_id, role_tenant)
+            .ok_or_else(|| ZenonError::NotFound("namespace not found".into()))?;
+        Ok(SessionIdentityCache {
+            user_id,
+            tenant_id: target_ns_id,
+            role_id: role.role_id,
+            role_level: role.role_level,
+            _pad: 0,
+            cached_epoch: self.epoch,
+            base_mask: role.base_mask,
+        })
+    }
+
+    pub fn refresh_session_for_namespace(
+        &self,
+        user_id: UserId,
+        ns_id: u32,
+    ) -> Result<SessionIdentityCache> {
+        if self.user_slot(user_id).is_none() {
+            return Err(ZenonError::AuthFailed("user session revoked".into()));
+        }
+        let role_id = resolve_ns_binding_binary_search_asm(&self.ns_bindings, user_id, ns_id)
+            .ok_or_else(|| ZenonError::AuthFailed("namespace binding revoked".into()))?;
+        let role_tenant = normalize_role_tenant(role_id, ns_id);
+        let role = self
+            .role_slot(role_id, role_tenant)
+            .ok_or_else(|| ZenonError::AuthFailed("role revoked".into()))?;
+        Ok(SessionIdentityCache {
+            user_id,
+            tenant_id: ns_id,
+            role_id: role.role_id,
+            role_level: role.role_level,
+            _pad: 0,
+            cached_epoch: self.epoch,
+            base_mask: role.base_mask,
+        })
+    }
+
+    #[inline]
+    pub fn can_access_system(&self, user_id: UserId) -> bool {
+        self.user_slot(user_id).is_some()
+            && resolve_ns_binding_binary_search_asm(&self.ns_bindings, user_id, 0).is_some()
+    }
+
+    pub fn list_user_namespaces(&self, user_id: UserId) -> Vec<(u32, RoleId)> {
+        if self.user_slot(user_id).is_none() {
+            return Vec::new();
+        }
+        let start = self
+            .ns_bindings
+            .partition_point(|b| b.user_id.0 < user_id.0);
+        let mut out = Vec::new();
+        for b in &self.ns_bindings[start..] {
+            if b.user_id != user_id {
+                break;
+            }
+            out.push((b.ns_id, b.role_id));
+        }
+        out
     }
 
     pub fn authenticate_user_lookup(
@@ -391,13 +495,16 @@ impl IdentitySnapshot {
         let user = self
             .user_slot(actor.user_id)
             .ok_or_else(|| ZenonError::AuthFailed("actor user inactive".into()))?;
-        let role_tenant = normalize_role_tenant(user.role_id, user.tenant_id);
+        let role_id =
+            resolve_ns_binding_binary_search_asm(&self.ns_bindings, user.user_id, actor.tenant_id)
+                .ok_or_else(|| ZenonError::AuthFailed("actor namespace binding inactive".into()))?;
+        let role_tenant = normalize_role_tenant(role_id, actor.tenant_id);
         let role = self
-            .role_slot(user.role_id, role_tenant)
+            .role_slot(role_id, role_tenant)
             .ok_or_else(|| ZenonError::AuthFailed("actor role inactive".into()))?;
         Ok(ActorContext {
             user_id: user.user_id,
-            tenant_id: user.tenant_id,
+            tenant_id: actor.tenant_id,
             role_id: role.role_id,
             role_level: role.role_level,
             _pad: 0,
@@ -407,11 +514,46 @@ impl IdentitySnapshot {
 
     fn has_active_users_for_role(&self, role_id: RoleId, tenant_id: u32) -> bool {
         let norm_tenant = normalize_role_tenant(role_id, tenant_id);
-        self.users.iter().flatten().any(|u| {
+        let in_users = self.users.iter().flatten().any(|u| {
             u.active != 0
                 && u.role_id == role_id
                 && (role_id.is_global() || u.tenant_id == norm_tenant)
+        });
+        if in_users {
+            return true;
+        }
+        self.ns_bindings.iter().any(|b| {
+            b.role_id == role_id
+                && (role_id.is_global() || b.ns_id == norm_tenant)
+                && self.user_slot(b.user_id).is_some()
         })
+    }
+
+    fn upsert_ns_binding(&mut self, user_id: UserId, ns_id: u32, role_id: RoleId) -> bool {
+        let key = (user_id.0, ns_id);
+        match self
+            .ns_bindings
+            .binary_search_by_key(&key, |b| (b.user_id.0, b.ns_id))
+        {
+            Ok(pos) => {
+                if self.ns_bindings[pos].role_id == role_id {
+                    return false;
+                }
+                self.ns_bindings[pos].role_id = role_id;
+                true
+            }
+            Err(pos) => {
+                self.ns_bindings.insert(
+                    pos,
+                    UserNsBinding {
+                        user_id,
+                        ns_id,
+                        role_id,
+                    },
+                );
+                true
+            }
+        }
     }
 
     fn apply_op_in_place(&mut self, op: IdentityOp) -> Result<bool> {
@@ -657,6 +799,7 @@ impl IdentitySnapshot {
                     username,
                     scram,
                 });
+                self.upsert_ns_binding(user_id, tenant_id, role_id);
                 self.next_user_id = self.next_user_id.max(user_id.0.saturating_add(1));
                 Ok(true)
             }
@@ -673,6 +816,7 @@ impl IdentitySnapshot {
                 }
                 user.active = 0;
                 self.username_to_id.remove(&user.username);
+                self.ns_bindings.retain(|b| b.user_id != user_id);
                 Ok(true)
             }
             IdentityOp::ResetPassword { user_id, scram } => {
@@ -690,6 +834,53 @@ impl IdentitySnapshot {
                     .ok_or_else(|| ZenonError::NotFound("user not found".into()))?;
                 user.scram = scram;
                 Ok(true)
+            }
+            IdentityOp::BindUserNamespace {
+                user_id,
+                ns_id,
+                role_id,
+            } => {
+                if role_id == RoleId::ROOT_ROLE_ID && user_id != UserId::ROOT_USER_ID {
+                    return Err(ZenonError::AuthFailed(
+                        "cannot bind root role to non-root user".into(),
+                    ));
+                }
+                if self.user_slot(user_id).is_none() {
+                    return Err(ZenonError::NotFound("user not found".into()));
+                }
+                let norm_tenant = normalize_role_tenant(role_id, ns_id);
+                if self.role_slot(role_id, norm_tenant).is_none() {
+                    return Err(ZenonError::NotFound("role not found".into()));
+                }
+                Ok(self.upsert_ns_binding(user_id, ns_id, role_id))
+            }
+            IdentityOp::UnbindUserNamespace { user_id, ns_id } => {
+                if user_id == UserId::ROOT_USER_ID && ns_id == 0 {
+                    return Err(ZenonError::AuthFailed(
+                        "cannot unbind root from system namespace".into(),
+                    ));
+                }
+                let key = (user_id.0, ns_id);
+                match self
+                    .ns_bindings
+                    .binary_search_by_key(&key, |b| (b.user_id.0, b.ns_id))
+                {
+                    Ok(pos) => {
+                        self.ns_bindings.remove(pos);
+                        Ok(true)
+                    }
+                    Err(_) => Ok(false),
+                }
+            }
+            IdentityOp::PurgeNamespaceBindings { ns_id } => {
+                if ns_id == 0 {
+                    return Err(ZenonError::AuthFailed(
+                        "cannot purge system namespace bindings".into(),
+                    ));
+                }
+                let before = self.ns_bindings.len();
+                self.ns_bindings.retain(|b| b.ns_id != ns_id);
+                Ok(self.ns_bindings.len() != before)
             }
         }
     }
@@ -745,6 +936,18 @@ impl IdentityEngine {
 
         let snap = IdentitySnapshot {
             epoch: 1,
+            ns_bindings: vec![
+                UserNsBinding {
+                    user_id: UserId::ROOT_USER_ID,
+                    ns_id: 0,
+                    role_id: RoleId::ROOT_ROLE_ID,
+                },
+                UserNsBinding {
+                    user_id: UserId::ROOT_USER_ID,
+                    ns_id: 1,
+                    role_id: RoleId::ROOT_ROLE_ID,
+                },
+            ],
             global_roles: vec![Some(RoleSlot {
                 role_id: RoleId::ROOT_ROLE_ID,
                 role_level: ROOT_LEVEL,
@@ -1133,6 +1336,122 @@ impl IdentityEngine {
         Ok(IdentityOp::ResetPassword { user_id, scram })
     }
 
+    fn build_bind_user_namespace_op(
+        snap: &IdentitySnapshot,
+        actor: &ActorContext,
+        user_id: UserId,
+        ns_id: u32,
+        role_id: RoleId,
+    ) -> Result<IdentityOp> {
+        let live = snap.resolve_live_actor(actor)?;
+        if !live.base_mask.contains_all(PermMask::USER_ADMIN)
+            && !live.base_mask.contains_all(PermMask::SYSTEM_ADMIN)
+        {
+            return Err(ZenonError::AuthFailed(
+                "missing USER_ADMIN permission".into(),
+            ));
+        }
+        if role_id == RoleId::ROOT_ROLE_ID && user_id != UserId::ROOT_USER_ID {
+            return Err(ZenonError::AuthFailed(
+                "cannot bind root role to non-root user".into(),
+            ));
+        }
+        if user_id == UserId::ROOT_USER_ID && live.user_id != UserId::ROOT_USER_ID {
+            return Err(ZenonError::NotFound("user not found".into()));
+        }
+        if snap.user_slot(user_id).is_none() {
+            return Err(ZenonError::NotFound("user not found".into()));
+        }
+        if live.role_id.is_ns_scoped() {
+            if ns_id != live.tenant_id {
+                return Err(ZenonError::AuthFailed("namespace scope mismatch".into()));
+            }
+            if !role_id.is_ns_scoped() {
+                return Err(ZenonError::AuthFailed(
+                    "namespace actor cannot grant global role".into(),
+                ));
+            }
+        }
+        let norm_tenant = normalize_role_tenant(role_id, ns_id);
+        let target_role = snap
+            .role_slot(role_id, norm_tenant)
+            .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+        if role_id.is_ns_scoped() && target_role.tenant_id != ns_id {
+            return Err(ZenonError::NotFound("role not found".into()));
+        }
+        let root_self_bind = live.user_id == UserId::ROOT_USER_ID
+            && user_id == UserId::ROOT_USER_ID
+            && role_id == RoleId::ROOT_ROLE_ID;
+        if !root_self_bind && target_role.role_level >= live.role_level {
+            return Err(ZenonError::AuthFailed(
+                "target role rank exceeds authority".into(),
+            ));
+        }
+        if !root_self_bind
+            && let Some(existing_rid) =
+                resolve_ns_binding_binary_search_asm(&snap.ns_bindings, user_id, ns_id)
+            && let Some(existing_role) =
+                snap.role_slot(existing_rid, normalize_role_tenant(existing_rid, ns_id))
+            && existing_role.role_level >= live.role_level
+        {
+            return Err(ZenonError::AuthFailed(
+                "cannot overwrite peer or superior binding".into(),
+            ));
+        }
+        Ok(IdentityOp::BindUserNamespace {
+            user_id,
+            ns_id,
+            role_id,
+        })
+    }
+
+    fn build_unbind_user_namespace_op(
+        snap: &IdentitySnapshot,
+        actor: &ActorContext,
+        user_id: UserId,
+        ns_id: u32,
+    ) -> Result<IdentityOp> {
+        let live = snap.resolve_live_actor(actor)?;
+        if !live.base_mask.contains_all(PermMask::USER_ADMIN)
+            && !live.base_mask.contains_all(PermMask::SYSTEM_ADMIN)
+        {
+            return Err(ZenonError::AuthFailed(
+                "missing USER_ADMIN permission".into(),
+            ));
+        }
+        if user_id == UserId::ROOT_USER_ID {
+            if live.user_id == UserId::ROOT_USER_ID {
+                if ns_id == 0 {
+                    return Err(ZenonError::AuthFailed(
+                        "cannot unbind root from system namespace".into(),
+                    ));
+                }
+            } else {
+                return Err(ZenonError::NotFound("user not found".into()));
+            }
+        }
+        if snap.user_slot(user_id).is_none() {
+            return Err(ZenonError::NotFound("user not found".into()));
+        }
+        if live.role_id.is_ns_scoped() && ns_id != live.tenant_id {
+            return Err(ZenonError::AuthFailed("namespace scope mismatch".into()));
+        }
+        let existing_rid = resolve_ns_binding_binary_search_asm(&snap.ns_bindings, user_id, ns_id)
+            .ok_or_else(|| ZenonError::NotFound("namespace binding not found".into()))?;
+        let root_self_unbind =
+            live.user_id == UserId::ROOT_USER_ID && user_id == UserId::ROOT_USER_ID && ns_id != 0;
+        if !root_self_unbind
+            && let Some(existing_role) =
+                snap.role_slot(existing_rid, normalize_role_tenant(existing_rid, ns_id))
+            && existing_role.role_level >= live.role_level
+        {
+            return Err(ZenonError::AuthFailed(
+                "cannot unbind peer or superior".into(),
+            ));
+        }
+        Ok(IdentityOp::UnbindUserNamespace { user_id, ns_id })
+    }
+
     pub fn prepare_create_role(
         &self,
         actor: &ActorContext,
@@ -1227,6 +1546,29 @@ impl IdentityEngine {
         let scram = derive_scram_record(new_password, DEFAULT_SCRAM_ITERATIONS)?;
         let snap = self.snap.load();
         let op = Self::build_reset_password_op(&snap, actor, user_id, scram)?;
+        Ok(encode_identity_op(&op))
+    }
+
+    pub fn prepare_bind_user_namespace(
+        &self,
+        actor: &ActorContext,
+        user_id: UserId,
+        ns_id: u32,
+        role_id: RoleId,
+    ) -> Result<Vec<u8>> {
+        let snap = self.snap.load();
+        let op = Self::build_bind_user_namespace_op(&snap, actor, user_id, ns_id, role_id)?;
+        Ok(encode_identity_op(&op))
+    }
+
+    pub fn prepare_unbind_user_namespace(
+        &self,
+        actor: &ActorContext,
+        user_id: UserId,
+        ns_id: u32,
+    ) -> Result<Vec<u8>> {
+        let snap = self.snap.load();
+        let op = Self::build_unbind_user_namespace_op(&snap, actor, user_id, ns_id)?;
         Ok(encode_identity_op(&op))
     }
 
@@ -1363,5 +1705,51 @@ impl IdentityEngine {
         let op = Self::build_reset_password_op(&snap, actor, user_id, scram)?;
         drop(snap);
         self.commit_locked(op)
+    }
+
+    pub fn bind_user_namespace(
+        &self,
+        actor: &ActorContext,
+        user_id: UserId,
+        ns_id: u32,
+        role_id: RoleId,
+    ) -> Result<u64> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = self.snap.load();
+        let op = Self::build_bind_user_namespace_op(&snap, actor, user_id, ns_id, role_id)?;
+        drop(snap);
+        self.commit_locked(op)
+    }
+
+    pub fn unbind_user_namespace(
+        &self,
+        actor: &ActorContext,
+        user_id: UserId,
+        ns_id: u32,
+    ) -> Result<u64> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = self.snap.load();
+        let op = Self::build_unbind_user_namespace_op(&snap, actor, user_id, ns_id)?;
+        drop(snap);
+        self.commit_locked(op)
+    }
+
+    pub fn bind_namespace_creator(
+        &self,
+        user_id: UserId,
+        ns_id: u32,
+        role_id: RoleId,
+    ) -> Result<u64> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.commit_locked(IdentityOp::BindUserNamespace {
+            user_id,
+            ns_id,
+            role_id,
+        })
+    }
+
+    pub fn purge_namespace_bindings(&self, ns_id: u32) -> Result<u64> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.commit_locked(IdentityOp::PurgeNamespaceBindings { ns_id })
     }
 }

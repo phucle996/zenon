@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::linux_io::pin_thread_to_core;
 use crate::probe::CorePlan;
-use crate::{CoreId, Lsn, Result, SpscRing, TableId, TabletId};
+use crate::{CoreId, Lsn, NamespaceId, Result, SpscRing, TableId, TabletId};
 
 pub const DEFAULT_LOGISTICS_RING_CAP: usize = 256;
 
@@ -35,6 +35,9 @@ pub enum LogisticsTask {
         lane_id: u16,
     },
     ReloadTlsFromFiles,
+    HibernateNamespace {
+        ns_id: NamespaceId,
+    },
     Shutdown,
 }
 

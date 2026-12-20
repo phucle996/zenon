@@ -1,8 +1,9 @@
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
-use zenon_core::{Result, ZenonError};
+use zenon_core::{NamespaceId, Result, ZenonError};
 
-pub const TENANT_SCOPE_BIT: u16 = 0x8000;
+pub const NS_SCOPE_BIT: u16 = 0x8000;
+pub const TENANT_SCOPE_BIT: u16 = NS_SCOPE_BIT;
 pub const INDEX_MASK: u16 = 0x7FFF;
 pub const ROOT_ROLE_ID: RoleId = RoleId(0);
 pub const ROOT_LEVEL: u16 = u16::MAX;
@@ -13,8 +14,10 @@ pub const ROOT_USER_ID: UserId = UserId(0);
 pub struct RoleId(pub u16);
 
 impl RoleId {
+    pub const NS_SCOPE_BIT: u16 = NS_SCOPE_BIT;
     pub const TENANT_SCOPE_BIT: u16 = TENANT_SCOPE_BIT;
     pub const INDEX_MASK: u16 = INDEX_MASK;
+    pub const ROOT: Self = ROOT_ROLE_ID;
     pub const ROOT_ROLE_ID: Self = ROOT_ROLE_ID;
     pub const ROOT_LEVEL: u16 = ROOT_LEVEL;
 
@@ -27,21 +30,31 @@ impl RoleId {
     }
 
     #[inline(always)]
-    pub const fn new_tenant(idx: u16) -> Option<Self> {
+    pub const fn new_namespaced(idx: u16) -> Option<Self> {
         if idx > Self::INDEX_MASK {
             return None;
         }
-        Some(Self(idx | Self::TENANT_SCOPE_BIT))
+        Some(Self(idx | Self::NS_SCOPE_BIT))
+    }
+
+    #[inline(always)]
+    pub const fn new_tenant(idx: u16) -> Option<Self> {
+        Self::new_namespaced(idx)
+    }
+
+    #[inline(always)]
+    pub const fn is_ns_scoped(self) -> bool {
+        (self.0 & Self::NS_SCOPE_BIT) != 0
     }
 
     #[inline(always)]
     pub const fn is_tenant(self) -> bool {
-        (self.0 & Self::TENANT_SCOPE_BIT) != 0
+        self.is_ns_scoped()
     }
 
     #[inline(always)]
     pub const fn is_global(self) -> bool {
-        (self.0 & Self::TENANT_SCOPE_BIT) == 0
+        (self.0 & Self::NS_SCOPE_BIT) == 0
     }
 
     #[inline(always)]
@@ -50,12 +63,24 @@ impl RoleId {
     }
 }
 
+#[inline(never)]
+pub fn role_id_is_ns_scoped_asm(role: RoleId) -> bool {
+    role.is_ns_scoped()
+}
+
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct UserId(pub u32);
 
 impl UserId {
     pub const ROOT_USER_ID: Self = ROOT_USER_ID;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserNsBinding {
+    pub user_id: UserId,
+    pub ns_id: u32,
+    pub role_id: RoleId,
 }
 
 #[repr(transparent)]
@@ -93,6 +118,7 @@ impl PermMask {
     pub const REVOKE_PERM: Self = Self(1 << 37);
     pub const RESET_PASSWORD: Self = Self(1 << 38);
     pub const VIEW_AUDIT: Self = Self(1 << 39);
+    pub const USER_ADMIN: Self = Self(1 << 40);
 
     pub const VIEW_TOPOLOGY: Self = Self(1 << 48);
     pub const TRANSFER_LEADER: Self = Self(1 << 49);
@@ -114,7 +140,7 @@ impl PermMask {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        const TABLE: [(&str, PermMask); 35] = [
+        const TABLE: [(&str, PermMask); 36] = [
             ("NONE", PermMask::NONE),
             ("ALL", PermMask::ALL),
             ("SELECT", PermMask::SELECT),
@@ -142,6 +168,7 @@ impl PermMask {
             ("REVOKE_PERM", PermMask::REVOKE_PERM),
             ("RESET_PASSWORD", PermMask::RESET_PASSWORD),
             ("VIEW_AUDIT", PermMask::VIEW_AUDIT),
+            ("USER_ADMIN", PermMask::USER_ADMIN),
             ("VIEW_TOPOLOGY", PermMask::VIEW_TOPOLOGY),
             ("TRANSFER_LEADER", PermMask::TRANSFER_LEADER),
             ("MANAGE_REPLICAS", PermMask::MANAGE_REPLICAS),
@@ -238,6 +265,11 @@ impl ActorContext {
             base_mask: PermMask::ALL,
         }
     }
+
+    #[inline(always)]
+    pub const fn ns_id(&self) -> NamespaceId {
+        NamespaceId(self.tenant_id)
+    }
 }
 
 #[repr(C)]
@@ -278,5 +310,10 @@ impl SessionIdentityCache {
             _pad: 0,
             base_mask: self.base_mask,
         }
+    }
+
+    #[inline(always)]
+    pub const fn ns_id(&self) -> NamespaceId {
+        NamespaceId(self.tenant_id)
     }
 }

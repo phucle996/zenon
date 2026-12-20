@@ -12,22 +12,55 @@ pub enum Statement {
     Update(UpdateStmt),
     Delete(DeleteStmt),
     Query(QueryStmt),
-    Explain { analyze: bool, stmt: Box<Statement> },
-    Begin { isolation: Option<IsolationLevel> },
+    Explain {
+        analyze: bool,
+        stmt: Box<Statement>,
+    },
+    Begin {
+        isolation: Option<IsolationLevel>,
+    },
     Commit,
     Rollback,
-    Set { key: String, value: String },
-    Show { key: String },
+    Set {
+        key: String,
+        value: String,
+    },
+    Show {
+        key: String,
+    },
     Copy(CopyStmt),
     CreateRole(CreateRoleStmt),
     DropRole(DropRoleStmt),
     CreateUser(CreateUserStmt),
-    DropUser { username: String },
+    DropUser {
+        username: String,
+    },
     Grant(GrantRevokeStmt),
     Revoke(GrantRevokeStmt),
-    ResetPassword { username: String, password: String },
+    ResetPassword {
+        username: String,
+        password: String,
+    },
     ShowRoles,
     ShowUsers,
+    CreateNamespace(CreateNamespaceStmt),
+    DropNamespace {
+        name: String,
+        if_exists: bool,
+    },
+    ShowNamespaces,
+    UseNamespace {
+        name: String,
+    },
+    BindUserNamespace {
+        ns_name: String,
+        role_name: String,
+        username: String,
+    },
+    UnbindUserNamespace {
+        ns_name: String,
+        username: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +153,15 @@ pub struct CopyStmt {
     pub columns: Vec<String>,
     pub direction: CopyDirection,
     pub options: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateNamespaceStmt {
+    pub name: String,
+    pub ns_id: Option<u32>,
+    pub max_ram_mb: Option<u64>,
+    pub max_disk_mb: Option<u64>,
+    pub max_conns: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

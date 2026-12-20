@@ -7,11 +7,12 @@ use zenon_core::{Result, ZenonError, crc32c};
 
 use crate::auth::ScramCredentialRecord;
 use crate::store::{IdentitySnapshot, RoleSlot, TablePermEntry, UserSlot};
-use crate::types::{PermMask, RoleId, UserId};
+use crate::types::{PermMask, RoleId, UserId, UserNsBinding};
 
 pub const IDENTITY_MAGIC: [u8; 4] = *b"ZID1";
-pub const IDENTITY_FORMAT_VERSION: u8 = 1;
+pub const IDENTITY_FORMAT_VERSION: u8 = 2;
 
+const IDENTITY_FORMAT_VERSION_V1: u8 = 1;
 const OP_CREATE_ROLE: u8 = 1;
 const OP_DROP_ROLE: u8 = 2;
 const OP_GRANT_PERM: u8 = 3;
@@ -19,6 +20,9 @@ const OP_REVOKE_PERM: u8 = 4;
 const OP_CREATE_USER: u8 = 5;
 const OP_DROP_USER: u8 = 6;
 const OP_RESET_PASSWORD: u8 = 7;
+const OP_BIND_USER_NAMESPACE: u8 = 8;
+const OP_UNBIND_USER_NAMESPACE: u8 = 9;
+const OP_PURGE_NAMESPACE_BINDINGS: u8 = 10;
 
 const SNAPSHOT_HEADER_LEN: usize = 38;
 const SCRAM_BIN_LEN: usize = 16 + 4 + 32 + 32;
@@ -61,6 +65,18 @@ pub enum IdentityOp {
     ResetPassword {
         user_id: UserId,
         scram: ScramCredentialRecord,
+    },
+    BindUserNamespace {
+        user_id: UserId,
+        ns_id: u32,
+        role_id: RoleId,
+    },
+    UnbindUserNamespace {
+        user_id: UserId,
+        ns_id: u32,
+    },
+    PurgeNamespaceBindings {
+        ns_id: u32,
     },
 }
 
@@ -268,6 +284,25 @@ pub fn encode_identity_op(op: &IdentityOp) -> Vec<u8> {
             out.extend_from_slice(&user_id.0.to_le_bytes());
             push_scram(&mut out, scram);
         }
+        IdentityOp::BindUserNamespace {
+            user_id,
+            ns_id,
+            role_id,
+        } => {
+            out.push(OP_BIND_USER_NAMESPACE);
+            out.extend_from_slice(&user_id.0.to_le_bytes());
+            out.extend_from_slice(&ns_id.to_le_bytes());
+            out.extend_from_slice(&role_id.0.to_le_bytes());
+        }
+        IdentityOp::UnbindUserNamespace { user_id, ns_id } => {
+            out.push(OP_UNBIND_USER_NAMESPACE);
+            out.extend_from_slice(&user_id.0.to_le_bytes());
+            out.extend_from_slice(&ns_id.to_le_bytes());
+        }
+        IdentityOp::PurgeNamespaceBindings { ns_id } => {
+            out.push(OP_PURGE_NAMESPACE_BINDINGS);
+            out.extend_from_slice(&ns_id.to_le_bytes());
+        }
     }
 
     let crc = crc32c(&out);
@@ -281,7 +316,8 @@ pub fn decode_identity_op(bytes: &[u8]) -> Result<IdentityOp> {
     if r.read_bytes(4)? != IDENTITY_MAGIC {
         return Err(ZenonError::Corruption("invalid identity op magic".into()));
     }
-    if r.read_u8()? != IDENTITY_FORMAT_VERSION {
+    let version = r.read_u8()?;
+    if version != IDENTITY_FORMAT_VERSION && version != IDENTITY_FORMAT_VERSION_V1 {
         return Err(ZenonError::Corruption(
             "unsupported identity op version".into(),
         ));
@@ -354,6 +390,25 @@ pub fn decode_identity_op(bytes: &[u8]) -> Result<IdentityOp> {
             let scram = r.read_scram()?;
             IdentityOp::ResetPassword { user_id, scram }
         }
+        OP_BIND_USER_NAMESPACE => {
+            let user_id = UserId(r.read_u32()?);
+            let ns_id = r.read_u32()?;
+            let role_id = RoleId(r.read_u16()?);
+            IdentityOp::BindUserNamespace {
+                user_id,
+                ns_id,
+                role_id,
+            }
+        }
+        OP_UNBIND_USER_NAMESPACE => {
+            let user_id = UserId(r.read_u32()?);
+            let ns_id = r.read_u32()?;
+            IdentityOp::UnbindUserNamespace { user_id, ns_id }
+        }
+        OP_PURGE_NAMESPACE_BINDINGS => {
+            let ns_id = r.read_u32()?;
+            IdentityOp::PurgeNamespaceBindings { ns_id }
+        }
         _ => {
             return Err(ZenonError::Corruption(format!(
                 "unknown identity op tag: {tag}"
@@ -406,6 +461,8 @@ pub fn encode_snapshot_bin(snap: &IdentitySnapshot) -> Vec<u8> {
         + snap.table_perms.len() * 18
         + users.len() * (SCRAM_BIN_LEN + 32)
         + counters.len() * 6
+        + 4
+        + snap.ns_bindings.len() * 10
         + 4;
     let mut out = Vec::with_capacity(est_size);
 
@@ -450,6 +507,13 @@ pub fn encode_snapshot_bin(snap: &IdentitySnapshot) -> Vec<u8> {
         out.extend_from_slice(&next_idx.to_le_bytes());
     }
 
+    out.extend_from_slice(&(snap.ns_bindings.len() as u32).to_le_bytes());
+    for b in &snap.ns_bindings {
+        out.extend_from_slice(&b.user_id.0.to_le_bytes());
+        out.extend_from_slice(&b.ns_id.to_le_bytes());
+        out.extend_from_slice(&b.role_id.0.to_le_bytes());
+    }
+
     let crc = crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
@@ -464,7 +528,8 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<IdentitySnapshot> {
             "invalid identity snapshot magic".into(),
         ));
     }
-    if r.read_u8()? != IDENTITY_FORMAT_VERSION {
+    let version = r.read_u8()?;
+    if version != IDENTITY_FORMAT_VERSION && version != IDENTITY_FORMAT_VERSION_V1 {
         return Err(ZenonError::Corruption(
             "unsupported identity snapshot version".into(),
         ));
@@ -575,10 +640,48 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<IdentitySnapshot> {
         tenant_next_role_idx.insert(tid, next_idx);
     }
 
+    let mut ns_bindings = if version >= IDENTITY_FORMAT_VERSION {
+        let binding_count = r.read_u32()? as usize;
+        let mut list = Vec::with_capacity(binding_count);
+        for _ in 0..binding_count {
+            let user_id = UserId(r.read_u32()?);
+            let ns_id = r.read_u32()?;
+            let role_id = RoleId(r.read_u16()?);
+            list.push(UserNsBinding {
+                user_id,
+                ns_id,
+                role_id,
+            });
+        }
+        list
+    } else {
+        let mut list = Vec::new();
+        for user in users.iter().flatten() {
+            if user.active != 0 {
+                list.push(UserNsBinding {
+                    user_id: user.user_id,
+                    ns_id: user.tenant_id,
+                    role_id: user.role_id,
+                });
+                if user.user_id == UserId::ROOT_USER_ID && user.tenant_id == 0 {
+                    list.push(UserNsBinding {
+                        user_id: UserId::ROOT_USER_ID,
+                        ns_id: 1,
+                        role_id: RoleId::ROOT_ROLE_ID,
+                    });
+                }
+            }
+        }
+        list
+    };
+    ns_bindings.sort_unstable_by_key(|b| (b.user_id.0, b.ns_id));
+    ns_bindings.dedup_by_key(|b| (b.user_id.0, b.ns_id));
+
     r.finish()?;
 
     Ok(IdentitySnapshot {
         epoch,
+        ns_bindings,
         global_roles,
         tenant_roles,
         table_perms,

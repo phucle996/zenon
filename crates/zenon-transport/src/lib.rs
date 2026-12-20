@@ -298,8 +298,10 @@ mod tests {
     fn uds_ctl_frame_roundtrip_and_crc() {
         assert_eq!(CtlOp::from_u16(1), Some(CtlOp::Ping));
         assert_eq!(CtlOp::from_u16(13), Some(CtlOp::Shutdown));
+        assert_eq!(CtlOp::from_u16(14), Some(CtlOp::Namespaces));
         assert_eq!(CtlOp::from_u16(0), None);
         assert_eq!(CtlOp::TransferLeader.as_str(), "transfer-leader");
+        assert_eq!(CtlOp::Namespaces.as_str(), "namespaces");
         assert_eq!(CtlStatus::from_u16(0), Some(CtlStatus::Ok));
         assert_eq!(CtlStatus::from_u16(5), Some(CtlStatus::Unsupported));
         assert_eq!(CtlStatus::from_u16(6), None);

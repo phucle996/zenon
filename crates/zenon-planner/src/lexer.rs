@@ -97,6 +97,12 @@ pub enum Keyword {
     Grant,
     Revoke,
     Alter,
+    Namespace,
+    Namespaces,
+    Use,
+    MaxRamMb,
+    MaxDiskMb,
+    MaxConns,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +245,12 @@ pub fn lookup_keyword(word: &str) -> Option<Keyword> {
         b"GRANT" => Some(Keyword::Grant),
         b"REVOKE" => Some(Keyword::Revoke),
         b"ALTER" => Some(Keyword::Alter),
+        b"NAMESPACE" => Some(Keyword::Namespace),
+        b"NAMESPACES" => Some(Keyword::Namespaces),
+        b"USE" => Some(Keyword::Use),
+        b"MAX_RAM_MB" => Some(Keyword::MaxRamMb),
+        b"MAX_DISK_MB" => Some(Keyword::MaxDiskMb),
+        b"MAX_CONNS" => Some(Keyword::MaxConns),
         _ => None,
     }
 }

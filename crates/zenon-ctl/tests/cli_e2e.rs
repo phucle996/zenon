@@ -113,7 +113,7 @@ fn zenonctl_config_validate() {
 
     fs::write(
         &valid_path,
-        "[node]\nnode_id = 4\ncores = 1\n[transport]\npg_listen = \"127.0.0.1:5432\"\n",
+        "[node]\nnode_id = 4\n[transport]\npg_listen = \"127.0.0.1:5432\"\n",
     )
     .unwrap();
     let ok_out = Command::new(zenonctl_bin())

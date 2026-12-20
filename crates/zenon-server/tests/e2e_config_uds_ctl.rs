@@ -143,7 +143,6 @@ fn e2e_toml_config_sot_and_lkg_fallback() {
 [node]
 node_id = 3
 data_dir = "{}"
-cores = 1
 uds_socket = "{}"
 
 [transport]

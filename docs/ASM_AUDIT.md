@@ -953,3 +953,88 @@ Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
 
 ### Minor Low-Severity Observation (`zenon-transport/src/uds/proto.rs:192`)
 - **Low (`decode_ctl_frame` -> `parse_ctl_header`)**: `parse_ctl_header` lacks `#[inline]`, so `decode_ctl_frame` calls `parse_ctl_header@GOTPCREL(%rip)` across a 40-byte stack sret slot (`16..40(%rsp)`). Adding `#[inline]` to `parse_ctl_header` folds it directly into `decode_ctl_frame` without the GOT call or sret copy.
+
+---
+
+## Phase 10 — Hard Namespace Isolation, Zero-Fallback `UserNsBinding` & 100k-NS Registry x86-64-v3 ASM Audit
+
+### Reproduction Commands
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-storage --release --lib -- --emit asm
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-identity --release --lib -- --emit asm
+```
+Audited artifacts: `target/release/deps/zenon_storage-*.s` and `target/release/deps/zenon_identity-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Stack Bytes | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-storage` | `namespace::namespace_fanout_bucket_asm` | 4 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `movl`, `shrl $8`, `movl`, `retq` | **PASS** (4 insns, 0B stack, 0 `div`, 0 alloc) |
+| `zenon-storage` | `namespace::check_quota_ram_asm` | 6 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `addq`, `cmovaeq`, `cmpq`, `setbe` | **PASS** (6 insns, branchless saturated add+cmp, 0 alloc) |
+| `zenon-storage` | `namespace::decode_registry_bin` | 417 | 248 B *(6 pushes + 200B)* | 13 *(11 cold `Err`, 1 `name: String`, 1 cold `grow_one`)* | 0 | 0 | 0 | 19 / 26 | 0 / 38 | 0 / 0 | 0 | Inline `crc32q` (8B/iter) + `crc32b`, 0 JSON, 62B binary scan | **PASS** (inline `crc32q`, 0 `div`, 0 `lock`, compact binary boot) |
+| `zenon-identity` | `types::role_id_is_ns_scoped_asm` | 3 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `movzwl`, `shrl $15`, `retq` | **PASS** (3 insns, branchless bit-15 test, 0 alloc) |
+| `zenon-identity` | `store::resolve_ns_binding_binary_search_asm` | 52 | 24 B *(3 pushes)* | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | Branchless `cmovel`/`cmovneq` bsearch over 12B stride, 0 fallback | **PASS** (0 alloc, 0 spill, 0 fallback branch, 0 `lock`) |
+| `zenon-identity` | `store::check_base_perm_asm` *(re-verify)* | 6 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | Branchless BMI1 `andnq` + `xorq`/`orq`/`sete` | **PASS** (zero regression vs Phase 5: identical 6 insns) |
+
+*Note:* `audit_asm.py` reported `0` explicit `syscall` instructions across all 6 symbols and `0` cold deallocs on all 5 hot-path symbols (`1` cold `drop_in_place` cleanup on error in `decode_registry_bin`).
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `namespace_fanout_bucket_asm` (4 insns), `check_quota_ram_asm` (6 insns), `role_id_is_ns_scoped_asm` (3 insns), `check_base_perm_asm` (6 insns)
+```asm
+namespace_fanout_bucket_asm:       # 4 insns, 0B stack, 0 div
+	movl	%edi, %eax
+	shrl	$8, %eax               # hi = (ns_id >> 8) & 0xFF (returned in %al)
+	movl	%edi, %edx             # lo = ns_id & 0xFF (returned in %dl)
+	retq
+
+check_quota_ram_asm:               # 6 insns, 0B stack, branchless saturated add + cmp
+	addq	%rsi, %rdi
+	movq	$-1, %rax
+	cmovaeq	%rdi, %rax             # saturate to u64::MAX on carry
+	cmpq	%rdx, %rax             # <= limit
+	setbe	%al
+	retq
+
+role_id_is_ns_scoped_asm:          # 3 insns, 0B stack
+	movzwl	%di, %eax
+	shrl	$15, %eax              # bit 15
+	retq
+
+check_base_perm_asm:               # 6 insns, 0B stack (bit-for-bit identical to Phase 5)
+	xorq	16(%rdi), %rsi
+	movq	24(%rdi), %rax
+	andnq	%rdx, %rax, %rax       # BMI1 ANDN
+	orq	%rsi, %rax
+	sete	%al
+	retq
+```
+
+#### `resolve_ns_binding_binary_search_asm` (52 insns, 0 alloc, 0 spill — branchless 12B-stride exact `(user_id, ns_id)` search, zero fallback)
+```asm
+.LBB192_3:
+	movq	%rax, %r9
+	movq	%r8, %r10
+	shrq	%r10
+	addq	%r10, %rax
+	leaq	(%rax,%rax,2), %r11        # idx * 3 (x4 = 12B UserNsBinding stride)
+	xorl	%ebx, %ebx
+	cmpl	%ecx, 4(%rdi,%r11,4)       # b.ns_id > target_ns_id
+	seta	%bl
+	xorl	%ebp, %ebp
+	cmpl	%edx, (%rdi,%r11,4)        # b.user_id > user_id
+	seta	%bpl
+	cmovel	%ebx, %ebp                 # composite (user_id, ns_id) order
+	testb	%bpl, %bpl
+	cmovneq	%r9, %rax                  # branchless midpoint step
+	subq	%r10, %r8
+	cmpq	$1, %r8
+	ja	.LBB192_3
+```
+
+### Minor Low-Severity Observations
+1. **Low (`zenon-identity/src/store.rs:124`, `resolve_ns_binding_binary_search_asm`)**: Indexing `Some(bindings[idx].role_id)` after `binary_search_by_key().ok()?` emits 1 cold `cmpq %rsi, %rax; jae panic_bounds_check` (`.LBB192_12`) and an alignment `pushq %rax`. Using `bindings.get(idx).map(|b| b.role_id)` eliminates the panic stub completely.
+2. **Low / Boot-Path Note (`zenon-storage/src/namespace.rs:216-218`, `decode_registry_bin`)**: While the `Vec<NamespaceMeta>` container is allocated once upfront via `Vec::with_capacity(count)` and verified by inline hardware `crc32q` (8B/iter) with zero JSON parsing, each entry's `name: String` allocates via `__rust_alloc` + `memcpy` (100k separate small heap allocs on a 100k-NS cold boot). Completely fine for cold startup; a fixed inline name or flat string arena would collapse 100k boot allocs to 1 if cold-boot latency ever becomes a bottleneck.

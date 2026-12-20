@@ -78,9 +78,9 @@ fn gen_invalid_toml(rng: &mut Rng, idx: usize) -> String {
             11 + rng.range(10)
         ),
         4 => format!("[node]\nnode_id = \"not_an_int_{idx}\"\n"),
-        5 => format!("[node]\ncores = -{}\n", 1 + rng.range(64)),
+        5 => format!("[node]\nnode_id = -{}\n", 1 + rng.range(64)),
         6 => format!("[node]\ndata_dir = \"unterminated_{idx}\n"),
-        7 => format!("[node]\ncores = 1__{}\n", rng.range(99)),
+        7 => format!("[node]\nnode_id = 1__{}\n", rng.range(99)),
         8 => {
             let depth = 9 + rng.range(6);
             format!(
@@ -263,7 +263,7 @@ fn theorem16_toml_lkg_and_zctl_fuzz_invariants() {
         let seg_mb = 64u64 * u64::from(gen_id);
         let max_conns = 512u32 * gen_id;
         let valid_toml = format!(
-            "[node]\nnode_id = {gen_id}\ndata_dir = \"/tmp/zenon_g{gen_id}\"\ncores = 1\n[transport]\nmax_conns = {max_conns}\n[wal]\nsegment_size_mb = {seg_mb}\nbatch_buf_kb = 256\n"
+            "[node]\nnode_id = {gen_id}\ndata_dir = \"/tmp/zenon_g{gen_id}\"\n[transport]\nmax_conns = {max_conns}\n[wal]\nsegment_size_mb = {seg_mb}\nbatch_buf_kb = 256\n"
         );
         fs::write(&toml_path, &valid_toml).unwrap();
         let (cfg, used_lkg) = load_with_lkg_fallback(&toml_path, &lkg_path, &hw_no_ktls).unwrap();
@@ -290,7 +290,7 @@ fn theorem16_toml_lkg_and_zctl_fuzz_invariants() {
     hw_ktls_on.kernel.ktls_available = true;
     fs::write(
         &toml_path,
-        "[node]\nnode_id = 77\ncores = 1\n[tls]\nktls_mode = \"force\"\n",
+        "[node]\nnode_id = 77\n[tls]\nktls_mode = \"force\"\n",
     )
     .unwrap();
     let (_, used_lkg) = load_with_lkg_fallback(&toml_path, &lkg_path, &hw_ktls_on).unwrap();

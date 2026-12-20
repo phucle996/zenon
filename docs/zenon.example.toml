@@ -3,7 +3,6 @@
 [node]
 node_id = 1
 data_dir = "./zenon_data"
-cores = 1
 # uds_socket = "/var/run/zenon/zenond.sock"
 # admin_http = "127.0.0.1:8080"
 

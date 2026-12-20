@@ -9,10 +9,23 @@ pub const TX_ID_NONE: u64 = 0;
 pub const LSN_NONE: u64 = 0;
 pub const PAGE_ID_NONE: u64 = 0;
 
+#[repr(transparent)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
-pub struct TenantId(pub u32);
+pub struct NamespaceId(pub u32);
+
+impl NamespaceId {
+    pub const SYSTEM: Self = Self(0);
+    pub const DEFAULT: Self = Self(1);
+
+    #[inline(always)]
+    pub const fn is_system(self) -> bool {
+        self.0 == 0
+    }
+}
+
+pub use NamespaceId as TenantId;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,

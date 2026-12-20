@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use zenon_core::{Result, ZenonError};
+use zenon_core::{NamespaceId, Result, ZenonError};
 use zenon_topology::{ReplicaRole, TopologyEpoch, TopologyWatch};
 
 use crate::key::{TargetRole, ZenonPoolKey};
@@ -162,6 +162,10 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
         self.core.poison_matching(|k| k.tenant_id == tenant_id)
     }
 
+    pub fn poison_namespace(&self, ns_id: NamespaceId) -> usize {
+        self.poison_tenant(ns_id.0)
+    }
+
     pub fn on_identity_epoch_change(&self, new_epoch: u64, affected_tenant: Option<u32>) -> usize {
         let prev = self.identity_epoch.fetch_max(new_epoch, Ordering::AcqRel);
         if new_epoch <= prev {
@@ -176,6 +180,11 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
     #[inline]
     pub fn active_conns_for_tenant(&self, tenant_id: u32) -> usize {
         self.tenants.active_for(tenant_id)
+    }
+
+    #[inline]
+    pub fn active_conns_for_namespace(&self, ns_id: NamespaceId) -> usize {
+        self.active_conns_for_tenant(ns_id.0)
     }
 
     pub fn acquire_tx(

@@ -1,5 +1,6 @@
 pub mod btree;
 pub mod buffer_pool;
+pub mod namespace;
 pub mod page;
 pub mod pax;
 pub mod pax_store;
@@ -9,6 +10,12 @@ pub mod undo;
 
 pub use btree::{HotBTree, HotRowEntry};
 pub use buffer_pool::{BufferPool, FrameMeta};
+pub use namespace::{
+    ActiveNamespaceSlot, DEFAULT_NS_ID, NS_REGISTRY_MAGIC, NS_REGISTRY_VERSION,
+    NamespaceLifecycleManager, NamespaceMeta, NamespaceQuota, NamespaceRegistry, NamespaceState,
+    SYSTEM_NS_ID, check_quota_ram_asm, decode_registry_bin, encode_registry_bin, namespace_dir,
+    namespace_fanout_bucket_asm,
+};
 pub use page::{
     PAGE_FLAG_ALL_VISIBLE, PAGE_HEADER_SIZE, PAGE_MAGIC, PAGE_PAYLOAD_MAX, PAGE_VERSION,
     PageHeader, PageKind, seal_checksum, verify_checksum,
@@ -892,6 +899,285 @@ mod tests {
         assert!(
             elapsed.as_millis() < 20,
             "instant boot reload took {:?} (limit 20 ms)",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn namespace_hex_fanout_and_registry_codec() {
+        let dir = TempDirGuard::new("ns_codec");
+        assert_eq!(namespace_fanout_bucket_asm(0x0001_AB34), (0xAB, 0x34));
+        assert_eq!(namespace_fanout_bucket_asm(SYSTEM_NS_ID), (0x00, 0x00));
+        assert_eq!(
+            namespace_dir(&dir.0, 0x0001_AB34),
+            dir.0.join("namespaces/ab/34/ns_0001ab34")
+        );
+
+        let mut reg = NamespaceRegistry::open(&dir.0, 4).unwrap();
+        assert_eq!(reg.count(), 2);
+        assert_eq!(reg.get_by_id(SYSTEM_NS_ID).unwrap().name, "system");
+        assert_eq!(
+            reg.get_by_id(SYSTEM_NS_ID).unwrap().state,
+            NamespaceState::Active
+        );
+        assert_eq!(reg.get_by_id(DEFAULT_NS_ID).unwrap().name, "default");
+        assert_eq!(
+            reg.get_by_id(DEFAULT_NS_ID).unwrap().state,
+            NamespaceState::Dormant
+        );
+
+        assert!(matches!(
+            reg.create_namespace("system", None, NamespaceQuota::default(), 10),
+            Err(zenon_core::ZenonError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            reg.create_namespace(
+                "reserved",
+                Some(SYSTEM_NS_ID),
+                NamespaceQuota::default(),
+                10
+            ),
+            Err(zenon_core::ZenonError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            reg.drop_namespace("system"),
+            Err(zenon_core::ZenonError::InvalidArg(_))
+        ));
+
+        let a = reg
+            .create_namespace("tenant_a", None, NamespaceQuota::default(), 100)
+            .unwrap();
+        assert!(matches!(
+            reg.create_namespace("tenant_a", None, NamespaceQuota::default(), 110),
+            Err(zenon_core::ZenonError::DuplicateKey(_))
+        ));
+        assert!(matches!(
+            reg.create_namespace("dup_id", Some(a.ns_id), NamespaceQuota::default(), 110),
+            Err(zenon_core::ZenonError::DuplicateKey(_))
+        ));
+        let b = reg
+            .create_namespace("tenant_b", Some(0x1234), NamespaceQuota::default(), 200)
+            .unwrap();
+        assert_eq!(a.state, NamespaceState::Dormant);
+        assert_eq!(b.ns_id, 0x1234);
+        assert!(matches!(
+            reg.create_namespace("tenant_c", None, NamespaceQuota::default(), 300),
+            Err(zenon_core::ZenonError::QuotaExceeded(_))
+        ));
+
+        let all = reg.list_all();
+        let encoded = encode_registry_bin(&all);
+        assert_eq!(decode_registry_bin(&encoded).unwrap(), all);
+
+        let mut flipped = encoded.clone();
+        flipped[encoded.len() / 2] ^= 0x01;
+        assert!(matches!(
+            decode_registry_bin(&flipped),
+            Err(zenon_core::ZenonError::Corruption(_))
+        ));
+
+        let reopened = NamespaceRegistry::open(&dir.0, 4).unwrap();
+        assert_eq!(reopened.count(), 4);
+        assert_eq!(reopened.get_by_name("tenant_b").unwrap().ns_id, 0x1234);
+        assert_eq!(
+            reopened.get_by_name("tenant_b").unwrap().state,
+            NamespaceState::Dormant
+        );
+    }
+
+    #[test]
+    fn namespace_lazy_mount_hibernate_and_hardlink_snapshot() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDirGuard::new("ns_lifecycle");
+        let mut mgr = NamespaceLifecycleManager::open(&dir.0, 16, 2).unwrap();
+        let meta = mgr
+            .registry
+            .create_namespace("acme", Some(0x020A), NamespaceQuota::default(), 10)
+            .unwrap();
+        let ns_id = meta.ns_id;
+        assert_eq!(mgr.active_count(), 0);
+        assert!(!mgr.is_active(ns_id));
+
+        let table_id = TableId(5);
+        let schema = all_types_schema(table_id);
+        let tablet = seal_all_types_tablet(&schema, TabletId(1), 1, 200, TxId(50));
+
+        let slot = mgr.activate_lazy(ns_id, 100).unwrap();
+        assert_eq!(slot.ns_id, ns_id);
+        let manifest = slot
+            .pax_store
+            .commit_checkpoint(&[(table_id, &tablet)], Lsn(500))
+            .unwrap();
+        slot.disk_bytes = manifest.entries.iter().map(|e| e.file_bytes).sum();
+        assert_eq!(mgr.active_count(), 1);
+
+        let t0 = std::time::Instant::now();
+        let snap_dir = mgr.create_hardlink_snapshot(ns_id, "snap_v1", 120).unwrap();
+        let snap_elapsed = t0.elapsed();
+        assert!(snap_dir.join("manifest.bin").exists());
+        let pax_id = manifest.entries[0].pax_file_id;
+        let live_pax = namespace_dir(&dir.0, ns_id)
+            .join("pax")
+            .join(format!("pax_{pax_id:016x}.pax"));
+        let snap_pax = snap_dir.join(format!("pax_{pax_id:016x}.pax"));
+        assert_eq!(
+            std::fs::metadata(&live_pax).unwrap().ino(),
+            std::fs::metadata(&snap_pax).unwrap().ino()
+        );
+        assert!(
+            snap_elapsed.as_millis() < 50,
+            "hardlink snapshot took {snap_elapsed:?}"
+        );
+
+        let candidates = mgr.collect_hibernation_candidates(500, 300);
+        assert_eq!(candidates, vec![ns_id]);
+
+        let persisted_bytes = mgr
+            .hibernate_namespace(ns_id, &[(table_id, &tablet)], Lsn(600), 500)
+            .unwrap();
+        assert!(persisted_bytes > 0);
+        assert_eq!(mgr.active_count(), 0);
+        assert!(!mgr.is_active(ns_id));
+        assert_eq!(
+            mgr.registry.get_by_id(ns_id).unwrap().state,
+            NamespaceState::Dormant
+        );
+        assert_eq!(
+            mgr.registry.get_by_id(ns_id).unwrap().pax_disk_bytes,
+            persisted_bytes
+        );
+
+        let reactivated = mgr.activate_lazy(ns_id, 600).unwrap();
+        let (lsn, loaded) = reactivated.pax_store.load_all_tablets().unwrap();
+        assert_eq!(lsn, Lsn(600));
+        assert_eq!(loaded, vec![(table_id, (*tablet).clone())]);
+
+        let dropped_id = mgr.drop_namespace("acme").unwrap();
+        assert_eq!(dropped_id, ns_id);
+        assert_eq!(mgr.active_count(), 0);
+        assert!(!namespace_dir(&dir.0, ns_id).exists());
+        assert!(mgr.registry.get_by_id(ns_id).is_none());
+
+        let n1 = mgr
+            .registry
+            .create_namespace("lru_1", None, NamespaceQuota::default(), 1)
+            .unwrap()
+            .ns_id;
+        let n2 = mgr
+            .registry
+            .create_namespace("lru_2", None, NamespaceQuota::default(), 1)
+            .unwrap()
+            .ns_id;
+        let n3 = mgr
+            .registry
+            .create_namespace("lru_3", None, NamespaceQuota::default(), 1)
+            .unwrap()
+            .ns_id;
+        mgr.activate_lazy(n1, 1000).unwrap();
+        mgr.activate_lazy(n2, 1010).unwrap();
+        mgr.activate_lazy(n3, 1020).unwrap();
+        assert_eq!(mgr.collect_hibernation_candidates(1025, 10_000), vec![n1]);
+    }
+
+    #[test]
+    fn namespace_quota_isolation_no_noisy_neighbor() {
+        let dir = TempDirGuard::new("ns_quota");
+        let mut mgr = NamespaceLifecycleManager::open(&dir.0, 16, 4).unwrap();
+
+        let tight = NamespaceQuota {
+            max_ram_bytes: 1024,
+            max_disk_bytes: 4096,
+            max_conns: 4,
+            _pad: 0,
+            max_wal_bytes_per_sec: 1024,
+        };
+        let ns_a = mgr
+            .registry
+            .create_namespace("noisy_a", None, tight, 1)
+            .unwrap()
+            .ns_id;
+        let ns_b = mgr
+            .registry
+            .create_namespace("clean_b", None, NamespaceQuota::default(), 1)
+            .unwrap()
+            .ns_id;
+
+        mgr.activate_lazy(ns_a, 10).unwrap();
+        mgr.activate_lazy(ns_b, 10).unwrap();
+        mgr.record_ram_usage(ns_a, 900);
+        mgr.record_ram_usage(ns_b, 900);
+
+        assert!(check_quota_ram_asm(900, 124, 1024));
+        assert!(!check_quota_ram_asm(900, 125, 1024));
+        assert!(!check_quota_ram_asm(u64::MAX, 1, 1024));
+
+        assert!(mgr.check_ram_quota(ns_a, 124).is_ok());
+        assert!(matches!(
+            mgr.check_ram_quota(ns_a, 125),
+            Err(zenon_core::ZenonError::QuotaExceeded(_))
+        ));
+        assert!(matches!(
+            mgr.check_disk_quota(ns_a, 5000),
+            Err(zenon_core::ZenonError::QuotaExceeded(_))
+        ));
+
+        assert!(mgr.check_ram_quota(ns_b, 128 * 1024 * 1024).is_ok());
+        assert!(mgr.check_disk_quota(ns_b, 1024 * 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn namespace_scale_100k_registry_boot() {
+        let dir = TempDirGuard::new("ns_100k");
+        let ns_root = dir.0.join("namespaces");
+        std::fs::create_dir_all(&ns_root).unwrap();
+
+        let mut entries = Vec::with_capacity(100_000);
+        entries.push(NamespaceMeta {
+            ns_id: SYSTEM_NS_ID,
+            name: "system".into(),
+            state: NamespaceState::Active,
+            quota: NamespaceQuota::default(),
+            created_at_ms: 0,
+            pax_disk_bytes: 0,
+            last_active_ms: 0,
+        });
+        for i in 1..100_000u32 {
+            entries.push(NamespaceMeta {
+                ns_id: i,
+                name: format!("ns_{i}"),
+                state: NamespaceState::Active,
+                quota: NamespaceQuota::default(),
+                created_at_ms: i as u64,
+                pax_disk_bytes: (i as u64) * 64,
+                last_active_ms: 0,
+            });
+        }
+
+        let encoded = encode_registry_bin(&entries);
+        std::fs::write(ns_root.join("registry.bin"), &encoded).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let reg = NamespaceRegistry::open(&dir.0, 200_000).unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(reg.count(), 100_000);
+        assert_eq!(
+            reg.get_by_id(SYSTEM_NS_ID).unwrap().state,
+            NamespaceState::Active
+        );
+        assert_eq!(
+            reg.get_by_id(99_999).unwrap().state,
+            NamespaceState::Dormant
+        );
+        assert_eq!(reg.get_by_name("ns_54321").unwrap().ns_id, 54_321);
+
+        let mgr = NamespaceLifecycleManager::from_registry(reg, 1024);
+        assert_eq!(mgr.active_count(), 0);
+        assert!(!namespace_dir(&dir.0, 54_321).exists());
+        assert!(
+            elapsed.as_millis() < 150,
+            "100k namespace registry boot took {:?} (limit 150 ms)",
             elapsed
         );
     }
