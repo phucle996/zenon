@@ -1,11 +1,17 @@
-pub mod backend;
+pub mod config;
+pub(crate) mod control;
+pub(crate) mod engine;
+pub(crate) mod ingress;
+pub(crate) mod logistics;
 pub mod server;
+pub(crate) mod sql;
 pub mod topology_runtime;
 
-pub use backend::{
+pub use config::{AuthMode, ServerConfig};
+pub use engine::{
     EngineStats, NamespaceSnapshotEntry, PreparedPlanInfo, ZenonEngine, ZenonScanCursor,
 };
-pub use server::{AdminStats, AuthMode, PoolStatsSnapshot, ServerConfig, ZenonServer};
+pub use server::{AdminStats, PoolStatsSnapshot, ZenonServer};
 pub use topology_runtime::{DATA_TABLET_ID, PeerSpec, parse_peer_specs, parse_topology_mode};
 pub use zenon_storage::NamespaceQuota;
 pub use zenon_topology::{FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode};

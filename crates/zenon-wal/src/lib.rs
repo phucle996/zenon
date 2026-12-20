@@ -1,5 +1,5 @@
 pub mod format;
-pub mod ring_wal;
+pub mod ring;
 pub mod wal;
 
 pub use format::{
@@ -7,7 +7,8 @@ pub use format::{
     WAL_RECORD_MAGIC, WAL_VERSION, WalRecord, WalRecordKind, decode_record, encode_record_into,
     encoded_record_len,
 };
-pub use ring_wal::{
+pub use ring as ring_wal;
+pub use ring::{
     CHUNK_FLAG_CONT, CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES,
     PendingTxHandle, PerCoreRingWal, PerCoreRingWalConfig, RING_FIXED_SLOTS,
     RING_SECTOR_HEADER_SIZE, RING_SECTOR_MAGIC, RING_SECTOR_PAYLOAD_CAP, RING_SLOT_BUF_BYTES,

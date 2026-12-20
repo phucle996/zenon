@@ -1,7 +1,5 @@
 use std::fmt::Write as _;
 
-use ahash::RandomState;
-use hashbrown::HashMap;
 use zenon_core::{ColType, IndexId, TableId, Value};
 
 use crate::ast::{
@@ -649,60 +647,6 @@ pub fn sql_fingerprint_hash(sql: &str) -> u64 {
     h ^ (h >> 33)
 }
 
-pub(crate) fn canonical_cache_key(sql: &str) -> String {
-    let Ok(tokens) = tokenize(sql) else {
-        return sql.trim().to_string();
-    };
-    let mut out = String::with_capacity(sql.len());
-    for (idx, tok) in tokens.iter().enumerate() {
-        if matches!(tok.kind, TokenKind::Eof | TokenKind::Semicolon) {
-            break;
-        }
-        if idx > 0 {
-            out.push(' ');
-        }
-        match &tok.kind {
-            TokenKind::Keyword(kw) => {
-                let _ = write!(out, "{kw:?}");
-            }
-            TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => out.push_str(s),
-            TokenKind::IntLit(v) => {
-                let _ = write!(out, "i:{v}");
-            }
-            TokenKind::FloatLit(v) => {
-                let _ = write!(out, "f:{}", v.to_bits());
-            }
-            TokenKind::StringLit(s) => {
-                out.push('\'');
-                out.push_str(s);
-                out.push('\'');
-            }
-            TokenKind::Param(p) => {
-                let _ = write!(out, "${p}");
-            }
-            TokenKind::Eq => out.push('='),
-            TokenKind::Neq => out.push_str("!="),
-            TokenKind::Lt => out.push('<'),
-            TokenKind::Le => out.push_str("<="),
-            TokenKind::Gt => out.push('>'),
-            TokenKind::Ge => out.push_str(">="),
-            TokenKind::Plus => out.push('+'),
-            TokenKind::Minus => out.push('-'),
-            TokenKind::Star => out.push('*'),
-            TokenKind::Slash => out.push('/'),
-            TokenKind::Percent => out.push('%'),
-            TokenKind::Concat => out.push_str("||"),
-            TokenKind::DoubleColon => out.push_str("::"),
-            TokenKind::LParen => out.push('('),
-            TokenKind::RParen => out.push(')'),
-            TokenKind::Comma => out.push(','),
-            TokenKind::Dot => out.push('.'),
-            TokenKind::Semicolon | TokenKind::Eof => {}
-        }
-    }
-    out
-}
-
 #[derive(Debug, Clone)]
 pub struct CompiledPlan {
     pub fingerprint: String,
@@ -710,95 +654,4 @@ pub struct CompiledPlan {
     pub output_cols: Vec<OutputCol>,
 }
 
-struct CacheEntry {
-    compiled: CompiledPlan,
-    last_used: u64,
-}
-
-pub struct PlanCache {
-    capacity: usize,
-    schema_epoch: u64,
-    clock: u64,
-    entries: HashMap<String, CacheEntry, RandomState>,
-    hits: u64,
-    misses: u64,
-}
-
-impl PlanCache {
-    pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            capacity: cap,
-            schema_epoch: 0,
-            clock: 0,
-            entries: HashMap::with_capacity_and_hasher(cap, RandomState::default()),
-            hits: 0,
-            misses: 0,
-        }
-    }
-
-    pub fn invalidate(&mut self, new_epoch: u64) {
-        self.entries.clear();
-        self.schema_epoch = new_epoch;
-    }
-
-    pub fn get(&mut self, key: &str, schema_epoch: u64) -> Option<&CompiledPlan> {
-        if self.schema_epoch != schema_epoch {
-            self.invalidate(schema_epoch);
-            self.misses += 1;
-            return None;
-        }
-        if let Some(entry) = self.entries.get_mut(key) {
-            self.clock += 1;
-            entry.last_used = self.clock;
-            self.hits += 1;
-            return Some(&entry.compiled);
-        }
-        self.misses += 1;
-        None
-    }
-
-    pub fn insert(&mut self, key: String, compiled: CompiledPlan, schema_epoch: u64) {
-        if self.schema_epoch != schema_epoch {
-            self.invalidate(schema_epoch);
-        }
-        if self.entries.len() >= self.capacity
-            && !self.entries.contains_key(&key)
-            && let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&victim);
-        }
-        self.clock += 1;
-        self.entries.insert(
-            key,
-            CacheEntry {
-                compiled,
-                last_used: self.clock,
-            },
-        );
-    }
-
-    #[inline]
-    pub fn hits(&self) -> u64 {
-        self.hits
-    }
-
-    #[inline]
-    pub fn misses(&self) -> u64 {
-        self.misses
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
+pub use crate::planner::PlanCache;

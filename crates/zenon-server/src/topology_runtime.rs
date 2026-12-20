@@ -27,8 +27,9 @@ use zenon_wal::{CoreWal, WalConfig};
 use zenon_wire::{FormatCode, PROTOCOL_V3_0, ScramClient, decode_param_value};
 use zenon_worker::ExecResult;
 
-use crate::backend::col_type_from_pg_oid;
-use crate::server::{AuthMode, ServerConfig, WriterWake};
+use crate::config::{AuthMode, ServerConfig};
+use crate::engine::col_type_from_pg_oid;
+use crate::engine::wal_writer::{ReplyMeta, WriteReply, WriterWake};
 
 pub const DATA_TABLET_ID: TabletId = TabletId(1);
 
@@ -997,13 +998,13 @@ pub(crate) struct ForwardReq {
     pub(crate) handle: zenon_wire::ConnHandle,
     pub(crate) sql: String,
     pub(crate) params: Vec<Value>,
-    pub(crate) meta: crate::server::ReplyMeta,
+    pub(crate) meta: ReplyMeta,
     pub(crate) preferred_leader: Option<(NodeId, SocketAddr)>,
 }
 
 pub(crate) struct ForwardedReply {
     pub(crate) worker_id: usize,
-    pub(crate) reply: crate::server::WriteReply,
+    pub(crate) reply: WriteReply,
 }
 
 #[derive(Debug)]
@@ -1142,7 +1143,7 @@ pub(crate) fn run_forwarder_thread(
 
         let _ = reply_tx.send(ForwardedReply {
             worker_id: req.worker_id,
-            reply: crate::server::WriteReply {
+            reply: WriteReply {
                 handle: req.handle,
                 meta: req.meta,
                 conn_tx: None,
