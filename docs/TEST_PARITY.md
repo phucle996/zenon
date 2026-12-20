@@ -140,3 +140,14 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_tls`)** | `3` | L4 Direct TLS 1.3 mTLS `Cert-Identity` + RBAC `PermMask` + zero-downtime hot cert reload + live serial revocation kick; L4 2-factor `MtlsWithScram` + PGv3 StartTLS mTLS; **3-Node Quorum Cluster mTLS Peer Mesh + rogue `NodeId` & revocation rejection** (5/5 runs zero flakiness) | **3/3 PASS** |
 | **`zenon-sim` Theorem 13 (`phase6_tls_invariants`)** | `1` | **300+ randomized malformed/truncated ASN.1 DER fuzz inputs** (0 panics), `NodeId` SAN spoofing rejection, `MtlsCertIdentity` + `IdentityEngine` zero-escalation checks, 54+ random serial revocations, 64-IP `TlsHandshakeLimiter` determinism | **1/1 PASS** |
 | **Workspace Total (13 Crates)** | **`104`** | **1,300+ DST/security/DER fuzz cases** + **360 Hot-vs-Cold checks** + **13 Formal Theorems** | **104/104 PASS**, **0 warnings** |
+
+---
+
+## Phase 7 Verification Addendum (Zero-Unlink Ring WAL, `RWF_DSYNC` & AVX2 `vmovntdq`)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-core` (`nt_copy` + `linux_io`)** | `+1` | Single-source AVX2 `vmovntdq` (`stream_sector_nt` 21 insns / `stream_bytes_nt_aligned` 81 insns, `0` alloc, `0` spill) + pre-converted written extents + single-SQE `WriteFixed(RWF_DSYNC)` | **8/8 PASS** |
+| **`zenon-wal` unit (`zero_unlink_recycle_and_prezero_recovery`)** | `+1` | Pre-zeroed fixed-size segment recovery at offset 0 and Zero-Unlink recycled slot overwriting an older full segment with zero stale-tail replay | **4/4 PASS** |
+| **`zenon-wal` DST (`tests/ring_wal_dst.rs`)** | `+4` | **512 deterministic seeds** of out-of-order `QD=8` NVMe sector drops, hole injection, multi-sector torn writes (`> 4 KiB`), stale-generation wraparound, Multi-Raft `RaftTruncate`, `1.2 MiB` oversized `WalChunk` reassembly, 4-core HLC replay, and live Linux `io_uring` `RWF_DSYNC` + `vmovntdq` test | **4/4 PASS** (`0.38s`) |
+| **Workspace Total (13 Crates)** | **`110`** | **1,800+ DST/security/DER fuzz cases** + **360 Hot-vs-Cold checks** + **14 Formal Theorems** | **110/110 PASS**, **0 warnings** |

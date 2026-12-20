@@ -735,3 +735,82 @@ _RNvNtCshuUq38Ww25p_9zenon_tls6engine19check_tls_epoch_asm:
 
 ### Minor Low-Severity Observation (`zenon-tls/src/engine.rs:399-412`)
 - **Low (`TlsEngine::check_tls_session`) — Unconditional 6-register prologue on fast path**: Because the slow revocation check (`ArcSwap::load` + `CertSerial` binary search + cold 19B `"certificate revoked"` error alloc) is inlined into `check_tls_session`, the epoch-match fast path executes `pushq`/`popq` of 6 callee-saved regs + `subq $72, %rsp`. Outlining lines 407–410 into a `#[cold] #[inline(never)]` helper would let the fast path shrink-wrap to a zero-frame leaf path.
+
+---
+
+## Phase 7 — Non-Temporal AVX2 vmovntdq & Ring WAL x86-64-v3 Hot-Path ASM Audit
+
+### Reproduction Commands & Methodology
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-core --release --lib -- --emit asm
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-wal --release --lib -- --emit asm
+```
+Audited artifacts: `target/release/deps/zenon_core-*.s` (`stream_sector_nt`, `stream_sector_nt_avx2`, `stream_bytes_nt_aligned`, `stream_bytes_nt_avx2`), `target/release/deps/zenon_wal-*.s` (`InOrderCommitBarrier::complete_out_of_order`), and an out-of-tree isolated `#[inline(never)]` probe compiled with identical flags (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `codegen-units = 1`, `panic = "abort"`) for `#[inline(always)] RingSlotPool::acquire_next_slot`.
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-core` | `nt_copy::stream_sector_nt` | 18 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `cmpq $4096`, `testb $31`, tail-`jmp` | **PASS** (0 alloc, 0 spill, 0 `lock`) |
+| `zenon-core` | `nt_copy::stream_sector_nt_avx2` | 21 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 4 | 0 / 0 | 0 | 4x `vmovups` + **4x `vmovntdq`** (128B/iter) | **PASS** (0 alloc, 0 spill, 0 bounds, 0 `dst` reads, 0 `lock`) |
+| `zenon-core` | `nt_copy::stream_bytes_nt_aligned` | 24 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `andq $-4096`, `testb $31`, tail-`jmp` | **PASS** (0 alloc, 0 spill, 0 `lock`) |
+| `zenon-core` | `nt_copy::stream_bytes_nt_avx2` | 81 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 12 | 0 / 0 | 0 | 12x `vmovups` + **12x `vmovntdq`** (main + staged tail + zero pad) | **PASS** (`vmovntdq` streaming + zero tail cache pollution, 0 alloc, 0 `lock`) |
+| `zenon-wal` | `RingSlotPool::acquire_next_slot` *(probe)* | 26 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | BMI1 **`tzcntq`** + **`btrq`** + `shll $5` | **PASS** (26-insn leaf fn, O(1) 1-bit claim, 0 alloc, 0 spill, 0 bounds, 0 `lock`) |
+| `zenon-wal` | `InOrderCommitBarrier::complete_out_of_order` | 144 | 2 *(cold `grow_one` on output `Vec`s)* | 0 | 0 | 0 | 10 / 8 | 2 / 2 | 0 / 0 | 0 | Power-of-two `andl $7` wrap | **PASS** (0 `div`, 0 `lock`, 0 allocs on pre-sized outputs) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions across all 6 symbols.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `nt_copy::stream_sector_nt_avx2` (21 insns total — pure 4x unrolled 128B/iter `vmovups` + `vmovntdq`, 0 reads from `dst`)
+```asm
+_RNvNtCs3QOJn3IxQng_10zenon_core7nt_copy21stream_sector_nt_avx2:
+	leaq	32(%rdi), %rax
+	leaq	64(%rdi), %rcx
+	leaq	96(%rdi), %rdx
+	xorl	%r8d, %r8d
+	.p2align	4
+.LBB63_1:
+	leaq	(%rdi,%r8), %r9
+	vmovups	(%rsi,%r8), %ymm0
+	vmovups	32(%rsi,%r8), %ymm1
+	vmovups	64(%rsi,%r8), %ymm2
+	vmovups	96(%rsi,%r8), %ymm3
+	vmovntdq	%ymm0, (%r9)
+	leaq	(%rax,%r8), %r9
+	vmovntdq	%ymm1, (%r9)
+	leaq	(%rcx,%r8), %r9
+	vmovntdq	%ymm2, (%r9)
+	leaq	(%rdx,%r8), %r9
+	vmovntdq	%ymm3, (%r9)
+	cmpq	$3968, %r8
+	leaq	128(%r8), %r8
+	jb	.LBB63_1
+	vzeroupper
+	retq
+```
+
+#### `RingSlotPool::acquire_next_slot` (26 insns total — leaf function, BMI1 `tzcntq` + `btrq`, 0 bounds checks)
+```asm
+probe_acquire_next_slot:
+	movq	%rdi, %rax
+	movq	2056(%rsi), %rcx           # slot_free_mask
+	testq	%rcx, %rcx
+	je	.LBB0_1
+	tzcntq	%rcx, %rdx                 # O(1) BMI1 trailing_zeros() -> slot [0..63]
+	btrq	%rdx, %rcx                 # clear claimed slot bit
+	movq	%rcx, 2056(%rsi)
+	movq	2072(%rsi), %rcx           # active_gen += 1
+	incq	%rcx
+	movq	%rcx, 2072(%rsi)
+	movq	%rdx, 2064(%rsi)           # active_slot = slot
+	movl	%edx, %edi
+	shll	$5, %edi                   # slot * 32B (0 bounds checks: [RingWalSlotState; 64])
+```
+
+### Minor Low-Severity Observations
+1. **Low (`zenon-core/src/nt_copy.rs:5,28`)**: Both public `stream_sector_nt`/`stream_bytes_nt_aligned` and private `stream_sector_nt_avx2`/`stream_bytes_nt_avx2` carry `#[inline(never)]`, causing a 1-instruction tail-`jmp` between wrapper and kernel (replacing `#[inline(never)]` on the private `*_avx2` helpers with `#[inline]` merges them cleanly on `x86-64-v3`).
+2. **Low (`zenon-wal/src/ring_wal.rs:618,632`)**: `InOrderCommitBarrier::complete_out_of_order` emits `2x cmpq $8; jae panic_bounds_check` on `self.slots[idx]` / `self.slots[self.head]` (avoidable via `& 7` mask at index site) and per-item `RawVec::grow_one` checks on `out_durable.push(...)` (pre-reserving `out_durable.reserve(entry.tx_handles.len())` removes the inner-loop check and stack scratch copies).

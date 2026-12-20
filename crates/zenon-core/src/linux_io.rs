@@ -3,14 +3,19 @@ use std::os::fd::RawFd;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use io_uring::{IoUring, opcode, types};
+use io_uring::{IoUring, opcode, squeue, types};
 
+use crate::nt_copy::{nt_sfence, stream_bytes_nt_aligned};
 use crate::probe::kernel::{KernelCapabilities, probe_kernel};
 use crate::storage_env::{BlockFileId, BlockIo, Clock, Rng};
 use crate::{AlignedBuf, CoreId, Result, SECTOR_SIZE, ZenonError, align_up};
 
 const MAX_FIXED_FILES: usize = 256;
 const RING_ENTRIES: u32 = 256;
+const SCRATCH_IO_BYTES: usize = 4 * 1024 * 1024;
+const SCRATCH_IO_FALLBACK_BYTES: usize = 512 * 1024;
+const MIN_MEMLOCK_FOR_4M_ARENA: u64 = 64 * 1024 * 1024;
+const PREZERO_CHUNK_BYTES: usize = 512 * 1024;
 const PBUF_COUNT: u16 = 64;
 const PBUF_SIZE: usize = 4096;
 const PBUF_BGID: u16 = 1;
@@ -52,6 +57,8 @@ pub struct LinuxCoreRing {
     ring: IoUring,
     fixed_fds: Vec<Option<RawFd>>,
     scratch_io: AlignedBuf,
+    fixed_bufs: bool,
+    rwf_dsync_supported: bool,
     pbuf_ring_mem: AlignedBuf,
     pbuf_pool: AlignedBuf,
     pbuf_ring_registered: bool,
@@ -73,17 +80,56 @@ impl LinuxCoreRing {
             .register_files_sparse(MAX_FIXED_FILES as u32)
             .map_err(|e| ZenonError::KernelUnsupported(format!("register_files_sparse: {e}")))?;
 
-        let scratch_io = AlignedBuf::new_zeroed(256 * 1024, SECTOR_SIZE);
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // QUIRK: unprivileged Linux hosts cap RLIMIT_MEMLOCK to 8 MiB; pinning 4 MiB starves sibling io_uring rings and SEND_ZC pages, so select 4 MiB only when memlock >= 64 MiB (or unlimited) and still fall back on ENOMEM.
+        // SAFETY: rlim is a valid writable libc::rlimit struct.
+        let initial_scratch_bytes = if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rlim) }
+            == 0
+            && (rlim.rlim_cur == libc::RLIM_INFINITY || rlim.rlim_cur >= MIN_MEMLOCK_FOR_4M_ARENA)
+        {
+            SCRATCH_IO_BYTES
+        } else {
+            SCRATCH_IO_FALLBACK_BYTES
+        };
+
+        let mut scratch_io = AlignedBuf::new_zeroed(initial_scratch_bytes, SECTOR_SIZE);
         let iov = libc::iovec {
             iov_base: scratch_io.as_ptr() as *mut libc::c_void,
             iov_len: scratch_io.len(),
         };
-        // SAFETY: scratch_io outlives the IoUring (unregistered in Drop before scratch_io drops).
-        unsafe {
-            ring.submitter()
-                .register_buffers(&[iov])
-                .map_err(|e| ZenonError::KernelUnsupported(format!("register_buffers: {e}")))?;
-        }
+        // SAFETY: scratch_io outlives the IoUring (unregistered in Drop when fixed_bufs is true).
+        let fixed_bufs = match unsafe { ring.submitter().register_buffers(&[iov]) } {
+            Ok(()) => true,
+            Err(e)
+                if e.raw_os_error() == Some(libc::ENOMEM)
+                    && scratch_io.len() > SCRATCH_IO_FALLBACK_BYTES =>
+            {
+                scratch_io = AlignedBuf::new_zeroed(SCRATCH_IO_FALLBACK_BYTES, SECTOR_SIZE);
+                let fallback_iov = libc::iovec {
+                    iov_base: scratch_io.as_ptr() as *mut libc::c_void,
+                    iov_len: scratch_io.len(),
+                };
+                // SAFETY: scratch_io outlives the IoUring (unregistered in Drop when fixed_bufs is true).
+                match unsafe { ring.submitter().register_buffers(&[fallback_iov]) } {
+                    Ok(()) => true,
+                    Err(e2) if e2.raw_os_error() == Some(libc::ENOMEM) => false,
+                    Err(e2) => {
+                        return Err(ZenonError::KernelUnsupported(format!(
+                            "register_buffers: {e2}"
+                        )));
+                    }
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => false,
+            Err(e) => {
+                return Err(ZenonError::KernelUnsupported(format!(
+                    "register_buffers: {e}"
+                )));
+            }
+        };
 
         let pbuf_ring_bytes =
             (PBUF_COUNT as usize) * std::mem::size_of::<io_uring::types::BufRingEntry>();
@@ -122,6 +168,8 @@ impl LinuxCoreRing {
             ring,
             fixed_fds: vec![None; MAX_FIXED_FILES],
             scratch_io,
+            fixed_bufs,
+            rwf_dsync_supported: true,
             pbuf_ring_mem,
             pbuf_pool,
             pbuf_ring_registered,
@@ -222,7 +270,7 @@ impl LinuxCoreRing {
             .ok_or_else(|| ZenonError::InvalidArg(format!("invalid block file {:?}", file)))
     }
 
-    fn submit_one_and_wait(&mut self, entry: io_uring::squeue::Entry) -> Result<i32> {
+    fn submit_one_and_wait_raw(&mut self, entry: squeue::Entry) -> Result<i32> {
         // SAFETY: Caller guarantees buffers referenced by `entry` outlive completion reaping.
         unsafe {
             self.ring
@@ -236,12 +284,121 @@ impl LinuxCoreRing {
             .completion()
             .next()
             .ok_or_else(|| ZenonError::Io(std::io::Error::other("missing cqe")))?;
-        if cqe.result() < 0 {
-            return Err(ZenonError::Io(std::io::Error::from_raw_os_error(
-                -cqe.result(),
-            )));
-        }
         Ok(cqe.result())
+    }
+
+    fn submit_one_and_wait(&mut self, entry: squeue::Entry) -> Result<i32> {
+        let res = self.submit_one_and_wait_raw(entry)?;
+        if res < 0 {
+            return Err(ZenonError::Io(std::io::Error::from_raw_os_error(-res)));
+        }
+        Ok(res)
+    }
+
+    fn submit_linked_write_fsync(
+        &mut self,
+        file: BlockFileId,
+        write_entry: squeue::Entry,
+        expected_len: usize,
+    ) -> Result<()> {
+        let fsync_entry = opcode::Fsync::new(types::Fixed(file.0))
+            .flags(types::FsyncFlags::DATASYNC)
+            .build()
+            .user_data(4);
+        // SAFETY: Caller guarantees buffers referenced by `write_entry` outlive completion reaping.
+        unsafe {
+            let mut sq = self.ring.submission();
+            sq.push(&write_entry)
+                .map_err(|_| ZenonError::Full("io_uring sq full".into()))?;
+            sq.push(&fsync_entry)
+                .map_err(|_| ZenonError::Full("io_uring sq full".into()))?;
+        }
+        self.ring.submit_and_wait(2)?;
+
+        let mut reaped = 0usize;
+        let mut first_err: Option<ZenonError> = None;
+        while reaped < 2 {
+            for cqe in self.ring.completion() {
+                reaped += 1;
+                let res = cqe.result();
+                if res < 0 {
+                    let errno = -res;
+                    if first_err.is_none() || errno != libc::ECANCELED {
+                        first_err = Some(ZenonError::Io(std::io::Error::from_raw_os_error(errno)));
+                    }
+                } else if cqe.user_data() == 3
+                    && (res as usize) != expected_len
+                    && first_err.is_none()
+                {
+                    first_err = Some(ZenonError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "short O_DIRECT write",
+                    )));
+                }
+            }
+            if reaped < 2 {
+                self.ring.submit_and_wait(2 - reaped)?;
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn submit_synced_write(
+        &mut self,
+        file: BlockFileId,
+        offset: u64,
+        ptr: *const u8,
+        aligned_len: usize,
+        use_fixed_buf: bool,
+    ) -> Result<()> {
+        if self.rwf_dsync_supported {
+            let entry = if use_fixed_buf {
+                opcode::WriteFixed::new(types::Fixed(file.0), ptr, aligned_len as u32, 0)
+                    .offset(offset)
+                    .rw_flags(libc::RWF_DSYNC)
+                    .build()
+                    .user_data(3)
+            } else {
+                opcode::Write::new(types::Fixed(file.0), ptr, aligned_len as u32)
+                    .offset(offset)
+                    .rw_flags(libc::RWF_DSYNC)
+                    .build()
+                    .user_data(3)
+            };
+            let res = self.submit_one_and_wait_raw(entry)?;
+            if res >= 0 {
+                if (res as usize) != aligned_len {
+                    return Err(ZenonError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "short O_DIRECT RWF_DSYNC write",
+                    )));
+                }
+                return Ok(());
+            }
+            let errno = -res;
+            if errno != libc::EOPNOTSUPP && errno != libc::EINVAL {
+                return Err(ZenonError::Io(std::io::Error::from_raw_os_error(errno)));
+            }
+            self.rwf_dsync_supported = false;
+        }
+
+        let write_entry = if use_fixed_buf {
+            opcode::WriteFixed::new(types::Fixed(file.0), ptr, aligned_len as u32, 0)
+                .offset(offset)
+                .build()
+                .flags(squeue::Flags::IO_LINK)
+                .user_data(3)
+        } else {
+            opcode::Write::new(types::Fixed(file.0), ptr, aligned_len as u32)
+                .offset(offset)
+                .build()
+                .flags(squeue::Flags::IO_LINK)
+                .user_data(3)
+        };
+        self.submit_linked_write_fsync(file, write_entry, aligned_len)
     }
 }
 
@@ -250,7 +407,9 @@ impl Drop for LinuxCoreRing {
         if self.pbuf_ring_registered {
             let _ = self.ring.submitter().unregister_buf_ring(PBUF_BGID);
         }
-        let _ = self.ring.submitter().unregister_buffers();
+        if self.fixed_bufs {
+            let _ = self.ring.submitter().unregister_buffers();
+        }
         let _ = self.ring.submitter().unregister_files();
         for fd in self.fixed_fds.iter_mut().flatten() {
             // SAFETY: each fd in fixed_fds is uniquely owned by LinuxCoreRing.
@@ -278,17 +437,89 @@ impl BlockIo for LinuxCoreRing {
         if fd < 0 {
             return Err(ZenonError::Io(std::io::Error::last_os_error()));
         }
-        if prealloc_bytes > 0 {
-            // SAFETY: valid fd, FALLOC_FL_KEEP_SIZE pre-allocates contiguous extents without changing size.
-            let rc = unsafe {
-                libc::fallocate(
-                    fd,
-                    libc::FALLOC_FL_KEEP_SIZE,
-                    0,
-                    prealloc_bytes as libc::off_t,
-                )
-            };
+        // SAFETY: libc::stat is a plain POD C struct zero-initialized before fstat.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: valid fd and writable stat buffer.
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: fd was opened above and is closed on error path.
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(ZenonError::Io(err));
+        }
+        let cur_size = st.st_size.max(0) as u64;
+        if prealloc_bytes > 0 && cur_size < prealloc_bytes {
+            let sector_mask = (SECTOR_SIZE as u64) - 1;
+            let target_size = (prealloc_bytes + sector_mask) & !sector_mask;
+            let start_off = (cur_size + sector_mask) & !sector_mask;
+            // QUIRK: fallocate(mode=0) + O_DIRECT zero-fill + fdatasync converts all ext4/xfs unwritten extents to written extents once at creation so subsequent WriteFixed(RWF_DSYNC) overwrites incur zero jbd2 metadata journal syncs.
+            // SAFETY: valid fd, mode 0 allocates extents and sets real i_size = target_size.
+            let rc = unsafe { libc::fallocate(fd, 0, 0, target_size as libc::off_t) };
             if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                let errno = err.raw_os_error().unwrap_or(0);
+                if errno == libc::EOPNOTSUPP || errno == libc::EINVAL {
+                    // SAFETY: fallback to ftruncate when filesystem rejects fallocate.
+                    if unsafe { libc::ftruncate(fd, target_size as libc::off_t) } != 0 {
+                        let terr = std::io::Error::last_os_error();
+                        // SAFETY: fd was opened above and is closed on error path.
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return Err(ZenonError::Io(terr));
+                    }
+                } else {
+                    // SAFETY: fd was opened above and is closed on error path.
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    return Err(ZenonError::Io(err));
+                }
+            }
+            let zero_cap = ((target_size - start_off) as usize)
+                .min(PREZERO_CHUNK_BYTES)
+                .min(self.scratch_io.len());
+            if zero_cap > 0 {
+                self.scratch_io[..zero_cap].fill(0);
+                let mut off = start_off;
+                while off < target_size {
+                    let chunk = ((target_size - off) as usize).min(zero_cap);
+                    // SAFETY: scratch_io is 4 KiB-aligned and chunk/off are sector-aligned.
+                    let written = unsafe {
+                        libc::pwrite(
+                            fd,
+                            self.scratch_io.as_ptr().cast::<libc::c_void>(),
+                            chunk,
+                            off as libc::off_t,
+                        )
+                    };
+                    if written < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        // SAFETY: fd was opened above and is closed on error path.
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return Err(ZenonError::Io(err));
+                    }
+                    if written as usize != chunk {
+                        // SAFETY: fd was opened above and is closed on error path.
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return Err(ZenonError::Io(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "short O_DIRECT pre-zero write",
+                        )));
+                    }
+                    off += chunk as u64;
+                }
+            }
+            // SAFETY: valid fd, commits pre-converted extent metadata once at creation.
+            if unsafe { libc::fdatasync(fd) } != 0 {
                 let err = std::io::Error::last_os_error();
                 // SAFETY: fd was opened above and is closed on error path.
                 unsafe {
@@ -342,7 +573,7 @@ impl BlockIo for LinuxCoreRing {
         if !(offset as usize).is_multiple_of(SECTOR_SIZE) {
             return Err(ZenonError::InvalidArg("O_DIRECT offset unaligned".into()));
         }
-        if buf.len() <= self.scratch_io.len() {
+        if self.fixed_bufs && buf.len() <= self.scratch_io.len() {
             let entry = opcode::ReadFixed::new(
                 types::Fixed(file.0),
                 self.scratch_io.as_mut_ptr(),
@@ -377,8 +608,9 @@ impl BlockIo for LinuxCoreRing {
                 "O_DIRECT write alignment invalid".into(),
             ));
         }
-        if aligned_len <= self.scratch_io.len() {
-            self.scratch_io[..aligned_len].copy_from_slice(&buf[..aligned_len]);
+        if self.fixed_bufs && aligned_len <= self.scratch_io.len() {
+            stream_bytes_nt_aligned(&mut self.scratch_io[..aligned_len], &buf[..aligned_len]);
+            nt_sfence();
             let entry = opcode::WriteFixed::new(
                 types::Fixed(file.0),
                 self.scratch_io.as_ptr(),
@@ -402,26 +634,46 @@ impl BlockIo for LinuxCoreRing {
         if writes.is_empty() {
             return self.fdatasync(file);
         }
-        for &(offset, data) in writes {
+        for (idx, &(offset, data)) in writes.iter().enumerate() {
+            if !(offset as usize).is_multiple_of(SECTOR_SIZE) {
+                return Err(ZenonError::InvalidArg("O_DIRECT offset unaligned".into()));
+            }
+            let is_last = idx + 1 == writes.len();
             let aligned_len = align_up(data.len(), SECTOR_SIZE);
-            if aligned_len <= self.scratch_io.len() {
-                self.scratch_io[..data.len()].copy_from_slice(data);
-                if aligned_len > data.len() {
-                    self.scratch_io[data.len()..aligned_len].fill(0);
+            if aligned_len == 0 {
+                if is_last {
+                    return self.fdatasync(file);
                 }
-                let entry = opcode::WriteFixed::new(
-                    types::Fixed(file.0),
-                    self.scratch_io.as_ptr(),
-                    aligned_len as u32,
-                    0,
-                )
-                .offset(offset)
-                .build()
-                .user_data(3);
+                continue;
+            }
+            if aligned_len <= self.scratch_io.len() {
+                stream_bytes_nt_aligned(&mut self.scratch_io[..aligned_len], data);
+                nt_sfence();
+                let ptr = self.scratch_io.as_ptr();
+                if is_last {
+                    self.submit_synced_write(file, offset, ptr, aligned_len, self.fixed_bufs)?;
+                    return Ok(());
+                }
+                let entry = if self.fixed_bufs {
+                    opcode::WriteFixed::new(types::Fixed(file.0), ptr, aligned_len as u32, 0)
+                        .offset(offset)
+                        .build()
+                        .user_data(3)
+                } else {
+                    opcode::Write::new(types::Fixed(file.0), ptr, aligned_len as u32)
+                        .offset(offset)
+                        .build()
+                        .user_data(3)
+                };
                 self.submit_one_and_wait(entry)?;
             } else {
                 let mut tmp = AlignedBuf::new_zeroed(aligned_len, SECTOR_SIZE);
-                tmp[..data.len()].copy_from_slice(data);
+                stream_bytes_nt_aligned(&mut tmp[..aligned_len], data);
+                nt_sfence();
+                if is_last {
+                    self.submit_synced_write(file, offset, tmp.as_ptr(), aligned_len, false)?;
+                    return Ok(());
+                }
                 let entry =
                     opcode::Write::new(types::Fixed(file.0), tmp.as_ptr(), aligned_len as u32)
                         .offset(offset)
@@ -540,15 +792,26 @@ mod tests {
         let _ = std::fs::remove_file(&file_path);
 
         let fid = ring.open_direct(&file_path, 64 * 1024).unwrap();
+        assert_eq!(ring.file_len(fid).unwrap(), 64 * 1024);
+        assert!(ring.fixed_bufs);
+
         let mut wbuf = AlignedBuf::new_zeroed(4096, SECTOR_SIZE);
         wbuf[..5].copy_from_slice(b"ZENON");
         ring.write_at(fid, 0, &wbuf, 4096).unwrap();
         ring.fdatasync(fid).unwrap();
 
+        ring.write_batch_and_sync(fid, &[(4096, b"RWF_DSYNC_NT")])
+            .unwrap();
+
         let mut rbuf = AlignedBuf::new_zeroed(4096, SECTOR_SIZE);
         let n = ring.read_at(fid, 0, &mut rbuf).unwrap();
         assert_eq!(n, 4096);
         assert_eq!(&rbuf[..5], b"ZENON");
+
+        let n2 = ring.read_at(fid, 4096, &mut rbuf).unwrap();
+        assert_eq!(n2, 4096);
+        assert_eq!(&rbuf[..12], b"RWF_DSYNC_NT");
+        assert!(rbuf[12..4096].iter().all(|&b| b == 0));
 
         ring.close(fid).unwrap();
         ring.unlink(&file_path).unwrap();

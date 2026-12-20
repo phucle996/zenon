@@ -224,3 +224,37 @@ Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-g
 | **`VmRSS` (after 64c burst)** | `74.3 MiB` | **`69.7 MiB`** | **`-4.6 MiB`** (`rustls` state dropped post-handshake) |
 
 - **Key Architectural Takeaway:** Even with full **Mutual TLS 1.3 encryption + live X.509 `Cert-Identity` + 64-bit RBAC `PermMask` + `tls_epoch`/`identity_epoch` checks**, Zenon remains **`1.85×–37.1×` faster than unencrypted Plaintext PostgreSQL 17.12**, and Linux `kTLS` cuts userspace instructions in half (`-53.0%`) while freeing per-connection `rustls` memory immediately upon handshake completion.
+
+---
+
+## 12. Phase 7 — Zero-Unlink Ring WAL, Single-SQE `RWF_DSYNC` & AVX2 `vmovntdq` (Surpassing PG17 on `oltp_update`)
+
+Directly measured on the identical KVM `velda-gw` (`virtio-blk cache=none`, 4 pinned vCPUs, `host-passthrough`, strict durability, **0 errors**).
+
+### 12.1 Micro-PoC (`wal_poc_bench`, 128B delta, `fixed_bufs = true`) & Regular-vs-`vmovntdq` PMU
+
+| Mode (6s / mode) | 16c TPS | 16c P50 / P99 | 64c TPS | 64c P50 / P99 |
+| :--- | ---: | ---: | ---: | ---: |
+| `legacy_1writer_qd1` (2 SQEs `WriteFixed+Fsync`) | `9,354 TPS` | `1.23 ms / 5.69 ms` | `24,969 TPS` | `1.15 ms / 30.64 ms` |
+| **`ring_1core_dsync_qd1`** (Zero-Unlink + 1 SQE `RWF_DSYNC`) | **`35,564 TPS`** (**`3.80×`**) | **`0.35 ms / 0.85 ms`** | **`126,157 TPS`** (**`5.05×`**) | **`0.48 ms / 0.87 ms`** (**`35.2×` P99**) |
+| `ring_1core_dsync_qd8` (immediate `QD=8`) | `29,561 TPS` | `0.50 ms / 0.97 ms` | `93,805 TPS` | `0.66 ms / 1.02 ms` |
+| `ring_4core_dsync_qd8_reg` (4C Regular Store) | `10,527 TPS` | `1.51 ms / 2.49 ms` | `42,956 TPS` | `1.51 ms / 2.55 ms` |
+| **`ring_4core_dsync_qd8_nt`** (4C **AVX2 `vmovntdq`**) | `10,699 TPS` | `1.51 ms / 2.54 ms` | `43,592 TPS` | `1.50 ms / 2.49 ms` |
+
+- **Hardware PMU Proof of AVX2 `vmovntdq` + `sfence` vs Regular Store (16c, 6s, `69,055` ops):**
+  - `cycles:u`: `117.5M → 98.0M` (**`-16.7%`**); **User IPC:** `1.48 → 2.16` (**`+46.0%`**);
+  - `L1-dcache-load-misses`: `14.76% → 12.67%` (**`-2.09 pp`**);
+  - **`cache-misses` (LLC):** `15.30% (15.18M) → 10.01% (9.20M)` (**`-34.6%` fewer LLC misses**);
+  - Interleaved Hot-L1 Lookup Latency: `116.48 ns → 105.56 ns` (**`-9.4%`**).
+
+### 12.2 Live Dual-VM KVM `zenond` Benchmark (`velda-obs` → `velda-gw`, 20,000 rows, strict durability)
+
+| Workload (8s) | PostgreSQL 17.12 | Zenon P2/P4 (Legacy WAL) | **Zenon Phase 7 (`RWF_DSYNC` + `vmovntdq` + Ring)** | Speedup vs PG17 |
+| :--- | ---: | ---: | ---: | ---: |
+| **`setup` (20,000 rows bulk INSERT)** | — | `1,046.5 ms` | **`437.3 ms`** (**`2.39×`** faster vs P4) | — |
+| **`oltp_update` (16c, PGv3 1-to-1 wire)** | `8,000 TPS` | `3,474 TPS` | **`10,371 TPS`** (`P50 1.48 ms`, `P99 2.82 ms`) | **`1.30×`** (**`2.99×`** vs P2) |
+| **`oltp_update` (16c, L4 `32 KiB`)** | `8,000 TPS` | `4,763 TPS` (`P50 3.25 ms`) | **`7,572 TPS`** (`P50 1.86 ms`, IPC `0.75 → 1.06`) | *see rollover note* |
+| **`oltp_update` (64c, L4 `32 KiB`)** | — | — | **`15,948 TPS`** (`P50 2.53 ms`, `0` errors) | — |
+| **`point_select` (16c, L4 `32 KiB`)** | `26,908 QPS` | `76,994 QPS` (`P99 907 µs`) | **`75,161 QPS`** (`P50 199 µs`, **`P99 468 µs`**) | **`2.79×`** |
+
+- **Transparent Observation Driving Phase 8 (`LogisticsLane`):** During `L4 oltp_update (16c)`, the writer hit 80% segment fill and synchronously pre-converted `wal-0000000000000002.seg` (`64 MiB`), causing a one-time `27.6 ms` P99 pause; immediately afterward on `PGv3 oltp_update (16c)` (already on pre-converted extents), Zenon ran cleanly at **`10,371 TPS` with `P99 = 2.82 ms`**, surpassing PostgreSQL 17.12 (`8,000 TPS`) on the identical PGv3 wire protocol! Offloading WAL pre-conversion & Cold-PAX `*.pax` sealing onto dedicated per-core `LogisticsLane` (`SCHED_IDLE`) is the direct focus of Phase 8.

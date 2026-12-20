@@ -7,7 +7,7 @@ pub const WAL_BATCH_MAGIC: u32 = 0x5A42_4154;
 pub const WAL_VERSION: u8 = 1;
 pub const RECORD_HEADER_SIZE: usize = 48;
 pub const RECORD_ALIGN: usize = 8;
-pub const BATCH_HEADER_SIZE: usize = 32;
+pub const BATCH_HEADER_SIZE: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -53,6 +53,7 @@ pub struct WalRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatchHeader {
+    pub segment_id: u64,
     pub batch_seq: u64,
     pub byte_len: u32,
     pub record_count: u32,
@@ -66,6 +67,7 @@ pub(crate) enum BatchCheck {
         total_aligned_len: usize,
     },
     EmptyTail,
+    StaleTail,
     TornTail,
 }
 
@@ -162,6 +164,7 @@ pub fn decode_record(src: &[u8]) -> Result<(WalRecord, usize)> {
 
 pub(crate) fn finalize_batch(
     buf: &mut [u8],
+    segment_id: u64,
     batch_seq: u64,
     body_len: usize,
     record_count: u32,
@@ -172,13 +175,14 @@ pub(crate) fn finalize_batch(
 
     buf[0..4].copy_from_slice(&WAL_BATCH_MAGIC.to_le_bytes());
     buf[4..8].copy_from_slice(&(WAL_VERSION as u32).to_le_bytes());
-    buf[8..16].copy_from_slice(&batch_seq.to_le_bytes());
-    buf[16..20].copy_from_slice(&(body_len as u32).to_le_bytes());
-    buf[20..24].copy_from_slice(&record_count.to_le_bytes());
+    buf[8..16].copy_from_slice(&segment_id.to_le_bytes());
+    buf[16..24].copy_from_slice(&batch_seq.to_le_bytes());
+    buf[24..28].copy_from_slice(&(body_len as u32).to_le_bytes());
+    buf[28..32].copy_from_slice(&record_count.to_le_bytes());
 
-    let crc = crc32c_append(crc32c(&buf[0..24]), &buf[BATCH_HEADER_SIZE..total_unpadded]);
-    buf[24..28].copy_from_slice(&crc.to_le_bytes());
-    buf[28..32].copy_from_slice(&0u32.to_le_bytes());
+    let crc = crc32c_append(crc32c(&buf[0..32]), &buf[BATCH_HEADER_SIZE..total_unpadded]);
+    buf[32..36].copy_from_slice(&crc.to_le_bytes());
+    buf[36..40].copy_from_slice(&0u32.to_le_bytes());
 
     if total_aligned > total_unpadded {
         buf[total_unpadded..total_aligned].fill(0);
@@ -186,13 +190,37 @@ pub(crate) fn finalize_batch(
     total_aligned
 }
 
-pub(crate) fn check_batch(buf: &[u8], min_seq: u64) -> BatchCheck {
+#[inline]
+pub(crate) fn peek_batch_aligned_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < BATCH_HEADER_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if magic != WAL_BATCH_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let byte_len = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+    let reserved = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+    if version != WAL_VERSION as u32 || reserved != 0 || byte_len == 0 {
+        return None;
+    }
+    let body_end = BATCH_HEADER_SIZE.checked_add(byte_len as usize)?;
+    Some(align_up(body_end, SECTOR_SIZE))
+}
+
+pub(crate) fn check_batch(
+    buf: &[u8],
+    expected_segment_id: Option<u64>,
+    min_seq: u64,
+) -> BatchCheck {
     if buf.len() < BATCH_HEADER_SIZE {
         return BatchCheck::TornTail;
     }
     let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if magic == 0 && buf[..BATCH_HEADER_SIZE].iter().all(|&b| b == 0) {
-        if buf.iter().all(|&b| b == 0) {
+    if magic == 0 {
+        let check_len = buf.len().min(SECTOR_SIZE);
+        if buf[..check_len].iter().all(|&b| b == 0) {
             return BatchCheck::EmptyTail;
         }
         return BatchCheck::TornTail;
@@ -201,18 +229,20 @@ pub(crate) fn check_batch(buf: &[u8], min_seq: u64) -> BatchCheck {
         return BatchCheck::TornTail;
     }
     let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    let batch_seq = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-    let byte_len = u32::from_le_bytes(buf[16..20].try_into().unwrap());
-    let record_count = u32::from_le_bytes(buf[20..24].try_into().unwrap());
-    let stored_crc = u32::from_le_bytes(buf[24..28].try_into().unwrap());
-    let reserved = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+    let segment_id = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let batch_seq = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let byte_len = u32::from_le_bytes(buf[24..28].try_into().unwrap());
+    let record_count = u32::from_le_bytes(buf[28..32].try_into().unwrap());
+    let stored_crc = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+    let reserved = u32::from_le_bytes(buf[36..40].try_into().unwrap());
 
-    if version != WAL_VERSION as u32
-        || reserved != 0
-        || batch_seq < min_seq
-        || record_count == 0
-        || byte_len == 0
-    {
+    if version != WAL_VERSION as u32 || reserved != 0 || record_count == 0 || byte_len == 0 {
+        return BatchCheck::TornTail;
+    }
+    if batch_seq < min_seq || expected_segment_id.is_some_and(|exp| segment_id < exp) {
+        return BatchCheck::StaleTail;
+    }
+    if expected_segment_id.is_some_and(|exp| segment_id != exp) {
         return BatchCheck::TornTail;
     }
 
@@ -224,13 +254,14 @@ pub(crate) fn check_batch(buf: &[u8], min_seq: u64) -> BatchCheck {
         return BatchCheck::TornTail;
     }
 
-    let calc_crc = crc32c_append(crc32c(&buf[0..24]), &buf[BATCH_HEADER_SIZE..body_end]);
+    let calc_crc = crc32c_append(crc32c(&buf[0..32]), &buf[BATCH_HEADER_SIZE..body_end]);
     if calc_crc != stored_crc {
         return BatchCheck::TornTail;
     }
 
     BatchCheck::Valid {
         header: BatchHeader {
+            segment_id,
             batch_seq,
             byte_len,
             record_count,

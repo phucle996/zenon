@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+io-uring = { workspace = true }
+libc = { workspace = true }
 zenon-core = { workspace = true }
 
 [dev-dependencies]

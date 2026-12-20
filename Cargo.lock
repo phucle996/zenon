@@ -678,6 +678,8 @@ dependencies = [
 name = "zenon-wal"
 version = "0.1.0"
 dependencies = [
+ "io-uring",
+ "libc",
  "zenon-core",
  "zenon-sim",
 ]

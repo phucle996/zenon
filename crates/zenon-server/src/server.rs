@@ -37,7 +37,7 @@ use zenon_transport::{
     L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqOp, SockListener,
     decode_l4_auth_payload, decode_l4_req, tune_accepted_socket,
 };
-use zenon_wal::WalConfig;
+use zenon_wal::{TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits, WalConfig};
 use zenon_wire::{
     AdmissionController, AdmissionError, AuthCredential, AuthOutcome, AuthSession, CancelKey,
     ConnHandle, ConnSlab, ConnSlot, ConnState, FormatCode, FrontendMsg, Portal, PrebakedRowDesc,
@@ -71,7 +71,7 @@ const WRITE_BUF_CAP: usize = 16384;
 const POLL_TIMEOUT_MS: i32 = 20;
 const CLUSTER_POLL_TIMEOUT_MS: i32 = 1;
 const ESTIMATED_QUERY_MEM: u64 = 4096;
-const MAX_GROUP_COMMIT_BATCH: usize = 64;
+const MAX_GROUP_COMMIT_BATCH: usize = 128;
 const WORKER_PLAN_CACHE_CAP: usize = 512;
 const DEFAULT_TENANT_ID: u32 = 1;
 const DEFAULT_MAX_STALENESS_MS: u64 = 5000;
@@ -480,6 +480,12 @@ pub(crate) struct WriteReply {
     pub(crate) conn_tx: Option<TxId>,
     pub(crate) tx_still_pending: bool,
     pub(crate) result: Result<ExecResult>,
+}
+
+struct PendingReply {
+    worker_id: usize,
+    durability: TxDurabilityBits,
+    reply: WriteReply,
 }
 
 #[derive(Default)]
@@ -1614,9 +1620,8 @@ fn run_writer_core(
     let max_staleness_ns = cfg.max_staleness_ms.saturating_mul(1_000_000);
     let mut rr_cursor = 0usize;
     let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
-    let mut pending_replies: Vec<(usize, bool, WriteReply)> =
-        Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
-    let mut batch_dirty_keys: Vec<(zenon_core::TableId, Vec<u8>)> = Vec::with_capacity(128);
+    let mut pending_replies: Vec<PendingReply> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
+    let mut batch_dirty_keys: Vec<(zenon_core::TableId, Vec<u8>)> = Vec::with_capacity(256);
     let mut notify_workers = vec![false; worker_count];
     let mut pending_proposals: VecDeque<PendingProposal> = VecDeque::new();
     let mut pending_meta_proposals: Vec<PendingMetaProposal> = Vec::new();
@@ -2440,10 +2445,10 @@ fn run_writer_core(
                             if let PendingProposalKind::CommitTx(tid) = stale.kind {
                                 engine.abort_tx(tid);
                             }
-                            pending_replies.push((
-                                stale.worker_id,
-                                false,
-                                WriteReply {
+                            pending_replies.push(PendingReply {
+                                worker_id: stale.worker_id,
+                                durability: TX_FLAG_DURABLE,
+                                reply: WriteReply {
                                     handle: stale.handle,
                                     meta: stale.meta,
                                     conn_tx: None,
@@ -2452,7 +2457,7 @@ fn run_writer_core(
                                         "leadership lost before commit".into(),
                                     )),
                                 },
-                            ));
+                            });
                         } else {
                             break;
                         }
@@ -2490,34 +2495,38 @@ fn run_writer_core(
                                     &[],
                                 ) {
                                     Ok(outcome) => {
-                                        let relied = outcome.wal_dirty;
+                                        let durability = if outcome.wal_dirty {
+                                            0
+                                        } else {
+                                            TX_FLAG_DURABLE
+                                        };
                                         wal_dirty |= outcome.wal_dirty;
                                         full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
                                         batch_dirty_keys.extend(outcome.dirty_keys);
-                                        pending_replies.push((
+                                        pending_replies.push(PendingReply {
                                             worker_id,
-                                            relied,
-                                            WriteReply {
+                                            durability,
+                                            reply: WriteReply {
                                                 handle,
                                                 meta,
                                                 conn_tx: local_tx,
                                                 tx_still_pending: false,
                                                 result: Ok(outcome.result),
                                             },
-                                        ));
+                                        });
                                     }
                                     Err(e) => {
-                                        pending_replies.push((
+                                        pending_replies.push(PendingReply {
                                             worker_id,
-                                            false,
-                                            WriteReply {
+                                            durability: TX_FLAG_DURABLE,
+                                            reply: WriteReply {
                                                 handle,
                                                 meta,
                                                 conn_tx: None,
                                                 tx_still_pending: false,
                                                 result: Err(e),
                                             },
-                                        ));
+                                        });
                                     }
                                 }
                             }
@@ -2536,34 +2545,38 @@ fn run_writer_core(
                                         &stmt.params,
                                     ) {
                                         Ok(outcome) => {
-                                            let relied = outcome.wal_dirty;
+                                            let durability = if outcome.wal_dirty {
+                                                0
+                                            } else {
+                                                TX_FLAG_DURABLE
+                                            };
                                             wal_dirty |= outcome.wal_dirty;
                                             full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
                                             batch_dirty_keys.extend(outcome.dirty_keys);
-                                            pending_replies.push((
+                                            pending_replies.push(PendingReply {
                                                 worker_id,
-                                                relied,
-                                                WriteReply {
+                                                durability,
+                                                reply: WriteReply {
                                                     handle,
                                                     meta,
                                                     conn_tx: local_tx,
                                                     tx_still_pending: false,
                                                     result: Ok(outcome.result),
                                                 },
-                                            ));
+                                            });
                                         }
                                         Err(e) => {
-                                            pending_replies.push((
+                                            pending_replies.push(PendingReply {
                                                 worker_id,
-                                                false,
-                                                WriteReply {
+                                                durability: TX_FLAG_DURABLE,
+                                                reply: WriteReply {
                                                     handle,
                                                     meta,
                                                     conn_tx: None,
                                                     tx_still_pending: false,
                                                     result: Err(e),
                                                 },
-                                            ));
+                                            });
                                         }
                                     }
                                 }
@@ -2622,11 +2635,22 @@ fn run_writer_core(
                     local_raft_view.set_applied_index(entry.index);
                 }
 
-                if wal_dirty && let Err(flush_err) = engine.flush_wal_group_commit() {
-                    let msg = flush_err.to_string();
-                    for (_, relied_on_wal, reply) in &mut pending_replies {
-                        if *relied_on_wal {
-                            reply.result = Err(ZenonError::Io(std::io::Error::other(msg.clone())));
+                if wal_dirty {
+                    match engine.flush_wal_group_commit() {
+                        Ok(_) => {
+                            for item in &mut pending_replies {
+                                item.durability |= TX_FLAG_DURABLE;
+                            }
+                        }
+                        Err(flush_err) => {
+                            let msg = flush_err.to_string();
+                            for item in &mut pending_replies {
+                                if (item.durability & TX_FLAG_DURABLE) == 0 {
+                                    item.durability |= TX_FLAG_ABORTED;
+                                    item.reply.result =
+                                        Err(ZenonError::Io(std::io::Error::other(msg.clone())));
+                                }
+                            }
                         }
                     }
                 }
@@ -2641,10 +2665,11 @@ fn run_writer_core(
                     read_snapshot.store(Arc::clone(&current_snap));
                 }
 
-                for (worker_id, _, reply) in pending_replies.drain(..) {
+                for item in pending_replies.drain(..) {
+                    debug_assert!((item.durability & (TX_FLAG_DURABLE | TX_FLAG_ABORTED)) != 0);
                     push_reply_to_worker(
-                        worker_id,
-                        reply,
+                        item.worker_id,
+                        item.reply,
                         &out_rings,
                         &out_efds,
                         &mut notify_workers,
@@ -2779,17 +2804,17 @@ fn run_writer_core(
                             &actor,
                             &stmt,
                         );
-                        pending_replies.push((
+                        pending_replies.push(PendingReply {
                             worker_id,
-                            false,
-                            WriteReply {
+                            durability: TX_FLAG_DURABLE,
+                            reply: WriteReply {
                                 handle,
                                 meta,
                                 conn_tx: None,
                                 tx_still_pending: false,
                                 result: res,
                             },
-                        ));
+                        });
                     }
                     WriteReq::UpdateI64 {
                         worker_id,
@@ -2806,34 +2831,38 @@ fn run_writer_core(
                         };
                         match engine.update_i64_deferred(&table_name, pk, delta, col_idx) {
                             Ok(outcome) => {
-                                let relied_on_wal = outcome.wal_dirty;
+                                let durability = if outcome.wal_dirty {
+                                    0
+                                } else {
+                                    TX_FLAG_DURABLE
+                                };
                                 wal_dirty |= outcome.wal_dirty;
                                 full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
                                 batch_dirty_keys.extend(outcome.dirty_keys);
-                                pending_replies.push((
+                                pending_replies.push(PendingReply {
                                     worker_id,
-                                    relied_on_wal,
-                                    WriteReply {
+                                    durability,
+                                    reply: WriteReply {
                                         handle,
                                         meta,
                                         conn_tx: None,
                                         tx_still_pending: false,
                                         result: Ok(outcome.result),
                                     },
-                                ));
+                                });
                             }
                             Err(e) => {
-                                pending_replies.push((
+                                pending_replies.push(PendingReply {
                                     worker_id,
-                                    false,
-                                    WriteReply {
+                                    durability: TX_FLAG_DURABLE,
+                                    reply: WriteReply {
                                         handle,
                                         meta,
                                         conn_tx: None,
                                         tx_still_pending: false,
                                         result: Err(e),
                                     },
-                                ));
+                                });
                             }
                         }
                     }
@@ -2846,45 +2875,60 @@ fn run_writer_core(
                         meta,
                     } => match engine.execute_sql_statement_deferred(&mut conn_tx, &sql, &params) {
                         Ok(outcome) => {
-                            let relied_on_wal = outcome.wal_dirty;
+                            let durability = if outcome.wal_dirty {
+                                0
+                            } else {
+                                TX_FLAG_DURABLE
+                            };
                             wal_dirty |= outcome.wal_dirty;
                             full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
                             batch_dirty_keys.extend(outcome.dirty_keys);
-                            pending_replies.push((
+                            pending_replies.push(PendingReply {
                                 worker_id,
-                                relied_on_wal,
-                                WriteReply {
+                                durability,
+                                reply: WriteReply {
                                     handle,
                                     meta,
                                     conn_tx,
                                     tx_still_pending: false,
                                     result: Ok(outcome.result),
                                 },
-                            ));
+                            });
                         }
                         Err(e) => {
                             let tx_still_pending = conn_tx.is_some_and(|t| engine.is_tx_pending(t));
-                            pending_replies.push((
+                            pending_replies.push(PendingReply {
                                 worker_id,
-                                false,
-                                WriteReply {
+                                durability: TX_FLAG_DURABLE,
+                                reply: WriteReply {
                                     handle,
                                     meta,
                                     conn_tx,
                                     tx_still_pending,
                                     result: Err(e),
                                 },
-                            ));
+                            });
                         }
                     },
                 }
             }
 
-            if wal_dirty && let Err(flush_err) = engine.flush_wal_group_commit() {
-                let msg = flush_err.to_string();
-                for (_, relied_on_wal, reply) in &mut pending_replies {
-                    if *relied_on_wal {
-                        reply.result = Err(ZenonError::Io(std::io::Error::other(msg.clone())));
+            if wal_dirty {
+                match engine.flush_wal_group_commit() {
+                    Ok(_) => {
+                        for item in &mut pending_replies {
+                            item.durability |= TX_FLAG_DURABLE;
+                        }
+                    }
+                    Err(flush_err) => {
+                        let msg = flush_err.to_string();
+                        for item in &mut pending_replies {
+                            if (item.durability & TX_FLAG_DURABLE) == 0 {
+                                item.durability |= TX_FLAG_ABORTED;
+                                item.reply.result =
+                                    Err(ZenonError::Io(std::io::Error::other(msg.clone())));
+                            }
+                        }
                     }
                 }
             }
@@ -2898,8 +2942,15 @@ fn run_writer_core(
                 read_snapshot.store(Arc::clone(&current_snap));
             }
 
-            for (worker_id, _, reply) in pending_replies.drain(..) {
-                push_reply_to_worker(worker_id, reply, &out_rings, &out_efds, &mut notify_workers);
+            for item in pending_replies.drain(..) {
+                debug_assert!((item.durability & (TX_FLAG_DURABLE | TX_FLAG_ABORTED)) != 0);
+                push_reply_to_worker(
+                    item.worker_id,
+                    item.reply,
+                    &out_rings,
+                    &out_efds,
+                    &mut notify_workers,
+                );
             }
             flush_worker_signals(&out_efds, &mut notify_workers);
             continue;

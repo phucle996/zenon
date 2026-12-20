@@ -1,10 +1,22 @@
 pub mod format;
+pub mod ring_wal;
 pub mod wal;
 
 pub use format::{
     BATCH_HEADER_SIZE, BatchHeader, RECORD_ALIGN, RECORD_HEADER_SIZE, WAL_BATCH_MAGIC,
     WAL_RECORD_MAGIC, WAL_VERSION, WalRecord, WalRecordKind, decode_record, encode_record_into,
     encoded_record_len,
+};
+pub use ring_wal::{
+    CHUNK_FLAG_CONT, CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES,
+    PendingTxHandle, PerCoreRingWal, PerCoreRingWalConfig, RING_FIXED_SLOTS,
+    RING_SECTOR_HEADER_SIZE, RING_SECTOR_MAGIC, RING_SECTOR_PAYLOAD_CAP, RING_SLOT_BUF_BYTES,
+    RecoveredCoreWal, RecoveredSlot, RingRecordKind, RingSlotPool, RingWalSlotState,
+    SEC_FLAG_BATCH_END, SEC_FLAG_BATCH_START, SEC_FLAG_HAS_CHUNK, SEC_FLAG_HAS_TRUNCATE,
+    TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits, batch_encoded_sectors,
+    encode_batch_into_sectors, encode_oversized_as_chunks, nt_sfence,
+    recover_multi_core_hlc_ordered, recover_ring_slot_bytes, recover_ring_slots,
+    recover_ring_wal_dir, recover_ring_wal_multi_core, stream_sector_nt, stream_sector_regular,
 };
 pub use wal::{CoreWal, WalConfig, WalLocation};
 
@@ -136,6 +148,70 @@ mod tests {
             .unwrap();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].tablet_lsn, Lsn(12));
+
+        let _ = wal2.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_unlink_recycle_and_prezero_recovery() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_wal_zero_unlink_recycle");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = WalConfig {
+            segment_size: (SECTOR_SIZE as u64) * 4,
+            batch_buf_size: SECTOR_SIZE * 2,
+            gc_live_ratio_threshold: 0.5,
+        };
+
+        let env = LinuxKernelEnv::new(101).unwrap();
+        let wal = CoreWal::open(env, &dir, cfg).unwrap();
+        let first_path = wal.active_segment_path().to_path_buf();
+        assert_eq!(
+            std::fs::metadata(&first_path).unwrap().len(),
+            cfg.segment_size
+        );
+        let env = wal.close().unwrap();
+
+        let (mut wal, recovered_empty) = CoreWal::recover(env, &dir, cfg).unwrap();
+        assert!(recovered_empty.is_empty());
+        assert_eq!(wal.active_offset(), 0);
+
+        for i in 1..=4u64 {
+            let rec = sample_record(1, i, WalRecordKind::Put, vec![i as u8; 3000]);
+            wal.append_record(&rec);
+            wal.flush_group_commit(true).unwrap();
+        }
+        let rec5 = sample_record(1, 5, WalRecordKind::Put, vec![5u8; 3000]);
+        wal.append_record(&rec5);
+        wal.flush_group_commit(true).unwrap();
+        assert_eq!(wal.sealed_segment_count(), 1);
+
+        let reclaimed = wal.gc_before(&[(TabletId(1), Lsn(4))]).unwrap();
+        assert_eq!(reclaimed, 1);
+        assert!(first_path.exists());
+        assert_eq!(wal.recycled_slot_count(), 1);
+
+        for i in 6..=8u64 {
+            let rec = sample_record(1, i, WalRecordKind::Put, vec![i as u8; 3000]);
+            wal.append_record(&rec);
+            wal.flush_group_commit(true).unwrap();
+        }
+        assert_eq!(wal.recycled_slot_count(), 0);
+        assert!(wal.has_prealloc_segment());
+
+        let rec9 = sample_record(1, 9, WalRecordKind::Put, vec![0x99; 3000]);
+        wal.append_record(&rec9);
+        wal.flush_group_commit(true).unwrap();
+        assert_eq!(wal.active_segment_path(), first_path.as_path());
+        assert_eq!(wal.active_offset(), SECTOR_SIZE as u64);
+
+        let env = wal.close().unwrap();
+        let (wal2, recovered) = CoreWal::recover(env, &dir, cfg).unwrap();
+        let lsns: Vec<u64> = recovered.iter().map(|r| r.tablet_lsn.0).collect();
+        assert_eq!(lsns, vec![5, 6, 7, 8, 9]);
+        assert_eq!(wal2.active_segment_path(), first_path.as_path());
+        assert_eq!(wal2.active_offset(), SECTOR_SIZE as u64);
 
         let _ = wal2.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -8,12 +8,14 @@ use zenon_core::{
 
 use crate::format::{
     BATCH_HEADER_SIZE, BatchCheck, WalRecord, check_batch, decode_record, encode_record_into,
-    encoded_record_len, finalize_batch,
+    encoded_record_len, finalize_batch, peek_batch_aligned_len,
 };
 
 const MAX_OPEN_SEALED: usize = 64;
+const MAX_RECYCLED_SLOTS: usize = 64;
 const READ_WINDOW_SIZE: usize = 64 * 1024;
 const DEFAULT_BATCH_BUF_SIZE: usize = 256 * 1024;
+static ZERO_SECTOR: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
 
 #[derive(Debug, Clone, Copy)]
 pub struct WalConfig {
@@ -115,6 +117,8 @@ pub struct CoreWal<E: StorageEnv> {
     next_prealloc_segment: Option<PreallocSegment>,
     sealed_segments: BTreeMap<u64, SealedSegment>,
     open_sealed_order: VecDeque<u64>,
+    recycled_slots: Vec<Option<(BlockFileId, PathBuf)>>,
+    slot_free_mask: u64,
     next_segment_id: u64,
     next_batch_seq: u64,
     next_lsn: u64,
@@ -175,6 +179,8 @@ impl<E: StorageEnv> CoreWal<E> {
                 next_prealloc_segment: None,
                 sealed_segments: BTreeMap::new(),
                 open_sealed_order: VecDeque::new(),
+                recycled_slots: vec![None; MAX_RECYCLED_SLOTS],
+                slot_free_mask: 0,
                 next_segment_id: 2,
                 next_batch_seq: 1,
                 next_lsn: 1,
@@ -192,7 +198,57 @@ impl<E: StorageEnv> CoreWal<E> {
             return Ok((wal, Vec::new()));
         }
 
-        let max_seen_seg_id = segment_files.last().map(|(id, _)| *id).unwrap_or(0);
+        let mut max_seen_seg_id = segment_files.iter().map(|(id, _)| *id).max().unwrap_or(0);
+        let mut non_empty_files: Vec<(u64, u64, u64, PathBuf)> = Vec::new();
+        let mut clean_empty: Vec<PathBuf> = Vec::new();
+        let mut torn_empty: Vec<PathBuf> = Vec::new();
+        let mut seg_bytes = Vec::new();
+
+        for (file_id_hint, path) in segment_files {
+            let fid = env.open_direct(&path, 0)?;
+            let file_len = env.file_len(fid)? as usize;
+            if file_len == 0 {
+                env.close(fid)?;
+                clean_empty.push(path);
+                continue;
+            }
+            seg_bytes.clear();
+            let mut read_off = 0u64;
+            read_more(
+                &mut env,
+                fid,
+                file_len,
+                SECTOR_SIZE.min(file_len),
+                &mut read_off,
+                &mut read_buf,
+                &mut seg_bytes,
+            )?;
+            if let Some(need) = peek_batch_aligned_len(&seg_bytes)
+                && need <= file_len
+            {
+                read_more(
+                    &mut env,
+                    fid,
+                    file_len,
+                    need,
+                    &mut read_off,
+                    &mut read_buf,
+                    &mut seg_bytes,
+                )?;
+            }
+            env.close(fid)?;
+
+            match check_batch(&seg_bytes, None, 1) {
+                BatchCheck::Valid { header, .. } => {
+                    max_seen_seg_id = max_seen_seg_id.max(header.segment_id);
+                    non_empty_files.push((header.batch_seq, header.segment_id, file_id_hint, path));
+                }
+                BatchCheck::EmptyTail => clean_empty.push(path),
+                BatchCheck::StaleTail | BatchCheck::TornTail => torn_empty.push(path),
+            }
+        }
+        non_empty_files.sort_by_key(|(bseq, sid, hint, _)| (*bseq, *sid, *hint));
+
         let mut recovered_records: Vec<WalRecord> = Vec::new();
         let mut record_pos: BTreeMap<(TabletId, Lsn), usize> = BTreeMap::new();
         let mut tablet_index: BTreeMap<TabletId, BTreeMap<Lsn, WalLocation>> = BTreeMap::new();
@@ -200,26 +256,11 @@ impl<E: StorageEnv> CoreWal<E> {
         let mut last_batch_seq = 0u64;
         let mut max_lsn = 0u64;
 
-        let mut seg_bytes = Vec::new();
-        for (seg_id, path) in segment_files {
+        for (_, seg_id, _, path) in non_empty_files {
             let fid = env.open_direct(&path, 0)?;
             let file_len = env.file_len(fid)? as usize;
             seg_bytes.clear();
-            seg_bytes.reserve(file_len);
-            let mut off = 0u64;
-            while (off as usize) < file_len {
-                let n = env.read_at(fid, off, &mut read_buf)?;
-                if n == 0 {
-                    break;
-                }
-                let take = n.min(file_len - off as usize);
-                seg_bytes.extend_from_slice(&read_buf[..take]);
-                off += take as u64;
-                if take < read_buf.len() {
-                    break;
-                }
-            }
-            env.close(fid)?;
+            let mut read_off = 0u64;
 
             let mut seg = ScannedSegment {
                 id: seg_id,
@@ -233,9 +274,36 @@ impl<E: StorageEnv> CoreWal<E> {
 
             let mut cursor = 0usize;
             let mut batch_decoded = Vec::new();
-            while cursor < seg_bytes.len() {
-                match check_batch(&seg_bytes[cursor..], last_batch_seq + 1) {
-                    BatchCheck::EmptyTail => break,
+            while cursor < file_len {
+                let min_target = (cursor + SECTOR_SIZE).min(file_len);
+                read_more(
+                    &mut env,
+                    fid,
+                    file_len,
+                    min_target,
+                    &mut read_off,
+                    &mut read_buf,
+                    &mut seg_bytes,
+                )?;
+                if cursor >= seg_bytes.len() {
+                    break;
+                }
+                if let Some(need) = peek_batch_aligned_len(&seg_bytes[cursor..])
+                    && cursor + need <= file_len
+                {
+                    read_more(
+                        &mut env,
+                        fid,
+                        file_len,
+                        cursor + need,
+                        &mut read_off,
+                        &mut read_buf,
+                        &mut seg_bytes,
+                    )?;
+                }
+
+                match check_batch(&seg_bytes[cursor..], Some(seg_id), last_batch_seq + 1) {
+                    BatchCheck::EmptyTail | BatchCheck::StaleTail => break,
                     BatchCheck::TornTail => {
                         seg.had_torn_tail = true;
                         break;
@@ -309,17 +377,21 @@ impl<E: StorageEnv> CoreWal<E> {
                     }
                 }
             }
+            env.close(fid)?;
 
             scanned.insert(seg_id, seg);
         }
 
+        for bad_path in torn_empty {
+            env.unlink(&bad_path)?;
+        }
+
         let mut ordered: Vec<ScannedSegment> = scanned.into_values().collect();
-        let mut reuse_clean_empty: Option<ScannedSegment> = None;
         while let Some(last) = ordered.last() {
             if last.valid_end_offset == 0 {
                 let empty = ordered.pop().unwrap();
-                if !empty.had_torn_tail && reuse_clean_empty.is_none() {
-                    reuse_clean_empty = Some(empty);
+                if !empty.had_torn_tail {
+                    clean_empty.push(empty.path);
                 } else {
                     env.unlink(&empty.path)?;
                 }
@@ -332,35 +404,7 @@ impl<E: StorageEnv> CoreWal<E> {
         let mut active_segment: Option<ActiveSegment> = None;
         let mut next_segment_id = max_seen_seg_id + 1;
 
-        if let Some(empty) = reuse_clean_empty {
-            for seg in ordered {
-                if seg.valid_end_offset == 0 {
-                    env.unlink(&seg.path)?;
-                    continue;
-                }
-                sealed_segments.insert(
-                    seg.id,
-                    SealedSegment {
-                        id: seg.id,
-                        file_id: None,
-                        path: seg.path,
-                        total_bytes: seg.total_bytes,
-                        live_bytes: seg.live_bytes,
-                        live_records: seg.live_records,
-                    },
-                );
-            }
-            let fid = env.open_direct(&empty.path, config.segment_size)?;
-            active_segment = Some(ActiveSegment {
-                id: empty.id,
-                file_id: fid,
-                path: empty.path,
-                write_offset: 0,
-                total_bytes: 0,
-                live_bytes: 0,
-                live_records: 0,
-            });
-        } else if let Some(last) = ordered.pop() {
+        if let Some(last) = ordered.pop() {
             for seg in ordered {
                 if seg.valid_end_offset == 0 {
                     env.unlink(&seg.path)?;
@@ -409,7 +453,7 @@ impl<E: StorageEnv> CoreWal<E> {
             None => {
                 let id = next_segment_id;
                 next_segment_id += 1;
-                let path = segment_path(&dir, id);
+                let path = clean_empty.pop().unwrap_or_else(|| segment_path(&dir, id));
                 let file_id = env.open_direct(&path, config.segment_size)?;
                 ActiveSegment {
                     id,
@@ -423,6 +467,20 @@ impl<E: StorageEnv> CoreWal<E> {
             }
         };
 
+        let mut recycled_slots: Vec<Option<(BlockFileId, PathBuf)>> =
+            vec![None; MAX_RECYCLED_SLOTS];
+        let mut slot_free_mask = 0u64;
+        for empty_path in clean_empty {
+            let slot = (!slot_free_mask).trailing_zeros() as usize;
+            if slot < MAX_RECYCLED_SLOTS {
+                let fid = env.open_direct(&empty_path, config.segment_size)?;
+                recycled_slots[slot] = Some((fid, empty_path));
+                slot_free_mask |= 1u64 << slot;
+            } else {
+                env.unlink(&empty_path)?;
+            }
+        }
+
         let mut wal = Self {
             env,
             dir,
@@ -431,6 +489,8 @@ impl<E: StorageEnv> CoreWal<E> {
             next_prealloc_segment: None,
             sealed_segments,
             open_sealed_order: VecDeque::new(),
+            recycled_slots,
+            slot_free_mask,
             next_segment_id,
             next_batch_seq: last_batch_seq + 1,
             next_lsn: max_lsn + 1,
@@ -515,6 +575,7 @@ impl<E: StorageEnv> CoreWal<E> {
         let batch_seq = self.next_batch_seq;
         let aligned_len = finalize_batch(
             &mut self.batch_buf[..write_len],
+            self.active_segment.id,
             batch_seq,
             body_len,
             record_count,
@@ -722,13 +783,33 @@ impl<E: StorageEnv> CoreWal<E> {
             }
 
             if let Some(old_seg) = self.sealed_segments.remove(&seg_id) {
-                if let Some(fid) = old_seg.file_id {
-                    self.env.close(fid)?;
-                    if let Some(pos) = self.open_sealed_order.iter().position(|&id| id == seg_id) {
-                        self.open_sealed_order.remove(pos);
+                let free_slot = (!self.slot_free_mask).trailing_zeros() as usize;
+                if free_slot < MAX_RECYCLED_SLOTS {
+                    let fid = match old_seg.file_id {
+                        Some(fid) => {
+                            if let Some(pos) =
+                                self.open_sealed_order.iter().position(|&id| id == seg_id)
+                            {
+                                self.open_sealed_order.remove(pos);
+                            }
+                            fid
+                        }
+                        None => self.env.open_direct(&old_seg.path, 0)?,
+                    };
+                    self.env.write_batch_and_sync(fid, &[(0, &ZERO_SECTOR)])?;
+                    self.recycled_slots[free_slot] = Some((fid, old_seg.path));
+                    self.slot_free_mask |= 1u64 << free_slot;
+                } else {
+                    if let Some(fid) = old_seg.file_id {
+                        self.env.close(fid)?;
+                        if let Some(pos) =
+                            self.open_sealed_order.iter().position(|&id| id == seg_id)
+                        {
+                            self.open_sealed_order.remove(pos);
+                        }
                     }
+                    self.env.unlink(&old_seg.path)?;
                 }
-                self.env.unlink(&old_seg.path)?;
                 reclaimed += 1;
             }
         }
@@ -749,6 +830,12 @@ impl<E: StorageEnv> CoreWal<E> {
                 self.env.close(fid)?;
             }
         }
+        for slot in &mut self.recycled_slots {
+            if let Some((fid, _)) = slot.take() {
+                self.env.close(fid)?;
+            }
+        }
+        self.slot_free_mask = 0;
         Ok(self.env)
     }
 
@@ -793,6 +880,11 @@ impl<E: StorageEnv> CoreWal<E> {
     }
 
     #[inline(always)]
+    pub fn recycled_slot_count(&self) -> usize {
+        self.slot_free_mask.count_ones() as usize
+    }
+
+    #[inline(always)]
     pub fn flushed_lsn(&self) -> Lsn {
         Lsn(self.flushed_lsn)
     }
@@ -807,12 +899,24 @@ impl<E: StorageEnv> CoreWal<E> {
         self.tablet_index.get(&tablet)?.get(&lsn).copied()
     }
 
-    fn preallocate_next_segment(&mut self) -> Result<()> {
+    fn acquire_or_create_segment(&mut self) -> Result<PreallocSegment> {
         let id = self.next_segment_id;
         self.next_segment_id += 1;
+        if self.slot_free_mask != 0 {
+            let slot = self.slot_free_mask.trailing_zeros() as usize;
+            self.slot_free_mask &= !(1u64 << slot);
+            if let Some((file_id, path)) = self.recycled_slots[slot].take() {
+                return Ok(PreallocSegment { id, file_id, path });
+            }
+        }
         let path = segment_path(&self.dir, id);
         let file_id = self.env.open_direct(&path, self.config.segment_size)?;
-        self.next_prealloc_segment = Some(PreallocSegment { id, file_id, path });
+        Ok(PreallocSegment { id, file_id, path })
+    }
+
+    fn preallocate_next_segment(&mut self) -> Result<()> {
+        let pre = self.acquire_or_create_segment()?;
+        self.next_prealloc_segment = Some(pre);
         Ok(())
     }
 
@@ -825,13 +929,7 @@ impl<E: StorageEnv> CoreWal<E> {
 
         let next = match self.next_prealloc_segment.take() {
             Some(pre) => pre,
-            None => {
-                let id = self.next_segment_id;
-                self.next_segment_id += 1;
-                let path = segment_path(&self.dir, id);
-                let file_id = self.env.open_direct(&path, self.config.segment_size)?;
-                PreallocSegment { id, file_id, path }
-            }
+            None => self.acquire_or_create_segment()?,
         };
 
         let new_active = ActiveSegment {
@@ -927,6 +1025,31 @@ impl<E: StorageEnv> CoreWal<E> {
     }
 }
 
+fn read_more<E: StorageEnv>(
+    env: &mut E,
+    fid: BlockFileId,
+    file_len: usize,
+    target_len: usize,
+    read_off: &mut u64,
+    read_buf: &mut AlignedBuf,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let want = target_len.min(file_len);
+    while out.len() < want && (*read_off as usize) < file_len {
+        let n = env.read_at(fid, *read_off, read_buf)?;
+        if n == 0 {
+            break;
+        }
+        let take = n.min(file_len - (*read_off as usize));
+        out.extend_from_slice(&read_buf[..take]);
+        *read_off += take as u64;
+        if take < read_buf.len() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn decrement_live(
     active: &mut ActiveSegment,
     sealed: &mut BTreeMap<u64, SealedSegment>,
@@ -949,9 +1072,21 @@ fn segment_path(dir: &Path, id: u64) -> PathBuf {
 }
 
 fn parse_segment_id(name: &str) -> Option<u64> {
-    let hex = name.strip_prefix("wal-")?.strip_suffix(".seg")?;
-    if hex.len() != 16 {
-        return None;
+    if let Some(hex) = name
+        .strip_prefix("wal-")
+        .and_then(|s| s.strip_suffix(".seg"))
+    {
+        if hex.len() != 16 {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
     }
-    u64::from_str_radix(hex, 16).ok()
+    if let Some(slot_str) = name
+        .strip_prefix("wal_slot_")
+        .and_then(|s| s.strip_suffix(".seg"))
+        && slot_str.parse::<u32>().is_ok()
+    {
+        return Some(0);
+    }
+    None
 }

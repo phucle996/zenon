@@ -4,6 +4,7 @@ pub mod error;
 pub mod hugepage;
 pub mod ids;
 pub mod linux_io;
+pub mod nt_copy;
 pub mod probe;
 pub mod schema;
 pub mod spsc;
@@ -19,6 +20,7 @@ pub use linux_io::{
     LinuxCoreRing, LinuxKernelEnv, configure_shadow_thread, pin_thread_to_core,
     probe_kernel_capabilities,
 };
+pub use nt_copy::{nt_sfence, stream_bytes_nt_aligned, stream_sector_nt, stream_sector_regular};
 pub use probe::{
     BootstrapHardwareProfile, CorePlan, CpuIsa, KernelCapabilities, KernelGeneration,
     KernelVersion, NetHardwareInfo, NicQueueInfo, RdmaDeviceInfo, SelectedTransport,
