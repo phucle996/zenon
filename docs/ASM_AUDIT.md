@@ -306,3 +306,105 @@ All 4 coordinator-side ASM findings from the initial audit were applied and re-v
 2. **`zenon-core/src/crc32c.rs` (`crc32c_sse42`)**: Added `#[inline]` and gated software fallback under `#[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "sse4.2"))))]`. Re-auditing `seal_checksum` + `verify_checksum` confirmed **0 indirect GOT calls** (`Indirect Jumps: 0`, `84` combined instructions, inline `crc32q`).
 3. **`zenon-sql/src/simd.rs` (`avx2_*`)**: Replaced `#[inline(never)]` on private `avx2_*` helpers with `#[inline]` while keeping `#[inline(never)]` on public `simd_*` entrypoints, eliminating all 6 `jmp`/sret trampolines (`0` allocs, `0` `div`, `0` spills, `0` indirect jumps, `0` `lock`).
 4. **`zenon-wire/src/codec.rs` (`encode_data_row`)**: Added upfront single-pass `out.reserve(est)` and contiguous stack-batched `[len_be, payload]` writes, cutting emitted size from **902 → 779 insns** and cold growth stubs from **30 → 20** (0 heap allocations on pre-sized connection buffers).
+
+---
+
+## Phase 2 — zenon-topology x86-64-v3 Hot-Path ASM Audit
+
+### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-topology --lib --release -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_topology-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row below was measured by matching the exact single mangled function symbol in `audit_asm.py --json` (`decode_peer_frame` and its callee `try_decode_peer_frame` are reported separately so no counts are conflated).
+
+| Crate | Symbol | Insns | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Inline `crc32q` / `crc32b` | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :---: | :--- |
+| `zenon-topology` | `TopologySnapshot::route_key` | 145 | 0 | 0 | 0 | 0 | 2 / 4 | 0 / 1 | 0 / 0 | 0 | 0 | **PASS** (SIMD SwissTable + `partition_point`, 0 allocs, 0 `lock`) |
+| `zenon-topology` | `MultiRaftCore::is_lease_valid` | 61 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 1 | 0 / 0 | 0 | 0 | **PASS** (leaf fn, 0 spills, 0 clock syscalls, 0 `lock`) |
+| `zenon-topology` | `encode_peer_frame` | 237 | 10 | 0 | 0 | 0 | 1 / 8 | 0 / 4 | 0 / 0 | 0 | 2 `crc32q` + 5 `crc32b` | **PASS** (inline `crc32q`) / **OPT** (8 `Vec` growth stubs + slice bounds check) |
+| `zenon-topology` | `decode_peer_frame` | 72 | 1 | 0 | 0 | 0 | 4 / 4 | 4 / 10 | 0 / 0 | 0 | 0 *(calls `try_decode`)* | **PASS** (0 happy-path allocs) / **OPT** (double stack copy of 48B return) |
+| `zenon-topology` | `try_decode_peer_frame` | 175 | 5 | 0 | 0 | 0 | 0 / 0 | 0 / 16 | 0 / 0 | 0 | 2 `crc32q` + 5 `crc32b` | **PASS** (inline `crc32q`, 0 spills, 0 happy-path allocs; 5 cold err allocs) |
+
+*Note:* `audit_asm.py` measured `0` explicit `syscall` instructions and `0` cold dealloc/drop calls across all 5 functions above.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `MultiRaftCore::is_lease_valid` (61 insns, leaf function, 0 spills, 0 clock syscalls, 0 `lock`)
+```asm
+	movq	104(%rdi), %rdx
+	xorq	%rsi, %rdx
+	movq	_RNvNtNt..._8foldhash4seed6global19GLOBAL_SEED_STORAGE@GOTPCREL(%rip), %rax
+	mulxq	(%rax), %rax, %r8          # BMI2 64x64->128 foldhash
+	xorq	%rax, %r8
+	...
+.LBB136_4:
+	vmovdqu	(%rdx,%rdi), %xmm2         # 16-byte SwissTable control group
+	vpcmpeqb	%xmm0, %xmm2, %xmm3
+	vpmovmskb	%xmm3, %r9d
+	...
+	tzcntl	%r9d, %r10d                # BMI1 trailing-zero match slot
+	...
+.LBB136_11:
+	movb	$1, %al
+	cmpb	$1, -9(%rdx)               # mode == Quorum
+	jne	.LBB136_2
+	cmpq	$2, -328(%rdx)             # voters.len() > 1
+	jb	.LBB136_2
+	cmpb	$1, -10(%rdx)              # committed_in_current_term
+	jne	.LBB136_1
+	cmpq	-48(%rdx), %rcx            # now_ns <= lease_deadline_ns (deterministic param)
+	setbe	%al
+	retq
+```
+
+#### `encode_peer_frame` & `try_decode_peer_frame` — 100% Inlined Hardware SSE4.2 `crc32q` / `crc32b`
+```asm
+# encode_peer_frame (L51990-L52022): 12B header unrolled + 8B/iter payload loop (0 GOT calls)
+	movl	$4294967295, %r13d
+	crc32q	(%rax), %r13               # header bytes [0..8]
+	crc32b	8(%rax), %r13d             # header bytes [8..12] unrolled
+	crc32b	9(%rax), %r13d
+	crc32b	10(%rax), %r13d
+	crc32b	11(%rax), %r13d
+	...
+.LBB198_18:
+	crc32q	(%rcx,%rdi), %r13          # payload 8B/iter
+	addq	$8, %rdi
+	cmpq	%rdi, %rdx
+	jne	.LBB198_18
+
+# try_decode_peer_frame (L52466-L52503): register-direct bytes [8..12] + 8B/iter payload loop
+	movl	$4294967295, %edx
+	crc32q	(%rsi), %rdx               # header bytes [0..8]
+	crc32b	%r10b, %edx                # header bytes [8..12] directly from registers
+	crc32b	%r9b, %edx
+	crc32b	%r8b, %edx
+	crc32b	%r11b, %edx
+	...
+.LBB200_17:
+	crc32q	(%r8,%r11), %rdx           # payload 8B/iter
+	addq	$8, %r11
+	cmpq	%r11, %r10
+	jne	.LBB200_17
+	...
+	xorl	%r11d, %edx                # !(calc) ^ stored == 0xFFFF_FFFF (elides notl)
+	cmpl	$-1, %edx
+	je	.LBB200_22
+```
+
+### Phase 2 Concrete Optimization Findings & Anomalies
+
+| # | Severity | Location | Exact Finding in Emitted ASM | Recommended Fix |
+| :-: | :--- | :--- | :--- | :--- |
+| **P2-1** | **Medium (Hot Path)** | `zenon-topology/src/transport.rs:67-76` (`encode_peer_frame`) | Despite `out.reserve(PEER_FRAME_HEADER_SIZE + payload.len())` on line 68, the 7 subsequent per-field `out.extend_from_slice` / `out.push` calls prevent LLVM from proving spare capacity across `do_reserve_and_handle`, emitting **8 separate `Vec` growth stubs** (`6x RawVecInner::reserve::do_reserve_and_handle` + `2x RawVec<u8>::grow_one`) plus a redundant bounds check (`cmpq $7, %r13; jbe slice_index_fail`) on `&out[0..12]`. Remaining `2` of `10` heap allocs are cold `ZenonError::InvalidArg` string allocs. | Assemble the 16-byte header on the stack (`let mut hdr = [0u8; 16]`), compute `crc32c_append(crc32c(&hdr[0..12]), payload)` (zero bounds check), write `hdr[12..16]`, then call `out.reserve(16 + payload.len())` followed by `out.extend_from_slice(&hdr)` + `out.extend_from_slice(payload)` (eliminates 6 growth stubs and `slice_index_fail`). |
+| **P2-2** | **Low** | `zenon-topology/src/transport.rs:80-87` (`decode_peer_frame` -> `try_decode_peer_frame`) | `try_decode_peer_frame` is not `#[inline]`, so `decode_peer_frame` calls `try_decode_peer_frame@GOTPCREL(%rip)` with a 104-byte stack frame (`subq $104, %rsp`) and copies the 48-byte `Result<Option<...>>` twice across stack slots (`4W / 4R` spills, `4A / 10U` vector moves). | Add `#[inline]` to `try_decode_peer_frame` so `decode_peer_frame` eliminates the GOT call, 104-byte frame, and double stack copy. |
+| **P2-3** | **Low (Cold Path)** | `zenon-topology/src/transport.rs` (`encode_peer_frame`, `decode_peer_frame`, `try_decode_peer_frame`) | All error branches (`2` in `encode_peer_frame`, `1` in `decode_peer_frame`, `5` in `try_decode_peer_frame`) call `__rust_alloc` to heap-allocate static error strings (`ZenonError::InvalidArg` / `WireProtocol` / `Corruption(String)`). Happy path is strictly `0` heap allocations (when `out` is pre-sized for `encode_peer_frame`). | Same as Phase 1 Finding #5: `Cow<'static, str>` on `ZenonError` variants would eliminate cold error allocations if desired. |
+
+### Phase 2 Post-Audit Micro-Architectural Fixes Applied
+1. **`encode_peer_frame` (`zenon-topology/src/transport.rs`)**: Assembled the 16-byte frame header on the stack (`[u8; 16]`) and computed `crc32c(&hdr[0..12])` before issuing two contiguous `extend_from_slice` calls after `out.reserve(16 + payload.len())`, eliminating 6 per-field `Vec` growth stubs and the `&out[0..12]` bounds check.
+2. **`try_decode_peer_frame` (`zenon-topology/src/transport.rs`)**: Added `#[inline]` to eliminate the `GOTPCREL` indirect call and 48B return-value double copy inside `decode_peer_frame`.

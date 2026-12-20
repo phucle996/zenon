@@ -1100,7 +1100,7 @@ impl<E: StorageEnv> TxManager<E> {
         };
 
         let commit_ts = self.hlc.next_ts(self.wal.env().wall_unix_us() / 1_000);
-        self.execute_stage_2pc(tx_id, commit_ts, plan)
+        self.execute_stage_2pc(tx_id, commit_ts, plan, true)
     }
 
     pub fn resolve_staged_tx(&mut self, tx_id: TxId) -> Result<TxId> {
@@ -1152,6 +1152,14 @@ impl<E: StorageEnv> TxManager<E> {
     }
 
     pub fn commit_tx(&mut self, tx_id: TxId) -> Result<TxId> {
+        self.commit_tx_with_sync(tx_id, true)
+    }
+
+    pub fn commit_tx_deferred(&mut self, tx_id: TxId) -> Result<TxId> {
+        self.commit_tx_with_sync(tx_id, false)
+    }
+
+    fn commit_tx_with_sync(&mut self, tx_id: TxId, sync_wal: bool) -> Result<TxId> {
         if self.staged_contexts.contains_key(&tx_id) {
             return self.resolve_staged_tx(tx_id);
         }
@@ -1210,7 +1218,9 @@ impl<E: StorageEnv> TxManager<E> {
                 let lsn = self.wal.append_record(&rec);
                 applied_lsns.push((op.table_id, op.tablet_id, lsn));
             }
-            self.wal.flush_group_commit(true)?;
+            if sync_wal {
+                self.wal.flush_group_commit(true)?;
+            }
 
             for (op, (_, _, lsn)) in plan.base_ops.into_iter().zip(applied_lsns) {
                 let store = self.tables.get_mut(&op.table_id).unwrap();
@@ -1238,7 +1248,7 @@ impl<E: StorageEnv> TxManager<E> {
             return Ok(commit_ts);
         }
 
-        self.execute_stage_2pc(tx_id, commit_ts, plan)?;
+        self.execute_stage_2pc(tx_id, commit_ts, plan, sync_wal)?;
         self.resolve_staged_tx(tx_id)
     }
 
@@ -1280,6 +1290,7 @@ impl<E: StorageEnv> TxManager<E> {
         tx_id: TxId,
         commit_ts: TxId,
         plan: CommitPlan,
+        sync_wal: bool,
     ) -> Result<TxId> {
         let mut prepared: Vec<PreparedIntent> =
             Vec::with_capacity(plan.base_ops.len() + plan.global_index_ops.len());
@@ -1396,7 +1407,7 @@ impl<E: StorageEnv> TxManager<E> {
         };
         self.wal.append_record(&stage_rec);
 
-        if let Err(e) = self.wal.flush_group_commit(true) {
+        if sync_wal && let Err(e) = self.wal.flush_group_commit(true) {
             self.rollback_applied_intents(&applied_intents, commit_ts, tx_id);
             self.tx_table.abort(tx_id);
             return Err(e);

@@ -551,6 +551,7 @@ dependencies = [
 name = "zenon-server"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "base64",
  "hashbrown",
  "libc",
@@ -562,6 +563,7 @@ dependencies = [
  "zenon-env",
  "zenon-sql",
  "zenon-storage",
+ "zenon-topology",
  "zenon-tx",
  "zenon-wal",
  "zenon-wire",
@@ -571,11 +573,13 @@ dependencies = [
 name = "zenon-sim"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "zenon-core",
  "zenon-env",
  "zenon-server",
  "zenon-sql",
  "zenon-storage",
+ "zenon-topology",
  "zenon-tx",
  "zenon-wal",
  "zenon-wire",
@@ -603,6 +607,22 @@ dependencies = [
  "zenon-core",
  "zenon-env",
  "zenon-sim",
+ "zenon-wal",
+]
+
+[[package]]
+name = "zenon-topology"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "hashbrown",
+ "libc",
+ "serde",
+ "serde_json",
+ "zenon-core",
+ "zenon-env",
+ "zenon-sim",
+ "zenon-storage",
  "zenon-wal",
 ]
 

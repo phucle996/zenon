@@ -1,6 +1,11 @@
+pub mod cluster_dst;
 pub mod env;
 pub mod wal_dst;
 
+pub use cluster_dst::{
+    ClusterChaosConfig, ClusterChaosReport, ElleTxRecord, SimNetwork, SimNetworkConfig, SimNode,
+    SimRng, SimulatedCluster, check_elle_snapshot_isolation, run_quorum_chaos_seed,
+};
 pub use env::SimulatedEnv;
 pub use wal_dst::{WalDstConfig, WalDstReport, run_wal_dst};
 

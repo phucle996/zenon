@@ -2,7 +2,7 @@
 
 **Zenon** (`zenond`) is a standalone, Linux-kernel-native **OLTP & heavy-query relational database** written from scratch in Rust (Edition 2024 / Rust 1.98), built as the transactional storage engine for the **Velda Ecosystem** (`velda-edge`, `velda-pack`, and future specialized data engines).
 
-Zenon is **not** a PostgreSQL clone. It exposes PostgreSQL Wire Protocol v3 (`psql`, `pgx`, `tokio-postgres`, `velda-etp`) in Phase 1 for immediate ecosystem interoperability and 1-to-1 benchmarking, while keeping the wire layer strictly isolated at the edge for a zero-overhead **Zenon Native Binary Wire** (`velda-pack` SDK/pool/ORM) in future phases.
+Zenon is **not** a PostgreSQL clone. It exposes PostgreSQL Wire Protocol v3 (`psql`, `pgx`, `tokio-postgres`, `velda-etp`) for ecosystem interoperability and 1-to-1 benchmarking, while keeping the wire layer strictly isolated at the edge for a zero-overhead L4 Chunked Binary Wire (`velda-pack`) in future phases.
 
 ---
 
@@ -10,89 +10,86 @@ Zenon is **not** a PostgreSQL clone. It exposes PostgreSQL Wire Protocol v3 (`ps
 
 1. **Linux-First, Zero Fallback Toggles:**
    - Fails fast at boot if required Linux 6.1+ / 6.6+ primitives are missing (`IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN`, `ReadFixed`/`WriteFixed`, `Fsync`, `SendZc`, `AcceptMulti`, `RecvMulti`).
-   - Strict `O_DIRECT` (zero OS Page Cache double-buffering), Registered Fixed Buffers & Fixed Files, `FALLOC_FL_KEEP_SIZE` extent pre-allocation, 2 MiB HugePages (`MAP_HUGETLB` / `MADV_HUGEPAGE`), `SO_REUSEPORT`, `TCP_NODELAY`/`QUICKACK`/`FASTOPEN`, `PBUF_RING`, and `SCHED_IDLE + IOPRIO_CLASS_IDLE` shadow maintenance.
+   - Strict `O_DIRECT`, Registered Fixed Buffers & Fixed Files, `FALLOC_FL_KEEP_SIZE`, 2 MiB HugePages, `SO_REUSEPORT` per core, `TCP_NODELAY`/`QUICKACK`/`FASTOPEN`, `PBUF_RING`, and `SCHED_IDLE + IOPRIO_CLASS_IDLE` shadow maintenance.
 2. **Ahead-of-Time Pre-Computation ("Tiên phát chế nhân"):**
-   - Defeats lazy event-driven database stalls across 3 stages:
-     - **DDL / Prepare-Time:** Pre-bound fixed column byte offsets, L1 flat routing table, pre-baked PGv3 `RowDescription` wire frames, and fingerprinted Plan Cache.
-     - **Seal-Time & Shadow (`SCHED_IDLE`):** Per-page & per-tablet `PreAggregates` (`COUNT/SUM/MIN/MAX/NULL_COUNT`), `ZoneMap` bounds, 64B `BloomFilter64`, `all_visible` MVCC flattening (eliding Undo Log reads), Incremental Materialized Rollups, and Co-located Partition Clustering.
-     - **Resource Runway:** 80% WAL segment pre-allocation (`< 10 ns` rollover), 5–10% clean Buffer Pool runway, 85% tablet pre-split, and preemptive per-tenant Admission Control.
-3. **Asymmetric Ownership & Disjoint Range Tablets:**
-   - **Hot Writes:** Exclusive single-core ownership over Hot-Row B-Tree, 64-bit Undo Log (no `VACUUM`, no 32-bit XID wraparound), and Per-Core `raft-engine` Segmented WAL.
-   - **No LSM Compaction Storms:** Hash-Prefix Buckets + Disjoint Key-Range Tablets (eliminating right-edge hotspots) with immutable **Cold-Sealed-PAX** mini-columnar pages, Delete Bitmap/Delta Overlay, `SCHED_IDLE` single-tablet local repack (`>20%` dead), and adjacent coalesce (`<15%` full).
-   - **Transactions:** 64-bit HLC (48-bit ms physical horizon ≈ 8,919 years + 16-bit logical), Snapshot Isolation (First-Committer-Wins), Single-Tablet Fast Path, **Parallel Commits 2PC** (1-round `fdatasync`), and Hybrid Secondary Indexes (`Global` + `LOCAL INDEX`).
+   - **DDL / Prepare-Time:** Pre-bound fixed column byte offsets, L1 flat routing table, pre-baked PGv3 `RowDescription` frames, and per-core Plan Cache.
+   - **Seal-Time & Shadow (`SCHED_IDLE`):** Per-page & per-tablet `PreAggregates` (`COUNT/SUM/MIN/MAX/NULL_COUNT`), `ZoneMap` bounds, 64B `BloomFilter64`, `all_visible` MVCC flattening, Incremental Materialized Rollups, and Zero-Copy `ColdPaxPage → AVX2` Hash Aggregates.
+   - **Resource Runway:** 80% WAL pre-allocation (`< 10 ns` rollover), 5–10% clean Buffer Pool runway, 85% tablet pre-split, and preemptive per-tenant Admission Control.
+3. **Unified Topology Engine (`zenon-topology`) — Standalone, Quorum Raft & Edge Learners:**
+   - **`Standalone`:** Full N-core lock-free `ArcSwap<ReadSnapshot>` readers + Cross-Connection WAL Group Commit (0 network RTT).
+   - **`Quorum` (RPO = 0):** Per-Tablet Multi-Raft over Single Unified `raft-engine` WAL (0 double-WAL, 0 LSM compaction), Pre-Vote, Quiescent idle tablets, Coalesced Heartbeats, **Hot-Standby Round-1 Failover (`140.77 ms` live `kill -9` on KVM)**, 0-RTT Leader Lease Reads, Joint Consensus rebalance, and Cold-PAX `SEND_ZC` snapshots.
+   - **`LocalAsync`:** 0-RTT local writes on Primary Voter + async WAL streaming to Edge `Learner` read replicas with bounded-staleness reads.
 4. **Compile-Time Deterministic Simulation Testing (DST):**
-   - Zero-overhead static-dispatch `StorageEnv` (`LinuxKernelEnv` monomorphized in `zenond`; `SimulatedEnv` in `zenon-sim` for seeded power-loss, 4 KiB torn-write, and 2PC crash simulation).
+   - Zero-overhead static-dispatch `StorageEnv` & `TopologyNet` (`780` total seeded crash/chaos DST runs: 256 WAL + 24 2PC + 500 Multi-Node Quorum Raft).
 
 ---
 
-## Workspace Layout (8 + 1 Crates)
+## Workspace Layout (9 + 1 Crates)
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`zenon-core`](crates/zenon-core) | Zero-IO vocabulary, strongly typed IDs, `TupleLayout` pre-computed offsets, hardware SSE4.2 CRC32C, lock-free `SpscRing`, `AlignedBuf`/`ScratchArena`, `ZoneMap`/`PreAggregates`/`BloomFilter64` |
+| [`zenon-core`](crates/zenon-core) | Zero-IO vocabulary, strongly typed IDs, `TupleLayout`, hardware SSE4.2 CRC32C, lock-free `SpscRing`, `AlignedBuf`/`ScratchArena`, `ZoneMap`/`PreAggregates`/`BloomFilter64` |
 | [`zenon-env`](crates/zenon-env) | Static-dispatch `StorageEnv`, `LinuxKernelEnv` (`io_uring`, `O_DIRECT`, Fixed Files/Buffers, `PBUF_RING`, `SEND_ZC`), `HugeSlab`, `NetListener` (`SO_REUSEPORT`), core pinning & `SCHED_IDLE`/`IOPRIO_CLASS_IDLE` |
 | [`zenon-wal`](crates/zenon-wal) | Per-Core 64 MiB Segmented WAL (`raft-engine` layout with `(tablet_id, raft_term, tablet_lsn)`), 80% pre-alloc rollover, Group Commit, torn-tail crash recovery, `SCHED_IDLE` segment GC |
-| [`zenon-storage`](crates/zenon-storage) | HugePage Buffer Pool (10% clean runway), Hot-Row B-Tree + 64-bit Undo MVCC, Hash-Prefix + Disjoint Range Auto-Split, Cold-Sealed-PAX + Delete Overlay + Repack/Coalesce, CoW Snapshot manifests |
-| [`zenon-tx`](crates/zenon-tx) | 64-bit HLC, Snapshot Isolation, Single-Tablet Fast Path, Parallel Commits 2PC over SPSC rings, Hybrid Global/Local Secondary Indexes, Incremental Materialized Rollups |
+| [`zenon-topology`](crates/zenon-topology) | Unified `Standalone`/`Quorum`/`LocalAsync` topology engine: Pure Zero-IO `MultiRaftCore`, Pre-Vote, Hot-Standby, Quiescent Raft, Coalesced Heartbeats, Lease Reads, Meta-Raft Tablet `0`, flat RCU `TopologySnapshot`/`TopologyWatch`, `LinuxPeerMesh` (`SEND_ZC` + `PeerAuthenticator`), `PlacementDriver` |
+| [`zenon-storage`](crates/zenon-storage) | HugePage Buffer Pool (10% clean runway), Hot-Row B-Tree + 64-bit Undo MVCC, Hash-Prefix + Disjoint Range Auto-Split, Cold-Sealed-PAX + Delete Overlay + Repack/Coalesce, CoW Snapshots |
+| [`zenon-tx`](crates/zenon-tx) | 64-bit HLC (48-bit ms ≈ 8,919 yr horizon), Snapshot Isolation, Single-Tablet Fast Path, Parallel Commits 2PC over SPSC rings, Hybrid Global/Local Secondary Indexes, Incremental Materialized Rollups |
 | [`zenon-sql`](crates/zenon-sql) | Clean Modern SQL parser, Pre-Bound Planner (`PreAggregateShortcut`, PK/Index fast paths, ZoneMap pushdown), Plan Cache, Expression IR, hand-tuned x86-64 AVX2 SIMD kernels |
 | [`zenon-wire`](crates/zenon-wire) | Isolated PGv3 wire protocol (StartTLS, SCRAM-SHA-256, Simple & Extended Query, Binary/Text, `COPY`, `PrebakedRowDesc`), contiguous `ConnSlab` multiplexer, Preemptive Admission Control |
-| [`zenon-server`](crates/zenon-server) | `zenond` binary, composition root, pinned frontline + `SCHED_IDLE` shadow workers, persistent DDL catalog, HTTP admin/telemetry hooks, PGv3 E2E tests |
-| [`zenon-sim`](crates/zenon-sim) | Dev-only `SimulatedEnv` DST fault injector, PostgreSQL/`pgrust` SQL & Hermitage compatibility suite, Hot-vs-Cold differential oracle, and `zenon_bench` PGv3 benchmark client |
+| [`zenon-server`](crates/zenon-server) | `zenond` binary, N-core `SO_REUSEPORT` lock-free readers, Cross-Connection WAL Group Commit, Zero-Copy `PaxColumn → AVX2`, 3-node Raft runtime + transparent Leader forwarding, HTTP `/topology` & `/transfer-leader` |
+| [`zenon-sim`](crates/zenon-sim) | Dev-only `SimulatedEnv` & `SimulatedCluster` DST fault injectors, PG/`pgrust` SQL & Hermitage compatibility suite, Hot-vs-Cold differential oracle, Elle SI checker, and `zenon_bench` PGv3 benchmark client |
+
+---
+
+## Verified Phase-2 Highlights (Directly Measured on Dual-VM KVM)
+
+Testbed: `velda-obs` → `velda-gw` (`Linux 6.8`, 4 vCPUs pinned disjointly, `host-passthrough`, `virtio-blk cache=none`, strict `fdatasync` / `synchronous_commit = on`):
+
+- **Correctness:** **`59/59` workspace tests pass (`0` warnings)**, **780 DST crash/chaos seeds** (256 WAL + 24 2PC + **500 Multi-Node Quorum Raft** with asymmetric partitions, ±50ms clock skew, node power-loss + WAL recovery), **360 Hot-vs-Cold differential oracle checks**, and **9 formal theorems**.
+- **Phase 2 Standalone (4-Core) vs PostgreSQL 17.12 (`20,000` rows):**
+  - `point_select` (16c): **`62,899 QPS`** (`P50 205 µs`, `P99 897 µs`) vs PG17 `26,908 QPS` (**`2.34× QPS`**, **`-49.2% P99`**).
+  - `point_select` (64c): **`96,636 QPS`** (`P50 419 µs`) vs PG17 `52,953 QPS` (**`1.82× QPS`**, **`2.83× lower P50`**).
+  - `agg_full` (`COUNT/SUM/MIN/MAX`, O(1) Cold-PAX): **`74,529 QPS`** (`P50 198 µs`) vs PG17 `1,893 QPS` (**`39.4× QPS`**).
+  - `agg_filtered` (`WHERE val > 500 GROUP BY bucket`): **`12,469 QPS`** (`P50 0.92 ms`, **IPC `2.49`**, `0.13%` branch-miss, `0.01%` dTLB-miss) vs PG17 `1,231 QPS` (**`10.1× QPS`**).
+  - `mixed` (75% pt / 15% upd / 10% agg): **`17,553 QPS`** (OLTP P99 **`5.87 ms`**) vs PG17 `8,417 QPS` (OLTP P99 `25.41 ms`) — **`2.09× QPS`**, **`4.33× lower OLTP P99`**, only **`68.1 MiB` RSS**.
+- **Phase 2 3-Node Quorum Cluster (`PreSharedKeyAuth` TCP `LinuxPeerMesh`):**
+  - Leader Lease Read (`point_select`, 16c, 0-RTT): **`66,021 QPS`** (`P50 199 µs`, `P99 783 µs`, `0` errors).
+  - Live `kill -9` Leader Failover: **`140.77 ms`** (`HotStandby` elected Leader cleanly in Round 1, zero split-vote).
 
 ---
 
 ## Quickstart
 
-### Requirements
-- Linux **6.1+ / 6.6+** (`x86_64` with SSE4.2 / AVX2 recommended)
-- Rust **1.98+** (Edition 2024)
-- Filesystem supporting `O_DIRECT` (e.g., ext4, xfs, nvme — not `tmpfs`)
-
-### Build & Run
 ```bash
-# Build release binary with x86-64-v3 (AVX2 + SSE4.2 + BMI2)
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond --bin zenon_bench
 
-# Start zenond
-./target/release/zenond \
-  --listen 127.0.0.1:5432 \
-  --data-dir ./zenon_data \
-  --cores 4 \
-  --auth trust \
-  --admin-addr 127.0.0.1:8081
+# Standalone (4 cores)
+./target/release/zenond --topology standalone --listen 127.0.0.1:5432 --data-dir ./zenon_data --cores 4 --auth trust --admin-addr 127.0.0.1:8081
+
+# 3-Node Quorum Cluster (run on 3 nodes with --node-id 1, 2, 3)
+PEERS="1=127.0.0.1:7431:127.0.0.1:5431:voter,2=127.0.0.1:7432:127.0.0.1:5432:hot_standby,3=127.0.0.1:7433:127.0.0.1:5433:voter"
+./target/release/zenond --topology quorum --node-id 1 --listen 127.0.0.1:5431 --peer-listen 127.0.0.1:7431 --peers "$PEERS" --peer-psk secret --data-dir ./n1 --cores 2 --auth trust --admin-addr 127.0.0.1:8081
 ```
-
-### Verify All Tests (Unit + E2E + 280 DST Seeds + PG Compat + Differential Oracle)
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
----
-
-## Verified Phase-1 Highlights
-
-All numbers below are directly measured on hardware (see linked reports for full methodology, PMU tables, and known Phase-1 gaps):
-
-- **Correctness & Durability:** `45/45` workspace tests pass (`0` warnings), **280 seeded DST crash/torn-write runs** (256 WAL + 24 Parallel Commits 2PC), **360 Hot-Row vs Cold-PAX bit-for-bit differential oracle checks**, and full SQL-level Hermitage Snapshot Isolation verification.
-- **x86-64-v3 ASM Audit:** All 6 AVX2 SIMD kernels emit `vpcmpeqq`/`vpcmpgtq`/`vpaddq`/`vmovmskpd`/`vaddpd` with **0 heap allocs, 0 register spills, 0 `div`/`idiv`, 0 `lock`**, and inline SSE4.2 `crc32q` (`0` GOT indirect calls on page checksums).
-- **Dual-VM KVM (`velda-obs` → `velda-gw`, Linux 6.8, `cache=none`, strict `fdatasync`):**
-  - `point_select` (16 conns): **50,050 QPS** (P50 `282 µs`, P99 `792 µs`) vs PostgreSQL 17.12 `26,908 QPS` (**1.86× QPS**, **-55.1% P99**, User IPC **1.35 vs 0.53**, **153× fewer context switches**, **0 CPU migrations**).
-  - `agg_full` (`COUNT/SUM/MIN/MAX`, O(1) Cold-PAX): **62,846 QPS** (P50 `249 µs`) vs PostgreSQL 17.12 `1,893 QPS` (**33.2× faster**).
-  - `agg_filtered` (`WHERE + GROUP BY`): User IPC **3.04**, branch-miss **0.17%**, dTLB miss **0.03%** (Phase-1 single-core baseline — multi-core Morsel & cross-connection group commit are targeted next).
 
 ---
 
 ## Documentation
 
 - [Architecture Blueprint (RFC v1)](docs/ARCHITECTURE.md)
-- [Formal Mathematical Proofs (Theorems 1–6)](docs/FORMAL_PROOFS.md)
-- [x86-64-v3 Assembly Audit](docs/ASM_AUDIT.md)
+- [Formal Mathematical Proofs (Theorems 1–9)](docs/FORMAL_PROOFS.md)
+- [x86-64-v3 Assembly Audit (Phase 1 & 2)](docs/ASM_AUDIT.md)
 - [PostgreSQL & `pgrust` Test Parity Report](docs/TEST_PARITY.md)
 - [Dual-VM KVM Benchmark & Kernel PMU Report](docs/BENCHMARK.md)
 - [Operations & Verification Runbook](docs/RUNBOOK.md)
+- [Phase 3 RFC — `zenon-pool` & Uniform 32 KiB L4 Chunked Streaming](docs/PHASE3_POOL_RFC.md)
 - [Engineering & Coding Style Contract](AGENTS.md)
+
+## Roadmap
+
+- **Phase 1 (Complete):** Linux kernel-native single-node core, Hot-Row/Cold-PAX, Parallel Commits 2PC, AVX2 SIMD, PGv3 wire, DST, ASM audit, KVM PMU.
+- **Phase 2 (Complete):** `zenon-topology` (`Standalone`/`Quorum`/`LocalAsync` Multi-Raft, Hot-Standby failover, Meta-Raft Tablet `0`, 500-seed Network DST, Theorems 7–9) + N-core lock-free readers, Group Commit & Zero-Copy `PaxColumn → AVX2`.
+- **Phase 3 (Next):** `zenon-pool` (adapted from `velda-connection-pool` + Uniform 32 KiB L4 Chunked Streaming & Isolated Per-Core Workers).
+- **Phase 4 (Planned):** `zenon-auth` (mTLS, X25519, Tenant RBAC, `PeerAuthenticator`).
 
 ## License
 

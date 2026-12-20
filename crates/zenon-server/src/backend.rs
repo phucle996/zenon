@@ -2,29 +2,40 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use zenon_core::{
     BucketId, ColDef, ColType, DbId, IndexDef, IndexId, IndexKind, PreAggregates, Result, TableId,
-    TableSchema, TenantId, TxId, VECTOR_BATCH_SIZE, Value, ZenonError, encode_key_into,
-    hash_partition_bucket,
+    TableSchema, TabletId, TenantId, TxId, VECTOR_BATCH_SIZE, Value, ZenonError, decode_tuple,
+    encode_key_into, hash_partition_bucket,
 };
 use zenon_env::StorageEnv;
 use zenon_sql::{
-    BatchCursor, BoundExpr, CatalogProvider, ColumnVector, CompiledPlan, DdlPlan,
-    EvaluatedZonePred, ExecResult, InsertOutcome, NullMask, OutputCol, PartitionSpec, PhysicalPlan,
-    PlanCache, QueryBackend, TxControlPlan, TxExecResult, VectorBatch, execute_plan,
-    plan_sql_cached,
+    AggFuncAst, BatchCursor, BinOpAst, BoundExpr, CatalogProvider, ColumnVector, CompiledPlan,
+    DdlPlan, EvaluatedZonePred, ExecResult, InsertOutcome, NullMask, OutputCol, PartitionSpec,
+    PhysicalPlan, PlanCache, QueryBackend, TxControlPlan, TxExecResult, VectorBatch, ZoneOp,
+    eval_expr, execute_plan, plan_sql_cached, simd_filter_between_i64, simd_filter_eq_i64,
+    simd_filter_ge_i64, simd_filter_gt_i64, simd_filter_lt_i64,
 };
-use zenon_storage::{ColdPaxPage, CowSnapshotManifest, PaxColumn};
+use zenon_storage::{
+    BucketRangeTable, ColdPaxPage, ColdPaxTablet, CowSnapshotManifest, PAX_PAGE_ROWS, PaxColumn,
+    TableStore, Tablet, hash_bytes_u64,
+};
+use zenon_topology::RaftRole;
 use zenon_tx::{MaintenanceReport, RollupDef, TxManager, TxState};
 use zenon_wal::WalConfig;
 use zenon_wire::{FormatCode, PrebakedRowDesc, RowDescField, resolve_format};
 
+use crate::topology_runtime::{LocalRaftView, monotonic_now_ns};
+
 const SERVER_VERSION_STRING: &str = "16.0 (Zenon 0.1.0)";
 const DEFAULT_PLAN_CACHE_CAP: usize = 512;
 const DEFAULT_HASH_BUCKETS: u16 = 4;
+const OVERLAY_SHARDS: usize = 128;
+const DENSE_GROUP_LIMIT: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedCatalog {
@@ -54,6 +65,654 @@ pub struct EngineStats {
     pub tables: usize,
     pub rollups: usize,
     pub active_txs: usize,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+pub(crate) struct WorkerReadMetrics {
+    pub(crate) active_connections: AtomicUsize,
+    pub(crate) queries_executed: AtomicU64,
+    pub(crate) plan_cache_hits: AtomicU64,
+    pub(crate) plan_cache_misses: AtomicU64,
+    pub(crate) plan_cache_entries: AtomicUsize,
+    pub(crate) pre_agg_hits: AtomicU64,
+    pub(crate) pages_pruned: AtomicU64,
+    pub(crate) batches_yielded: AtomicU64,
+}
+
+pub(crate) struct DeferredExecOutcome {
+    pub(crate) result: ExecResult,
+    pub(crate) wal_dirty: bool,
+    pub(crate) full_snapshot_rebuild: bool,
+    pub(crate) dirty_keys: Vec<(TableId, Vec<u8>)>,
+}
+
+pub(crate) enum LocalTryResult {
+    Handled(Result<ExecResult>),
+    NeedsWriter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlClusterKind {
+    ReadOnly,
+    TxBegin,
+    TxCommit,
+    TxRollback,
+    Mutating,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReadGate<'a> {
+    Standalone,
+    Cluster {
+        view: &'a LocalRaftView,
+        max_staleness_ns: u64,
+    },
+}
+
+#[derive(Clone, Default)]
+struct OverlayShard {
+    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+#[derive(Clone)]
+struct HotOverlayMap {
+    shards: Vec<Arc<OverlayShard>>,
+    live_count: usize,
+    total_entries: usize,
+}
+
+impl HotOverlayMap {
+    fn empty() -> Self {
+        let empty_shard = Arc::new(OverlayShard::default());
+        Self {
+            shards: vec![empty_shard; OVERLAY_SHARDS],
+            live_count: 0,
+            total_entries: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.total_entries == 0
+    }
+
+    #[inline(always)]
+    fn has_live(&self) -> bool {
+        self.live_count > 0
+    }
+
+    #[inline]
+    fn get(&self, pk: &[u8]) -> Option<Option<&[u8]>> {
+        if self.total_entries == 0 {
+            return None;
+        }
+        let shard_idx = (hash_bytes_u64(pk) as usize) & (OVERLAY_SHARDS - 1);
+        let entries = &self.shards[shard_idx].entries;
+        if entries.is_empty() {
+            return None;
+        }
+        let pos = entries
+            .binary_search_by(|(k, _)| k.as_slice().cmp(pk))
+            .ok()?;
+        Some(entries[pos].1.as_deref())
+    }
+
+    fn upsert(&mut self, pk: Vec<u8>, val: Option<Vec<u8>>) {
+        let shard_idx = (hash_bytes_u64(&pk) as usize) & (OVERLAY_SHARDS - 1);
+        let shard = Arc::make_mut(&mut self.shards[shard_idx]);
+        match shard
+            .entries
+            .binary_search_by(|(k, _)| k.as_slice().cmp(pk.as_slice()))
+        {
+            Ok(pos) => {
+                let was_live = shard.entries[pos].1.is_some();
+                let now_live = val.is_some();
+                shard.entries[pos].1 = val;
+                if !was_live && now_live {
+                    self.live_count += 1;
+                } else if was_live && !now_live {
+                    self.live_count = self.live_count.saturating_sub(1);
+                }
+            }
+            Err(pos) => {
+                if val.is_some() {
+                    self.live_count += 1;
+                }
+                self.total_entries += 1;
+                shard.entries.insert(pos, (pk, val));
+            }
+        }
+    }
+
+    fn for_each_live<F>(&self, mut f: F)
+    where
+        F: FnMut(&[u8], &[u8]),
+    {
+        if self.live_count == 0 {
+            return;
+        }
+        for shard in &self.shards {
+            if shard.entries.is_empty() {
+                continue;
+            }
+            for (k, v) in &shard.entries {
+                if let Some(payload) = v.as_deref() {
+                    f(k.as_slice(), payload);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TabletSnapshot {
+    pub(crate) cold: Option<Arc<ColdPaxTablet>>,
+    pub(crate) deleted_bits: Arc<Vec<u64>>,
+    pub(crate) total_cold_rows: usize,
+    pub(crate) dead_count: usize,
+    hot_overlay: HotOverlayMap,
+}
+
+impl TabletSnapshot {
+    fn from_tablet(tablet: &Tablet) -> Self {
+        let cold = tablet.cold.clone();
+        let total_cold_rows = tablet.delta.total_cold_rows();
+        let mut deleted_bits = vec![0u64; total_cold_rows.div_ceil(64)];
+        let mut dead_count = 0usize;
+        if tablet.delta.dead_count() > 0 {
+            for idx in 0..total_cold_rows {
+                if tablet.delta.is_deleted(idx) {
+                    deleted_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    dead_count += 1;
+                }
+            }
+        }
+
+        let mut hot_overlay = HotOverlayMap::empty();
+        for (k, meta, payload) in tablet.delta.overlay.scan_raw() {
+            if meta.deleted {
+                hot_overlay.upsert(k.to_vec(), None);
+            } else {
+                hot_overlay.upsert(k.to_vec(), Some(payload.to_vec()));
+            }
+        }
+        for (k, meta, payload) in tablet.hot.scan_raw() {
+            if meta.deleted {
+                hot_overlay.upsert(k.to_vec(), None);
+            } else {
+                hot_overlay.upsert(k.to_vec(), Some(payload.to_vec()));
+            }
+        }
+
+        Self {
+            cold,
+            deleted_bits: Arc::new(deleted_bits),
+            total_cold_rows,
+            dead_count,
+            hot_overlay,
+        }
+    }
+
+    #[inline(always)]
+    fn is_cold_deleted(&self, global_row_idx: usize) -> bool {
+        if self.dead_count == 0 || global_row_idx >= self.total_cold_rows {
+            return false;
+        }
+        (self.deleted_bits[global_row_idx >> 6] & (1u64 << (global_row_idx & 63))) != 0
+    }
+
+    #[inline]
+    fn page_dead_count(&self, page_idx: usize, row_count: usize) -> usize {
+        if self.dead_count == 0 || row_count == 0 {
+            return 0;
+        }
+        let start_word = (page_idx * PAX_PAGE_ROWS) >> 6;
+        let full_words = row_count >> 6;
+        let rem_bits = row_count & 63;
+        let mut count = 0usize;
+        for w in 0..full_words {
+            if let Some(&word) = self.deleted_bits.get(start_word + w) {
+                count += word.count_ones() as usize;
+            }
+        }
+        if rem_bits > 0
+            && let Some(&word) = self.deleted_bits.get(start_word + full_words)
+        {
+            let mask = (1u64 << rem_bits) - 1;
+            count += (word & mask).count_ones() as usize;
+        }
+        count
+    }
+
+    fn mark_cold_deleted(&mut self, global_row_idx: usize) {
+        if global_row_idx >= self.total_cold_rows {
+            return;
+        }
+        let word = global_row_idx >> 6;
+        let mask = 1u64 << (global_row_idx & 63);
+        if (self.deleted_bits[word] & mask) != 0 {
+            return;
+        }
+        let bits = Arc::make_mut(&mut self.deleted_bits);
+        bits[word] |= mask;
+        self.dead_count += 1;
+    }
+
+    #[inline]
+    fn is_pure_clean_cold(&self) -> bool {
+        self.dead_count == 0
+            && self.hot_overlay.is_empty()
+            && self.cold.as_ref().is_some_and(|c| c.all_visible)
+    }
+
+    fn lookup_row(&self, schema: &TableSchema, pk_bytes: &[u8]) -> Result<Option<Vec<Value>>> {
+        if let Some(entry) = self.hot_overlay.get(pk_bytes) {
+            return match entry {
+                Some(payload) => Ok(Some(decode_tuple(schema, payload)?)),
+                None => Ok(None),
+            };
+        }
+        let Some(cold) = self.cold.as_ref() else {
+            return Ok(None);
+        };
+        let Some((page_idx, row_in_page, global_idx)) = cold.find_row_by_key(pk_bytes) else {
+            return Ok(None);
+        };
+        if self.is_cold_deleted(global_idx) {
+            return Ok(None);
+        }
+        Ok(Some(cold.decode_row(schema, page_idx, row_in_page)))
+    }
+}
+
+type IndexKeyMap = HashMap<Vec<u8>, Vec<Vec<u8>>>;
+
+#[derive(Clone)]
+pub(crate) struct TableSnapshot {
+    pub(crate) schema: TableSchema,
+    pub(crate) buckets: Vec<BucketRangeTable>,
+    pub(crate) tablets: HashMap<TabletId, Arc<TabletSnapshot>>,
+    pub(crate) pre_aggregates: Option<Vec<PreAggregates>>,
+    pub(crate) indexes: HashMap<IndexId, Arc<IndexKeyMap>>,
+}
+
+impl TableSnapshot {
+    fn from_store(store: &TableStore) -> Self {
+        let mut tablets = HashMap::with_capacity(store.tablet_count());
+        for tablet in store.tablets_iter() {
+            tablets.insert(tablet.id, Arc::new(TabletSnapshot::from_tablet(tablet)));
+        }
+        let mut snap = Self {
+            schema: store.schema.clone(),
+            buckets: store.buckets.clone(),
+            tablets,
+            pre_aggregates: None,
+            indexes: HashMap::new(),
+        };
+        snap.pre_aggregates = snap.compute_pre_aggregates();
+        if !snap.schema.indexes.is_empty() {
+            snap.rebuild_indexes();
+        }
+        snap
+    }
+
+    fn compute_pre_aggregates(&self) -> Option<Vec<PreAggregates>> {
+        if self.tablets.is_empty() {
+            return None;
+        }
+        let col_count = self.schema.cols.len();
+        let mut combined = vec![PreAggregates::default(); col_count];
+        for tablet in self.tablets.values() {
+            if !tablet.is_pure_clean_cold() {
+                return None;
+            }
+            let cold = tablet.cold.as_ref()?;
+            for (dst, src) in combined.iter_mut().zip(cold.tablet_pre_aggregates.iter()) {
+                dst.merge(src);
+            }
+        }
+        Some(combined)
+    }
+
+    fn rebuild_indexes(&mut self) {
+        self.indexes.clear();
+        if self.schema.indexes.is_empty() {
+            return;
+        }
+        let mut maps: HashMap<IndexId, IndexKeyMap> =
+            HashMap::with_capacity(self.schema.indexes.len());
+        for idx in &self.schema.indexes {
+            maps.insert(idx.id, HashMap::new());
+        }
+        for tablet in self.tablets.values() {
+            if let Some(cold) = tablet.cold.as_ref() {
+                for (page_idx, page) in cold.pages.iter().enumerate() {
+                    let base = page_idx * PAX_PAGE_ROWS;
+                    for r in 0..page.row_count {
+                        if tablet.is_cold_deleted(base + r) {
+                            continue;
+                        }
+                        let row = page.decode_row(&self.schema, r);
+                        let pk = &page.pk_keys[r];
+                        for idx in &self.schema.indexes {
+                            let prefix = extract_key_bytes(&idx.cols, &row);
+                            maps.get_mut(&idx.id)
+                                .unwrap()
+                                .entry(prefix)
+                                .or_default()
+                                .push(pk.clone());
+                        }
+                    }
+                }
+            }
+            tablet.hot_overlay.for_each_live(|pk, payload| {
+                if let Ok(row) = decode_tuple(&self.schema, payload) {
+                    for idx in &self.schema.indexes {
+                        let prefix = extract_key_bytes(&idx.cols, &row);
+                        maps.get_mut(&idx.id)
+                            .unwrap()
+                            .entry(prefix)
+                            .or_default()
+                            .push(pk.to_vec());
+                    }
+                }
+            });
+        }
+        for (id, map) in maps {
+            self.indexes.insert(id, Arc::new(map));
+        }
+    }
+
+    #[inline]
+    fn route_tablet(&self, part_bytes: &[u8], pk_bytes: &[u8]) -> TabletId {
+        let bucket = if self.schema.pure_range {
+            0usize
+        } else {
+            hash_partition_bucket(part_bytes, self.schema.bucket_count).0 as usize
+        };
+        self.buckets[bucket].route_pk(pk_bytes)
+    }
+
+    fn lookup_pk_values(&self, pk_values: &[Value]) -> Result<Option<Vec<Value>>> {
+        let mut pk_bytes = Vec::with_capacity(32);
+        encode_key_into(pk_values, &mut pk_bytes);
+        if let Some(part_bytes) = derive_part_key_from_pk(&self.schema, pk_values, &pk_bytes) {
+            let tid = self.route_tablet(&part_bytes, &pk_bytes);
+            if let Some(tablet) = self.tablets.get(&tid) {
+                return tablet.lookup_row(&self.schema, &pk_bytes);
+            }
+            return Ok(None);
+        }
+        self.lookup_pk_bytes(&pk_bytes)
+    }
+
+    fn lookup_pk_bytes(&self, pk_bytes: &[u8]) -> Result<Option<Vec<Value>>> {
+        if self.schema.pure_range || self.schema.layout.partition_cols == self.schema.layout.pk_cols
+        {
+            let tid = self.route_tablet(pk_bytes, pk_bytes);
+            if let Some(tablet) = self.tablets.get(&tid) {
+                return tablet.lookup_row(&self.schema, pk_bytes);
+            }
+            return Ok(None);
+        }
+        for bucket in &self.buckets {
+            let tid = bucket.route_pk(pk_bytes);
+            if let Some(tablet) = self.tablets.get(&tid)
+                && let Some(row) = tablet.lookup_row(&self.schema, pk_bytes)?
+            {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    fn tablets_for_bucket(&self, bucket: Option<BucketId>) -> Vec<&TabletSnapshot> {
+        match bucket {
+            Some(b) => {
+                let mut v = Vec::new();
+                if let Some(brt) = self.buckets.get(b.0 as usize) {
+                    for r in &brt.ranges {
+                        if let Some(t) = self.tablets.get(&r.tablet_id) {
+                            v.push(t.as_ref());
+                        }
+                    }
+                }
+                v
+            }
+            None => self.tablets.values().map(Arc::as_ref).collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RollupSnapshot {
+    pub(crate) def: RollupDef,
+    pub(crate) groups: Vec<(Vec<Value>, PreAggregates)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadSnapshot {
+    pub(crate) by_name: HashMap<String, TableId>,
+    pub(crate) tables: HashMap<TableId, Arc<TableSnapshot>>,
+    pub(crate) rollups: HashMap<String, Arc<RollupSnapshot>>,
+    pub(crate) epoch: u64,
+    pub(crate) last_tx_id: TxId,
+}
+
+impl ReadSnapshot {
+    pub(crate) fn empty() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            tables: HashMap::new(),
+            rollups: HashMap::new(),
+            epoch: 1,
+            last_tx_id: TxId(1),
+        }
+    }
+}
+
+impl CatalogProvider for ReadSnapshot {
+    fn table_by_name(&self, name: &str) -> Option<&TableSchema> {
+        let id = self.by_name.get(&name.to_ascii_lowercase())?;
+        self.tables.get(id).map(|t| &t.schema)
+    }
+
+    fn table_by_id(&self, id: TableId) -> Option<&TableSchema> {
+        self.tables.get(&id).map(|t| &t.schema)
+    }
+
+    fn schema_epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+struct SnapshotBackend<'a> {
+    snap: &'a ReadSnapshot,
+    metrics: &'a WorkerReadMetrics,
+}
+
+impl CatalogProvider for SnapshotBackend<'_> {
+    fn table_by_name(&self, name: &str) -> Option<&TableSchema> {
+        self.snap.table_by_name(name)
+    }
+
+    fn table_by_id(&self, id: TableId) -> Option<&TableSchema> {
+        self.snap.table_by_id(id)
+    }
+
+    fn schema_epoch(&self) -> u64 {
+        self.snap.schema_epoch()
+    }
+}
+
+impl QueryBackend for SnapshotBackend<'_> {
+    type ScanCursor<'a>
+        = ZenonScanCursor
+    where
+        Self: 'a;
+
+    fn pre_aggregates(&self, table_id: TableId, col_idx: Option<u16>) -> Option<PreAggregates> {
+        let table = self.snap.tables.get(&table_id)?;
+        let pre = table.pre_aggregates.as_ref()?;
+        let pa = *pre.get(col_idx.unwrap_or(0) as usize)?;
+        self.metrics.pre_agg_hits.fetch_add(1, Ordering::Relaxed);
+        Some(pa)
+    }
+
+    fn pk_lookup(&self, table_id: TableId, pk_values: &[Value]) -> Result<Option<Vec<Value>>> {
+        let table = self
+            .snap
+            .tables
+            .get(&table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
+        table.lookup_pk_values(pk_values)
+    }
+
+    fn index_lookup(
+        &self,
+        table_id: TableId,
+        index_id: IndexId,
+        _is_local: bool,
+        _bucket: Option<BucketId>,
+        key_values: &[Value],
+    ) -> Result<Vec<Vec<Value>>> {
+        let table = self
+            .snap
+            .tables
+            .get(&table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
+        let Some(idx_map) = table.indexes.get(&index_id) else {
+            return Ok(Vec::new());
+        };
+        let mut prefix = Vec::with_capacity(32);
+        encode_key_into(key_values, &mut prefix);
+        let Some(pks) = idx_map.get(&prefix) else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::with_capacity(pks.len());
+        for pk_bytes in pks {
+            if let Some(row) = table.lookup_pk_bytes(pk_bytes)? {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    fn open_scan<'a>(
+        &'a self,
+        table_id: TableId,
+        bucket: Option<BucketId>,
+        zone_preds: &[EvaluatedZonePred],
+    ) -> Result<Self::ScanCursor<'a>> {
+        let table = self
+            .snap
+            .tables
+            .get(&table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
+        let schema = &table.schema;
+        let col_types: Vec<ColType> = schema.cols.iter().map(|c| c.col_type).collect();
+        let target_tablets = table.tablets_for_bucket(bucket);
+
+        let mut batches = Vec::new();
+        let mut hot_rows: Vec<Vec<Value>> = Vec::new();
+        let mut pruned_pages = 0u64;
+
+        for tablet in target_tablets {
+            if let Some(cold) = tablet.cold.as_ref() {
+                for (page_idx, page) in cold.pages.iter().enumerate() {
+                    if page.row_count == 0 {
+                        continue;
+                    }
+                    let pruned = zone_preds
+                        .iter()
+                        .any(|zp| !zp.may_match(&page.zone_maps[zp.col_idx as usize]));
+                    if pruned {
+                        pruned_pages += 1;
+                        continue;
+                    }
+                    let dead_in_page = tablet.page_dead_count(page_idx, page.row_count);
+                    if dead_in_page >= page.row_count {
+                        continue;
+                    }
+                    let base = page_idx * PAX_PAGE_ROWS;
+                    match pax_page_live_sel(
+                        page,
+                        dead_in_page,
+                        |r| tablet.is_cold_deleted(base + r),
+                        zone_preds,
+                    ) {
+                        PageSelResult::Empty => continue,
+                        PageSelResult::AllLive => {
+                            batches.push(pax_page_to_batch_direct(page, &col_types, None)?);
+                        }
+                        PageSelResult::Selected(sel) => {
+                            batches.push(pax_page_to_batch_direct(page, &col_types, Some(sel))?);
+                        }
+                    }
+                }
+            }
+
+            if tablet.hot_overlay.has_live() {
+                let mut decode_err: Option<ZenonError> = None;
+                tablet.hot_overlay.for_each_live(|_pk, payload| {
+                    if decode_err.is_some() {
+                        return;
+                    }
+                    match decode_tuple(schema, payload) {
+                        Ok(row) => hot_rows.push(row),
+                        Err(e) => decode_err = Some(e),
+                    }
+                });
+                if let Some(e) = decode_err {
+                    return Err(e);
+                }
+            }
+        }
+
+        if pruned_pages > 0 {
+            self.metrics
+                .pages_pruned
+                .fetch_add(pruned_pages, Ordering::Relaxed);
+        }
+
+        for chunk in hot_rows.chunks(VECTOR_BATCH_SIZE) {
+            batches.push(VectorBatch::from_rows(&col_types, chunk)?);
+        }
+
+        Ok(ZenonScanCursor {
+            batches: batches.into_iter(),
+        })
+    }
+
+    fn cooperative_yield(&self) {
+        self.metrics.batches_yielded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn insert_row(&mut self, _table_id: TableId, _row: Vec<Value>) -> Result<InsertOutcome> {
+        Err(ZenonError::InvalidArg("read-only snapshot backend".into()))
+    }
+
+    fn update_row(
+        &mut self,
+        _table_id: TableId,
+        _old_pk: &[Value],
+        _new_row: Vec<Value>,
+    ) -> Result<Vec<Value>> {
+        Err(ZenonError::InvalidArg("read-only snapshot backend".into()))
+    }
+
+    fn delete_row(&mut self, _table_id: TableId, _pk: &[Value]) -> Result<bool> {
+        Err(ZenonError::InvalidArg("read-only snapshot backend".into()))
+    }
+
+    fn exec_ddl(&mut self, _ddl: &DdlPlan) -> Result<String> {
+        Err(ZenonError::InvalidArg("read-only snapshot backend".into()))
+    }
+
+    fn exec_tx(&mut self, _tx: &TxControlPlan) -> Result<TxExecResult> {
+        Err(ZenonError::InvalidArg("read-only snapshot backend".into()))
+    }
 }
 
 struct Catalog {
@@ -136,6 +795,7 @@ pub struct ZenonEngine<E: StorageEnv> {
     row_desc_cache: HashMap<u64, PrebakedRowDesc>,
     active_tx: Option<TxId>,
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
+    tx_dirty_keys: HashMap<TxId, Vec<(TableId, Vec<u8>)>>,
     session_vars: HashMap<String, String>,
     queries_executed: u64,
     pre_agg_hits: Cell<u64>,
@@ -198,20 +858,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
         catalog.rollups = deferred_rollups;
 
-        let mut session_vars = HashMap::new();
-        session_vars.insert("server_version".into(), SERVER_VERSION_STRING.into());
-        session_vars.insert("server_version_num".into(), "160000".into());
-        session_vars.insert("transaction_isolation".into(), "repeatable read".into());
-        session_vars.insert("standard_conforming_strings".into(), "on".into());
-        session_vars.insert("server_encoding".into(), "UTF8".into());
-        session_vars.insert("client_encoding".into(), "UTF8".into());
-        session_vars.insert("datestyle".into(), "ISO, MDY".into());
-        session_vars.insert("timezone".into(), "UTC".into());
-        session_vars.insert("integer_datetimes".into(), "on".into());
-        session_vars.insert("extra_float_digits".into(), "1".into());
-        session_vars.insert("application_name".into(), String::new());
-        session_vars.insert("search_path".into(), "public".into());
-        session_vars.insert("max_identifier_length".into(), "63".into());
+        let session_vars = default_session_vars_map();
 
         Ok(Self {
             tx_mgr,
@@ -221,6 +868,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             row_desc_cache: HashMap::new(),
             active_tx: None,
             tx_dirty_tables: HashMap::new(),
+            tx_dirty_keys: HashMap::new(),
             session_vars,
             queries_executed: 0,
             pre_agg_hits: Cell::new(0),
@@ -243,6 +891,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
     pub fn abort_tx(&mut self, tx_id: TxId) {
         self.tx_dirty_tables.remove(&tx_id);
+        self.tx_dirty_keys.remove(&tx_id);
         let _ = self.tx_mgr.abort_tx(tx_id);
     }
 
@@ -255,21 +904,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
         cols: &[OutputCol],
         result_formats: &[FormatCode],
     ) -> &PrebakedRowDesc {
-        let key = hash_row_desc_key(self.catalog.epoch, cols, result_formats);
-        self.row_desc_cache.entry(key).or_insert_with(|| {
-            let fields: Vec<RowDescField> = cols
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    RowDescField::new(
-                        c.name.clone(),
-                        c.col_type,
-                        resolve_format(result_formats, i),
-                    )
-                })
-                .collect();
-            PrebakedRowDesc::bake(&fields)
-        })
+        prebaked_row_desc_cached(
+            &mut self.row_desc_cache,
+            self.catalog.epoch,
+            cols,
+            result_formats,
+        )
     }
 
     pub fn prepare_statement(
@@ -277,32 +917,13 @@ impl<E: StorageEnv> ZenonEngine<E> {
         sql: &str,
         client_param_oids: &[u32],
     ) -> Result<PreparedPlanInfo> {
-        let trimmed = strip_trailing_semis(sql);
-        if trimmed.is_empty() {
-            return Ok(PreparedPlanInfo {
-                param_oids: Vec::new(),
-                output_cols: Vec::new(),
-            });
-        }
-        if let Some(res) = self.try_probe_query(trimmed, None) {
-            return Ok(PreparedPlanInfo {
-                param_oids: client_param_oids.to_vec(),
-                output_cols: res.columns,
-            });
-        }
-        let compiled = plan_sql_cached(&self.catalog, &mut self.plan_cache, trimmed)?;
-        let param_oids = resolve_param_oids(&compiled.plan, client_param_oids);
-        let output_cols = match &compiled.plan {
-            PhysicalPlan::TxControl(TxControlPlan::Show { key }) => vec![OutputCol {
-                name: key.to_ascii_lowercase(),
-                col_type: ColType::Text,
-            }],
-            _ => compiled.output_cols,
-        };
-        Ok(PreparedPlanInfo {
-            param_oids,
-            output_cols,
-        })
+        prepare_statement_with_catalog(
+            &self.catalog,
+            &mut self.plan_cache,
+            sql,
+            client_param_oids,
+            self.tx_mgr.hlc().current(),
+        )
     }
 
     pub fn execute_sql_statement(
@@ -311,99 +932,213 @@ impl<E: StorageEnv> ZenonEngine<E> {
         sql: &str,
         params: &[Value],
     ) -> Result<ExecResult> {
+        let outcome = self.execute_sql_statement_inner(conn_tx, sql, params, true)?;
+        Ok(outcome.result)
+    }
+
+    pub(crate) fn execute_sql_statement_deferred(
+        &mut self,
+        conn_tx: &mut Option<TxId>,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<DeferredExecOutcome> {
+        self.execute_sql_statement_inner(conn_tx, sql, params, false)
+    }
+
+    pub(crate) fn flush_wal_group_commit(&mut self) -> Result<()> {
+        self.tx_mgr.wal_mut().flush_group_commit(true)?;
+        Ok(())
+    }
+
+    pub(crate) fn classify_sql(&mut self, sql: &str) -> SqlClusterKind {
+        let trimmed = strip_trailing_semis(sql);
+        if trimmed.is_empty()
+            || try_probe_query_common(trimmed, None, self.tx_mgr.hlc().current()).is_some()
+            || self.try_select_rollup(trimmed).is_some()
+        {
+            return SqlClusterKind::ReadOnly;
+        }
+        match plan_sql_cached(&self.catalog, &mut self.plan_cache, trimmed) {
+            Ok(compiled) => match &compiled.plan {
+                PhysicalPlan::TxControl(TxControlPlan::Begin { .. }) => SqlClusterKind::TxBegin,
+                PhysicalPlan::TxControl(TxControlPlan::Commit) => SqlClusterKind::TxCommit,
+                PhysicalPlan::TxControl(TxControlPlan::Rollback) => SqlClusterKind::TxRollback,
+                PhysicalPlan::TxControl(TxControlPlan::Set { .. } | TxControlPlan::Show { .. }) => {
+                    SqlClusterKind::ReadOnly
+                }
+                plan if is_read_only_plan(plan) => SqlClusterKind::ReadOnly,
+                _ => SqlClusterKind::Mutating,
+            },
+            Err(_) => {
+                if looks_like_write_sql(trimmed) {
+                    SqlClusterKind::Mutating
+                } else {
+                    SqlClusterKind::ReadOnly
+                }
+            }
+        }
+    }
+
+    fn execute_sql_statement_inner(
+        &mut self,
+        conn_tx: &mut Option<TxId>,
+        sql: &str,
+        params: &[Value],
+        sync_wal: bool,
+    ) -> Result<DeferredExecOutcome> {
         let trimmed = strip_trailing_semis(sql);
         if trimmed.is_empty() {
-            return Ok(ExecResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                rows_affected: 0,
-                command_tag: String::new(),
-                batches_yielded: 0,
+            return Ok(DeferredExecOutcome {
+                result: ExecResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    rows_affected: 0,
+                    command_tag: String::new(),
+                    batches_yielded: 0,
+                },
+                wal_dirty: false,
+                full_snapshot_rebuild: false,
+                dirty_keys: Vec::new(),
             });
         }
 
         self.queries_executed += 1;
 
-        if let Some(probe_res) = self.try_probe_query(trimmed, *conn_tx) {
-            return Ok(probe_res);
+        if let Some(probe_res) =
+            try_probe_query_common(trimmed, *conn_tx, self.tx_mgr.hlc().current())
+        {
+            return Ok(DeferredExecOutcome {
+                result: probe_res,
+                wal_dirty: false,
+                full_snapshot_rebuild: false,
+                dirty_keys: Vec::new(),
+            });
         }
 
         if let Some(rollup_res) = self.try_select_rollup(trimmed) {
-            return rollup_res;
+            return Ok(DeferredExecOutcome {
+                result: rollup_res?,
+                wal_dirty: false,
+                full_snapshot_rebuild: false,
+                dirty_keys: Vec::new(),
+            });
         }
 
         let compiled = match plan_sql_cached(&self.catalog, &mut self.plan_cache, trimmed) {
             Ok(c) => c,
             Err(e) => {
-                if let Some(set_res) = self.try_lenient_set(trimmed) {
-                    return Ok(set_res);
+                if let Some(set_res) = try_lenient_set_map(&mut self.session_vars, trimmed) {
+                    return Ok(DeferredExecOutcome {
+                        result: set_res,
+                        wal_dirty: false,
+                        full_snapshot_rebuild: false,
+                        dirty_keys: Vec::new(),
+                    });
                 }
                 return Err(e);
             }
         };
 
-        self.execute_compiled(conn_tx, &compiled, params)
+        self.execute_compiled_inner(conn_tx, &compiled, params, sync_wal)
     }
 
-    fn execute_compiled(
+    fn execute_compiled_inner(
         &mut self,
         conn_tx: &mut Option<TxId>,
         compiled: &CompiledPlan,
         params: &[Value],
-    ) -> Result<ExecResult> {
+        sync_wal: bool,
+    ) -> Result<DeferredExecOutcome> {
         match &compiled.plan {
             PhysicalPlan::TxControl(tx_ctrl) => match tx_ctrl {
                 TxControlPlan::Begin { .. } => {
                     if conn_tx.is_none() {
                         *conn_tx = Some(self.tx_mgr.begin_tx());
                     }
-                    Ok(ExecResult {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        rows_affected: 0,
-                        command_tag: "BEGIN".into(),
-                        batches_yielded: 0,
+                    Ok(DeferredExecOutcome {
+                        result: ExecResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: "BEGIN".into(),
+                            batches_yielded: 0,
+                        },
+                        wal_dirty: false,
+                        full_snapshot_rebuild: false,
+                        dirty_keys: Vec::new(),
                     })
                 }
                 TxControlPlan::Commit => {
+                    let mut wal_dirty = false;
+                    let mut dirty_keys = Vec::new();
                     if let Some(tx_id) = conn_tx.take() {
                         self.tx_dirty_tables.remove(&tx_id);
-                        self.tx_mgr.commit_tx(tx_id)?;
+                        dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
+                        if sync_wal {
+                            self.tx_mgr.commit_tx(tx_id)?;
+                        } else {
+                            self.tx_mgr.commit_tx_deferred(tx_id)?;
+                            wal_dirty = !dirty_keys.is_empty();
+                        }
                     }
-                    Ok(ExecResult {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        rows_affected: 0,
-                        command_tag: "COMMIT".into(),
-                        batches_yielded: 0,
+                    Ok(DeferredExecOutcome {
+                        result: ExecResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: "COMMIT".into(),
+                            batches_yielded: 0,
+                        },
+                        wal_dirty,
+                        full_snapshot_rebuild: false,
+                        dirty_keys,
                     })
                 }
                 TxControlPlan::Rollback => {
                     if let Some(tx_id) = conn_tx.take() {
                         self.tx_dirty_tables.remove(&tx_id);
+                        self.tx_dirty_keys.remove(&tx_id);
                         let _ = self.tx_mgr.abort_tx(tx_id);
                     }
-                    Ok(ExecResult {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        rows_affected: 0,
-                        command_tag: "ROLLBACK".into(),
-                        batches_yielded: 0,
+                    Ok(DeferredExecOutcome {
+                        result: ExecResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: "ROLLBACK".into(),
+                            batches_yielded: 0,
+                        },
+                        wal_dirty: false,
+                        full_snapshot_rebuild: false,
+                        dirty_keys: Vec::new(),
                     })
                 }
                 _ => {
                     let r = self.exec_tx(tx_ctrl)?;
                     let count = r.rows.len() as u64;
-                    Ok(ExecResult {
-                        columns: r.columns,
-                        rows: r.rows,
-                        rows_affected: count,
-                        command_tag: r.command_tag,
-                        batches_yielded: 0,
+                    Ok(DeferredExecOutcome {
+                        result: ExecResult {
+                            columns: r.columns,
+                            rows: r.rows,
+                            rows_affected: count,
+                            command_tag: r.command_tag,
+                            batches_yielded: 0,
+                        },
+                        wal_dirty: false,
+                        full_snapshot_rebuild: false,
+                        dirty_keys: Vec::new(),
                     })
                 }
             },
-            PhysicalPlan::Ddl(_) => execute_plan(self, &compiled.plan, params),
+            PhysicalPlan::Ddl(_) => {
+                let result = execute_plan(self, &compiled.plan, params)?;
+                Ok(DeferredExecOutcome {
+                    result,
+                    wal_dirty: false,
+                    full_snapshot_rebuild: true,
+                    dirty_keys: Vec::new(),
+                })
+            }
             _ => {
                 let (tx_id, auto_commit) = match *conn_tx {
                     Some(tx) => (tx, false),
@@ -415,10 +1150,22 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
                 if auto_commit {
                     self.tx_dirty_tables.remove(&tx_id);
+                    let dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
                     match exec_res {
                         Ok(res) => {
-                            self.tx_mgr.commit_tx(tx_id)?;
-                            Ok(res)
+                            let wal_dirty = if sync_wal {
+                                self.tx_mgr.commit_tx(tx_id)?;
+                                false
+                            } else {
+                                self.tx_mgr.commit_tx_deferred(tx_id)?;
+                                !dirty_keys.is_empty()
+                            };
+                            Ok(DeferredExecOutcome {
+                                result: res,
+                                wal_dirty,
+                                full_snapshot_rebuild: false,
+                                dirty_keys,
+                            })
                         }
                         Err(e) => {
                             let _ = self.tx_mgr.abort_tx(tx_id);
@@ -426,10 +1173,193 @@ impl<E: StorageEnv> ZenonEngine<E> {
                         }
                     }
                 } else {
-                    exec_res
+                    Ok(DeferredExecOutcome {
+                        result: exec_res?,
+                        wal_dirty: false,
+                        full_snapshot_rebuild: false,
+                        dirty_keys: Vec::new(),
+                    })
                 }
             }
         }
+    }
+
+    pub(crate) fn build_read_snapshot(&self) -> ReadSnapshot {
+        let mut tables = HashMap::with_capacity(self.catalog.by_id.len());
+        for &tid in self.catalog.by_id.keys() {
+            if let Some(store) = self.tx_mgr.table(tid) {
+                tables.insert(tid, Arc::new(TableSnapshot::from_store(store)));
+            }
+        }
+        let mut rollups = HashMap::with_capacity(self.catalog.rollups.len());
+        for def in &self.catalog.rollups {
+            if let Some(rstore) = self.tx_mgr.rollup(&def.name) {
+                rollups.insert(
+                    def.name.clone(),
+                    Arc::new(RollupSnapshot {
+                        def: def.clone(),
+                        groups: rstore.query_all(),
+                    }),
+                );
+            }
+        }
+        ReadSnapshot {
+            by_name: self.catalog.by_name.clone(),
+            tables,
+            rollups,
+            epoch: self.catalog.epoch,
+            last_tx_id: self.tx_mgr.hlc().current(),
+        }
+    }
+
+    pub(crate) fn apply_dirty_keys_to_snapshot(
+        &self,
+        base: &ReadSnapshot,
+        dirty_keys: &[(TableId, Vec<u8>)],
+    ) -> ReadSnapshot {
+        if dirty_keys.is_empty() {
+            let mut next = base.clone();
+            next.last_tx_id = self.tx_mgr.hlc().current();
+            return next;
+        }
+
+        let mut next = base.clone();
+        next.last_tx_id = self.tx_mgr.hlc().current();
+
+        let mut grouped: HashMap<TableId, Vec<&[u8]>> = HashMap::new();
+        for (tid, pk) in dirty_keys {
+            grouped.entry(*tid).or_default().push(pk.as_slice());
+        }
+
+        for (table_id, pks) in grouped {
+            let Some(store) = self.tx_mgr.table(table_id) else {
+                continue;
+            };
+            let needs_full = match next.tables.get(&table_id) {
+                None => true,
+                Some(ts) => ts.buckets != store.buckets || ts.tablets.len() != store.tablet_count(),
+            };
+            if needs_full {
+                next.tables
+                    .insert(table_id, Arc::new(TableSnapshot::from_store(store)));
+                continue;
+            }
+
+            let table_arc = next.tables.get_mut(&table_id).unwrap();
+            let table_snap = Arc::make_mut(table_arc);
+            let has_indexes = !table_snap.schema.indexes.is_empty();
+            let mut seen_pks: HashSet<&[u8]> = HashSet::with_capacity(pks.len());
+
+            for pk_bytes in pks {
+                if !seen_pks.insert(pk_bytes) {
+                    continue;
+                }
+                let old_row = if has_indexes {
+                    table_snap.lookup_pk_bytes(pk_bytes).ok().flatten()
+                } else {
+                    None
+                };
+
+                let target_tid = find_tablet_for_pk(store, pk_bytes);
+                let Some(tablet_id) = target_tid else {
+                    continue;
+                };
+                let Some(src_tablet) = store.tablet(tablet_id) else {
+                    continue;
+                };
+
+                let latest_val = if let Some((meta, payload)) = src_tablet.hot.get_raw(pk_bytes) {
+                    if meta.deleted {
+                        Some(None)
+                    } else {
+                        Some(Some(payload.to_vec()))
+                    }
+                } else if let Some((meta, payload)) = src_tablet.delta.overlay.get_raw(pk_bytes) {
+                    if meta.deleted {
+                        Some(None)
+                    } else {
+                        Some(Some(payload.to_vec()))
+                    }
+                } else {
+                    None
+                };
+
+                let new_row = if has_indexes {
+                    match &latest_val {
+                        Some(Some(payload)) => decode_tuple(&table_snap.schema, payload).ok(),
+                        Some(None) => None,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(tab_arc) = table_snap.tablets.get_mut(&tablet_id) {
+                    let cold_changed = match (&tab_arc.cold, &src_tablet.cold) {
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    if cold_changed {
+                        *tab_arc = Arc::new(TabletSnapshot::from_tablet(src_tablet));
+                    } else if let Some(val) = latest_val {
+                        let tab = Arc::make_mut(tab_arc);
+                        if let Some((_, _, global_idx)) =
+                            tab.cold.as_ref().and_then(|c| c.find_row_by_key(pk_bytes))
+                            && src_tablet.delta.is_deleted(global_idx)
+                        {
+                            tab.mark_cold_deleted(global_idx);
+                        }
+                        tab.hot_overlay.upsert(pk_bytes.to_vec(), val);
+                    }
+                }
+
+                if has_indexes {
+                    for idx in &table_snap.schema.indexes {
+                        let old_prefix = old_row.as_ref().map(|r| extract_key_bytes(&idx.cols, r));
+                        let new_prefix = new_row.as_ref().map(|r| extract_key_bytes(&idx.cols, r));
+                        if old_prefix == new_prefix {
+                            continue;
+                        }
+                        if let Some(idx_arc) = table_snap.indexes.get_mut(&idx.id) {
+                            let idx_map = Arc::make_mut(idx_arc);
+                            if let Some(op) = old_prefix
+                                && let Some(list) = idx_map.get_mut(&op)
+                            {
+                                list.retain(|k| k.as_slice() != pk_bytes);
+                                if list.is_empty() {
+                                    idx_map.remove(&op);
+                                }
+                            }
+                            if let Some(np) = new_prefix {
+                                let list = idx_map.entry(np).or_default();
+                                if !list.iter().any(|k| k.as_slice() == pk_bytes) {
+                                    list.push(pk_bytes.to_vec());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            table_snap.pre_aggregates = None;
+        }
+
+        if !self.catalog.rollups.is_empty() {
+            for def in &self.catalog.rollups {
+                if let Some(rstore) = self.tx_mgr.rollup(&def.name) {
+                    next.rollups.insert(
+                        def.name.clone(),
+                        Arc::new(RollupSnapshot {
+                            def: def.clone(),
+                            groups: rstore.query_all(),
+                        }),
+                    );
+                }
+            }
+        }
+
+        next
     }
 
     pub fn seal_table(&mut self, table_name: &str) -> Result<usize> {
@@ -525,106 +1455,21 @@ impl<E: StorageEnv> ZenonEngine<E> {
         atomic_write_file(&snap_dir.join(filename), json.as_bytes())
     }
 
-    fn mark_tx_dirty(&mut self, tx_id: TxId, table_id: TableId) {
+    fn mark_tx_dirty(&mut self, tx_id: TxId, table_id: TableId, pk_bytes: Vec<u8>) {
         self.tx_dirty_tables
             .entry(tx_id)
             .or_default()
             .insert(table_id);
+        self.tx_dirty_keys
+            .entry(tx_id)
+            .or_default()
+            .push((table_id, pk_bytes));
     }
 
     fn tx_has_pending_writes(&self, tx_id: TxId, table_id: TableId) -> bool {
         self.tx_dirty_tables
             .get(&tx_id)
             .is_some_and(|set| set.contains(&table_id))
-    }
-
-    fn try_probe_query(&self, sql: &str, conn_tx: Option<TxId>) -> Option<ExecResult> {
-        let lower = collapse_ws_lower(sql);
-        match lower.as_str() {
-            "select version()" => Some(single_text_result(
-                "version",
-                &format!("PostgreSQL {SERVER_VERSION_STRING}"),
-            )),
-            "select current_database()" => Some(single_text_result("current_database", "zenon")),
-            "select current_schema()" | "select current_schema" => {
-                Some(single_text_result("current_schema", "public"))
-            }
-            "select current_user" | "select user" | "select session_user" => {
-                Some(single_text_result("current_user", "zenon"))
-            }
-            "select pg_backend_pid()" => Some(ExecResult {
-                columns: vec![OutputCol {
-                    name: "pg_backend_pid".into(),
-                    col_type: ColType::Int64,
-                }],
-                rows: vec![vec![Value::Int64(std::process::id() as i64)]],
-                rows_affected: 1,
-                command_tag: "SELECT 1".into(),
-                batches_yielded: 0,
-            }),
-            "select txid_current()" | "select pg_current_xact_id()" => {
-                let id = conn_tx.unwrap_or_else(|| self.tx_mgr.hlc().current()).0 as i64;
-                Some(ExecResult {
-                    columns: vec![OutputCol {
-                        name: "txid_current".into(),
-                        col_type: ColType::Int64,
-                    }],
-                    rows: vec![vec![Value::Int64(id)]],
-                    rows_affected: 1,
-                    command_tag: "SELECT 1".into(),
-                    batches_yielded: 0,
-                })
-            }
-            _ => {
-                if lower.starts_with("reset ")
-                    || lower == "reset all"
-                    || lower.starts_with("discard ")
-                    || lower.starts_with("deallocate ")
-                {
-                    let tag = lower
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("OK")
-                        .to_ascii_uppercase();
-                    return Some(ExecResult {
-                        columns: Vec::new(),
-                        rows: Vec::new(),
-                        rows_affected: 0,
-                        command_tag: tag,
-                        batches_yielded: 0,
-                    });
-                }
-                None
-            }
-        }
-    }
-
-    fn try_lenient_set(&mut self, sql: &str) -> Option<ExecResult> {
-        let trimmed = sql.trim();
-        if trimmed.len() < 4 || !trimmed[..4].eq_ignore_ascii_case("set ") {
-            return None;
-        }
-        let rest = trimmed[4..].trim();
-        let (key, val) = if let Some((k, v)) = rest.split_once('=') {
-            (k.trim(), v.trim())
-        } else if let Some(pos) = rest.to_ascii_lowercase().find(" to ") {
-            (rest[..pos].trim(), rest[pos + 4..].trim())
-        } else {
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            let k = parts.next()?.trim();
-            let v = parts.next().unwrap_or("").trim();
-            (k, v)
-        };
-        let clean_key = key.to_ascii_lowercase().replace(' ', "_");
-        let clean_val = val.trim_matches('\'').trim_matches('"').to_string();
-        self.session_vars.insert(clean_key, clean_val);
-        Some(ExecResult {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            rows_affected: 0,
-            command_tag: "SET".into(),
-            batches_yielded: 0,
-        })
     }
 
     fn try_select_rollup(&self, sql: &str) -> Option<Result<ExecResult>> {
@@ -639,57 +1484,8 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let rollup_store = self.tx_mgr.rollup(rest)?;
         let def = rollup_store.def();
         let table_schema = self.catalog.table_by_id(def.table_id)?;
-        let mut columns = Vec::with_capacity(def.group_cols.len() + 5);
-        for &ci in &def.group_cols {
-            let c = &table_schema.cols[ci as usize];
-            columns.push(OutputCol {
-                name: c.name.clone(),
-                col_type: c.col_type,
-            });
-        }
-        columns.push(OutputCol {
-            name: "row_count".into(),
-            col_type: ColType::Int64,
-        });
-        columns.push(OutputCol {
-            name: "sum_i64".into(),
-            col_type: ColType::Int64,
-        });
-        columns.push(OutputCol {
-            name: "min_i64".into(),
-            col_type: ColType::Int64,
-        });
-        columns.push(OutputCol {
-            name: "max_i64".into(),
-            col_type: ColType::Int64,
-        });
-
         let groups = rollup_store.query_all();
-        let mut rows = Vec::with_capacity(groups.len());
-        for (gvals, agg) in groups {
-            let mut r = gvals;
-            r.push(Value::Int64(agg.row_count as i64));
-            r.push(Value::Int64(agg.sum_i128 as i64));
-            r.push(if agg.has_i64 {
-                Value::Int64(agg.min_i64)
-            } else {
-                Value::Null
-            });
-            r.push(if agg.has_i64 {
-                Value::Int64(agg.max_i64)
-            } else {
-                Value::Null
-            });
-            rows.push(r);
-        }
-        let count = rows.len() as u64;
-        Some(Ok(ExecResult {
-            columns,
-            rows,
-            rows_affected: count,
-            command_tag: format!("SELECT {count}"),
-            batches_yielded: 0,
-        }))
+        Some(Ok(format_rollup_result(table_schema, def, groups)))
     }
 }
 
@@ -759,7 +1555,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         let schema = &store.schema;
         let col_types: Vec<ColType> = schema.cols.iter().map(|c| c.col_type).collect();
 
-        let target_tablets: Vec<&zenon_storage::Tablet> = match bucket {
+        let target_tablets: Vec<&Tablet> = match bucket {
             Some(b) => {
                 let mut v = Vec::new();
                 if let Some(brt) = store.buckets.get(b.0 as usize) {
@@ -774,33 +1570,87 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             None => store.tablets_iter().collect(),
         };
 
-        let all_pure_cold = !self.tx_has_pending_writes(tx_id, table_id)
+        let snap = self.tx_mgr.tx_table().snapshot(tx_id);
+        let can_use_direct_pax = !self.tx_has_pending_writes(tx_id, table_id)
+            && snap.active_txs.is_empty()
             && !target_tablets.is_empty()
             && target_tablets.iter().all(|t| {
-                t.hot.is_empty()
-                    && t.delta.overlay.is_empty()
-                    && t.delta.dead_count() == 0
-                    && t.cold.as_ref().is_some_and(|c| c.all_visible)
+                t.cold.as_ref().is_none_or(|c| c.all_visible)
+                    && t.max_mutating_tx() <= snap.read_ts
+                    && !t.hot.has_unresolved_intents()
+                    && !t.delta.overlay.has_unresolved_intents()
             });
 
         let mut batches = Vec::new();
-        if all_pure_cold {
+        if can_use_direct_pax {
+            let mut hot_rows: Vec<Vec<Value>> = Vec::new();
             for tablet in target_tablets {
-                let Some(cold) = tablet.cold.as_ref() else {
-                    continue;
-                };
-                for page in &cold.pages {
-                    let pruned = zone_preds
-                        .iter()
-                        .any(|zp| !zp.may_match(&page.zone_maps[zp.col_idx as usize]));
-                    if pruned {
-                        self.pages_pruned.set(self.pages_pruned.get() + 1);
-                        continue;
-                    }
-                    if page.row_count > 0 {
-                        batches.push(pax_page_to_batch(page, &col_types)?);
+                if let Some(cold) = tablet.cold.as_ref() {
+                    for (page_idx, page) in cold.pages.iter().enumerate() {
+                        if page.row_count == 0 {
+                            continue;
+                        }
+                        let pruned = zone_preds
+                            .iter()
+                            .any(|zp| !zp.may_match(&page.zone_maps[zp.col_idx as usize]));
+                        if pruned {
+                            self.pages_pruned.set(self.pages_pruned.get() + 1);
+                            continue;
+                        }
+                        let base = page_idx * PAX_PAGE_ROWS;
+                        let dead_in_page = if tablet.delta.dead_count() == 0 {
+                            0
+                        } else {
+                            let mut d = 0usize;
+                            for r in 0..page.row_count {
+                                if tablet.delta.is_deleted(base + r) {
+                                    d += 1;
+                                }
+                            }
+                            d
+                        };
+                        if dead_in_page >= page.row_count {
+                            continue;
+                        }
+                        match pax_page_live_sel(
+                            page,
+                            dead_in_page,
+                            |r| tablet.delta.is_deleted(base + r),
+                            zone_preds,
+                        ) {
+                            PageSelResult::Empty => continue,
+                            PageSelResult::AllLive => {
+                                batches.push(pax_page_to_batch_direct(page, &col_types, None)?);
+                            }
+                            PageSelResult::Selected(sel) => {
+                                batches.push(pax_page_to_batch_direct(
+                                    page,
+                                    &col_types,
+                                    Some(sel),
+                                )?);
+                            }
+                        }
                     }
                 }
+
+                if !tablet.delta.overlay.is_empty() {
+                    for (k, meta, payload) in tablet.delta.overlay.scan_raw() {
+                        if !meta.deleted && tablet.hot.get_raw(k).is_none() {
+                            hot_rows.push(decode_tuple(schema, payload)?);
+                        }
+                    }
+                }
+                if !tablet.hot.is_empty() {
+                    for (_k, meta, payload) in tablet.hot.scan_raw() {
+                        if !meta.deleted {
+                            hot_rows.push(decode_tuple(schema, payload)?);
+                        }
+                    }
+                }
+            }
+
+            for chunk in hot_rows.chunks(VECTOR_BATCH_SIZE) {
+                batches.push(VectorBatch::from_rows(&col_types, chunk)?);
             }
             return Ok(ZenonScanCursor {
                 batches: batches.into_iter(),
@@ -841,7 +1691,6 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
 
     fn cooperative_yield(&self) {
         self.batches_yielded.set(self.batches_yielded.get() + 1);
-        std::thread::yield_now();
     }
 
     fn insert_row(&mut self, table_id: TableId, row: Vec<Value>) -> Result<InsertOutcome> {
@@ -870,7 +1719,9 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
 
         match self.tx_mgr.tx_put(tx_id, table_id, row.clone()) {
             Ok(()) => {
-                self.mark_tx_dirty(tx_id, table_id);
+                let mut pk_bytes = Vec::with_capacity(32);
+                encode_key_into(&pk_vals, &mut pk_bytes);
+                self.mark_tx_dirty(tx_id, table_id, pk_bytes);
                 Ok(InsertOutcome::Inserted(row))
             }
             Err(ZenonError::DuplicateKey(msg)) => {
@@ -928,9 +1779,14 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             .collect();
         if new_pk != old_pk {
             self.tx_mgr.tx_delete(tx_id, table_id, old_pk)?;
+            let mut old_pk_bytes = Vec::with_capacity(32);
+            encode_key_into(old_pk, &mut old_pk_bytes);
+            self.mark_tx_dirty(tx_id, table_id, old_pk_bytes);
         }
         self.tx_mgr.tx_put(tx_id, table_id, new_row.clone())?;
-        self.mark_tx_dirty(tx_id, table_id);
+        let mut new_pk_bytes = Vec::with_capacity(32);
+        encode_key_into(&new_pk, &mut new_pk_bytes);
+        self.mark_tx_dirty(tx_id, table_id, new_pk_bytes);
         Ok(new_row)
     }
 
@@ -940,7 +1796,9 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             .ok_or_else(|| ZenonError::InvalidArg("no active tx for delete_row".into()))?;
         let deleted = self.tx_mgr.tx_delete(tx_id, table_id, pk)?;
         if deleted {
-            self.mark_tx_dirty(tx_id, table_id);
+            let mut pk_bytes = Vec::with_capacity(32);
+            encode_key_into(pk, &mut pk_bytes);
+            self.mark_tx_dirty(tx_id, table_id, pk_bytes);
         }
         Ok(deleted)
     }
@@ -1275,14 +2133,1138 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
     }
 }
 
-fn pax_page_to_batch(page: &ColdPaxPage, col_types: &[ColType]) -> Result<VectorBatch> {
+pub(crate) fn prebaked_row_desc_cached<'a>(
+    cache: &'a mut HashMap<u64, PrebakedRowDesc>,
+    epoch: u64,
+    cols: &[OutputCol],
+    result_formats: &[FormatCode],
+) -> &'a PrebakedRowDesc {
+    let key = hash_row_desc_key(epoch, cols, result_formats);
+    cache.entry(key).or_insert_with(|| {
+        let fields: Vec<RowDescField> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                RowDescField::new(
+                    c.name.clone(),
+                    c.col_type,
+                    resolve_format(result_formats, i),
+                )
+            })
+            .collect();
+        PrebakedRowDesc::bake(&fields)
+    })
+}
+
+pub(crate) fn prepare_statement_on_snapshot(
+    snap: &ReadSnapshot,
+    plan_cache: &mut PlanCache,
+    sql: &str,
+    client_param_oids: &[u32],
+) -> Result<PreparedPlanInfo> {
+    prepare_statement_with_catalog(snap, plan_cache, sql, client_param_oids, snap.last_tx_id)
+}
+
+fn prepare_statement_with_catalog<C: CatalogProvider>(
+    catalog: &C,
+    plan_cache: &mut PlanCache,
+    sql: &str,
+    client_param_oids: &[u32],
+    last_tx_id: TxId,
+) -> Result<PreparedPlanInfo> {
+    let trimmed = strip_trailing_semis(sql);
+    if trimmed.is_empty() {
+        return Ok(PreparedPlanInfo {
+            param_oids: Vec::new(),
+            output_cols: Vec::new(),
+        });
+    }
+    if let Some(res) = try_probe_query_common(trimmed, None, last_tx_id) {
+        return Ok(PreparedPlanInfo {
+            param_oids: client_param_oids.to_vec(),
+            output_cols: res.columns,
+        });
+    }
+    let compiled = plan_sql_cached(catalog, plan_cache, trimmed)?;
+    let param_oids = resolve_param_oids(&compiled.plan, client_param_oids);
+    let output_cols = match &compiled.plan {
+        PhysicalPlan::TxControl(TxControlPlan::Show { key }) => vec![OutputCol {
+            name: key.to_ascii_lowercase(),
+            col_type: ColType::Text,
+        }],
+        _ => compiled.output_cols,
+    };
+    Ok(PreparedPlanInfo {
+        param_oids,
+        output_cols,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_execute_local(
+    snap: &ReadSnapshot,
+    plan_cache: &mut PlanCache,
+    session_vars: &mut HashMap<String, String>,
+    metrics: &WorkerReadMetrics,
+    gate: ReadGate<'_>,
+    sql: &str,
+    params: &[Value],
+) -> LocalTryResult {
+    let trimmed = strip_trailing_semis(sql);
+    if trimmed.is_empty() {
+        return LocalTryResult::Handled(Ok(ExecResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            rows_affected: 0,
+            command_tag: String::new(),
+            batches_yielded: 0,
+        }));
+    }
+
+    if let Some(probe_res) = try_probe_query_common(trimmed, None, snap.last_tx_id) {
+        metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+        return LocalTryResult::Handled(Ok(probe_res));
+    }
+
+    if let Some(rollup_res) = try_select_rollup_snapshot(snap, trimmed) {
+        if let Some(early) = check_read_gate(gate) {
+            return early;
+        }
+        metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+        return LocalTryResult::Handled(Ok(rollup_res));
+    }
+
+    let compiled = match plan_sql_cached(snap, plan_cache, trimmed) {
+        Ok(c) => {
+            sync_plan_cache_metrics(plan_cache, metrics);
+            c
+        }
+        Err(e) => {
+            sync_plan_cache_metrics(plan_cache, metrics);
+            if let Some(set_res) = try_lenient_set_map(session_vars, trimmed) {
+                metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+                return LocalTryResult::Handled(Ok(set_res));
+            }
+            if let ReadGate::Cluster { view, .. } = gate
+                && view.role() != RaftRole::Leader
+                && looks_like_write_sql(trimmed)
+            {
+                return LocalTryResult::NeedsWriter;
+            }
+            return LocalTryResult::Handled(Err(e));
+        }
+    };
+
+    match &compiled.plan {
+        PhysicalPlan::TxControl(TxControlPlan::Set { key, value }) => {
+            metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+            session_vars.insert(key.to_ascii_lowercase(), value.clone());
+            return LocalTryResult::Handled(Ok(ExecResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                command_tag: "SET".into(),
+                batches_yielded: 0,
+            }));
+        }
+        PhysicalPlan::TxControl(TxControlPlan::Show { key }) => {
+            metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+            let lower = key.to_ascii_lowercase();
+            let val = session_vars
+                .get(&lower)
+                .cloned()
+                .or_else(|| default_session_var(&lower).map(str::to_owned))
+                .unwrap_or_else(|| "off".into());
+            return LocalTryResult::Handled(Ok(ExecResult {
+                columns: vec![OutputCol {
+                    name: lower,
+                    col_type: ColType::Text,
+                }],
+                rows: vec![vec![Value::Text(val)]],
+                rows_affected: 1,
+                command_tag: "SHOW".into(),
+                batches_yielded: 0,
+            }));
+        }
+        _ => {}
+    }
+
+    if !is_read_only_plan(&compiled.plan) {
+        return LocalTryResult::NeedsWriter;
+    }
+
+    if let Some(early) = check_read_gate(gate) {
+        return early;
+    }
+
+    metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+
+    if let Some(fast_res) = try_exec_pax_hash_aggregate(snap, &compiled.plan, params, metrics) {
+        return LocalTryResult::Handled(fast_res);
+    }
+
+    let mut backend = SnapshotBackend { snap, metrics };
+    LocalTryResult::Handled(execute_plan(&mut backend, &compiled.plan, params))
+}
+
+#[inline]
+fn check_read_gate(gate: ReadGate<'_>) -> Option<LocalTryResult> {
+    let ReadGate::Cluster {
+        view,
+        max_staleness_ns,
+    } = gate
+    else {
+        return None;
+    };
+    let now_ns = monotonic_now_ns();
+    if view.role() == RaftRole::Leader {
+        if !view.is_lease_valid(now_ns) {
+            return Some(LocalTryResult::NeedsWriter);
+        }
+    } else if !view.is_within_staleness(now_ns, max_staleness_ns) {
+        return Some(LocalTryResult::Handled(Err(ZenonError::Timeout(
+            "replica exceeds max_staleness_ms".into(),
+        ))));
+    }
+    None
+}
+
+fn looks_like_write_sql(sql: &str) -> bool {
+    let first = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(';');
+    first.eq_ignore_ascii_case("insert")
+        || first.eq_ignore_ascii_case("update")
+        || first.eq_ignore_ascii_case("delete")
+        || first.eq_ignore_ascii_case("create")
+        || first.eq_ignore_ascii_case("drop")
+        || first.eq_ignore_ascii_case("alter")
+}
+
+#[inline]
+fn sync_plan_cache_metrics(plan_cache: &PlanCache, metrics: &WorkerReadMetrics) {
+    metrics
+        .plan_cache_hits
+        .store(plan_cache.hits(), Ordering::Relaxed);
+    metrics
+        .plan_cache_misses
+        .store(plan_cache.misses(), Ordering::Relaxed);
+    metrics
+        .plan_cache_entries
+        .store(plan_cache.len(), Ordering::Relaxed);
+}
+
+fn is_read_only_plan(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Values { .. }
+        | PhysicalPlan::PreAggregateShortcut { .. }
+        | PhysicalPlan::PkPointLookup { .. }
+        | PhysicalPlan::IndexLookup { .. }
+        | PhysicalPlan::ParallelTableScan { .. }
+        | PhysicalPlan::CteScan { .. } => true,
+        PhysicalPlan::WithCte { ctes, main, .. } => {
+            ctes.iter().all(|c| is_read_only_plan(&c.plan)) && is_read_only_plan(main)
+        }
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::CoLocatedJoin { left, right, .. } => {
+            is_read_only_plan(left) && is_read_only_plan(right)
+        }
+        PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Distinct { input }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. } => is_read_only_plan(input),
+        PhysicalPlan::Explain { analyze, inner, .. } => !*analyze || is_read_only_plan(inner),
+        PhysicalPlan::DmlInsert { .. }
+        | PhysicalPlan::DmlUpdate { .. }
+        | PhysicalPlan::DmlDelete { .. }
+        | PhysicalPlan::Ddl(_)
+        | PhysicalPlan::TxControl(_) => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SimpleCmpOp {
+    Eq,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    Between,
+}
+
+#[derive(Clone, Copy)]
+struct SimpleIntPred {
+    tbl_col: usize,
+    op: SimpleCmpOp,
+    lo: i64,
+    hi: i64,
+}
+
+#[derive(Clone, Copy)]
+struct FastAggSpec {
+    func: AggFuncAst,
+    tbl_col: Option<usize>,
+    col_type: ColType,
+}
+
+#[derive(Clone)]
+struct FastAggAcc {
+    func: AggFuncAst,
+    col_type: ColType,
+    count: u64,
+    sum_i128: i128,
+    sum_f64: f64,
+    min_i64: i64,
+    max_i64: i64,
+    min_f64: f64,
+    max_f64: f64,
+    has_val: bool,
+}
+
+impl FastAggAcc {
+    fn new(spec: FastAggSpec) -> Self {
+        Self {
+            func: spec.func,
+            col_type: spec.col_type,
+            count: 0,
+            sum_i128: 0,
+            sum_f64: 0.0,
+            min_i64: i64::MAX,
+            max_i64: i64::MIN,
+            min_f64: f64::INFINITY,
+            max_f64: f64::NEG_INFINITY,
+            has_val: false,
+        }
+    }
+
+    #[inline(always)]
+    fn add_i64(&mut self, v: i64) {
+        self.count += 1;
+        match self.func {
+            AggFuncAst::Count => {}
+            AggFuncAst::Sum => {
+                if self.col_type == ColType::Float64 {
+                    self.sum_f64 += v as f64;
+                } else {
+                    self.sum_i128 += v as i128;
+                }
+            }
+            AggFuncAst::Avg => {
+                self.sum_f64 += v as f64;
+            }
+            AggFuncAst::Min => {
+                if !self.has_val || v < self.min_i64 {
+                    self.min_i64 = v;
+                    self.has_val = true;
+                }
+            }
+            AggFuncAst::Max => {
+                if !self.has_val || v > self.max_i64 {
+                    self.max_i64 = v;
+                    self.has_val = true;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_f64(&mut self, v: f64) {
+        self.count += 1;
+        match self.func {
+            AggFuncAst::Count => {}
+            AggFuncAst::Sum | AggFuncAst::Avg => {
+                self.sum_f64 += v;
+            }
+            AggFuncAst::Min => {
+                if !self.has_val || v < self.min_f64 {
+                    self.min_f64 = v;
+                    self.has_val = true;
+                }
+            }
+            AggFuncAst::Max => {
+                if !self.has_val || v > self.max_f64 {
+                    self.max_f64 = v;
+                    self.has_val = true;
+                }
+            }
+        }
+    }
+
+    fn finalize(self) -> Value {
+        match self.func {
+            AggFuncAst::Count => Value::Int64(self.count as i64),
+            AggFuncAst::Sum => {
+                if self.count == 0 {
+                    Value::Null
+                } else if self.col_type == ColType::Float64 {
+                    Value::Float64(self.sum_f64)
+                } else {
+                    Value::Int64(self.sum_i128 as i64)
+                }
+            }
+            AggFuncAst::Avg => {
+                if self.count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float64(self.sum_f64 / self.count as f64)
+                }
+            }
+            AggFuncAst::Min => {
+                if !self.has_val {
+                    Value::Null
+                } else if self.col_type == ColType::Float64 {
+                    Value::Float64(self.min_f64)
+                } else {
+                    coerce_i64_value(self.min_i64, self.col_type)
+                }
+            }
+            AggFuncAst::Max => {
+                if !self.has_val {
+                    Value::Null
+                } else if self.col_type == ColType::Float64 {
+                    Value::Float64(self.max_f64)
+                } else {
+                    coerce_i64_value(self.max_i64, self.col_type)
+                }
+            }
+        }
+    }
+}
+
+fn try_exec_pax_hash_aggregate(
+    snap: &ReadSnapshot,
+    plan: &PhysicalPlan,
+    params: &[Value],
+    metrics: &WorkerReadMetrics,
+) -> Option<Result<ExecResult>> {
+    let PhysicalPlan::HashAggregate {
+        input,
+        group_exprs,
+        aggs,
+        having,
+        post_proj,
+        output_cols,
+    } = plan
+    else {
+        return None;
+    };
+    let PhysicalPlan::ParallelTableScan {
+        table_id,
+        bucket_prune,
+        zone_predicates,
+        filter,
+        projection,
+        ..
+    } = input.as_ref()
+    else {
+        return None;
+    };
+    if group_exprs.len() > 1 {
+        return None;
+    }
+
+    let table = snap.tables.get(table_id)?;
+    let schema = &table.schema;
+
+    let group_col = if let Some(gexpr) = group_exprs.first() {
+        let (tbl_col, ct) = resolve_scan_col(gexpr, projection, schema)?;
+        if !matches!(ct, ColType::Int32 | ColType::Int64 | ColType::Timestamp) {
+            return None;
+        }
+        Some((tbl_col, ct))
+    } else {
+        None
+    };
+
+    let mut fast_aggs = Vec::with_capacity(aggs.len());
+    for spec in aggs {
+        if spec.distinct {
+            return None;
+        }
+        let tbl_col = match &spec.arg {
+            None => None,
+            Some(arg_expr) => {
+                let (ci, ct) = resolve_scan_col(arg_expr, projection, schema)?;
+                if spec.func != AggFuncAst::Count
+                    && !matches!(
+                        ct,
+                        ColType::Int32 | ColType::Int64 | ColType::Timestamp | ColType::Float64
+                    )
+                {
+                    return None;
+                }
+                Some(ci)
+            }
+        };
+        fast_aggs.push(FastAggSpec {
+            func: spec.func,
+            tbl_col,
+            col_type: spec.col_type,
+        });
+    }
+
+    let mut preds = Vec::new();
+    if let Some(f) = filter
+        && !parse_simple_int_preds(f, projection, schema, params, &mut preds)
+    {
+        return None;
+    }
+
+    let bucket = match eval_bucket_prune_snapshot(schema, bucket_prune.as_deref(), params) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+
+    let mut eval_zps = Vec::with_capacity(zone_predicates.len());
+    for zp in zone_predicates {
+        let val = match eval_expr(&zp.val, &[], params) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let hi_val = match &zp.hi_val {
+            Some(h) => match eval_expr(h, &[], params) {
+                Ok(v) => Some(v),
+                Err(e) => return Some(Err(e)),
+            },
+            None => None,
+        };
+        eval_zps.push(EvaluatedZonePred {
+            col_idx: zp.col_idx,
+            op: zp.op,
+            val,
+            hi_val,
+        });
+    }
+
+    let target_tablets = table.tablets_for_bucket(bucket);
+    let mut dense_used = [false; DENSE_GROUP_LIMIT];
+    let mut dense_acc: Vec<Vec<FastAggAcc>> = Vec::new();
+    let mut overflow_acc: HashMap<Option<i64>, Vec<FastAggAcc>> = HashMap::new();
+    let mut ungrouped_acc: Vec<FastAggAcc> =
+        fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect();
+
+    if group_col.is_some() {
+        dense_acc.resize_with(DENSE_GROUP_LIMIT, || {
+            fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
+        });
+    }
+
+    let primary_simd_pred_idx = preds.iter().position(|p| {
+        matches!(
+            schema.cols[p.tbl_col].col_type,
+            ColType::Int64 | ColType::Timestamp
+        )
+    });
+
+    let mut sel_buf = vec![0u16; PAX_PAGE_ROWS];
+    let mut pruned_pages = 0u64;
+    let mut batches_yielded = 0u64;
+
+    for tablet in target_tablets {
+        if let Some(cold) = tablet.cold.as_ref() {
+            for (page_idx, page) in cold.pages.iter().enumerate() {
+                if page.row_count == 0 {
+                    continue;
+                }
+                if eval_zps
+                    .iter()
+                    .any(|zp| !zp.may_match(&page.zone_maps[zp.col_idx as usize]))
+                {
+                    pruned_pages += 1;
+                    continue;
+                }
+                let dead_in_page = tablet.page_dead_count(page_idx, page.row_count);
+                if dead_in_page >= page.row_count {
+                    continue;
+                }
+                let base = page_idx * PAX_PAGE_ROWS;
+                batches_yielded += 1;
+
+                let matched_len = if let Some(p_idx) = primary_simd_pred_idx {
+                    let pred = preds[p_idx];
+                    let PaxColumn::I64 { values, nulls } = &page.columns[pred.tbl_col] else {
+                        return None;
+                    };
+                    let mut n = run_simd_i64_pred(values, pred, &mut sel_buf);
+                    let col_has_null = nulls.iter().any(|&w| w != 0);
+                    if col_has_null || dead_in_page > 0 || preds.len() > 1 {
+                        let mut w = 0usize;
+                        for i in 0..n {
+                            let r = sel_buf[i] as usize;
+                            if dead_in_page > 0 && tablet.is_cold_deleted(base + r) {
+                                continue;
+                            }
+                            if col_has_null && page.columns[pred.tbl_col].is_null(r) {
+                                continue;
+                            }
+                            let mut ok = true;
+                            for (j, opred) in preds.iter().enumerate() {
+                                if j == p_idx {
+                                    continue;
+                                }
+                                if !eval_pax_int_pred(&page.columns[opred.tbl_col], r, *opred) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                sel_buf[w] = sel_buf[i];
+                                w += 1;
+                            }
+                        }
+                        n = w;
+                    }
+                    n
+                } else {
+                    let mut w = 0usize;
+                    for r in 0..page.row_count {
+                        if dead_in_page > 0 && tablet.is_cold_deleted(base + r) {
+                            continue;
+                        }
+                        let mut ok = true;
+                        for pred in &preds {
+                            if !eval_pax_int_pred(&page.columns[pred.tbl_col], r, *pred) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            sel_buf[w] = r as u16;
+                            w += 1;
+                        }
+                    }
+                    w
+                };
+
+                if matched_len == 0 {
+                    continue;
+                }
+
+                if let Some((g_col_idx, _)) = group_col {
+                    let g_col = &page.columns[g_col_idx];
+                    let g_has_null = pax_col_has_nulls(g_col);
+                    for &r_u16 in &sel_buf[..matched_len] {
+                        let r = r_u16 as usize;
+                        let g_key = if g_has_null && g_col.is_null(r) {
+                            None
+                        } else {
+                            match g_col {
+                                PaxColumn::I32 { values, .. } => Some(values[r] as i64),
+                                PaxColumn::I64 { values, .. } => Some(values[r]),
+                                _ => return None,
+                            }
+                        };
+                        let accs = match g_key {
+                            Some(k) if (0..DENSE_GROUP_LIMIT as i64).contains(&k) => {
+                                let idx = k as usize;
+                                dense_used[idx] = true;
+                                &mut dense_acc[idx]
+                            }
+                            other => overflow_acc.entry(other).or_insert_with(|| {
+                                fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
+                            }),
+                        };
+                        update_accs_from_pax(accs, &fast_aggs, &page.columns, r);
+                    }
+                } else {
+                    for &r_u16 in &sel_buf[..matched_len] {
+                        update_accs_from_pax(
+                            &mut ungrouped_acc,
+                            &fast_aggs,
+                            &page.columns,
+                            r_u16 as usize,
+                        );
+                    }
+                }
+            }
+        }
+
+        if tablet.hot_overlay.has_live() {
+            let mut err_slot: Option<ZenonError> = None;
+            tablet.hot_overlay.for_each_live(|_pk, payload| {
+                if err_slot.is_some() {
+                    return;
+                }
+                let row = match decode_tuple(schema, payload) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        err_slot = Some(e);
+                        return;
+                    }
+                };
+                for pred in &preds {
+                    if !eval_row_int_pred(&row[pred.tbl_col], *pred) {
+                        return;
+                    }
+                }
+                if let Some((g_col_idx, _)) = group_col {
+                    let g_key = row[g_col_idx].as_i64();
+                    let accs = match g_key {
+                        Some(k) if (0..DENSE_GROUP_LIMIT as i64).contains(&k) => {
+                            let idx = k as usize;
+                            dense_used[idx] = true;
+                            &mut dense_acc[idx]
+                        }
+                        other => overflow_acc.entry(other).or_insert_with(|| {
+                            fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
+                        }),
+                    };
+                    update_accs_from_row(accs, &fast_aggs, &row);
+                } else {
+                    update_accs_from_row(&mut ungrouped_acc, &fast_aggs, &row);
+                }
+            });
+            if let Some(e) = err_slot {
+                return Some(Err(e));
+            }
+        }
+    }
+
+    if pruned_pages > 0 {
+        metrics
+            .pages_pruned
+            .fetch_add(pruned_pages, Ordering::Relaxed);
+    }
+    if batches_yielded > 0 {
+        metrics
+            .batches_yielded
+            .fetch_add(batches_yielded, Ordering::Relaxed);
+    }
+
+    let mut out_rows = Vec::new();
+    if let Some((_, g_ct)) = group_col {
+        for (idx, used) in dense_used.iter().enumerate() {
+            if !*used {
+                continue;
+            }
+            let accs = std::mem::take(&mut dense_acc[idx]);
+            let mut combined = Vec::with_capacity(1 + accs.len());
+            combined.push(coerce_i64_value(idx as i64, g_ct));
+            combined.extend(accs.into_iter().map(FastAggAcc::finalize));
+            if let Some(h) = having {
+                match eval_expr(h, &combined, params) {
+                    Ok(Value::Bool(true)) => {}
+                    Ok(_) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            match eval_projection_vec(post_proj, &combined, params) {
+                Ok(proj) => out_rows.push(proj),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        for (g_key, accs) in overflow_acc {
+            let mut combined = Vec::with_capacity(1 + accs.len());
+            combined.push(match g_key {
+                Some(v) => coerce_i64_value(v, g_ct),
+                None => Value::Null,
+            });
+            combined.extend(accs.into_iter().map(FastAggAcc::finalize));
+            if let Some(h) = having {
+                match eval_expr(h, &combined, params) {
+                    Ok(Value::Bool(true)) => {}
+                    Ok(_) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            match eval_projection_vec(post_proj, &combined, params) {
+                Ok(proj) => out_rows.push(proj),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    } else {
+        let combined: Vec<Value> = ungrouped_acc
+            .into_iter()
+            .map(FastAggAcc::finalize)
+            .collect();
+        let keep = match having {
+            Some(h) => match eval_expr(h, &combined, params) {
+                Ok(Value::Bool(true)) => true,
+                Ok(_) => false,
+                Err(e) => return Some(Err(e)),
+            },
+            None => true,
+        };
+        if keep {
+            match eval_projection_vec(post_proj, &combined, params) {
+                Ok(proj) => out_rows.push(proj),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+
+    let count = out_rows.len() as u64;
+    Some(Ok(ExecResult {
+        columns: output_cols.clone(),
+        rows: out_rows,
+        rows_affected: count,
+        command_tag: format!("SELECT {count}"),
+        batches_yielded,
+    }))
+}
+
+#[inline]
+fn resolve_scan_col(
+    expr: &BoundExpr,
+    projection: &[BoundExpr],
+    schema: &TableSchema,
+) -> Option<(usize, ColType)> {
+    let BoundExpr::Col { idx, .. } = expr else {
+        return None;
+    };
+    let BoundExpr::Col { idx: tbl_idx, .. } = projection.get(*idx as usize)? else {
+        return None;
+    };
+    let ti = *tbl_idx as usize;
+    let ct = schema.cols.get(ti)?.col_type;
+    Some((ti, ct))
+}
+
+fn parse_simple_int_preds(
+    expr: &BoundExpr,
+    projection: &[BoundExpr],
+    schema: &TableSchema,
+    params: &[Value],
+    out: &mut Vec<SimpleIntPred>,
+) -> bool {
+    match expr {
+        BoundExpr::Binary {
+            op: BinOpAst::And,
+            left,
+            right,
+        } => {
+            parse_simple_int_preds(left, projection, schema, params, out)
+                && parse_simple_int_preds(right, projection, schema, params, out)
+        }
+        BoundExpr::Binary { op, left, right } => {
+            let (col_expr, eff_op, rhs_expr) = match (left.as_ref(), right.as_ref()) {
+                (c @ BoundExpr::Col { .. }, rhs) => (c, *op, rhs),
+                (lhs, c @ BoundExpr::Col { .. }) => {
+                    let flipped = match op {
+                        BinOpAst::Eq => BinOpAst::Eq,
+                        BinOpAst::Gt => BinOpAst::Lt,
+                        BinOpAst::Ge => BinOpAst::Le,
+                        BinOpAst::Lt => BinOpAst::Gt,
+                        BinOpAst::Le => BinOpAst::Ge,
+                        _ => return false,
+                    };
+                    (c, flipped, lhs)
+                }
+                _ => return false,
+            };
+            let Some((tbl_col, ct)) = resolve_scan_col(col_expr, projection, schema) else {
+                return false;
+            };
+            if !matches!(ct, ColType::Int32 | ColType::Int64 | ColType::Timestamp) {
+                return false;
+            }
+            let Some(rhs_val) = eval_const_value(rhs_expr, params) else {
+                return false;
+            };
+            let Some(target) = rhs_val.as_i64() else {
+                return false;
+            };
+            let cmp = match eff_op {
+                BinOpAst::Eq => SimpleCmpOp::Eq,
+                BinOpAst::Gt => SimpleCmpOp::Gt,
+                BinOpAst::Ge => SimpleCmpOp::Ge,
+                BinOpAst::Lt => SimpleCmpOp::Lt,
+                BinOpAst::Le => SimpleCmpOp::Le,
+                _ => return false,
+            };
+            out.push(SimpleIntPred {
+                tbl_col,
+                op: cmp,
+                lo: target,
+                hi: target,
+            });
+            true
+        }
+        BoundExpr::Between {
+            expr,
+            lo,
+            hi,
+            negated: false,
+        } => {
+            let Some((tbl_col, ct)) = resolve_scan_col(expr, projection, schema) else {
+                return false;
+            };
+            if !matches!(ct, ColType::Int32 | ColType::Int64 | ColType::Timestamp) {
+                return false;
+            }
+            let (Some(lo_v), Some(hi_v)) =
+                (eval_const_value(lo, params), eval_const_value(hi, params))
+            else {
+                return false;
+            };
+            let (Some(lo_i), Some(hi_i)) = (lo_v.as_i64(), hi_v.as_i64()) else {
+                return false;
+            };
+            out.push(SimpleIntPred {
+                tbl_col,
+                op: SimpleCmpOp::Between,
+                lo: lo_i,
+                hi: hi_i,
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn eval_const_value(expr: &BoundExpr, params: &[Value]) -> Option<Value> {
+    match expr {
+        BoundExpr::Literal(v) => Some(v.clone()),
+        BoundExpr::Param { idx, .. } => params.get(idx.0 as usize).cloned(),
+        _ => None,
+    }
+}
+
+#[inline]
+fn run_simd_i64_pred(data: &[i64], pred: SimpleIntPred, out_sel: &mut [u16]) -> usize {
+    match pred.op {
+        SimpleCmpOp::Eq => simd_filter_eq_i64(data, pred.lo, out_sel),
+        SimpleCmpOp::Gt => simd_filter_gt_i64(data, pred.lo, out_sel),
+        SimpleCmpOp::Ge => simd_filter_ge_i64(data, pred.lo, out_sel),
+        SimpleCmpOp::Lt => simd_filter_lt_i64(data, pred.lo, out_sel),
+        SimpleCmpOp::Le => simd_filter_between_i64(data, i64::MIN, pred.lo, out_sel),
+        SimpleCmpOp::Between => simd_filter_between_i64(data, pred.lo, pred.hi, out_sel),
+    }
+}
+
+#[inline(always)]
+fn eval_pax_int_pred(col: &PaxColumn, r: usize, pred: SimpleIntPred) -> bool {
+    if col.is_null(r) {
+        return false;
+    }
+    let v = match col {
+        PaxColumn::I32 { values, .. } => values[r] as i64,
+        PaxColumn::I64 { values, .. } => values[r],
+        _ => return false,
+    };
+    match pred.op {
+        SimpleCmpOp::Eq => v == pred.lo,
+        SimpleCmpOp::Gt => v > pred.lo,
+        SimpleCmpOp::Ge => v >= pred.lo,
+        SimpleCmpOp::Lt => v < pred.lo,
+        SimpleCmpOp::Le => v <= pred.lo,
+        SimpleCmpOp::Between => v >= pred.lo && v <= pred.hi,
+    }
+}
+
+#[inline(always)]
+fn eval_row_int_pred(val: &Value, pred: SimpleIntPred) -> bool {
+    let Some(v) = val.as_i64() else {
+        return false;
+    };
+    match pred.op {
+        SimpleCmpOp::Eq => v == pred.lo,
+        SimpleCmpOp::Gt => v > pred.lo,
+        SimpleCmpOp::Ge => v >= pred.lo,
+        SimpleCmpOp::Lt => v < pred.lo,
+        SimpleCmpOp::Le => v <= pred.lo,
+        SimpleCmpOp::Between => v >= pred.lo && v <= pred.hi,
+    }
+}
+
+#[inline(always)]
+fn update_accs_from_pax(
+    accs: &mut [FastAggAcc],
+    specs: &[FastAggSpec],
+    columns: &[PaxColumn],
+    r: usize,
+) {
+    for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
+        let Some(ci) = spec.tbl_col else {
+            acc.count += 1;
+            continue;
+        };
+        let col = &columns[ci];
+        if col.is_null(r) {
+            continue;
+        }
+        match col {
+            PaxColumn::I64 { values, .. } => acc.add_i64(values[r]),
+            PaxColumn::I32 { values, .. } => acc.add_i64(values[r] as i64),
+            PaxColumn::F64 { values, .. } => acc.add_f64(values[r]),
+            _ => acc.count += 1,
+        }
+    }
+}
+
+#[inline(always)]
+fn update_accs_from_row(accs: &mut [FastAggAcc], specs: &[FastAggSpec], row: &[Value]) {
+    for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
+        let Some(ci) = spec.tbl_col else {
+            acc.count += 1;
+            continue;
+        };
+        let val = &row[ci];
+        if val.is_null() {
+            continue;
+        }
+        match *val {
+            Value::Int64(v) | Value::Timestamp(v) => acc.add_i64(v),
+            Value::Int32(v) => acc.add_i64(v as i64),
+            Value::Float64(v) => acc.add_f64(v),
+            _ => acc.count += 1,
+        }
+    }
+}
+
+fn eval_bucket_prune_snapshot(
+    schema: &TableSchema,
+    prune_exprs: Option<&[BoundExpr]>,
+    params: &[Value],
+) -> Result<Option<BucketId>> {
+    let Some(exprs) = prune_exprs else {
+        return Ok(None);
+    };
+    let mut vals = Vec::with_capacity(exprs.len());
+    for (i, e) in exprs.iter().enumerate() {
+        let raw = eval_expr(e, &[], params)?;
+        let ty = schema.cols[schema.layout.partition_cols[i] as usize].col_type;
+        vals.push(coerce_value_simple(raw, ty));
+    }
+    let mut key_buf = Vec::new();
+    encode_key_into(&vals, &mut key_buf);
+    Ok(Some(hash_partition_bucket(&key_buf, schema.bucket_count)))
+}
+
+#[inline]
+fn coerce_value_simple(v: Value, ty: ColType) -> Value {
+    match (v, ty) {
+        (Value::Int64(n), ColType::Int32) => Value::Int32(n as i32),
+        (Value::Int32(n), ColType::Int64) => Value::Int64(n as i64),
+        (Value::Int64(n), ColType::Timestamp) => Value::Timestamp(n),
+        (Value::Int64(n), ColType::Float64) => Value::Float64(n as f64),
+        (Value::Int32(n), ColType::Float64) => Value::Float64(n as f64),
+        (other, _) => other,
+    }
+}
+
+#[inline]
+fn coerce_i64_value(v: i64, ty: ColType) -> Value {
+    match ty {
+        ColType::Int32 => Value::Int32(v as i32),
+        ColType::Timestamp => Value::Timestamp(v),
+        _ => Value::Int64(v),
+    }
+}
+
+fn eval_projection_vec(exprs: &[BoundExpr], row: &[Value], params: &[Value]) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        out.push(eval_expr(e, row, params)?);
+    }
+    Ok(out)
+}
+
+enum PageSelResult {
+    Empty,
+    AllLive,
+    Selected(Vec<u16>),
+}
+
+fn pax_page_live_sel<F>(
+    page: &ColdPaxPage,
+    dead_in_page: usize,
+    is_deleted: F,
+    zone_preds: &[EvaluatedZonePred],
+) -> PageSelResult
+where
+    F: Fn(usize) -> bool,
+{
+    if dead_in_page == 0 {
+        return PageSelResult::AllLive;
+    }
+
+    for zp in zone_preds {
+        let Some(target) = zp.val.as_i64() else {
+            continue;
+        };
+        let Some(PaxColumn::I64 { values, nulls }) = page.columns.get(zp.col_idx as usize) else {
+            continue;
+        };
+        let mut sel = vec![0u16; page.row_count];
+        let count = match zp.op {
+            ZoneOp::Eq => simd_filter_eq_i64(values, target, &mut sel),
+            ZoneOp::Gt => simd_filter_gt_i64(values, target, &mut sel),
+            ZoneOp::Ge => simd_filter_ge_i64(values, target, &mut sel),
+            ZoneOp::Lt => simd_filter_lt_i64(values, target, &mut sel),
+            ZoneOp::Le => simd_filter_between_i64(values, i64::MIN, target, &mut sel),
+            ZoneOp::Between => {
+                let hi = zp.hi_val.as_ref().and_then(Value::as_i64).unwrap_or(target);
+                simd_filter_between_i64(values, target, hi, &mut sel)
+            }
+        };
+        let has_null = nulls.iter().any(|&w| w != 0);
+        let mut w = 0usize;
+        for i in 0..count {
+            let r = sel[i] as usize;
+            if is_deleted(r) {
+                continue;
+            }
+            if has_null && page.columns[zp.col_idx as usize].is_null(r) {
+                continue;
+            }
+            sel[w] = sel[i];
+            w += 1;
+        }
+        sel.truncate(w);
+        if sel.is_empty() {
+            return PageSelResult::Empty;
+        }
+        return PageSelResult::Selected(sel);
+    }
+
+    let mut sel = Vec::with_capacity(page.row_count.saturating_sub(dead_in_page));
+    for r in 0..page.row_count {
+        if !is_deleted(r) {
+            sel.push(r as u16);
+        }
+    }
+    if sel.is_empty() {
+        PageSelResult::Empty
+    } else {
+        PageSelResult::Selected(sel)
+    }
+}
+
+#[inline]
+fn pax_col_has_nulls(col: &PaxColumn) -> bool {
+    let nulls = match col {
+        PaxColumn::Bool { nulls, .. }
+        | PaxColumn::I32 { nulls, .. }
+        | PaxColumn::I64 { nulls, .. }
+        | PaxColumn::F64 { nulls, .. }
+        | PaxColumn::Bytes { nulls, .. } => nulls,
+    };
+    nulls.iter().any(|&w| w != 0)
+}
+
+fn pax_page_to_batch_direct(
+    page: &ColdPaxPage,
+    col_types: &[ColType],
+    sel: Option<Vec<u16>>,
+) -> Result<VectorBatch> {
     let mut cols = Vec::with_capacity(col_types.len());
     for (ci, &ct) in col_types.iter().enumerate() {
         let pax_col = &page.columns[ci];
-        let mut nulls = NullMask::with_capacity(page.row_count);
-        for r in 0..page.row_count {
-            nulls.push(pax_col.is_null(r));
-        }
+        let nulls = if pax_col_has_nulls(pax_col) {
+            let mut m = NullMask::with_capacity(page.row_count);
+            for r in 0..page.row_count {
+                m.push(pax_col.is_null(r));
+            }
+            m
+        } else {
+            NullMask::default()
+        };
         let col_vec = match (pax_col, ct) {
             (PaxColumn::Bool { values, .. }, ColType::Bool) => ColumnVector::Bool {
                 data: values.clone(),
@@ -1305,25 +3287,56 @@ fn pax_page_to_batch(page: &ColdPaxPage, col_types: &[ColType]) -> Result<Vector
                 nulls,
             },
             (PaxColumn::Bytes { offsets, data, .. }, ColType::Text) => {
-                let mut out = Vec::with_capacity(page.row_count);
-                for r in 0..page.row_count {
-                    let s = &data[offsets[r] as usize..offsets[r + 1] as usize];
-                    out.push(String::from_utf8_lossy(s).into_owned());
-                }
+                let out = if let Some(sel_slice) = sel.as_deref() {
+                    let mut v = vec![String::new(); page.row_count];
+                    for &r_u16 in sel_slice {
+                        let r = r_u16 as usize;
+                        let s = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                        v[r] = String::from_utf8_lossy(s).into_owned();
+                    }
+                    v
+                } else {
+                    let mut v = Vec::with_capacity(page.row_count);
+                    for r in 0..page.row_count {
+                        let s = &data[offsets[r] as usize..offsets[r + 1] as usize];
+                        v.push(String::from_utf8_lossy(s).into_owned());
+                    }
+                    v
+                };
                 ColumnVector::Text { data: out, nulls }
             }
             (PaxColumn::Bytes { offsets, data, .. }, ColType::Bytes) => {
-                let mut out = Vec::with_capacity(page.row_count);
-                for r in 0..page.row_count {
-                    out.push(data[offsets[r] as usize..offsets[r + 1] as usize].to_vec());
-                }
+                let out = if let Some(sel_slice) = sel.as_deref() {
+                    let mut v = vec![Vec::new(); page.row_count];
+                    for &r_u16 in sel_slice {
+                        let r = r_u16 as usize;
+                        v[r] = data[offsets[r] as usize..offsets[r + 1] as usize].to_vec();
+                    }
+                    v
+                } else {
+                    let mut v = Vec::with_capacity(page.row_count);
+                    for r in 0..page.row_count {
+                        v.push(data[offsets[r] as usize..offsets[r + 1] as usize].to_vec());
+                    }
+                    v
+                };
                 ColumnVector::Bytes { data: out, nulls }
             }
             (PaxColumn::Bytes { offsets, data, .. }, ColType::Jsonb) => {
-                let mut out = Vec::with_capacity(page.row_count);
-                for r in 0..page.row_count {
-                    out.push(data[offsets[r] as usize..offsets[r + 1] as usize].to_vec());
-                }
+                let out = if let Some(sel_slice) = sel.as_deref() {
+                    let mut v = vec![Vec::new(); page.row_count];
+                    for &r_u16 in sel_slice {
+                        let r = r_u16 as usize;
+                        v[r] = data[offsets[r] as usize..offsets[r + 1] as usize].to_vec();
+                    }
+                    v
+                } else {
+                    let mut v = Vec::with_capacity(page.row_count);
+                    for r in 0..page.row_count {
+                        v.push(data[offsets[r] as usize..offsets[r + 1] as usize].to_vec());
+                    }
+                    v
+                };
                 ColumnVector::Jsonb { data: out, nulls }
             }
             (PaxColumn::Bytes { offsets, data, .. }, ColType::Uuid) => {
@@ -1349,11 +3362,281 @@ fn pax_page_to_batch(page: &ColdPaxPage, col_types: &[ColType]) -> Result<Vector
         cols.push(col_vec);
     }
 
+    let (has_sel, sel_vec) = match sel {
+        Some(v) => (true, v),
+        None => (false, Vec::new()),
+    };
+
     Ok(VectorBatch {
         cols,
         row_count: page.row_count,
-        sel: Vec::new(),
-        has_sel: false,
+        sel: sel_vec,
+        has_sel,
+    })
+}
+
+fn find_tablet_for_pk(store: &TableStore, pk_bytes: &[u8]) -> Option<TabletId> {
+    if store.schema.pure_range || store.schema.layout.partition_cols == store.schema.layout.pk_cols
+    {
+        return Some(store.route_tablet(pk_bytes, pk_bytes));
+    }
+    for bucket in &store.buckets {
+        let tid = bucket.route_pk(pk_bytes);
+        if let Some(t) = store.tablet(tid)
+            && (t.hot.get_raw(pk_bytes).is_some()
+                || t.delta.overlay.get_raw(pk_bytes).is_some()
+                || t.cold
+                    .as_ref()
+                    .is_some_and(|c| c.find_row_by_key(pk_bytes).is_some()))
+        {
+            return Some(tid);
+        }
+    }
+    None
+}
+
+fn derive_part_key_from_pk(
+    schema: &TableSchema,
+    pk_values: &[Value],
+    pk_bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if schema.pure_range {
+        return Some(Vec::new());
+    }
+    if schema.layout.partition_cols == schema.layout.pk_cols {
+        return Some(pk_bytes.to_vec());
+    }
+    let mut part_vals = Vec::with_capacity(schema.layout.partition_cols.len());
+    for &pcol in &schema.layout.partition_cols {
+        let pos = schema.layout.pk_cols.iter().position(|&c| c == pcol)?;
+        part_vals.push(pk_values.get(pos)?.clone());
+    }
+    let mut out = Vec::with_capacity(32);
+    encode_key_into(&part_vals, &mut out);
+    Some(out)
+}
+
+fn extract_key_bytes(cols: &[u16], row: &[Value]) -> Vec<u8> {
+    let mut vals = Vec::with_capacity(cols.len());
+    for &c in cols {
+        vals.push(row.get(c as usize).cloned().unwrap_or(Value::Null));
+    }
+    let mut out = Vec::with_capacity(cols.len() * 9);
+    encode_key_into(&vals, &mut out);
+    out
+}
+
+fn try_select_rollup_snapshot(snap: &ReadSnapshot, sql: &str) -> Option<ExecResult> {
+    let lower = collapse_ws_lower(sql);
+    let rest = lower.strip_prefix("select * from ")?;
+    if rest.contains(' ') {
+        return None;
+    }
+    if snap.table_by_name(rest).is_some() {
+        return None;
+    }
+    let rollup = snap.rollups.get(rest)?;
+    let table_schema = snap.table_by_id(rollup.def.table_id)?;
+    Some(format_rollup_result(
+        table_schema,
+        &rollup.def,
+        rollup.groups.clone(),
+    ))
+}
+
+fn format_rollup_result(
+    table_schema: &TableSchema,
+    def: &RollupDef,
+    groups: Vec<(Vec<Value>, PreAggregates)>,
+) -> ExecResult {
+    let mut columns = Vec::with_capacity(def.group_cols.len() + 4);
+    for &ci in &def.group_cols {
+        let c = &table_schema.cols[ci as usize];
+        columns.push(OutputCol {
+            name: c.name.clone(),
+            col_type: c.col_type,
+        });
+    }
+    columns.push(OutputCol {
+        name: "row_count".into(),
+        col_type: ColType::Int64,
+    });
+    columns.push(OutputCol {
+        name: "sum_i64".into(),
+        col_type: ColType::Int64,
+    });
+    columns.push(OutputCol {
+        name: "min_i64".into(),
+        col_type: ColType::Int64,
+    });
+    columns.push(OutputCol {
+        name: "max_i64".into(),
+        col_type: ColType::Int64,
+    });
+
+    let mut rows = Vec::with_capacity(groups.len());
+    for (gvals, agg) in groups {
+        let mut r = gvals;
+        r.push(Value::Int64(agg.row_count as i64));
+        r.push(Value::Int64(agg.sum_i128 as i64));
+        r.push(if agg.has_i64 {
+            Value::Int64(agg.min_i64)
+        } else {
+            Value::Null
+        });
+        r.push(if agg.has_i64 {
+            Value::Int64(agg.max_i64)
+        } else {
+            Value::Null
+        });
+        rows.push(r);
+    }
+    let count = rows.len() as u64;
+    ExecResult {
+        columns,
+        rows,
+        rows_affected: count,
+        command_tag: format!("SELECT {count}"),
+        batches_yielded: 0,
+    }
+}
+
+fn default_session_var(key: &str) -> Option<&'static str> {
+    match key {
+        "server_version" => Some(SERVER_VERSION_STRING),
+        "server_version_num" => Some("160000"),
+        "transaction_isolation" => Some("repeatable read"),
+        "standard_conforming_strings" => Some("on"),
+        "server_encoding" => Some("UTF8"),
+        "client_encoding" => Some("UTF8"),
+        "datestyle" => Some("ISO, MDY"),
+        "timezone" => Some("UTC"),
+        "integer_datetimes" => Some("on"),
+        "extra_float_digits" => Some("1"),
+        "application_name" => Some(""),
+        "search_path" => Some("public"),
+        "max_identifier_length" => Some("63"),
+        _ => None,
+    }
+}
+
+fn default_session_vars_map() -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for key in [
+        "server_version",
+        "server_version_num",
+        "transaction_isolation",
+        "standard_conforming_strings",
+        "server_encoding",
+        "client_encoding",
+        "datestyle",
+        "timezone",
+        "integer_datetimes",
+        "extra_float_digits",
+        "application_name",
+        "search_path",
+        "max_identifier_length",
+    ] {
+        if let Some(v) = default_session_var(key) {
+            m.insert(key.into(), v.into());
+        }
+    }
+    m
+}
+
+fn try_probe_query_common(
+    sql: &str,
+    conn_tx: Option<TxId>,
+    last_tx_id: TxId,
+) -> Option<ExecResult> {
+    let lower = collapse_ws_lower(sql);
+    match lower.as_str() {
+        "select version()" => Some(single_text_result(
+            "version",
+            &format!("PostgreSQL {SERVER_VERSION_STRING}"),
+        )),
+        "select current_database()" => Some(single_text_result("current_database", "zenon")),
+        "select current_schema()" | "select current_schema" => {
+            Some(single_text_result("current_schema", "public"))
+        }
+        "select current_user" | "select user" | "select session_user" => {
+            Some(single_text_result("current_user", "zenon"))
+        }
+        "select pg_backend_pid()" => Some(ExecResult {
+            columns: vec![OutputCol {
+                name: "pg_backend_pid".into(),
+                col_type: ColType::Int64,
+            }],
+            rows: vec![vec![Value::Int64(std::process::id() as i64)]],
+            rows_affected: 1,
+            command_tag: "SELECT 1".into(),
+            batches_yielded: 0,
+        }),
+        "select txid_current()" | "select pg_current_xact_id()" => {
+            let id = conn_tx.unwrap_or(last_tx_id).0 as i64;
+            Some(ExecResult {
+                columns: vec![OutputCol {
+                    name: "txid_current".into(),
+                    col_type: ColType::Int64,
+                }],
+                rows: vec![vec![Value::Int64(id)]],
+                rows_affected: 1,
+                command_tag: "SELECT 1".into(),
+                batches_yielded: 0,
+            })
+        }
+        _ => {
+            if lower.starts_with("reset ")
+                || lower == "reset all"
+                || lower.starts_with("discard ")
+                || lower.starts_with("deallocate ")
+            {
+                let tag = lower
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("OK")
+                    .to_ascii_uppercase();
+                return Some(ExecResult {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    rows_affected: 0,
+                    command_tag: tag,
+                    batches_yielded: 0,
+                });
+            }
+            None
+        }
+    }
+}
+
+fn try_lenient_set_map(
+    session_vars: &mut HashMap<String, String>,
+    sql: &str,
+) -> Option<ExecResult> {
+    let trimmed = sql.trim();
+    if trimmed.len() < 4 || !trimmed[..4].eq_ignore_ascii_case("set ") {
+        return None;
+    }
+    let rest = trimmed[4..].trim();
+    let (key, val) = if let Some((k, v)) = rest.split_once('=') {
+        (k.trim(), v.trim())
+    } else if let Some(pos) = rest.to_ascii_lowercase().find(" to ") {
+        (rest[..pos].trim(), rest[pos + 4..].trim())
+    } else {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let k = parts.next()?.trim();
+        let v = parts.next().unwrap_or("").trim();
+        (k, v)
+    };
+    let clean_key = key.to_ascii_lowercase().replace(' ', "_");
+    let clean_val = val.trim_matches('\'').trim_matches('"').to_string();
+    session_vars.insert(clean_key, clean_val);
+    Some(ExecResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        rows_affected: 0,
+        command_tag: "SET".into(),
+        batches_yielded: 0,
     })
 }
 

@@ -1,0 +1,1379 @@
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use hashbrown::HashMap;
+use serde::{Deserialize, Serialize};
+use zenon_core::{
+    BucketId, ColType, CoreId, Lsn, RaftTerm, Result, TableId, TabletId, TxId, Value, ZenonError,
+};
+use zenon_env::LinuxKernelEnv;
+use zenon_sql::{ExecResult, OutputCol};
+use zenon_topology::{
+    AllowAllAuth, ConfChangeOp, FailureDomain, LinuxPeerMesh, LogEntry, META_TABLET_ID,
+    MetaCommand, MetaState, MultiRaftCore, NodeId, NodeInfo, PeerMsgType, PlacementDriver,
+    PreSharedKeyAuth, RaftConfig, RaftMessage, RaftRole, ReadIndexResult, ReplicaDesc, ReplicaRole,
+    TabletRaftGroup, TabletTopology, TopologyEpoch, TopologyMode, TopologyNet, TopologySnapshot,
+    TopologyWatch, decode_peer_frame, encode_peer_frame,
+};
+use zenon_wal::{CoreWal, WalConfig};
+use zenon_wire::{FormatCode, PROTOCOL_V3_0, decode_param_value};
+
+use crate::backend::col_type_from_pg_oid;
+use crate::server::{AuthMode, ServerConfig, WriterWake};
+
+pub const DATA_TABLET_ID: TabletId = TabletId(1);
+
+const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const FORWARD_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const FORWARD_LEADER_WAIT_MS: u64 = 1500;
+const FORWARD_APPLY_WAIT_MS: u64 = 180;
+
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+pub(crate) fn monotonic_now_ns() -> u64 {
+    let base = *MONO_EPOCH.get_or_init(Instant::now);
+    1_000_000_000u64.saturating_add(base.elapsed().as_nanos() as u64)
+}
+
+#[inline]
+pub(crate) fn wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| d.as_millis() as u64)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSpec {
+    pub node_id: NodeId,
+    pub peer_addr: SocketAddr,
+    pub client_addr: SocketAddr,
+    pub role: ReplicaRole,
+    pub domain: FailureDomain,
+}
+
+pub fn parse_topology_mode(raw: &str) -> std::result::Result<TopologyMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standalone" => Ok(TopologyMode::Standalone),
+        "quorum" => Ok(TopologyMode::Quorum),
+        "local_async" | "local-async" | "localasync" => Ok(TopologyMode::LocalAsync),
+        other => Err(format!(
+            "unsupported topology mode '{other}' (expected standalone|quorum|local_async)"
+        )),
+    }
+}
+
+pub fn parse_peer_specs(raw: &str) -> std::result::Result<Vec<PeerSpec>, String> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push(parse_single_peer_spec(trimmed)?);
+    }
+    if out.is_empty() {
+        return Err("peer list must not be empty".into());
+    }
+    Ok(out)
+}
+
+fn parse_single_peer_spec(spec: &str) -> std::result::Result<PeerSpec, String> {
+    let (id_str, rest) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("invalid peer spec '{spec}' (expected id=peer:client:role)"))?;
+    let id: u32 = id_str
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid peer node id '{id_str}': {e}"))?;
+    if id == 0 {
+        return Err("peer node id must be > 0".into());
+    }
+    let (addrs_part, role_str) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| format!("invalid peer spec '{spec}' (missing :role)"))?;
+    let role = match role_str.trim().to_ascii_lowercase().as_str() {
+        "voter" => ReplicaRole::Voter,
+        "hot_standby" | "hotstandby" | "standby" => ReplicaRole::HotStandby,
+        "learner" => ReplicaRole::Learner,
+        other => {
+            return Err(format!(
+                "invalid replica role '{other}' in '{spec}' (expected voter|hot_standby|learner)"
+            ));
+        }
+    };
+    let (peer_addr, client_addr) = split_two_socket_addrs(addrs_part)?;
+    Ok(PeerSpec {
+        node_id: NodeId(id),
+        peer_addr,
+        client_addr,
+        role,
+        domain: FailureDomain::default(),
+    })
+}
+
+fn split_two_socket_addrs(s: &str) -> std::result::Result<(SocketAddr, SocketAddr), String> {
+    let bytes = s.as_bytes();
+    let split_idx = if bytes.first() == Some(&b'[') {
+        let close = s
+            .find("]:")
+            .ok_or_else(|| format!("invalid IPv6 peer address pair '{s}'"))?;
+        let after_bracket = close + 2;
+        let rel = s[after_bracket..]
+            .find(':')
+            .ok_or_else(|| format!("missing client address in '{s}'"))?;
+        after_bracket + rel
+    } else {
+        let first = s
+            .find(':')
+            .ok_or_else(|| format!("invalid address pair '{s}'"))?;
+        let rel = s[first + 1..]
+            .find(':')
+            .ok_or_else(|| format!("missing client address in '{s}'"))?;
+        first + 1 + rel
+    };
+    let peer_str = &s[..split_idx];
+    let client_str = &s[split_idx + 1..];
+    let peer_addr = peer_str
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("invalid peer addr '{peer_str}': {e}"))?;
+    let client_addr = client_str
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("invalid client addr '{client_str}': {e}"))?;
+    Ok((peer_addr, client_addr))
+}
+
+#[repr(align(64))]
+pub(crate) struct LocalRaftView {
+    mode: TopologyMode,
+    role: AtomicU8,
+    term: AtomicU64,
+    leader_id: AtomicU32,
+    hot_standby: AtomicU32,
+    commit_index: AtomicU64,
+    applied_index: AtomicU64,
+    lease_deadline_ns: AtomicU64,
+    last_leader_contact_ns: AtomicU64,
+    lead_transferee: AtomicU32,
+    voter_count: AtomicU32,
+    is_local_voter: AtomicBool,
+}
+
+impl LocalRaftView {
+    pub(crate) fn new_standalone(local_node: NodeId) -> Self {
+        Self {
+            mode: TopologyMode::Standalone,
+            role: AtomicU8::new(role_to_u8(RaftRole::Leader)),
+            term: AtomicU64::new(1),
+            leader_id: AtomicU32::new(local_node.0),
+            hot_standby: AtomicU32::new(0),
+            commit_index: AtomicU64::new(0),
+            applied_index: AtomicU64::new(0),
+            lease_deadline_ns: AtomicU64::new(u64::MAX),
+            last_leader_contact_ns: AtomicU64::new(monotonic_now_ns()),
+            lead_transferee: AtomicU32::new(0),
+            voter_count: AtomicU32::new(1),
+            is_local_voter: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn new_cluster(
+        mode: TopologyMode,
+        is_local_voter: bool,
+        voter_count: u32,
+        now_ns: u64,
+    ) -> Self {
+        let init_role = if mode == TopologyMode::LocalAsync && is_local_voter {
+            RaftRole::Leader
+        } else {
+            RaftRole::Follower
+        };
+        let init_lease = if mode == TopologyMode::LocalAsync && is_local_voter {
+            u64::MAX
+        } else {
+            0
+        };
+        Self {
+            mode,
+            role: AtomicU8::new(role_to_u8(init_role)),
+            term: AtomicU64::new(u64::from(init_role == RaftRole::Leader)),
+            leader_id: AtomicU32::new(0),
+            hot_standby: AtomicU32::new(0),
+            commit_index: AtomicU64::new(0),
+            applied_index: AtomicU64::new(0),
+            lease_deadline_ns: AtomicU64::new(init_lease),
+            last_leader_contact_ns: AtomicU64::new(now_ns),
+            lead_transferee: AtomicU32::new(0),
+            voter_count: AtomicU32::new(voter_count),
+            is_local_voter: AtomicBool::new(is_local_voter),
+        }
+    }
+
+    pub(crate) fn sync_from_group(&self, g: &TabletRaftGroup, local_node: NodeId) {
+        self.role.store(role_to_u8(g.role), Ordering::Release);
+        self.term.store(g.current_term.0, Ordering::Release);
+        self.leader_id
+            .store(g.leader_id.map_or(0, |n| n.0), Ordering::Release);
+        self.hot_standby
+            .store(g.hot_standby().map_or(0, |n| n.0), Ordering::Release);
+        self.commit_index.store(g.commit_index.0, Ordering::Release);
+        self.lease_deadline_ns
+            .store(g.lease_deadline_ns, Ordering::Release);
+        self.last_leader_contact_ns
+            .store(g.last_leader_contact_ns, Ordering::Release);
+        self.lead_transferee
+            .store(g.lead_transferee.map_or(0, |n| n.0), Ordering::Release);
+        self.voter_count
+            .store(g.voters.len() as u32, Ordering::Release);
+        let is_voter = g
+            .local_replica_role(local_node)
+            .is_some_and(ReplicaRole::is_voter);
+        self.is_local_voter.store(is_voter, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn set_applied_index(&self, lsn: Lsn) {
+        self.applied_index.store(lsn.0, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn role(&self) -> RaftRole {
+        u8_to_role(self.role.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(crate) fn term(&self) -> RaftTerm {
+        RaftTerm(self.term.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(crate) fn leader_id(&self) -> Option<NodeId> {
+        let raw = self.leader_id.load(Ordering::Acquire);
+        if raw == 0 { None } else { Some(NodeId(raw)) }
+    }
+
+    #[inline]
+    pub(crate) fn hot_standby(&self) -> Option<NodeId> {
+        let raw = self.hot_standby.load(Ordering::Acquire);
+        if raw == 0 { None } else { Some(NodeId(raw)) }
+    }
+
+    #[inline]
+    pub(crate) fn commit_index(&self) -> Lsn {
+        Lsn(self.commit_index.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(crate) fn applied_index(&self) -> Lsn {
+        Lsn(self.applied_index.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub(crate) fn is_lease_valid(&self, now_ns: u64) -> bool {
+        if self.role() != RaftRole::Leader || self.lead_transferee.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        if self.mode != TopologyMode::Quorum || self.voter_count.load(Ordering::Acquire) <= 1 {
+            return true;
+        }
+        now_ns <= self.lease_deadline_ns.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_within_staleness(&self, now_ns: u64, max_staleness_ns: u64) -> bool {
+        if self.role() == RaftRole::Leader {
+            return self.is_lease_valid(now_ns);
+        }
+        let last = self.last_leader_contact_ns.load(Ordering::Acquire);
+        last > 0 && now_ns.saturating_sub(last) <= max_staleness_ns
+    }
+}
+
+#[inline]
+const fn role_to_u8(r: RaftRole) -> u8 {
+    match r {
+        RaftRole::Follower => 0,
+        RaftRole::PreCandidate => 1,
+        RaftRole::Candidate => 2,
+        RaftRole::Leader => 3,
+    }
+}
+
+#[inline]
+const fn u8_to_role(v: u8) -> RaftRole {
+    match v {
+        1 => RaftRole::PreCandidate,
+        2 => RaftRole::Candidate,
+        3 => RaftRole::Leader,
+        _ => RaftRole::Follower,
+    }
+}
+
+#[inline]
+const fn role_to_str(r: RaftRole) -> &'static str {
+    match r {
+        RaftRole::Follower => "Follower",
+        RaftRole::PreCandidate => "PreCandidate",
+        RaftRole::Candidate => "Candidate",
+        RaftRole::Leader => "Leader",
+    }
+}
+
+pub(crate) fn format_topology_json(watch: &TopologyWatch, view: &LocalRaftView) -> String {
+    let snap = watch.current();
+    let mut val = snap
+        .to_json()
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "raft_role".into(),
+            serde_json::json!(role_to_str(view.role())),
+        );
+        obj.insert("raft_term".into(), serde_json::json!(view.term().0));
+        obj.insert(
+            "commit_index".into(),
+            serde_json::json!(view.commit_index().0),
+        );
+        obj.insert(
+            "applied_index".into(),
+            serde_json::json!(view.applied_index().0),
+        );
+        obj.insert(
+            "leader_id".into(),
+            serde_json::json!(view.leader_id().map(|n| n.0)),
+        );
+        obj.insert(
+            "hot_standby".into(),
+            serde_json::json!(view.hot_standby().map(|n| n.0)),
+        );
+    }
+    serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReplicatedStmt {
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReplicatedSqlOp {
+    pub(crate) commit_ts: TxId,
+    pub(crate) stmts: Vec<ReplicatedStmt>,
+}
+
+enum PeerTransport {
+    AllowAll(LinuxPeerMesh<AllowAllAuth>),
+    Psk(LinuxPeerMesh<PreSharedKeyAuth>),
+}
+
+impl PeerTransport {
+    fn new(
+        local_node: NodeId,
+        listen_addr: SocketAddr,
+        psk: Option<&[u8]>,
+        seed: u64,
+    ) -> Result<Self> {
+        match psk {
+            Some(secret) => {
+                let auth = PreSharedKeyAuth::new(secret)?;
+                Ok(Self::Psk(LinuxPeerMesh::new(
+                    local_node,
+                    listen_addr,
+                    auth,
+                    seed,
+                )?))
+            }
+            None => Ok(Self::AllowAll(LinuxPeerMesh::new(
+                local_node,
+                listen_addr,
+                AllowAllAuth,
+                seed,
+            )?)),
+        }
+    }
+
+    #[inline]
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::AllowAll(m) => m.local_addr(),
+            Self::Psk(m) => m.local_addr(),
+        }
+    }
+
+    #[inline]
+    fn register_peer(&mut self, node_id: NodeId, addr: SocketAddr) {
+        match self {
+            Self::AllowAll(m) => m.register_peer(node_id, addr),
+            Self::Psk(m) => m.register_peer(node_id, addr),
+        }
+    }
+
+    #[inline]
+    fn send_to(&mut self, to: NodeId, frame: &[u8]) -> Result<()> {
+        match self {
+            Self::AllowAll(m) => m.send_to(to, frame),
+            Self::Psk(m) => m.send_to(to, frame),
+        }
+    }
+
+    #[inline]
+    fn poll_incoming(&mut self, out: &mut Vec<(NodeId, Vec<u8>)>) -> Result<usize> {
+        match self {
+            Self::AllowAll(m) => m.poll_incoming(out),
+            Self::Psk(m) => m.poll_incoming(out),
+        }
+    }
+}
+
+pub(crate) struct ClusterRuntime {
+    mode: TopologyMode,
+    local_node: NodeId,
+    raft: MultiRaftCore,
+    meta: MetaState,
+    watch: TopologyWatch,
+    view: Arc<LocalRaftView>,
+    transport: PeerTransport,
+    raft_wal: CoreWal<LinuxKernelEnv>,
+    peer_client_addrs: HashMap<NodeId, SocketAddr>,
+    incoming_buf: Vec<(NodeId, Vec<u8>)>,
+    frame_scratch: Vec<u8>,
+    last_meta_reported: Option<(Option<NodeId>, Option<NodeId>)>,
+    last_watch_reported: Option<(Option<NodeId>, Option<NodeId>)>,
+    last_hot_standby_term: RaftTerm,
+    next_read_req_id: u64,
+}
+
+impl ClusterRuntime {
+    pub(crate) fn open(
+        cfg: &ServerConfig,
+        bound_client_addr: SocketAddr,
+        watch: TopologyWatch,
+        view: Arc<LocalRaftView>,
+    ) -> Result<Self> {
+        let local_node = cfg.node_id;
+        if local_node.0 == 0 {
+            return Err(ZenonError::InvalidArg("node_id must be > 0".into()));
+        }
+        let mode = cfg.topology_mode;
+
+        let listen_peer_addr = cfg
+            .peer_listen_addr
+            .or_else(|| {
+                cfg.peers
+                    .iter()
+                    .find(|p| p.node_id == local_node)
+                    .map(|p| p.peer_addr)
+            })
+            .ok_or_else(|| {
+                ZenonError::InvalidArg("peer_listen_addr required in cluster mode".into())
+            })?;
+
+        let seed = 0x5A45_4E4F_4E00u64 ^ ((local_node.0 as u64) << 16);
+        let mut transport = PeerTransport::new(
+            local_node,
+            listen_peer_addr,
+            cfg.peer_psk.as_deref(),
+            seed.wrapping_add(1),
+        )?;
+        let actual_peer_addr = transport.local_addr();
+
+        let mut peers = cfg.peers.clone();
+        if let Some(local_spec) = peers.iter_mut().find(|p| p.node_id == local_node) {
+            local_spec.peer_addr = actual_peer_addr;
+            local_spec.client_addr = bound_client_addr;
+        } else {
+            peers.push(PeerSpec {
+                node_id: local_node,
+                peer_addr: actual_peer_addr,
+                client_addr: bound_client_addr,
+                role: ReplicaRole::Voter,
+                domain: FailureDomain::default(),
+            });
+        }
+        peers.sort_unstable_by_key(|p| p.node_id);
+
+        let mut peer_client_addrs = HashMap::with_capacity(peers.len());
+        let mut replicas = Vec::with_capacity(peers.len());
+        for p in &peers {
+            peer_client_addrs.insert(p.node_id, p.client_addr);
+            if p.node_id != local_node {
+                transport.register_peer(p.node_id, p.peer_addr);
+            }
+            replicas.push(ReplicaDesc {
+                node_id: p.node_id,
+                core_id: CoreId(0),
+                role: p.role,
+            });
+        }
+
+        let initial_leader = match mode {
+            TopologyMode::Quorum => None,
+            TopologyMode::LocalAsync => replicas
+                .iter()
+                .find(|r| r.role.is_voter())
+                .map(|r| r.node_id),
+            TopologyMode::Standalone => Some(local_node),
+        };
+        let initial_hot_standby = replicas
+            .iter()
+            .find(|r| r.role == ReplicaRole::HotStandby)
+            .map(|r| r.node_id);
+
+        let raft_cfg = RaftConfig {
+            quiescent_idle_ticks: 0,
+            ..cfg.raft_config
+        };
+        let mut raft = MultiRaftCore::new(local_node, raft_cfg)?;
+        let now_ns = monotonic_now_ns();
+        raft.register_tablet(
+            META_TABLET_ID,
+            mode,
+            replicas.clone(),
+            initial_leader,
+            now_ns,
+        )?;
+        raft.register_tablet(
+            DATA_TABLET_ID,
+            mode,
+            replicas.clone(),
+            initial_leader,
+            now_ns,
+        )?;
+
+        let raft_wal_dir = cfg.data_dir.join("raft_wal");
+        let mut raft_wal = open_or_recover_raft_wal(&raft_wal_dir, cfg.wal_config, seed + 2)?;
+        let _ = raft.recover_raft_state(&mut raft_wal)?;
+
+        let mut meta = MetaState::new(local_node, mode);
+        for p in &peers {
+            let _ = meta.apply(MetaCommand::RegisterNode(NodeInfo {
+                id: p.node_id,
+                client_addr: p.client_addr.to_string(),
+                peer_addr: p.peer_addr.to_string(),
+                domain: p.domain.clone(),
+                alive: true,
+            }));
+        }
+        let _ = meta.apply(MetaCommand::CreateTablet {
+            tablet_id: DATA_TABLET_ID,
+            table_id: TableId(0),
+            bucket_id: BucketId(0),
+            min_key: Vec::new(),
+            max_key: Vec::new(),
+            mode,
+            replicas,
+            leader: initial_leader,
+            hot_standby: initial_hot_standby,
+        });
+        watch.publish(meta.compile_snapshot());
+
+        if let Some(g) = raft.tablet(DATA_TABLET_ID) {
+            view.sync_from_group(g, local_node);
+        }
+
+        Ok(Self {
+            mode,
+            local_node,
+            raft,
+            meta,
+            watch,
+            view,
+            transport,
+            raft_wal,
+            peer_client_addrs,
+            incoming_buf: Vec::with_capacity(64),
+            frame_scratch: Vec::with_capacity(1024),
+            last_meta_reported: None,
+            last_watch_reported: Some((initial_leader, initial_hot_standby)),
+            last_hot_standby_term: RaftTerm(0),
+            next_read_req_id: 1,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn peer_local_addr(&self) -> SocketAddr {
+        self.transport.local_addr()
+    }
+
+    #[inline]
+    pub(crate) fn is_data_leader(&self) -> bool {
+        self.raft
+            .tablet(DATA_TABLET_ID)
+            .is_some_and(|g| g.role == RaftRole::Leader)
+    }
+
+    #[inline]
+    pub(crate) fn is_lease_valid(&self, now_ns: u64) -> bool {
+        self.raft.is_lease_valid(DATA_TABLET_ID, now_ns)
+    }
+
+    #[inline]
+    pub(crate) fn is_within_staleness(&self, now_ns: u64, max_staleness_ns: u64) -> bool {
+        self.raft
+            .is_within_staleness(DATA_TABLET_ID, now_ns, max_staleness_ns)
+    }
+
+    pub(crate) fn leader_client_addr(&self) -> Option<(NodeId, SocketAddr)> {
+        let leader = self
+            .raft
+            .tablet(DATA_TABLET_ID)
+            .and_then(|g| g.leader_id)
+            .or_else(|| {
+                self.watch
+                    .current()
+                    .tablet(DATA_TABLET_ID)
+                    .and_then(|t| t.leader)
+            })?;
+        let addr = self.peer_client_addrs.get(&leader).copied().or_else(|| {
+            self.watch
+                .current()
+                .node(leader)
+                .and_then(|n| n.client_addr.parse::<SocketAddr>().ok())
+        })?;
+        Some((leader, addr))
+    }
+
+    pub(crate) fn propose_sql(
+        &mut self,
+        op: &ReplicatedSqlOp,
+        now_ns: u64,
+    ) -> Result<(RaftTerm, Lsn)> {
+        let payload = serde_json::to_vec(op)
+            .map_err(|e| ZenonError::InvalidArg(format!("replicated sql encode: {e}")))?;
+        let (term, lsn) = self.raft.propose(DATA_TABLET_ID, payload, now_ns)?;
+        self.persist_and_flush();
+        self.sync_view();
+        Ok((term, lsn))
+    }
+
+    pub(crate) fn request_read_index(&mut self, now_ns: u64) -> Result<(u64, Option<Lsn>)> {
+        let req_id = self.next_read_req_id;
+        self.next_read_req_id = self.next_read_req_id.wrapping_add(1).max(1);
+        let ready = self
+            .raft
+            .request_read_index(DATA_TABLET_ID, req_id, now_ns)?;
+        self.persist_and_flush();
+        self.sync_view();
+        Ok((req_id, ready))
+    }
+
+    pub(crate) fn drain_completed_reads(&mut self) -> Vec<ReadIndexResult> {
+        self.raft.drain_completed_reads()
+    }
+
+    pub(crate) fn drain_committed_data(&mut self) -> Vec<LogEntry> {
+        self.raft.drain_committed(DATA_TABLET_ID)
+    }
+
+    pub(crate) fn initiate_transfer_leader(
+        &mut self,
+        target: Option<NodeId>,
+        now_ns: u64,
+    ) -> Result<NodeId> {
+        if self.mode != TopologyMode::Quorum {
+            return Err(ZenonError::InvalidArg(
+                "leader transfer requires quorum mode".into(),
+            ));
+        }
+        let resolved_target = {
+            let g = self
+                .raft
+                .tablet(DATA_TABLET_ID)
+                .ok_or_else(|| ZenonError::NotFound("data tablet missing".into()))?;
+            if g.role != RaftRole::Leader {
+                return Err(ZenonError::TxConflict("not raft leader".into()));
+            }
+            target
+                .or_else(|| g.hot_standby().filter(|&id| id != self.local_node))
+                .or_else(|| {
+                    g.voters
+                        .iter()
+                        .find(|r| r.node_id != self.local_node)
+                        .map(|r| r.node_id)
+                })
+                .ok_or_else(|| ZenonError::InvalidArg("no eligible voter for transfer".into()))?
+        };
+
+        self.raft
+            .initiate_transfer_leader(DATA_TABLET_ID, resolved_target, now_ns)?;
+        if self
+            .raft
+            .tablet(META_TABLET_ID)
+            .is_some_and(|g| g.role == RaftRole::Leader)
+        {
+            let _ = self
+                .raft
+                .initiate_transfer_leader(META_TABLET_ID, resolved_target, now_ns);
+        }
+        self.persist_and_flush();
+        self.sync_view();
+        Ok(resolved_target)
+    }
+
+    pub(crate) fn poll_and_step(&mut self, now_ns: u64) -> bool {
+        let mut did_work = false;
+        self.incoming_buf.clear();
+        let _ = self.transport.poll_incoming(&mut self.incoming_buf);
+        if !self.incoming_buf.is_empty() {
+            did_work = true;
+            for (from, raw) in self.incoming_buf.drain(..) {
+                let Ok((hdr, payload, _)) = decode_peer_frame(&raw) else {
+                    continue;
+                };
+                if hdr.msg_type == PeerMsgType::RaftMsg
+                    && let Ok(msg) = serde_json::from_slice::<RaftMessage>(payload)
+                {
+                    self.raft.step(now_ns, from, msg);
+                }
+            }
+        }
+
+        self.raft.tick(now_ns);
+        self.maybe_assign_hot_standby(now_ns);
+        self.sync_meta_and_watch(now_ns);
+        if self.persist_and_flush() {
+            did_work = true;
+        }
+        self.sync_view();
+        did_work
+    }
+
+    fn maybe_assign_hot_standby(&mut self, now_ns: u64) {
+        if self.mode != TopologyMode::Quorum {
+            return;
+        }
+        let candidate = {
+            let Some(g) = self.raft.tablet(DATA_TABLET_ID) else {
+                return;
+            };
+            if g.role != RaftRole::Leader
+                || g.current_term == self.last_hot_standby_term
+                || g.voters.len() < 2
+                || g.commit_index.0 == 0
+            {
+                return;
+            }
+            let cur_hs = g.hot_standby();
+            let cur_hs_alive_synced = cur_hs.is_some_and(|hs| {
+                hs != self.local_node && g.peer_match_index(hs).is_some_and(|m| m.0 > 0)
+            });
+            if cur_hs_alive_synced {
+                self.last_hot_standby_term = g.current_term;
+                return;
+            }
+            let replica_lsns: Vec<(NodeId, Lsn)> = g
+                .voters
+                .iter()
+                .filter(|r| r.node_id != self.local_node)
+                .map(|r| (r.node_id, g.peer_match_index(r.node_id).unwrap_or(Lsn(0))))
+                .collect();
+            if !replica_lsns.iter().any(|(_, lsn)| lsn.0 > 0) {
+                return;
+            }
+            let topo = TabletTopology {
+                tablet_id: DATA_TABLET_ID,
+                table_id: TableId(0),
+                bucket_id: BucketId(0),
+                min_key: Vec::new(),
+                max_key: Vec::new(),
+                mode: self.mode,
+                leader: Some(self.local_node),
+                hot_standby: cur_hs,
+                replicas: g.voters.iter().chain(g.learners.iter()).copied().collect(),
+                lease_deadline_ns: g.lease_deadline_ns,
+                epoch: self.meta.epoch,
+            };
+            (
+                g.current_term,
+                PlacementDriver::elect_hot_standby(&topo, &self.meta.nodes, &replica_lsns),
+            )
+        };
+
+        let (term, Some(new_hs)) = candidate else {
+            return;
+        };
+        if self
+            .raft
+            .propose_conf_change(
+                DATA_TABLET_ID,
+                ConfChangeOp::SetHotStandby(Some(new_hs)),
+                now_ns,
+            )
+            .is_ok()
+        {
+            self.last_hot_standby_term = term;
+            if self
+                .raft
+                .tablet(META_TABLET_ID)
+                .is_some_and(|g| g.role == RaftRole::Leader)
+            {
+                let _ = self.raft.propose_conf_change(
+                    META_TABLET_ID,
+                    ConfChangeOp::SetHotStandby(Some(new_hs)),
+                    now_ns,
+                );
+            }
+        }
+    }
+
+    fn sync_meta_and_watch(&mut self, now_ns: u64) {
+        let _ = self
+            .meta
+            .apply_committed_meta_raft(&mut self.raft, &self.watch);
+
+        let (leader, hot_standby, lease_deadline_ns, replicas) = {
+            let Some(g) = self.raft.tablet(DATA_TABLET_ID) else {
+                return;
+            };
+            let reps: Vec<ReplicaDesc> =
+                g.voters.iter().chain(g.learners.iter()).copied().collect();
+            (g.leader_id, g.hot_standby(), g.lease_deadline_ns, reps)
+        };
+
+        if self.mode == TopologyMode::Quorum
+            && leader.is_some()
+            && self
+                .raft
+                .tablet(META_TABLET_ID)
+                .is_some_and(|g| g.role == RaftRole::Leader)
+            && self.last_meta_reported != Some((leader, hot_standby))
+        {
+            let cmd = MetaCommand::AdvanceLeader {
+                tablet_id: DATA_TABLET_ID,
+                leader,
+                hot_standby,
+                lease_deadline_ns,
+            };
+            if MetaState::propose_command(&mut self.raft, &cmd, now_ns).is_ok() {
+                self.last_meta_reported = Some((leader, hot_standby));
+            }
+        }
+
+        if self.last_watch_reported != Some((leader, hot_standby)) {
+            self.last_watch_reported = Some((leader, hot_standby));
+            let cur = self.watch.current();
+            let mut tablets: Vec<TabletTopology> = cur.tablets.values().cloned().collect();
+            let next_epoch = TopologyEpoch(cur.epoch.0 + 1);
+            if let Some(t) = tablets.iter_mut().find(|t| t.tablet_id == DATA_TABLET_ID) {
+                t.leader = leader;
+                t.hot_standby = hot_standby;
+                t.lease_deadline_ns = lease_deadline_ns;
+                t.replicas = replicas;
+                t.epoch = next_epoch;
+            }
+            let next = Arc::new(TopologySnapshot::build(
+                next_epoch,
+                self.mode,
+                self.local_node,
+                cur.nodes.clone(),
+                tablets,
+            ));
+            self.watch.publish(next);
+        }
+    }
+
+    fn persist_and_flush(&mut self) -> bool {
+        let sync = self.mode == TopologyMode::Quorum;
+        let _ = self.raft.persist_ready_entries(&mut self.raft_wal, sync);
+        let outbox = self.raft.drain_outbox();
+        if outbox.is_empty() {
+            return false;
+        }
+        for out in outbox {
+            if let Ok(payload) = serde_json::to_vec(&out.msg)
+                && encode_peer_frame(
+                    PeerMsgType::RaftMsg,
+                    self.local_node,
+                    &payload,
+                    &mut self.frame_scratch,
+                )
+                .is_ok()
+            {
+                let _ = self.transport.send_to(out.to, &self.frame_scratch);
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn sync_view(&self) {
+        if let Some(g) = self.raft.tablet(DATA_TABLET_ID) {
+            self.view.sync_from_group(g, self.local_node);
+        }
+    }
+
+    pub(crate) fn close(self) {
+        let _ = self.raft_wal.close();
+    }
+}
+
+fn open_or_recover_raft_wal(
+    dir: &Path,
+    wal_cfg: WalConfig,
+    seed: u64,
+) -> Result<CoreWal<LinuxKernelEnv>> {
+    let env = LinuxKernelEnv::new(seed)?;
+    let has_segments = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".wal")));
+    if has_segments {
+        let (wal, _) = CoreWal::recover(env, dir, wal_cfg)?;
+        Ok(wal)
+    } else {
+        CoreWal::open(env, dir, wal_cfg)
+    }
+}
+
+pub(crate) struct ForwardReq {
+    pub(crate) worker_id: usize,
+    pub(crate) handle: zenon_wire::ConnHandle,
+    pub(crate) sql: String,
+    pub(crate) params: Vec<Value>,
+    pub(crate) meta: crate::server::ReplyMeta,
+    pub(crate) preferred_addr: Option<SocketAddr>,
+}
+
+pub(crate) struct ForwardedReply {
+    pub(crate) worker_id: usize,
+    pub(crate) reply: crate::server::WriteReply,
+}
+
+struct PooledLeaderConn {
+    addr: SocketAddr,
+    stream: TcpStream,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_forwarder_thread(
+    local_node: NodeId,
+    mode: TopologyMode,
+    auth: AuthMode,
+    shutdown: Arc<AtomicBool>,
+    watch: TopologyWatch,
+    view: Arc<LocalRaftView>,
+    req_rx: mpsc::Receiver<ForwardReq>,
+    reply_tx: mpsc::Sender<ForwardedReply>,
+    writer_wake: Arc<WriterWake>,
+) {
+    let mut cached: Option<PooledLeaderConn> = None;
+
+    while !shutdown.load(Ordering::Acquire) {
+        let req = match req_rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        let applied_before = view.applied_index().0;
+        let res = forward_with_retries(
+            local_node,
+            &auth,
+            &watch,
+            &view,
+            req.preferred_addr,
+            &mut cached,
+            &req.sql,
+            &req.params,
+        );
+
+        if res.is_ok() && mode == TopologyMode::Quorum {
+            let deadline = Instant::now() + Duration::from_millis(FORWARD_APPLY_WAIT_MS);
+            while view.applied_index().0 <= applied_before
+                && Instant::now() < deadline
+                && !shutdown.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let _ = reply_tx.send(ForwardedReply {
+            worker_id: req.worker_id,
+            reply: crate::server::WriteReply {
+                handle: req.handle,
+                meta: req.meta,
+                conn_tx: None,
+                tx_still_pending: false,
+                result: res,
+            },
+        });
+        writer_wake.notify_always();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_with_retries(
+    local_node: NodeId,
+    auth: &AuthMode,
+    watch: &TopologyWatch,
+    view: &LocalRaftView,
+    preferred_addr: Option<SocketAddr>,
+    cached: &mut Option<PooledLeaderConn>,
+    sql: &str,
+    params: &[Value],
+) -> Result<ExecResult> {
+    let deadline = Instant::now() + Duration::from_millis(FORWARD_LEADER_WAIT_MS);
+    let mut last_err = ZenonError::TxConflict("no raft leader available for forwarding".into());
+
+    for attempt in 0..4usize {
+        let target_addr = if attempt == 0 {
+            preferred_addr.or_else(|| resolve_leader_addr(local_node, watch, view))
+        } else {
+            resolve_leader_addr(local_node, watch, view)
+        };
+
+        let Some(addr) = target_addr else {
+            if Instant::now() >= deadline {
+                return Err(last_err);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        };
+
+        if cached.as_ref().is_some_and(|c| c.addr != addr) {
+            *cached = None;
+        }
+        if cached.is_none() {
+            match connect_pg_leader(addr, auth) {
+                Ok(stream) => {
+                    *cached = Some(PooledLeaderConn { addr, stream });
+                }
+                Err(e) => {
+                    last_err = e;
+                    if Instant::now() >= deadline {
+                        return Err(last_err);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+            }
+        }
+
+        let conn = cached.as_mut().unwrap();
+        match execute_forwarded_pg(&mut conn.stream, sql, params) {
+            Ok(exec) => return Ok(exec),
+            Err(ZenonError::Io(e)) => {
+                *cached = None;
+                last_err = ZenonError::Io(e);
+                if Instant::now() >= deadline {
+                    return Err(last_err);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(last_err)
+}
+
+fn resolve_leader_addr(
+    local_node: NodeId,
+    watch: &TopologyWatch,
+    view: &LocalRaftView,
+) -> Option<SocketAddr> {
+    let snap = watch.current();
+    let leader = view
+        .leader_id()
+        .or_else(|| snap.tablet(DATA_TABLET_ID).and_then(|t| t.leader))?;
+    if leader == local_node {
+        return None;
+    }
+    snap.node(leader)
+        .and_then(|n| n.client_addr.parse::<SocketAddr>().ok())
+}
+
+fn connect_pg_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&addr, FORWARD_CONNECT_TIMEOUT)?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(FORWARD_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(FORWARD_IO_TIMEOUT))?;
+
+    let (user, cleartext_pw) = match auth {
+        AuthMode::Trust => ("zenon", None),
+        AuthMode::Cleartext { user, password } => (user.as_str(), Some(password.as_str())),
+        AuthMode::ScramSha256 { user, .. } => (user.as_str(), None),
+    };
+
+    let mut body = Vec::with_capacity(64);
+    body.extend_from_slice(&PROTOCOL_V3_0.to_be_bytes());
+    body.extend_from_slice(b"user\0");
+    body.extend_from_slice(user.as_bytes());
+    body.push(0);
+    body.extend_from_slice(b"database\0zenon\0\0");
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    stream.write_all(&frame)?;
+
+    loop {
+        let (tag, payload) = read_pg_msg(&mut stream)?;
+        match tag {
+            b'R' => {
+                if payload.len() < 4 {
+                    return Err(ZenonError::WireProtocol("truncated auth response".into()));
+                }
+                let code = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                match code {
+                    0 => {}
+                    3 => {
+                        let pw = cleartext_pw.unwrap_or("");
+                        let mut pw_buf = Vec::with_capacity(pw.len() + 1);
+                        pw_buf.extend_from_slice(pw.as_bytes());
+                        pw_buf.push(0);
+                        write_pg_frame(&mut stream, b'p', &pw_buf)?;
+                    }
+                    _ => {
+                        return Err(ZenonError::AuthFailed(
+                            "unsupported auth mode for internal leader forwarding".into(),
+                        ));
+                    }
+                }
+            }
+            b'E' => {
+                let msg = extract_pg_error_field(&payload, b'M');
+                return Err(ZenonError::AuthFailed(msg));
+            }
+            b'Z' => return Ok(stream),
+            _ => {}
+        }
+    }
+}
+
+fn execute_forwarded_pg(stream: &mut TcpStream, sql: &str, params: &[Value]) -> Result<ExecResult> {
+    if params.is_empty() {
+        let mut payload = Vec::with_capacity(sql.len() + 1);
+        payload.extend_from_slice(sql.as_bytes());
+        payload.push(0);
+        write_pg_frame(stream, b'Q', &payload)?;
+    } else {
+        let mut buf = Vec::with_capacity(sql.len() + 128);
+        let mut parse = Vec::with_capacity(sql.len() + 4);
+        parse.push(0);
+        parse.extend_from_slice(sql.as_bytes());
+        parse.push(0);
+        parse.extend_from_slice(&0u16.to_be_bytes());
+        push_pg_frame(&mut buf, b'P', &parse);
+
+        let mut bind = Vec::with_capacity(64);
+        bind.push(0);
+        bind.push(0);
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        for p in params {
+            match p.to_pg_text() {
+                None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(txt) => {
+                    bind.extend_from_slice(&(txt.len() as i32).to_be_bytes());
+                    bind.extend_from_slice(txt.as_bytes());
+                }
+            }
+        }
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        push_pg_frame(&mut buf, b'B', &bind);
+        push_pg_frame(&mut buf, b'D', &[b'P', 0]);
+        push_pg_frame(&mut buf, b'E', &[0, 0, 0, 0, 0]);
+        push_pg_frame(&mut buf, b'S', &[]);
+        stream.write_all(&buf)?;
+    }
+
+    let mut columns: Vec<OutputCol> = Vec::new();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut command_tag = String::new();
+    let mut error: Option<(String, String)> = None;
+
+    loop {
+        let (tag, body) = read_pg_msg(stream)?;
+        match tag {
+            b'T' => {
+                columns = parse_row_description(&body)?;
+            }
+            b'D' => {
+                rows.push(parse_data_row(&body, &columns)?);
+            }
+            b'C' => {
+                let s = std::str::from_utf8(body.strip_suffix(&[0]).unwrap_or(&body))
+                    .unwrap_or("")
+                    .to_owned();
+                command_tag = s;
+            }
+            b'E' => {
+                let code = extract_pg_error_field(&body, b'C');
+                let msg = extract_pg_error_field(&body, b'M');
+                error = Some((code, msg));
+            }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+
+    if let Some((code, msg)) = error {
+        return Err(error_from_sqlstate(&code, msg));
+    }
+
+    let rows_affected = command_tag
+        .split_whitespace()
+        .last()
+        .and_then(|t| t.parse::<u64>().ok())
+        .unwrap_or(rows.len() as u64);
+
+    Ok(ExecResult {
+        columns,
+        rows,
+        rows_affected,
+        command_tag,
+        batches_yielded: 0,
+    })
+}
+
+fn push_pg_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(&((4 + payload.len()) as i32).to_be_bytes());
+    out.extend_from_slice(payload);
+}
+
+fn write_pg_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> Result<()> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    push_pg_frame(&mut out, tag, payload);
+    stream.write_all(&out)?;
+    Ok(())
+}
+
+fn read_pg_msg(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr)?;
+    let tag = hdr[0];
+    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    if len < 4 {
+        return Err(ZenonError::WireProtocol("invalid pg frame length".into()));
+    }
+    let mut body = vec![0u8; (len - 4) as usize];
+    if !body.is_empty() {
+        stream.read_exact(&mut body)?;
+    }
+    Ok((tag, body))
+}
+
+fn parse_row_description(body: &[u8]) -> Result<Vec<OutputCol>> {
+    if body.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut pos = 2usize;
+    let mut cols = Vec::with_capacity(count);
+    for _ in 0..count {
+        let start = pos;
+        while pos < body.len() && body[pos] != 0 {
+            pos += 1;
+        }
+        let name = String::from_utf8_lossy(&body[start..pos]).into_owned();
+        pos += 1;
+        if pos + 18 > body.len() {
+            return Err(ZenonError::WireProtocol("truncated RowDescription".into()));
+        }
+        let oid = u32::from_be_bytes([body[pos + 6], body[pos + 7], body[pos + 8], body[pos + 9]]);
+        pos += 18;
+        cols.push(OutputCol {
+            name,
+            col_type: col_type_from_pg_oid(oid),
+        });
+    }
+    Ok(cols)
+}
+
+fn parse_data_row(body: &[u8], cols: &[OutputCol]) -> Result<Vec<Value>> {
+    if body.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut pos = 2usize;
+    let mut row = Vec::with_capacity(count);
+    for i in 0..count {
+        if pos + 4 > body.len() {
+            return Err(ZenonError::WireProtocol("truncated DataRow".into()));
+        }
+        let len = i32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
+        pos += 4;
+        let col_type = cols.get(i).map_or(ColType::Text, |c| c.col_type);
+        if len < 0 {
+            row.push(Value::Null);
+        } else {
+            let end = pos + len as usize;
+            if end > body.len() {
+                return Err(ZenonError::WireProtocol("truncated DataRow field".into()));
+            }
+            let val = decode_param_value(Some(&body[pos..end]), col_type, FormatCode::Text)?;
+            row.push(val);
+            pos = end;
+        }
+    }
+    Ok(row)
+}
+
+fn extract_pg_error_field(body: &[u8], code: u8) -> String {
+    let mut pos = 0usize;
+    while pos < body.len() && body[pos] != 0 {
+        let ftype = body[pos];
+        pos += 1;
+        let start = pos;
+        while pos < body.len() && body[pos] != 0 {
+            pos += 1;
+        }
+        if ftype == code {
+            return String::from_utf8_lossy(&body[start..pos]).into_owned();
+        }
+        pos += 1;
+    }
+    String::new()
+}
+
+fn error_from_sqlstate(code: &str, msg: String) -> ZenonError {
+    match code {
+        "23505" => ZenonError::DuplicateKey(msg),
+        "40001" => ZenonError::TxConflict(msg),
+        "42P01" => ZenonError::NotFound(msg),
+        "28P01" => ZenonError::AuthFailed(msg),
+        "57014" => ZenonError::Timeout(msg),
+        _ => ZenonError::InvalidSql(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_peers_and_mode() {
+        assert_eq!(
+            parse_topology_mode("standalone").unwrap(),
+            TopologyMode::Standalone
+        );
+        assert_eq!(parse_topology_mode("quorum").unwrap(), TopologyMode::Quorum);
+        assert_eq!(
+            parse_topology_mode("local_async").unwrap(),
+            TopologyMode::LocalAsync
+        );
+        assert!(parse_topology_mode("bad").is_err());
+
+        let specs = parse_peer_specs(
+            "1=127.0.0.1:7432:127.0.0.1:5432:voter,2=127.0.0.1:7433:127.0.0.1:5433:hot_standby,3=127.0.0.1:7434:127.0.0.1:5434:learner",
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].node_id, NodeId(1));
+        assert_eq!(specs[0].role, ReplicaRole::Voter);
+        assert_eq!(specs[1].node_id, NodeId(2));
+        assert_eq!(specs[1].role, ReplicaRole::HotStandby);
+        assert_eq!(specs[2].node_id, NodeId(3));
+        assert_eq!(specs[2].role, ReplicaRole::Learner);
+    }
+}

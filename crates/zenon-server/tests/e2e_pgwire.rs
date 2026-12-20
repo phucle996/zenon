@@ -458,6 +458,7 @@ fn e2e_simple_and_extended_query_and_restart_durability() {
         max_slab_conns: 64,
         seal_threshold: 100_000,
         shadow_interval: Duration::from_secs(30),
+        ..ServerConfig::default()
     };
 
     let server = ZenonServer::start(cfg).unwrap();
@@ -467,6 +468,11 @@ fn e2e_simple_and_extended_query_and_restart_durability() {
     let (status, health) = http_request(admin_addr, "GET", "/health");
     assert_eq!(status, 200);
     assert!(health.contains("\"status\":\"ok\""));
+
+    let (topo_status, topo_body) = http_request(admin_addr, "GET", "/topology");
+    assert_eq!(topo_status, 200);
+    assert!(topo_body.contains("\"mode\":\"Standalone\""));
+    assert!(topo_body.contains("\"raft_role\":\"Leader\""));
 
     let bad = PgTestClient::connect_scram(addr, "zenon", "wrong-pass");
     assert_eq!(bad.err().as_deref(), Some("28P01"));
@@ -758,6 +764,7 @@ fn e2e_simple_and_extended_query_and_restart_durability() {
         max_slab_conns: 64,
         seal_threshold: 100_000,
         shadow_interval: Duration::from_secs(30),
+        ..ServerConfig::default()
     };
     let server2 = ZenonServer::start(cfg2).unwrap();
     let mut client2 = PgTestClient::connect_trust(server2.listen_addr(), "zenon").unwrap();
@@ -836,6 +843,7 @@ fn e2e_concurrent_tx_and_admission_control() {
         max_slab_conns: 16,
         seal_threshold: 100_000,
         shadow_interval: Duration::from_secs(30),
+        ..ServerConfig::default()
     };
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
@@ -910,5 +918,278 @@ fn e2e_concurrent_tx_and_admission_control() {
     c3_retry.terminate();
 
     server.shutdown();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn e2e_multicore_group_commit_and_zero_copy_pax() {
+    let data_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_zenond_e2e/multicore");
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        data_dir: data_dir.clone(),
+        cores: 4,
+        auth: AuthMode::Trust,
+        tls_config: None,
+        admin_addr: Some("127.0.0.1:0".parse().unwrap()),
+        wal_config: WalConfig {
+            segment_size: (SECTOR_SIZE as u64) * 256,
+            batch_buf_size: SECTOR_SIZE * 16,
+            gc_live_ratio_threshold: 0.5,
+        },
+        tenant_limits: TenantLimits::default(),
+        max_slab_conns: 128,
+        seal_threshold: 100_000,
+        shadow_interval: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+
+    let server = ZenonServer::start(cfg.clone()).unwrap();
+    let addr = server.listen_addr();
+
+    let total_rows: i64 = 2400;
+    let mut setup = PgTestClient::connect_trust(addr, "zenon").unwrap();
+    assert!(
+        setup
+            .query(
+                "CREATE TABLE bench_oltp (\
+                    id BIGINT PRIMARY KEY, \
+                    bucket INT NOT NULL, \
+                    val BIGINT NOT NULL, \
+                    note TEXT NOT NULL\
+                 ) PARTITION BY HASH (id) BUCKETS 4"
+            )
+            .error_sqlstate
+            .is_none()
+    );
+
+    let mut id = 1i64;
+    while id <= total_rows {
+        let end = (id + 99).min(total_rows);
+        let mut sql = String::with_capacity(4096);
+        sql.push_str("INSERT INTO bench_oltp (id, bucket, val, note) VALUES ");
+        for k in id..=end {
+            if k > id {
+                sql.push(',');
+            }
+            let bucket = (k % 16) as i32;
+            let val = (k * 37) % 1000;
+            sql.push_str(&format!("({k},{bucket},{val},'row_{k}')"));
+        }
+        let r = setup.query(&sql);
+        assert!(r.error_sqlstate.is_none(), "{:?}", r.error_msg);
+        id = end + 1;
+    }
+
+    assert!(server.seal_all().unwrap() >= 4);
+
+    let mut expected_total_sum = 0i64;
+    let mut expected_filtered_cnt = 0i64;
+    let mut expected_filtered_sum = 0i64;
+    for k in 1..=total_rows {
+        let val = (k * 37) % 1000;
+        expected_total_sum += val;
+        if val > 500 {
+            expected_filtered_cnt += 1;
+            expected_filtered_sum += val;
+        }
+    }
+
+    let preagg = setup.query("SELECT COUNT(*), SUM(val), MIN(val), MAX(val) FROM bench_oltp");
+    assert!(preagg.error_sqlstate.is_none(), "{:?}", preagg.error_msg);
+    assert_eq!(
+        preagg.text_rows()[0][0].as_deref(),
+        Some(total_rows.to_string().as_str())
+    );
+    assert_eq!(
+        preagg.text_rows()[0][1].as_deref(),
+        Some(expected_total_sum.to_string().as_str())
+    );
+
+    let mut reader_handles = Vec::new();
+    for tid in 0..8usize {
+        reader_handles.push(std::thread::spawn(move || {
+            let mut c = PgTestClient::connect_trust(addr, "zenon").unwrap();
+            for iter in 0..25i64 {
+                let target_id = ((tid as i64 * 97 + iter * 13) % total_rows) + 1;
+                let id_str = target_id.to_string();
+                let pt = c.extended_query(
+                    "s_pt",
+                    "SELECT id, val, note FROM bench_oltp WHERE id = $1",
+                    &[20],
+                    &[FormatCode::Text],
+                    &[Some(id_str.as_bytes())],
+                    &[FormatCode::Text],
+                );
+                assert!(pt.error_sqlstate.is_none(), "{:?}", pt.error_msg);
+                let expected_val = ((target_id * 37) % 1000).to_string();
+                assert_eq!(
+                    pt.text_rows(),
+                    vec![vec![
+                        Some(id_str),
+                        Some(expected_val),
+                        Some(format!("row_{target_id}")),
+                    ]]
+                );
+            }
+            let agg = c.query(
+                "SELECT bucket, COUNT(*), SUM(val) FROM bench_oltp WHERE val > 500 GROUP BY bucket",
+            );
+            assert!(agg.error_sqlstate.is_none(), "{:?}", agg.error_msg);
+            let mut cnt = 0i64;
+            let mut sum = 0i64;
+            for row in agg.text_rows() {
+                cnt += row[1].as_deref().unwrap().parse::<i64>().unwrap();
+                sum += row[2].as_deref().unwrap().parse::<i64>().unwrap();
+            }
+            assert_eq!(cnt, expected_filtered_cnt);
+            assert_eq!(sum, expected_filtered_sum);
+
+            let pruned = c.query("SELECT COUNT(*) FROM bench_oltp WHERE val > 100000");
+            assert!(pruned.error_sqlstate.is_none(), "{:?}", pruned.error_msg);
+            assert_eq!(pruned.text_rows(), vec![vec![Some("0".into())]]);
+            c.terminate();
+        }));
+    }
+    for h in reader_handles {
+        h.join().unwrap();
+    }
+
+    let writer_count = 8usize;
+    let updates_per_writer = 40i64;
+    let mut mixed_handles = Vec::new();
+    for wid in 0..writer_count {
+        mixed_handles.push(std::thread::spawn(move || {
+            let mut c = PgTestClient::connect_trust(addr, "zenon").unwrap();
+            let base = (wid as i64) * updates_per_writer + 1;
+            for off in 0..updates_per_writer {
+                let target_id = base + off;
+                let id_str = target_id.to_string();
+                let upd = c.extended_query(
+                    "s_upd",
+                    "UPDATE bench_oltp SET val = val + 100 WHERE id = $1",
+                    &[20],
+                    &[FormatCode::Text],
+                    &[Some(id_str.as_bytes())],
+                    &[FormatCode::Text],
+                );
+                assert!(upd.error_sqlstate.is_none(), "{:?}", upd.error_msg);
+                assert_eq!(upd.tags, vec!["UPDATE 1"]);
+
+                let chk = c.query(&format!(
+                    "SELECT val FROM bench_oltp WHERE id = {target_id}"
+                ));
+                assert!(chk.error_sqlstate.is_none(), "{:?}", chk.error_msg);
+                let expected_val = ((target_id * 37) % 1000 + 100).to_string();
+                assert_eq!(chk.text_rows(), vec![vec![Some(expected_val)]]);
+            }
+            c.terminate();
+        }));
+    }
+    for _ in 0..4usize {
+        mixed_handles.push(std::thread::spawn(move || {
+            let mut c = PgTestClient::connect_trust(addr, "zenon").unwrap();
+            for _ in 0..20 {
+                let agg = c.query(
+                    "SELECT bucket, COUNT(*), SUM(val) FROM bench_oltp WHERE val > 500 GROUP BY bucket",
+                );
+                assert!(agg.error_sqlstate.is_none(), "{:?}", agg.error_msg);
+                assert!(!agg.rows.is_empty());
+            }
+            c.terminate();
+        }));
+    }
+    for h in mixed_handles {
+        h.join().unwrap();
+    }
+
+    let updated_max_id = (writer_count as i64) * updates_per_writer;
+    let mut post_filtered_cnt = 0i64;
+    let mut post_filtered_sum = 0i64;
+    for k in 1..=total_rows {
+        let mut val = (k * 37) % 1000;
+        if k <= updated_max_id {
+            val += 100;
+        }
+        if val > 500 {
+            post_filtered_cnt += 1;
+            post_filtered_sum += val;
+        }
+    }
+
+    let agg_fast = setup
+        .query("SELECT bucket, COUNT(*), SUM(val) FROM bench_oltp WHERE val > 500 GROUP BY bucket");
+    assert!(
+        agg_fast.error_sqlstate.is_none(),
+        "{:?}",
+        agg_fast.error_msg
+    );
+    let mut fast_cnt = 0i64;
+    let mut fast_sum = 0i64;
+    for row in agg_fast.text_rows() {
+        fast_cnt += row[1].as_deref().unwrap().parse::<i64>().unwrap();
+        fast_sum += row[2].as_deref().unwrap().parse::<i64>().unwrap();
+    }
+    assert_eq!(fast_cnt, post_filtered_cnt);
+    assert_eq!(fast_sum, post_filtered_sum);
+
+    let agg_ordered = setup.query(
+        "SELECT bucket, COUNT(*), SUM(val) FROM bench_oltp WHERE val > 500 GROUP BY bucket ORDER BY bucket",
+    );
+    assert!(
+        agg_ordered.error_sqlstate.is_none(),
+        "{:?}",
+        agg_ordered.error_msg
+    );
+    let mut ord_cnt = 0i64;
+    let mut ord_sum = 0i64;
+    for row in agg_ordered.text_rows() {
+        ord_cnt += row[1].as_deref().unwrap().parse::<i64>().unwrap();
+        ord_sum += row[2].as_deref().unwrap().parse::<i64>().unwrap();
+    }
+    assert_eq!(ord_cnt, post_filtered_cnt);
+    assert_eq!(ord_sum, post_filtered_sum);
+
+    let st = server.stats().unwrap();
+    assert!(st.engine.pre_agg_hits >= 4);
+    assert!(st.engine.pages_pruned > 0);
+    assert!(st.engine.queries_executed > 0);
+
+    setup.terminate();
+    server.shutdown();
+
+    let cfg_restart = ServerConfig {
+        admin_addr: None,
+        ..cfg
+    };
+    let server2 = ZenonServer::start(cfg_restart).unwrap();
+    let mut verify = PgTestClient::connect_trust(server2.listen_addr(), "zenon").unwrap();
+
+    for check_id in [1i64, 41, 120, updated_max_id] {
+        let r = verify.query(&format!("SELECT val FROM bench_oltp WHERE id = {check_id}"));
+        assert!(r.error_sqlstate.is_none(), "{:?}", r.error_msg);
+        let expected_val = ((check_id * 37) % 1000 + 100).to_string();
+        assert_eq!(r.text_rows(), vec![vec![Some(expected_val)]]);
+    }
+    let agg_after = verify
+        .query("SELECT bucket, COUNT(*), SUM(val) FROM bench_oltp WHERE val > 500 GROUP BY bucket");
+    assert!(
+        agg_after.error_sqlstate.is_none(),
+        "{:?}",
+        agg_after.error_msg
+    );
+    let mut rec_cnt = 0i64;
+    let mut rec_sum = 0i64;
+    for row in agg_after.text_rows() {
+        rec_cnt += row[1].as_deref().unwrap().parse::<i64>().unwrap();
+        rec_sum += row[2].as_deref().unwrap().parse::<i64>().unwrap();
+    }
+    assert_eq!(rec_cnt, post_filtered_cnt);
+    assert_eq!(rec_sum, post_filtered_sum);
+
+    verify.terminate();
+    server2.shutdown();
     let _ = std::fs::remove_dir_all(&data_dir);
 }

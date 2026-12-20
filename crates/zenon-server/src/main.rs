@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use zenon_server::{AuthMode, ServerConfig, ZenonServer};
+use zenon_server::{
+    AuthMode, NodeId, ServerConfig, ZenonServer, parse_peer_specs, parse_topology_mode,
+};
 use zenon_wire::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -35,7 +37,13 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --user <name>            Username for auth (default zenon)\n\
                      \x20 --password <pass>        Password for scram/cleartext auth\n\
                      \x20 --admin-addr <addr>      Optional HTTP admin listen address\n\
-                     \x20 --seal-threshold <rows>  Hot row count threshold to auto-seal Cold-PAX"
+                     \x20 --seal-threshold <rows>  Hot row count threshold to auto-seal Cold-PAX\n\
+                     \x20 --topology <mode>        Topology mode: standalone|quorum|local_async (default standalone)\n\
+                     \x20 --node-id <id>           Cluster node ID (default 1)\n\
+                     \x20 --peer-listen <addr>     Peer mesh TCP listen address\n\
+                     \x20 --peers <specs>          Peers: id=peer_addr:client_addr:role,...\n\
+                     \x20 --peer-psk <secret>      Optional pre-shared key for peer authentication\n\
+                     \x20 --max-staleness-ms <ms>  Bounded staleness for follower/learner reads (default 5000)"
                 );
                 process::exit(0);
             }
@@ -80,6 +88,44 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                 cfg.seal_threshold = val
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --seal-threshold '{val}': {e}"))?;
+            }
+            "--topology" => {
+                let val = args.next().ok_or("--topology requires a mode")?;
+                cfg.topology_mode = parse_topology_mode(&val)?;
+            }
+            "--node-id" => {
+                let val = args.next().ok_or("--node-id requires a u32")?;
+                let id = val
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --node-id '{val}': {e}"))?;
+                if id == 0 {
+                    return Err("--node-id must be > 0".into());
+                }
+                cfg.node_id = NodeId(id);
+            }
+            "--peer-listen" => {
+                let val = args.next().ok_or("--peer-listen requires an address")?;
+                let addr = val
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("invalid --peer-listen '{val}': {e}"))?;
+                cfg.peer_listen_addr = Some(addr);
+            }
+            "--peers" => {
+                let val = args.next().ok_or("--peers requires a peer list")?;
+                cfg.peers = parse_peer_specs(&val)?;
+            }
+            "--peer-psk" => {
+                let val = args.next().ok_or("--peer-psk requires a secret")?;
+                if val.is_empty() {
+                    return Err("--peer-psk must not be empty".into());
+                }
+                cfg.peer_psk = Some(val.into_bytes());
+            }
+            "--max-staleness-ms" => {
+                let val = args.next().ok_or("--max-staleness-ms requires a number")?;
+                cfg.max_staleness_ms = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --max-staleness-ms '{val}': {e}"))?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -140,6 +186,9 @@ fn main() {
         caps.accept_multi,
         caps.recv_multi,
     );
+    if let Some(peer) = server.peer_listen_addr() {
+        println!("zenond peer mesh listening on {peer}");
+    }
     if let Some(admin) = server.admin_addr() {
         println!("zenond admin HTTP listening on http://{admin}");
     }

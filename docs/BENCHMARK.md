@@ -94,3 +94,41 @@ The hardware PMU counters isolate the exact 3 Phase-1 server-loop shortcuts that
 - **Virtual Disk (`qcow2` + `cache=none`):** Sync latency reflects host ext4 + QEMU `io=threads` `fdatasync` path (~1.5 ms/sync), which is slower than bare-metal NVMe PCIe passthrough (~30–80 µs/sync).
 - **PMU Multiplexing:** `perf stat` hardware counters show `45%–84%` active time multiplexing due to 15 simultaneous events on 4 programmable Intel vPMU counters; ratios (IPC, miss %) are scaled by Linux `perf` automatically.
 - **Guest Steal (`%st`):** `/proc/stat` steal ticks remained `< 0.5%` on `velda-gw` during runs, with zero vCPU oversubscription (`velda-gw` on `2-3,8-9`, `velda-obs` on `4-5,10-11`).
+
+---
+
+## 6. Phase 2 Results — N-Core Standalone, Group Commit, Zero-Copy PAX & 3-Node Quorum Failover
+
+Measured on the exact same isolated Dual-VM KVM pair (`velda-obs` → `velda-gw`, Linux `6.8.0-147-generic`, `host-passthrough`, `virtio-blk cache=none`, strict `fdatasync`, reverted to `bench-clean` before and after runs).
+
+### 6.1 Phase 2 Standalone (4-Core Lock-Free `ArcSwap<ReadSnapshot>` + Cross-Connection Group Commit + Zero-Copy `PaxColumn → AVX2`) vs Phase 1 & PostgreSQL 17.12
+
+| Workload (`20,000` rows, TCP PGv3) | **Zenon Phase 1** | **Zenon Phase 2 (Standalone 4C)** | **PostgreSQL 17.12** | **Zenon P2 vs PG17** |
+| :--- | ---: | ---: | ---: | ---: |
+| **`point_select` (16 conns)** | `50,050.2 QPS` (`282 / 792 µs`) | **`62,899.4 QPS`** (`205 / 897 µs`) | `26,907.7 QPS` (`365 / 1,765 µs`) | **`2.34× QPS`**, **`-49.2% P99`** |
+| **`point_select` (64 conns)** | `55,348.1 QPS` (`1,067 µs` P50) | **`96,635.8 QPS`** (`419 µs` P50) | `52,953.3 QPS` (`1,184 µs` P50) | **`1.82× QPS`**, **`2.83× lower P50`** |
+| **`agg_full` (16 conns, O(1) Cold-PAX)** | `62,846.2 QPS` (`249 / 586 µs`) | **`74,528.6 QPS`** (`198 / 580 µs`) | `1,892.6 QPS` (`8,411 / 14,478 µs`) | **`39.4× QPS`**, **`25.0× lower P99`** |
+| **`agg_filtered` (16 conns, `WHERE val > 500 GROUP BY bucket`)** | `252.9 QPS` (`59.3 / 120.7 ms`) | **`12,468.6 QPS`** (`0.92 / 4.51 ms`) | `1,231.1 QPS` (`13.39 / 23.71 ms`) | **`10.1× QPS`** (**`49.3×` over P1**), **`5.26× lower P99`** |
+| **`oltp_update` (16 conns, strict `fdatasync`)** | `650.1 TPS` (`23.9 / 51.0 ms`) | **`3,474.0 TPS`** (`4.58 / 10.57 ms`) | **`8,000.4 TPS`** (`1.36 / 4.95 ms`) | **`5.34×` over P1** *(next: multi-writer core sharding)* |
+| **`mixed` (16 conns: 75% pt / 15% upd / 10% agg)** | `474.5 QPS` (OLTP P99 `106.8 ms`) | **`17,553.0 QPS`** (P50 `193 µs`, OLTP P99 **`5.87 ms`**, Scan P99 **`2.29 ms`**) | `8,416.6 QPS` (P50 `256 µs`, OLTP P99 `25.41 ms`, Scan P99 `16.14 ms`) | **`2.09× QPS`**, **`4.33× lower OLTP P99`**, **`7.05× lower Scan P99`** |
+| **Memory Footprint (`VmRSS` / `VmHWM`)** | `164.2 MiB` / `188.6 MiB` | **`68.1 MiB`** (`69,752 KiB`, `9` threads) | `110.6 MiB` (idle `6` procs) | **`-38.4% RSS`** |
+| **Errors** | `0` | **`0`** | `0` | `100%` clean |
+
+### 6.2 Phase 2 Standalone Kernel PMU Highlights (`perf stat` inside `velda-gw`, 6s window)
+
+| Workload | User IPC | Kernel IPC | Branch Miss | L1D Miss | Cache Miss | dTLB Miss | Context Switches/s |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`point_select` (16c)** | `0.93` | `0.73` | `1.60%` | `9.59%` | `15.02%` | `0.22%` | `10,782 /s` |
+| **`agg_filtered` (16c)** | **`2.49`** | `0.56` | **`0.13%`** | **`2.12%`** | **`4.53%`** | **`0.01%`** | **`545 /s`** (`4.4×` fewer than PG17) |
+| **`oltp_update` (16c)** | **`0.92`** (`2.04×` PG17) | `0.58` | `2.17%` | `9.14%` | `19.32%` | `0.50%` | **`4,472 /s`** (`3.8×` fewer than PG17) |
+
+### 6.3 Phase 2 3-Node Quorum Cluster & Live `SIGKILL` Failover (`velda-gw`, `PreSharedKeyAuth` TCP `LinuxPeerMesh`)
+
+Three live `zenond` nodes (`Node 1: Voter`, `Node 2: HotStandby`, `Node 3: Voter`) running `TopologyMode::Quorum` (`RPO = 0`, `5,000` replicated rows, `16` concurrent PGv3 clients from `velda-obs`):
+
+| Metric | Measured Result | Notes |
+| :--- | ---: | :--- |
+| **3-Node Quorum Setup (`5,000` rows)** | `657.23 ms` | Replicated across all 3 nodes via `LinuxPeerMesh` |
+| **Leader Lease Read (`point_select`, 16c, 0-RTT)** | **`66,020.9 QPS`** (`P50 199 µs`, `P99 783 µs`, `0` errors) | **2.45× faster than single-node PG17**; `0.21%` dTLB miss, `1.24%` branch miss |
+| **3-Node Quorum Replicated `oltp_update` (16c, RPO=0)** | **`366.3 TPS`** (`P50 44.1 ms`, `0` errors) | Strict Raft quorum `fdatasync` on Leader + Voter; pipelined multi-proposal Raft batching queued for next pass |
+| **Live `kill -9` Leader Failover Time** | **`140.77 ms`** (`Node 2` killed → `HotStandby Node 3` elected Leader in `Term 2`) | Round-1 Hot-Standby election with zero split-vote |

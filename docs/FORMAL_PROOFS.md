@@ -313,3 +313,182 @@ All 3 soundness gaps uncovered during formal verification were fixed natively an
 1. **Theorem 2 (HLC Wraparound Horizon — RESOLVED):** Switched 48-bit physical field in `zenon-tx/src/hlc.rs` (`pack_hlc`, `hlc_physical_ms`, `HlcClock`) and `zenon-tx/src/coordinator.rs` (`wall_unix_us() / 1_000`) to **millisecond resolution**, restoring the exact wraparound bound of $2^{48}\text{ ms} \approx \mathbf{8{,}919.6\text{ years}}$ (zero truncation of 2026 Unix timestamps) with 65,536 logical ticks/ms ($65.5\text{M tx/s}$).
 2. **Theorem 6 (Active-Snapshot Guard on `repack_cold` / `seal_tablet` — RESOLVED):** Added `HotBTree::max_tx_id()` (`zenon-storage/src/btree.rs`) and `Tablet::max_mutating_tx()` (`zenon-storage/src/tablet.rs`), guarding both `Tablet::repack_cold` and `TxManager::seal_cold_tablets` with `max_mutating_tx < min_active_tx` so open historical snapshots never lose pre-mutation visibility.
 3. **Theorem 4 (Staged Abort Durability — RESOLVED):** `TxManager::abort_tx` now synchronously flushes `WalRecordKind::TxAbort` via `flush_group_commit(true)` for staged transactions, closing the crash window between explicit `stage_tx` + `abort_tx`.
+
+---
+
+## Theorem 7 — Per-Tablet Multi-Raft Election Safety, Log Matching & Pre-Vote Liveness
+
+### Code Symbol Mapping
+| Formal Object | Rust Symbol & Location |
+| :--- | :--- |
+| Multi-Raft engine & per-tablet group | `MultiRaftCore`, `TabletRaftGroup`, `RaftConfig`, `RaftRole`, `ActivityState` ([raft.rs:14-293, 549-651](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L14-L293)) |
+| Quorum & joint-consensus predicates | `TabletRaftGroup::has_voter_quorum`, `TabletRaftGroup::quorum_value`, `TabletRaftGroup::apply_conf_change_membership` ([raft.rs:413-512](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L413-L512)) |
+| Pre-Vote & Election protocol | `MultiRaftCore::start_pre_vote`, `on_pre_vote_req`, `on_pre_vote_resp`, `start_real_election`, `on_vote_req`, `on_vote_resp`, `become_leader` ([raft.rs:1262-1390, 1449-1584](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L1262-L1390)) |
+| Log replication & coalesced heartbeats | `MultiRaftCore::replicate_all_peers`, `on_append_entries`, `on_append_resp`, `tick`, `on_coalesced_heartbeat`, `on_coalesced_heartbeat_ack` ([raft.rs:927-1010, 1392-1447, 1587-1855](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L1587-L1855)) |
+| WAL persistence & crash recovery | `MultiRaftCore::persist_ready_entries`, `MultiRaftCore::recover_raft_state` ([raft.rs:1154-1221](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L1154-L1221)) |
+| Deterministic multi-node simulator | `SimulatedCluster`, `SimNetwork`, `run_quorum_chaos_seed` ([cluster_dst.rs](file:///home/phucle/Desktop/zenon/crates/zenon-sim/src/cluster_dst.rs)) |
+
+### Definitions & Quorum Intersection
+Each `TopologyMode::Quorum` tablet $\tau \in \text{TabletId}$ executes an independent Raft state machine `TabletRaftGroup` with voter set $V_\tau$ (`voters`) and optional joint-consensus predecessor set $V_\tau^{\text{old}}$ (`joint_old_voters`). A node set $Q$ is a valid quorum (`has_voter_quorum(Q) == true`, `raft.rs:465-481`) iff:
+$$|Q \cap V_\tau| \ge \lfloor |V_\tau| / 2 \rfloor + 1 \quad \land \quad \big(V_\tau^{\text{old}} = \text{None} \lor |Q \cap V_\tau^{\text{old}}| \ge \lfloor |V_\tau^{\text{old}}| / 2 \rfloor + 1\big).$$
+By the pigeonhole principle, any two quorums $Q_1, Q_2$ in the same configuration (and any pair spanning $C_{\text{old}} \to C_{\text{old,new}} \to C_{\text{new}}$ via single-step joint transitions in `propose_conf_change`, `raft.rs:767-777`) satisfy $Q_1 \cap Q_2 \ne \emptyset$.
+
+Define the log up-to-date total preorder on pairs $(\text{last\_log\_term}, \text{last\_log\_index})$:
+$$(t_1, i_1) \succeq (t_2, i_2) \iff (t_1 > t_2) \lor (t_1 = t_2 \land i_1 \ge i_2).$$
+
+### Theorem 7 Statement
+Assuming durable persistence of Raft hard state `(current_term, voted_for)` and log entries via `CoreWal` (Theorem 1) prior to emitting outbound RPCs, and strict Raft `AppendEntries` / heartbeat commit verification:
+1. **(Election Safety):** For every tablet $\tau$ and every term $T \in \text{RaftTerm}$, at most one node transitions to `RaftRole::Leader` in $(\tau, T)$ across the entire execution (including crashes, restarts, and arbitrary network partitions).
+2. **(Log Matching & Leader Completeness / Zero Lost Commits):** If two nodes hold log entries at $(\tau, i)$ with equal `term`, then both entries carry bit-identical `EntryPayload` and every preceding entry at index $k < i$ is bit-identical across both logs. Furthermore, every entry committed by a Quorum Leader in term $T$ is present in the log of every Leader elected in every term $T' \ge T$, and survives `CoreWal` crash/recovery without loss.
+3. **(Pre-Vote Term Stability, Coalesced Heartbeats & Quiescent Idle Safety):**
+   - A partitioned voter in `RaftRole::PreCandidate` never increments `current_term` or mutates `voted_for`, preventing term inflation and leader disruption upon partition heal.
+   - Multiplexing heartbeats across tablets into `CoalescedHeartbeat` frames (`tick`, `raft.rs:927-1010`) preserves per-tablet state isolation and Raft safety.
+   - Transitioning an idle, fully synced group (`is_all_synced() == true`, `raft.rs:514-521`) to `ActivityState::Quiescent` suppresses steady-state heartbeats without permitting split-brain elections or lost commits.
+
+### Proof
+**Proof of (1) Election Safety:**
+A node $n$ enters `RaftRole::Leader` for $(\tau, T)$ solely via `become_leader` (`raft.rs:1351`) after `on_vote_resp` observes `has_voter_quorum(&g.votes_granted) == true` (`raft.rs:1581`) with `term == g.current_term` (or on initial registration with a unique `initial_leader`). Every vote in `votes_granted` corresponds to a voter $v \in V_\tau$ that executed `on_vote_req` (`raft.rs:1538-1548`) or `start_real_election` (`raft.rs:1307-1313`) at term $T$, setting `v.voted_for = Some(n)` when `v.voted_for` was `None` or `Some(n)`. Since `v.current_term` is monotonically non-decreasing (`become_follower` only updates when `term > g.current_term`, `raft.rs:532`) and `voted_for` is cleared solely on strict term increase (and durably persisted across crashes), each voter casts at most one vote per term $T$. Suppose two distinct leaders $L_1 \ne L_2$ were elected in $(\tau, T)$ with vote quorums $Q_1, Q_2$. By quorum intersection, $\exists v \in Q_1 \cap Q_2$ that voted for both $L_1$ and $L_2$ in term $T$, a contradiction.
+
+**Proof of (2) Log Matching & Leader Completeness:**
+- *Log Matching:* By Election Safety (1), at most one leader creates entries in any $(\tau, T)$, and `propose_entry` (`raft.rs:1241`) assigns strictly increasing `Lsn`s within a term. Thus at most one entry is ever created for a given `(tablet_id, index, term)`, establishing same-index payload identity. For prefix identity, proceed by induction on `AppendEntries` RPCs: the leader sets `prev_log_index = next_idx - 1` and `prev_log_term = term_at(prev_log_index)` (`raft.rs:1416-1419`), and the follower accepts `entries` iff its local `term_at(prev_log_index) == Some(prev_log_term)` (`raft.rs:1622-1623`), truncating any conflicting suffix on mismatch (`raft.rs:1649-1654`). By induction on index $i$, matching at $i$ implies matching at $i - 1$ back to `snapshot_index`.
+- *Leader Completeness & Zero Lost Commits:* Let $e = (T_e, i_e)$ be the first entry committed in term $T_e$ (requiring `q_match >= i_e` and `g.term_at(Lsn(q_match)) == Some(g.current_term)` in `on_append_resp`, `raft.rs:1737`), replicated on a quorum $Q_{\text{rep}}$ of voters whose `CoreWal` durably flushed $e$ (Theorem 1). Suppose for contradiction a future leader $L'$ in minimal term $T' > T_e$ does not contain $e$, having won votes from quorum $Q_{\text{vote}}$. By quorum intersection, $\exists v \in Q_{\text{rep}} \cap Q_{\text{vote}}$. Because $v$ accepted $e$ in term $T_e$ before voting in $T' > T_e$, and by minimality of $T'$ no leader between $T_e$ and $T'$ lacked $e$ (so $v$ never truncated $e$), $v$ held $e$ with $\text{last\_log\_term}(v) \ge T_e$ when granting its vote to $L'$. By the `log_ok` check `(last_log_term, last_log_index) >= (g.last_log_term(), g.last_log_index())` (`raft.rs:1541`), either:
+  - $\text{last\_log\_term}(L') = \text{last\_log\_term}(v) = T_e$ and $\text{last\_log\_index}(L') \ge \text{last\_log\_index}(v) \ge i_e$, so by Log Matching $L'$ contains $e$; or
+  - $\text{last\_log\_term}(L') = T'' > T_e$ with $T'' < T'$, so $L'$'s last entry was created by some leader $L''$ in term $T'' \in (T_e, T')$; by minimality of $T'$, $L''$ contained $e$, and by Log Matching $L'$ contains $e$. Contradiction.
+
+**Proof of (3) Pre-Vote, Coalesced Heartbeats & Quiescent Safety:**
+- *Pre-Vote:* `start_pre_vote` (`raft.rs:1262-1299`) sets `role = PreCandidate` and queries peers with `next_term = current_term + 1` **without** mutating `current_term` or `voted_for`. Peers reply `granted = !leader_alive && next_term > g.current_term && log_ok` (`raft.rs:1463-1467`) without stepping down or advancing their own `current_term`. Thus an isolated node cannot increment `current_term` while partitioned; upon heal, its stale `current_term` is strictly $\le$ the active leader's term, so it immediately rejoins as a follower without disrupting the leader.
+- *Coalesced Heartbeats:* `tick()` (`raft.rs:928-1009`) groups per-tablet `HeartbeatEntry { tablet_id, term, leader_commit, read_seq, quiescent }` by destination peer into one `CoalescedHeartbeat` frame. `on_coalesced_heartbeat` (`raft.rs:1769-1812`) dispatches each `HeartbeatEntry` independently to `self.tablets.get_mut(&entry.tablet_id)`, preserving per-tablet term and state-machine isolation while reducing per-core network packets from $O(|\text{tablets}|)$ to $O(|\text{peers}|)$.
+- *Quiescent Idle:* A leader sets `quiescent: true` only when `g.is_all_synced()` holds (`commit_index == last_log_index`, all peer `match_index == last_log_index`, no pending reads, no active joint conf-change, no leader transfer; `raft.rs:514-521`). While `Quiescent`, `tick()` skips both heartbeat emission and follower election timeouts (`raft.rs:940-942`), preserving the converged committed state. Any write (`propose_entry`), read (`request_read_index`), `AppendEntries`, or `VoteReq` invokes `g.wake(now_ns)` (`raft.rs:523-529`), resetting `activity = Active` and `last_leader_contact_ns = now_ns` before resuming normal Raft transitions.
+
+> [!WARNING]
+> **Formal Audit Findings in `crates/zenon-topology/src/raft.rs` (Phase 2 Pre-Fix):**
+> 1. **Unpersisted Hard State & Truncated Tail in WAL (`raft.rs:1161-1165, 1190-1221, 1650`):** `persist_ready_entries` skips persisting `(current_term, voted_for)` whenever `start_lsn > last_lsn` (e.g., granting a vote or starting an election without appending a log entry), allowing a crashed voter to forget `voted_for` after `recover_raft_state` and double-vote in the same term (violating Election Safety). Moreover, `on_append_entries` (`raft.rs:1650`) truncates `g.log` on conflict without lowering `g.persisted_index` or invalidating truncated tail records in `CoreWal`.
+> 2. **Unverified Tail Commit & `match_index` Inflation (`raft.rs:1664-1681, 1787-1789`):** `on_append_entries` sets `g.commit_index = leader_commit.min(g.last_log_index())` and reports `match_index: g.last_log_index()` instead of `last_new_index = prev_log_index + entries.len()`. Likewise, `on_coalesced_heartbeat` (`raft.rs:1788`) advances `g.commit_index = entry.leader_commit.min(g.last_log_index())` without verifying log prefix match. A follower holding uncommitted conflicting entries from an old deposed leader will erroneously commit them (violating State Machine Safety & Log Matching).
+> 3. **Premature `joint_old_voters` Clear & Missing Joint Pre-Vote Targets (`raft.rs:1281-1286, 1666-1668, 1739-1745`):** `joint_old_voters` is cleared on any `commit_index` increase rather than when `commit_index >= conf_change_index`, and `start_pre_vote` omits `joint_old_voters` from pre-vote recipients. $\blacksquare$
+
+---
+
+## Theorem 8 — Leader Lease Read Linearizability under Bounded Clock Drift $\varepsilon$
+
+### Code Symbol Mapping
+| Formal Object | Rust Symbol & Location |
+| :--- | :--- |
+| Lease & timeout parameters | `RaftConfig::{heartbeat_interval_ns, standby_election_timeout_ns, election_timeout_ns, lease_duration_ns, max_clock_skew_ns}` ([raft.rs:15-68](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L15-L68)) |
+| Probe send-timestamp tracking | `PeerProgress::{last_probe_seq, last_probe_sent_ns, acked_sent_ns, acked_read_seq}` ([raft.rs:246-256](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L246-L256)) |
+| Lease extension on quorum ack | `MultiRaftCore::on_append_resp` ([raft.rs:1697-1700, 1748-1752](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L1748-L1752)), `MultiRaftCore::on_coalesced_heartbeat_ack` ([raft.rs:1816-1819, 1845-1849](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L1845-L1849)) |
+| 0-RTT lease read check | `MultiRaftCore::is_lease_valid`, `MultiRaftCore::request_read_index` ([raft.rs:704-716, 832-892](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L704-L716)) |
+| Election lease-protection guard | `MultiRaftCore::on_pre_vote_req` ([raft.rs:1463-1467](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L1463-L1467)), `MultiRaftCore::on_vote_req` ([raft.rs:1521-1536](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs#L1521-L1536)) |
+| Raw monotonic clock source | `LinuxCoreRing::now_ns` (`CLOCK_MONOTONIC_RAW`, [linux.rs](file:///home/phucle/Desktop/zenon/crates/zenon-env/src/linux.rs)), `SimNode::clock_ns` ([cluster_dst.rs](file:///home/phucle/Desktop/zenon/crates/zenon-sim/src/cluster_dst.rs)) |
+
+### Clock & Timing Model
+Each node $i$ reads a local monotonic clock $C_i(t)$ (`CLOCK_MONOTONIC_RAW`, immune to NTP step adjustments) as a function of real Newtonian time $t \in \mathbb{R}_{\ge 0}$. Nodes may have arbitrary constant initial offsets $\delta_i$ (which cancel out identically in elapsed intervals $C_i(t_2) - C_i(t_1)$) and bounded frequency drift rate $|\dot{C}_i(t) - 1| \le \rho$, such that over any single lease window of duration $L = \texttt{lease\_duration\_ns}$ the maximum cumulative relative clock drift between any two nodes $i, j$ satisfies:
+$$\forall t_1 \le t_2 \text{ with } t_2 - t_1 \le E_{\min}:\quad \big|(C_i(t_2) - C_i(t_1)) - (C_j(t_2) - C_j(t_1))\big| \le \varepsilon \le \texttt{max\_clock\_skew\_ns},$$
+where $E_{\min} = \texttt{standby\_election\_timeout\_ns} \le \texttt{election\_timeout\_ns}$ is the minimum election timeout across all voters (`HotStandby` and `Voter`).
+
+Let configuration parameters satisfy the lease safety inequality:
+$$E_{\min} > L + \varepsilon \qquad (\text{default: } 150\text{ ms} > 120\text{ ms} + 10\text{ ms} = 130\text{ ms}).$$
+
+### Theorem 8 Statement
+Assume no voter violates the election blackout window $E_{\min}$ (including across restarts and explicit leader transfers) and every quorum leader establishes its lease solely via quorum heartbeat/append acknowledgments:
+1. **(Disjoint Leader Leases):** At no real time $t \in \mathbb{R}_{\ge 0}$ can two distinct nodes $L_1 \ne L_2$ concurrently satisfy `is_lease_valid(tablet_id, C_{L_1}(t)) == true` and `is_lease_valid(tablet_id, C_{L_2}(t)) == true`.
+2. **(No Higher-Term Commit During Valid Lease & 0-RTT Linearizability):** Whenever leader $L_1$ in term $T_1$ holds `is_lease_valid(tablet_id, C_{L_1}(t)) == true`, no entry from any term $T_2 > T_1$ has been committed by any node at real time $t$. Consequently, `request_read_index` (`raft.rs:838-841`) returning `Some(commit_index)` in **0 RTT** (zero network round-trips) is strictly **linearizable**.
+
+### Proof
+**Step 1 (Real-Time Upper Bound on $L_1$'s Lease Expiry):**
+Leader $L_1$ sets `lease_deadline_ns` via:
+$$\text{lease\_deadline}_{L_1} = q_{\text{ack}} + (L - \varepsilon),$$
+where $q_{\text{ack}} = \texttt{quorum\_value}(L_1, C_{L_1}(t_{\text{ack}}), \lambda p.\, p.\texttt{acked\_sent\_ns})$ (`raft.rs:1748-1752, 1845-1849`). Because $q_{\text{ack}}$ is the median (quorum threshold) of leader-local **send** timestamps `last_probe_sent_ns` across voters in $V_\tau$ (and $V_\tau^{\text{old}}$ during joint consensus), there exists a voter quorum $Q_1$ (containing $L_1$) such that every peer $v \in Q_1 \setminus \{L_1\}$ received and acknowledged a heartbeat or `AppendEntries` probe sent by $L_1$ at local time $C_{L_1}(t_s^{(v)}) \ge q_{\text{ack}}$ (corresponding to real send time $t_s^{(v)} \ge t_s$, where $C_{L_1}(t_s) = q_{\text{ack}}$).
+
+Let $t_{\text{exp}}$ be the real time at which $L_1$'s lease expires, i.e., $C_{L_1}(t_{\text{exp}}) = q_{\text{ack}} + (L - \varepsilon) = C_{L_1}(t_s) + (L - \varepsilon)$. Thus:
+$$C_{L_1}(t_{\text{exp}}) - C_{L_1}(t_s) = L - \varepsilon.$$
+
+**Step 2 (Real-Time Lower Bound on Any Higher-Term Election):**
+Consider any peer $v \in Q_1 \setminus \{L_1\}$. Because network delivery latency is non-negative, $v$ received $L_1$'s probe at real time $t_r^{(v)} \ge t_s^{(v)} \ge t_s$, setting `v.last_leader_contact_ns` $= C_v(t_r^{(v)})$ (`on_append_entries`, `raft.rs:1619`; `on_coalesced_heartbeat`, `raft.rs:1786`). By the lease-protection guard in `on_vote_req` (`raft.rs:1521-1536`), $v$ rejects every `VoteReq` for any higher term $T_2 > T_1$ until real time $t_{\text{vote}}^{(v)}$ satisfying:
+$$C_v(t_{\text{vote}}^{(v)}) - C_v(t_r^{(v)}) \ge E_{\min}.$$
+Since $t_r^{(v)} \ge t_s$ and $C_v$ is strictly increasing:
+$$C_v(t_{\text{vote}}^{(v)}) - C_v(t_s) \ge C_v(t_{\text{vote}}^{(v)}) - C_v(t_r^{(v)}) \ge E_{\min}.$$
+Applying the bounded relative clock drift invariant between $C_v$ and $C_{L_1}$ over $[t_s, t_{\text{exp}}]$:
+$$C_v(t_{\text{exp}}) - C_v(t_s) \le \big(C_{L_1}(t_{\text{exp}}) - C_{L_1}(t_s)\big) + \varepsilon = (L - \varepsilon) + \varepsilon = L < E_{\min} \le C_v(t_{\text{vote}}^{(v)}) - C_v(t_s).$$
+Since $C_v$ is strictly increasing, this yields $t_{\text{exp}} < t_{\text{vote}}^{(v)}$ strictly for every $v \in Q_1 \setminus \{L_1\}$. (And $L_1$ itself steps down and sets `lease_deadline_ns = 0` before ever granting a higher-term vote.)
+
+**Step 3 (Disjointness & Linearizability):**
+Any candidate $L_2 \ne L_1$ winning election in any term $T_2 > T_1$ requires a vote quorum $Q_2$. By quorum intersection (Theorem 7), $\exists v^* \in Q_1 \cap Q_2$. Since $v^*$ cannot grant a vote to $L_2$ before $t_{\text{vote}}^{(v^*)} > t_{\text{exp}}$, $L_2$ cannot become Leader — hence cannot acquire a valid lease nor commit any term-$T_2$ entry — until strictly after $t_{\text{exp}}$, when $L_1$'s lease has already expired (`is_lease_valid == false`).
+
+Therefore, for any 0-RTT lease read executed on $L_1$ at real time $t \le t_{\text{exp}}$ returning `commit_index`:
+1. Every write committed before real time $t$ belongs to some term $T \le T_1$.
+2. By Leader Completeness (Theorem 7) and $L_1$'s own no-op entry committed in $T_1$ (once $L_1$'s no-op is committed, `commit_index` $\ge$ every entry from terms $< T_1$), `L_1.commit_index` includes every write committed prior to $t$.
+3. Every write committed after $t$ receives an LSN $> \text{commit\_index}$ (if in $T_1$) or occurs strictly after $t_{\text{exp}} \ge t$ (if in $T_2 > T_1$).
+Thus the read linearizes cleanly at $t$ in 0 RTT.
+
+> [!WARNING]
+> **Formal Audit Findings in `crates/zenon-topology/src/raft.rs` (Phase 2 Lease Edge Cases):**
+> 1. **Leader Transfer Lease Overlap (`raft.rs:792-830`):** `initiate_transfer_leader` emits `TimeoutNow` (which invokes `start_real_election(from_transfer: true)` bypassing `min_timeout` in `on_vote_req`, `raft.rs:1521`) **without** revoking `g.lease_deadline_ns = 0` on the old leader. If `AppendEntries` from the new leader to the old leader is delayed, both leaders concurrently hold `is_lease_valid == true`. **Remediation:** immediately clear `g.lease_deadline_ns = 0` in `initiate_transfer_leader` before sending `TimeoutNow`.
+> 2. **Post-Crash Voter Blackout Window (`raft.rs:613, 1522`):** A voter crashing and restarting via `register_tablet(..., initial_leader: None, now_ns)` initializes `leader_id = None`, bypassing `g.leader_id.is_some()` in `on_vote_req:1522` and granting a higher-term vote before `standby_election_timeout_ns` has elapsed since boot, potentially overlapping an active lease it acknowledged right before crashing. **Remediation:** enforce a boot-time lease-safety blackout window `now_ns - boot_ns < standby_election_timeout_ns` before granting non-transfer votes after restart.
+> 3. **Config Validation Guard (`raft.rs:40-67`):** `RaftConfig::validate()` checks `lease_duration_ns > max_clock_skew_ns` but does not explicitly enforce `standby_election_timeout_ns > lease_duration_ns + max_clock_skew_ns`. **Remediation:** add that inequality check to `RaftConfig::validate()`. $\blacksquare$
+
+---
+
+## Theorem 9 — Multi-Node Parallel Commits 2PC Atomicity under Leader Failover & Partitions
+
+### Code Symbol Mapping
+| Formal Object | Rust Symbol & Location |
+| :--- | :--- |
+| Staging state & participant descriptors | `TxState::Staging { commit_ts, participants }`, `ParticipantKey`, `TxTable::{stage, status_for_intent}` ([tx_table.rs](file:///home/phucle/Desktop/zenon/crates/zenon-tx/src/tx_table.rs)) |
+| 1-RTT parallel staging & resolution | `TxManager::{stage_tx, execute_stage_2pc, resolve_staged_tx, abort_tx}` ([coordinator.rs:1085-1420](file:///home/phucle/Desktop/zenon/crates/zenon-tx/src/coordinator.rs#L1085-L1420)) |
+| Reader intent resolution & recovery | `TxManager::{resolve_raw_entry, all_participants_staged, recover}` ([coordinator.rs:147-319, 1979-2072](file:///home/phucle/Desktop/zenon/crates/zenon-tx/src/coordinator.rs#L1979-L2072)) |
+| Cross-node causal HLC clock | `HlcClock::{next_ts, observe_remote, advance_to}`, `pack_hlc` ([hlc.rs:10-127](file:///home/phucle/Desktop/zenon/crates/zenon-tx/src/hlc.rs#L10-L127)) |
+| Per-tablet Raft replication & leases | `MultiRaftCore::{propose, is_lease_valid, request_read_index, drain_committed}` ([raft.rs](file:///home/phucle/Desktop/zenon/crates/zenon-topology/src/raft.rs)) |
+| Multi-tablet Elle SI history verifier | `ElleTxRecord`, `check_elle_snapshot_isolation` ([cluster_dst.rs](file:///home/phucle/Desktop/zenon/crates/zenon-sim/src/cluster_dst.rs), [topology_dst.rs](file:///home/phucle/Desktop/zenon/crates/zenon-sim/tests/topology_dst.rs)) |
+
+### Multi-Node Parallel Commits Protocol
+Let a distributed transaction $T$ span a Coordinator Tablet $\tau_c$ (hosting $T$'s transaction record) and participant tablets $\{\tau_p : p \in P\}$, where each tablet $\tau$ is replicated by an independent `TopologyMode::Quorum` Raft group $G_\tau$ (Theorem 7).
+1. **Causal Timestamp Propagation:** Every cross-node RPC (read, intent write, prepare ack, recovery probe) carries the sender's HLC timestamp $t_{\text{msg}}$; upon receipt, the receiver invokes `HlcClock::observe_remote(t_msg, wall_ms)` (`hlc.rs:73-112`). When $T$ initiates commit, the coordinator mints $c_T = \texttt{HlcClock::next\_ts}(\text{wall\_ms})$ strictly greater than $s_T$ and every observed remote timestamp.
+2. **Parallel 1-RTT Quorum Replication:** In a single parallel network round-trip:
+   - Coordinator proposes `WalRecordKind::TxStage(T, c_T, P)` into $G_{\tau_c}$ via `MultiRaftCore::propose`, **and concurrently**
+   - Each participant leader proposes `WalRecordKind::TxPrepare(T, c_T, p)` (carrying the provisional intent $(T, c_T, v_p)$ after passing local FCW `check_write_conflict`) into $G_{\tau_p}$.
+3. **Commit Decision & Fast Acknowledgment:** As soon as `TxStage(T, c_T, P)` achieves Raft quorum commit in $G_{\tau_c}$ **and** every `TxPrepare(T, c_T, p)` ($p \in P$) achieves Raft quorum commit in $G_{\tau_p}$, the coordinator immediately acknowledges `COMMIT` to the client in **1 Raft quorum RTT** (asynchronously marking `TxCommit` and clearing intent flags via `resolve_staged_tx`).
+4. **Canonical Distributed Commit Predicate:** Define for every transaction $T$:
+   $$\operatorname{IsCommitted}_{\text{dist}}(T) \iff \neg\operatorname{Committed}(G_{\tau_c}, \text{TxAbort}(T)) \land \operatorname{Committed}(G_{\tau_c}, \text{TxStage}(T, c_T, P)) \land \bigwedge_{p \in P} \operatorname{Committed}(G_{\tau_p}, \text{TxPrepare}(T, c_T, p)).$$
+
+### Theorem 9 Statement
+Under Multi-Raft Quorum replication (Theorem 7), Linearizable Leader Leases / `ReadIndex` (Theorem 8), and cross-node `HlcClock::observe_remote` propagation (Theorem 2):
+1. **(1-RTT All-or-Nothing Atomicity under Leader Crash, Failover & Partitions):** Across any combination of coordinator leader crash/failover, participant leader crash/failover, or arbitrary network partition before, during, or after the parallel quorum round, either every participant $p \in P$ commits at $c_T$ or none do, and every reader/resolver converges to the exact same boolean decision $\operatorname{IsCommitted}_{\text{dist}}(T)$.
+2. **(Distributed Causal Order & Multi-Tablet Snapshot Isolation):** For all distributed transactions $T_1, T_2$ across arbitrary tablets and nodes, every causal dependency $e_1 \prec e_2$ satisfies $\operatorname{HLC}(e_1) < \operatorname{HLC}(e_2)$, preserving strict $ww$/$wr$ monotonicity ($c_1 \le s_2 < c_2$) and prohibiting `G0`, `G1a`, `G1b`, `G1c`, `P4`, and `G-single` across the entire multi-node cluster.
+
+### Proof
+**Proof of (1) Atomicity Across Failover & Partitions:**
+Enumerate all failure and partition points relative to the single parallel Raft quorum round:
+
+- **Case 1 (All $|P| + 1$ Raft proposals achieve quorum commit before any abort):**
+  By Theorem 7 (Leader Completeness), `TxStage(T, c_T, P)` is permanently contained in every future Leader's log of $G_{\tau_c}$, and for every $p \in P$, `TxPrepare(T, c_T, p)` is permanently contained in every future Leader's log of $G_{\tau_p}$ — regardless of whether the original coordinator leader or any participant leader crashes, restarts from `CoreWal`, or is partitioned away. Furthermore, the coordinator never proposes `TxAbort(T)` once all $|P| + 1$ quorums commit, and any concurrent reader/resolver that observes `TxStage(T, c_T, P)` on $G_{\tau_c}$ (via linearizable Leader Lease or `ReadIndex`, Theorem 8) probes every $G_{\tau_p}$ via linearizable read and **must** observe every `TxPrepare(T, c_T, p)` as committed (or already resolved at $c_T$). Hence no resolver can ever propose `TxAbort(T)` for a client-acknowledged transaction, and $\operatorname{IsCommitted}_{\text{dist}}(T)$ remains irreversibly `true` across all future failovers. Every participant deterministically resolves its intent to committed at $c_T$.
+
+- **Case 2 (Coordinator leader crashes or partitions before `TxStage` achieves quorum in $G_{\tau_c}$):**
+  If `TxStage(T, c_T, P)` did not reach a quorum of $G_{\tau_c}$, then after failover to a new leader $L'_c$ of $G_{\tau_c}$, either:
+  - *Subcase 2a:* `TxStage` was absent from $L'_c$'s log $\implies$ $\operatorname{Committed}(G_{\tau_c}, \text{TxStage}) = \text{false}$, so any reader/resolver querying $G_{\tau_c}$ sees no staging record, writes `TxAbort(T)` into $G_{\tau_c}$ (preventing any stale delayed `TxStage` from ever taking effect), and rolls back all provisional `TxPrepare` intents across $P$. Zero participants commit.
+  - *Subcase 2b:* `TxStage` had reached a majority before the crash and is preserved by $L'_c$ $\implies$ reduces to Case 1 if all $p \in P$ committed `TxPrepare`, or Case 3 if any $p \in P$ did not.
+
+- **Case 3 (Any participant $p^* \in P$ rejects with `TxConflict`, crashes, or partitions before `TxPrepare(T, c_T, p^*)` achieves quorum in $G_{\tau_{p^*}}$):**
+  No client acknowledgment is sent because the coordinator requires all $|P| + 1$ quorum commits. Even if `TxStage(T, c_T, P)` committed in $G_{\tau_c}$ before failover, when any reader or recovery resolver encounters an intent of $T$ and inspects $G_{\tau_c}$ and $\{G_{\tau_p}\}_{p \in P}$ via linearizable reads (Theorem 8), it observes `TxPrepare(T, c_T, p^*)` missing from $G_{\tau_{p^*}}$'s committed log. To prevent a split decision where a late-arriving `TxPrepare` for $p^*$ could later commit, the resolver **first** commits `TxAbort(T)` in $G_{\tau_c}$ (blocking any late `TxStage` resolution since $\neg\operatorname{Committed}(G_{\tau_c}, \text{TxAbort}(T))$ becomes permanently `false` by Theorem 7) and then aborts every provisional intent on $\{G_{\tau_p}\}$. Because $G_{\tau_c}$ totally orders `TxAbort(T)` via Raft consensus, every reader and recovery path agrees on $\operatorname{IsCommitted}_{\text{dist}}(T) = \text{false}$, and zero participants commit.
+
+In all cases, the client waits for exactly **1 parallel Raft quorum RTT** (`max(RTT(G_{\tau_c}), max_{p \in P} RTT(G_{\tau_p}))`), and all-or-nothing atomicity holds across arbitrary crashes, leader failovers, and partitions.
+
+**Proof of (2) Distributed Causal Order & Snapshot Isolation:**
+Let $T_1, T_2$ be any two committed multi-tablet transactions in history $H$ with start/commit HLC timestamps $(s_1, c_1)$ and $(s_2, c_2)$:
+- **Causal Order:** By Theorem 2, local `next_ts` advances strictly on each node, and every cross-node RPC (including `TxPrepare` dispatch from coordinator to participants, read requests to tablet leaders, and leader failover propagation where the new leader advances its `HlcClock` via `advance_to` past the highest recovered/replicated `TxId`) invokes `HlcClock::observe_remote`. Thus $e_1 \prec e_2 \implies \operatorname{HLC}(e_1) < \operatorname{HLC}(e_2)$ globally across all nodes.
+- **Monotonicity of $ww$ and $wr$ Edges:**
+  - If $T_1 \xrightarrow{ww} T_2$ on key $k$ hosted by tablet $\tau_k$, both $T_1$ and $T_2$ must linearize their FCW check (`check_write_conflict`) through the unique Raft leader of $G_{\tau_k}$ (Theorems 7 & 8). Since $T_1$'s version (or intent) at $c_1$ precedes $T_2$ on $G_{\tau_k}$ and FCW rejects $T_2$ whenever $c_1 > s_2$, we have $c_1 \le s_2 < c_2$.
+  - If $T_1 \xrightarrow{wr} T_2$ on key $k$, $T_2$ reads $T_1$'s committed version at $c_1$ from $G_{\tau_k}$ under snapshot $s_2$, requiring $c_1 \le s_2 < c_2$.
+- **Absence of Adya SI Anomalies:** Identically to Theorem 3, strict monotonicity $c_1 < c_2$ along all $ww$ and $wr$ edges rules out `G0` ($ww$ cycles), `G1c` ($ww \cup wr$ cycles), and `G-single` (any single $rw$ edge $T_a \xrightarrow{rw} T_b$ yields $s_a < c_b$, contradicting $c_b \le s_a$ along any $T_b \xrightarrow{ww/wr}^+ T_a$ path). Atomicity (Part 1) rules out `G1a` and `G1b`, and linearizable FCW on each tablet's Raft leader rules out `P4` (Lost Update). $\blacksquare$
+
+---
+
+## Phase 2 Post-Proof Audit Fixes Resolved & Verified
+
+All 6 soundness bugs uncovered by formal audit of Theorems 7–8 and empirically reproduced by the 500-seed deterministic multi-node chaos DST (`crates/zenon-sim/tests/topology_dst.rs`) were fixed natively at the root cause in `crates/zenon-topology/src/raft.rs` and re-verified with zero invariant violations across all **500 deterministic chaos seeds** (`cargo test -p zenon-sim --test topology_dst`):
+
+1. **Theorem 7 (Durable Hard State & Truncated Tail in `CoreWal` — RESOLVED):** `persist_ready_entries` now durably persists a dedicated hard-state record `(current_term, voted_for, durable_log_end)` whenever `current_term`, `voted_for`, `log_truncated`, or `last_log_index` changes (even with zero new log entries), and `on_append_entries` lowers `persisted_index` on conflict truncation so `recover_raft_state` restores exact hard state and never reloads truncated tail entries.
+2. **Theorem 7 (Unverified Tail Commit & `match_index` Inflation, caught on DST Seed 15 — RESOLVED):** `on_append_entries` now advances `commit_index` using `leader_commit.min(last_new_index)` and reports `match_index = last_new_index` (`prev_log_index + entries.len()`), and `on_coalesced_heartbeat` advances `commit_index` only when `g.term_at(candidate_commit) == Some(entry.term)` — eliminating conflicting uncommitted tail commits.
+3. **Theorem 7 (Joint Consensus Finalization & Pre-Vote Targets — RESOLVED):** `TabletRaftGroup` tracks `joint_conf_index` and clears `joint_old_voters` strictly when `commit_index >= joint_conf_index`; `start_pre_vote` now includes `joint_old_voters` alongside `voters`.
+4. **Theorem 8 (Leader Transfer Lease Overlap — RESOLVED):** `initiate_transfer_leader` and `on_append_resp` immediately revoke `lease_deadline_ns = 0` (and `is_lease_valid` rejects whenever `lead_transferee.is_some()`) before emitting `TimeoutNow`.
+5. **Theorem 8 (Post-Crash Voter Blackout Window & Config Guard — RESOLVED):** `recover_raft_state` and `mark_recovered` stamp `recovered_at_ns` so `on_pre_vote_req` / `on_vote_req` enforce the `lease_duration_ns + max_clock_skew_ns` lease-safety blackout window after restart, and `RaftConfig::validate()` enforces `standby_election_timeout_ns > lease_duration_ns + max_clock_skew_ns`.
+6. **Theorem 8 (Raft §8 No-Op Lease Read & `ReadIndex` Barrier, caught on DST Seed 95 — RESOLVED):** `TabletRaftGroup` tracks `committed_in_current_term` (reset to `false` on multi-voter `become_leader` until the current-term `Noop` or entry commits on a quorum), gating both `is_lease_valid` and `complete_pending_reads` so a newly elected leader never serves stale `Lsn(0)` 0-RTT lease reads prior to learning prior-term commits.

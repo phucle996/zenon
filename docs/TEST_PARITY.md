@@ -82,3 +82,14 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 2. **Active-Snapshot Guard Missing in `repack_cold` / `seal_tablet` (High):** `ColdDeltaOverlay::repack_local` ([pax.rs:817-879](file:///home/phucle/Desktop/zenon/crates/zenon-storage/src/pax.rs#L817-L879)) and `TableStore::seal_tablet` ([tablet.rs:619-650](file:///home/phucle/Desktop/zenon/crates/zenon-storage/src/tablet.rs#L619-L650)) do not yet defer repacking/sealing when an active snapshot is older than recent overlay/hot mutations (`max_tx_id >= min_active_tx`). See `FORMAL_PROOFS.md` Theorem 6.
 3. **Planner `ORDER BY` Qualifier Loss After `HashAggregate` (Minor SQL Compat):** In [planner.rs:1460-1504](file:///home/phucle/Desktop/zenon/crates/zenon-sql/src/planner.rs#L1460-L1504), `ORDER BY v.vname` after `GROUP BY v.vname` fails because `out_scope` stores unqualified output names (`vname`), whereas `ORDER BY vname` succeeds.
 4. **Planner `GROUP BY` SELECT-List Alias Resolution (Minor SQL Compat):** `GROUP BY <select_alias>` (a PostgreSQL extension to standard SQL) is not yet resolved in `planner.rs`; grouping by base columns works as expected.
+
+---
+
+## Phase 2 Verification Addendum (`zenon-topology` + 500-Seed Multi-Node Chaos DST)
+
+| Suite | Tests | Seeds / Checks | Status |
+| :--- | ---: | ---: | :--- |
+| **`zenon-topology` unit tests** | `8` | Standalone 0-RTT, 3-node Quorum, Hot-Standby failover, Pre-Vote, Coalesced Heartbeats, Quiescent Raft, Leader Lease Read, Joint Consensus, Cold-PAX Snapshot, `LinuxPeerMesh` + `PreSharedKeyAuth` | **8/8 PASS** |
+| **`zenon-server` E2E (`e2e_pgwire` + `e2e_topology`)** | `6` | 4-core Group Commit + Zero-Copy PAX, 3-Node Quorum replication + Follower forwarding + `POST /transfer-leader` + Leader-kill failover, `LocalAsync` Primary + Edge Learner | **6/6 PASS** (5/5 consecutive runs zero flakiness) |
+| **`zenon-sim` Multi-Node Network DST (`topology_dst`)** | `3` | **500/500** seeded Quorum chaos runs (asymmetric partitions, 3.5% drops, ±50ms clock skew, node power-loss + WAL recovery, Hot-Standby kills) + Meta-Raft rebalance + `LocalAsync` + Elle SI cycle checker | **3/3 PASS** (`2.88s`, **0 violations**) |
+| **Workspace Total (10 Crates)** | **`59`** | **780 total DST crash/chaos seeds** (256 WAL + 24 2PC + 500 Multi-Node Quorum) + 360 Hot-vs-Cold oracle checks | **59/59 PASS**, **0 warnings** |

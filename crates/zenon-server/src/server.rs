@@ -1,39 +1,58 @@
+use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
-use zenon_core::{CoreId, Result, TenantId, TxId, Value, ZenonError};
+use zenon_core::{CoreId, Lsn, RaftTerm, Result, SpscRing, TenantId, TxId, Value, ZenonError};
 use zenon_env::{
     KernelCapabilities, LinuxKernelEnv, NetListener, configure_shadow_thread, pin_thread_to_core,
     probe_kernel_capabilities,
 };
-use zenon_sql::OutputCol;
+use zenon_sql::{ExecResult, OutputCol, PlanCache};
 use zenon_storage::CowSnapshotManifest;
+use zenon_topology::{
+    EntryPayload, NodeId, RaftConfig, TopologyMode, TopologySnapshot, TopologyWatch,
+};
 use zenon_wal::WalConfig;
 use zenon_wire::{
-    AdmissionController, AuthCredential, AuthOutcome, AuthSession, CancelKey, ConnHandle, ConnSlab,
-    ConnSlot, ConnState, FormatCode, FrontendMsg, Portal, PreparedStmt, ScramCredentials, SqlState,
-    StartupPacket, StartupParams, TargetKind, TenantLimits, TxStatus, decode_frontend,
-    decode_param_value, decode_startup, encode_backend_key_data, encode_bind_complete,
-    encode_close_complete, encode_command_complete, encode_data_row, encode_empty_query_response,
-    encode_error_response, encode_no_data, encode_parameter_description, encode_parameter_status,
-    encode_parse_complete, encode_portal_suspended, encode_ready_for_query,
-    new_tls_server_connection, resolve_format, write_ssl_response,
+    AdmissionController, AdmissionError, AuthCredential, AuthOutcome, AuthSession, CancelKey,
+    ConnHandle, ConnSlab, ConnSlot, ConnState, FormatCode, FrontendMsg, Portal, PrebakedRowDesc,
+    PreparedStmt, ScramCredentials, SqlState, StartupPacket, StartupParams, TargetKind,
+    TenantLimits, TxStatus, decode_frontend, decode_param_value, decode_startup,
+    encode_backend_key_data, encode_bind_complete, encode_close_complete, encode_command_complete,
+    encode_data_row, encode_empty_query_response, encode_error_response, encode_no_data,
+    encode_parameter_description, encode_parameter_status, encode_parse_complete,
+    encode_portal_suspended, encode_ready_for_query, new_tls_server_connection, resolve_format,
+    write_ssl_response,
 };
 
-use crate::backend::{EngineStats, ZenonEngine, col_type_from_pg_oid};
+use crate::backend::{
+    EngineStats, LocalTryResult, ReadGate, ReadSnapshot, SqlClusterKind, WorkerReadMetrics,
+    ZenonEngine, col_type_from_pg_oid, prebaked_row_desc_cached, prepare_statement_on_snapshot,
+    try_execute_local,
+};
+use crate::topology_runtime::{
+    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, PeerSpec, ReplicatedSqlOp,
+    ReplicatedStmt, format_topology_json, monotonic_now_ns, run_forwarder_thread, wall_clock_ms,
+};
 
 const READ_BUF_CAP: usize = 8192;
 const WRITE_BUF_CAP: usize = 16384;
 const POLL_TIMEOUT_MS: i32 = 20;
+const CLUSTER_POLL_TIMEOUT_MS: i32 = 1;
 const ESTIMATED_QUERY_MEM: u64 = 4096;
+const MAX_GROUP_COMMIT_BATCH: usize = 64;
+const WORKER_PLAN_CACHE_CAP: usize = 512;
+const DEFAULT_TENANT_ID: u32 = 1;
+const DEFAULT_MAX_STALENESS_MS: u64 = 5000;
 
 #[derive(Debug, Clone)]
 pub enum AuthMode {
@@ -61,6 +80,13 @@ pub struct ServerConfig {
     pub max_slab_conns: usize,
     pub seal_threshold: usize,
     pub shadow_interval: Duration,
+    pub topology_mode: TopologyMode,
+    pub node_id: NodeId,
+    pub peer_listen_addr: Option<SocketAddr>,
+    pub peers: Vec<PeerSpec>,
+    pub peer_psk: Option<Vec<u8>>,
+    pub max_staleness_ms: u64,
+    pub raft_config: RaftConfig,
 }
 
 impl Default for ServerConfig {
@@ -77,6 +103,13 @@ impl Default for ServerConfig {
             max_slab_conns: 1024,
             seal_threshold: 4096,
             shadow_interval: Duration::from_secs(2),
+            topology_mode: TopologyMode::Standalone,
+            node_id: NodeId(1),
+            peer_listen_addr: None,
+            peers: Vec::new(),
+            peer_psk: None,
+            max_staleness_ms: DEFAULT_MAX_STALENESS_MS,
+            raft_config: RaftConfig::default(),
         }
     }
 }
@@ -92,6 +125,225 @@ pub struct AdminStats {
     pub sealed_tablets: u64,
 }
 
+struct EventFd {
+    fd: OwnedFd,
+}
+
+impl EventFd {
+    fn new() -> Result<Self> {
+        // SAFETY: eventfd with EFD_NONBLOCK | EFD_CLOEXEC returns a valid owned fd or -1.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw < 0 {
+            return Err(ZenonError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: raw is a freshly created valid eventfd file descriptor.
+        Ok(Self {
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+        })
+    }
+
+    #[inline(always)]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    #[inline]
+    fn signal(&self) {
+        let val = 1u64.to_ne_bytes();
+        // SAFETY: self.fd is a valid eventfd and val is an 8-byte buffer.
+        let _ = unsafe {
+            libc::write(
+                self.fd.as_raw_fd(),
+                val.as_ptr().cast::<libc::c_void>(),
+                val.len(),
+            )
+        };
+    }
+
+    #[inline]
+    fn drain(&self) {
+        let mut buf = [0u8; 8];
+        // SAFETY: self.fd is a valid non-blocking eventfd and buf is an 8-byte buffer.
+        let _ = unsafe {
+            libc::read(
+                self.fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+    }
+}
+
+pub(crate) struct WriterWake {
+    sleeping: AtomicBool,
+    efd: EventFd,
+}
+
+impl WriterWake {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            sleeping: AtomicBool::new(false),
+            efd: EventFd::new()?,
+        })
+    }
+
+    #[inline]
+    fn notify(&self) {
+        fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) {
+            self.efd.signal();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn notify_always(&self) {
+        self.efd.signal();
+    }
+}
+
+struct SharedAdmission {
+    default_limits: TenantLimits,
+    default_conns: AtomicU32,
+    default_inflight: AtomicU32,
+    default_mem: AtomicU64,
+    other: Mutex<AdmissionController>,
+}
+
+impl SharedAdmission {
+    fn new(default_limits: TenantLimits) -> Self {
+        Self {
+            default_limits,
+            default_conns: AtomicU32::new(0),
+            default_inflight: AtomicU32::new(0),
+            default_mem: AtomicU64::new(0),
+            other: Mutex::new(AdmissionController::new(default_limits)),
+        }
+    }
+
+    fn admit_connection(&self, tenant_id: TenantId) -> std::result::Result<(), AdmissionError> {
+        if tenant_id.0 != DEFAULT_TENANT_ID {
+            return self.other.lock().unwrap().admit_connection(tenant_id);
+        }
+        let limit = self.default_limits.max_connections;
+        self.default_conns
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur >= limit { None } else { Some(cur + 1) }
+            })
+            .map(|_| ())
+            .map_err(|active| AdmissionError::TooManyConnections {
+                tenant_id,
+                active,
+                limit,
+            })
+    }
+
+    fn release_connection(&self, tenant_id: TenantId) {
+        if tenant_id.0 != DEFAULT_TENANT_ID {
+            self.other.lock().unwrap().release_connection(tenant_id);
+            return;
+        }
+        let _ = self
+            .default_conns
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
+    fn admit_query(
+        &self,
+        tenant_id: TenantId,
+        estimated_mem_bytes: u64,
+    ) -> std::result::Result<(), AdmissionError> {
+        if tenant_id.0 != DEFAULT_TENANT_ID {
+            return self
+                .other
+                .lock()
+                .unwrap()
+                .admit_query(tenant_id, estimated_mem_bytes);
+        }
+        let max_q = self.default_limits.max_inflight_queries;
+        self.default_inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur >= max_q { None } else { Some(cur + 1) }
+            })
+            .map_err(|active| AdmissionError::TooManyInflightQueries {
+                tenant_id,
+                active,
+                limit: max_q,
+            })?;
+
+        let max_mem = self.default_limits.max_memory_bytes;
+        if let Err(used) =
+            self.default_mem
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = cur.saturating_add(estimated_mem_bytes);
+                    if next > max_mem { None } else { Some(next) }
+                })
+        {
+            let _ =
+                self.default_inflight
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(1))
+                    });
+            return Err(AdmissionError::MemoryLimitExceeded {
+                tenant_id,
+                used,
+                requested: estimated_mem_bytes,
+                limit: max_mem,
+            });
+        }
+        Ok(())
+    }
+
+    fn release_query(&self, tenant_id: TenantId, reserved_mem_bytes: u64) {
+        if tenant_id.0 != DEFAULT_TENANT_ID {
+            self.other
+                .lock()
+                .unwrap()
+                .release_query(tenant_id, reserved_mem_bytes);
+            return;
+        }
+        let _ = self
+            .default_inflight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+        let _ = self
+            .default_mem
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(reserved_mem_bytes))
+            });
+    }
+
+    fn release_conn_slot(&self, slot: &mut ConnSlot) {
+        let tid = slot.tenant_id;
+        if slot.inflight_query {
+            self.release_query(tid, slot.reserved_mem_bytes);
+            slot.inflight_query = false;
+            slot.reserved_mem_bytes = 0;
+        } else if slot.reserved_mem_bytes > 0 {
+            if tid.0 == DEFAULT_TENANT_ID {
+                let bytes = slot.reserved_mem_bytes;
+                let _ = self
+                    .default_mem
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(bytes))
+                    });
+            } else {
+                self.other
+                    .lock()
+                    .unwrap()
+                    .release_memory(tid, slot.reserved_mem_bytes);
+            }
+            slot.reserved_mem_bytes = 0;
+        }
+        if slot.admitted {
+            self.release_connection(tid);
+            slot.admitted = false;
+        }
+    }
+}
+
 enum EngineCmd {
     GetStats(mpsc::SyncSender<AdminStats>),
     SealAll(mpsc::SyncSender<Result<usize>>),
@@ -99,27 +351,99 @@ enum EngineCmd {
         name: String,
         reply: mpsc::SyncSender<Result<CowSnapshotManifest>>,
     },
+    TransferLeader {
+        target: Option<NodeId>,
+        reply: mpsc::SyncSender<Result<NodeId>>,
+    },
     ShadowTick {
         seal_threshold: usize,
     },
     Shutdown,
 }
 
+pub(crate) enum ReplyMeta {
+    Simple,
+    Extended {
+        portal_name: String,
+        result_formats: Vec<FormatCode>,
+        max_rows: u32,
+    },
+}
+
+enum WriteReq {
+    Exec {
+        worker_id: usize,
+        handle: ConnHandle,
+        conn_tx: Option<TxId>,
+        sql: String,
+        params: Vec<Value>,
+        meta: ReplyMeta,
+    },
+    AbortTx {
+        tx_id: TxId,
+    },
+}
+
+pub(crate) struct WriteReply {
+    pub(crate) handle: ConnHandle,
+    pub(crate) meta: ReplyMeta,
+    pub(crate) conn_tx: Option<TxId>,
+    pub(crate) tx_still_pending: bool,
+    pub(crate) result: Result<ExecResult>,
+}
+
 #[derive(Default)]
 struct ConnAux {
     tls: Option<rustls::ServerConnection>,
     stmt_output_cols: HashMap<String, Vec<OutputCol>>,
+    session_vars: HashMap<String, String>,
+    pending_simple: VecDeque<String>,
+    in_simple_query: bool,
+    awaiting_writer: bool,
     extended_skip_until_sync: bool,
     closing: bool,
 }
 
+struct WorkerCtx<'a> {
+    worker_id: usize,
+    cfg: &'a ServerConfig,
+    admission: &'a SharedAdmission,
+    read_snapshot: &'a ArcSwap<ReadSnapshot>,
+    raft_view: &'a LocalRaftView,
+    metrics: &'a WorkerReadMetrics,
+    to_writer: &'a SpscRing<WriteReq>,
+    plan_cache: &'a mut PlanCache,
+    row_desc_cache: &'a mut HashMap<u64, PrebakedRowDesc>,
+    pushed_to_writer: bool,
+}
+
+impl<'a> WorkerCtx<'a> {
+    #[inline(always)]
+    fn read_gate(&self) -> ReadGate<'a> {
+        if self.cfg.topology_mode == TopologyMode::Standalone {
+            ReadGate::Standalone
+        } else {
+            ReadGate::Cluster {
+                view: self.raft_view,
+                max_staleness_ns: self.cfg.max_staleness_ms.saturating_mul(1_000_000),
+            }
+        }
+    }
+}
+
 pub struct ZenonServer {
     listen_addr: SocketAddr,
+    peer_listen_addr: Option<SocketAddr>,
     admin_addr: Option<SocketAddr>,
     kernel_caps: KernelCapabilities,
+    topology_watch: TopologyWatch,
     shutdown_flag: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<EngineCmd>,
-    frontline_handle: Option<JoinHandle<()>>,
+    writer_wake: Arc<WriterWake>,
+    worker_reply_efds: Vec<Arc<EventFd>>,
+    worker_handles: Vec<JoinHandle<()>>,
+    writer_handle: Option<JoinHandle<()>>,
+    forwarder_handle: Option<JoinHandle<()>>,
     shadow_handle: Option<JoinHandle<()>>,
     admin_handle: Option<JoinHandle<()>>,
 }
@@ -127,8 +451,15 @@ pub struct ZenonServer {
 impl ZenonServer {
     pub fn start(cfg: ServerConfig) -> Result<Self> {
         let kernel_caps = probe_kernel_capabilities()?;
-        let listener = NetListener::bind_reuseport(cfg.listen_addr, 1024)?;
-        let listen_addr = listener.local_addr();
+        let worker_count = cfg.cores.max(1);
+
+        let first_listener = NetListener::bind_reuseport(cfg.listen_addr, 1024)?;
+        let listen_addr = first_listener.local_addr();
+        let mut listeners = Vec::with_capacity(worker_count);
+        listeners.push(first_listener);
+        for _ in 1..worker_count {
+            listeners.push(NetListener::bind_reuseport(listen_addr, 1024)?);
+        }
 
         let (admin_listener, admin_addr) = match cfg.admin_addr {
             Some(addr) => {
@@ -142,46 +473,188 @@ impl ZenonServer {
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Option<SocketAddr>>>(1);
 
         let avail_cpus = thread::available_parallelism().map_or(1, |n| n.get());
-        let frontline_core = CoreId(0);
-        let shadow_core = CoreId(((cfg.cores.saturating_sub(1)) % avail_cpus) as u16);
+        let writer_core = CoreId((worker_count % avail_cpus) as u16);
+        let shadow_core = CoreId((worker_count.saturating_sub(1) % avail_cpus) as u16);
 
-        let fl_shutdown = Arc::clone(&shutdown_flag);
-        let fl_cfg = cfg.clone();
-        let frontline_handle =
+        let ring_cap = (cfg.max_slab_conns.max(16) * 2)
+            .max(256)
+            .next_power_of_two();
+        let mut to_writer_rings = Vec::with_capacity(worker_count);
+        let mut reply_rings = Vec::with_capacity(worker_count);
+        let mut worker_reply_efds = Vec::with_capacity(worker_count);
+        let mut worker_metrics = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            to_writer_rings.push(Arc::new(SpscRing::with_capacity(ring_cap)));
+            reply_rings.push(Arc::new(SpscRing::with_capacity(ring_cap)));
+            worker_reply_efds.push(Arc::new(EventFd::new()?));
+            worker_metrics.push(Arc::new(WorkerReadMetrics::default()));
+        }
+
+        let writer_wake = Arc::new(WriterWake::new()?);
+        let read_snapshot = Arc::new(ArcSwap::from_pointee(ReadSnapshot::empty()));
+        let admission = Arc::new(SharedAdmission::new(cfg.tenant_limits));
+
+        let init_peer_str = cfg
+            .peer_listen_addr
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        let topology_watch = TopologyWatch::new(TopologySnapshot::standalone(
+            cfg.node_id,
+            listen_addr.to_string(),
+            init_peer_str,
+        ));
+        let local_raft_view = if cfg.topology_mode == TopologyMode::Standalone {
+            Arc::new(LocalRaftView::new_standalone(cfg.node_id))
+        } else {
+            let is_voter = cfg
+                .peers
+                .iter()
+                .find(|p| p.node_id == cfg.node_id)
+                .is_none_or(|p| p.role.is_voter());
+            let voter_count = cfg
+                .peers
+                .iter()
+                .filter(|p| p.role.is_voter())
+                .count()
+                .max(1) as u32;
+            Arc::new(LocalRaftView::new_cluster(
+                cfg.topology_mode,
+                is_voter,
+                voter_count,
+                monotonic_now_ns(),
+            ))
+        };
+
+        let (forward_tx, forwarded_reply_rx, forwarder_handle) =
+            if cfg.topology_mode != TopologyMode::Standalone {
+                let (ftx, frx) = mpsc::channel::<ForwardReq>();
+                let (rtx, rrx) = mpsc::channel::<ForwardedReply>();
+                let fw_shutdown = Arc::clone(&shutdown_flag);
+                let fw_watch = topology_watch.clone();
+                let fw_view = Arc::clone(&local_raft_view);
+                let fw_auth = cfg.auth.clone();
+                let fw_node = cfg.node_id;
+                let fw_mode = cfg.topology_mode;
+                let fw_wake = Arc::clone(&writer_wake);
+                let fh = thread::Builder::new()
+                    .name("zenon-forwarder".into())
+                    .spawn(move || {
+                        run_forwarder_thread(
+                            fw_node,
+                            fw_mode,
+                            fw_auth,
+                            fw_shutdown,
+                            fw_watch,
+                            fw_view,
+                            frx,
+                            rtx,
+                            fw_wake,
+                        );
+                    })?;
+                (Some(ftx), Some(rrx), Some(fh))
+            } else {
+                (None, None, None)
+            };
+
+        let wr_cfg = cfg.clone();
+        let wr_wake = Arc::clone(&writer_wake);
+        let wr_snap = Arc::clone(&read_snapshot);
+        let wr_watch = topology_watch.clone();
+        let wr_view = Arc::clone(&local_raft_view);
+        let wr_in_rings = to_writer_rings.clone();
+        let wr_out_rings = reply_rings.clone();
+        let wr_out_efds = worker_reply_efds.clone();
+        let wr_metrics = worker_metrics.clone();
+
+        let writer_handle =
             thread::Builder::new()
-                .name("zenon-worker-0".into())
+                .name("zenon-writer".into())
                 .spawn(move || {
-                    run_frontline_worker(
-                        frontline_core,
-                        listener,
-                        fl_cfg,
-                        fl_shutdown,
+                    run_writer_core(
+                        writer_core,
+                        wr_cfg,
+                        listen_addr,
                         cmd_rx,
+                        wr_wake,
+                        wr_snap,
+                        wr_watch,
+                        wr_view,
+                        forward_tx,
+                        forwarded_reply_rx,
+                        wr_in_rings,
+                        wr_out_rings,
+                        wr_out_efds,
+                        wr_metrics,
                         ready_tx,
                     );
                 })?;
 
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
+        let peer_listen_addr = match ready_rx.recv() {
+            Ok(Ok(bound_peer)) => bound_peer,
             Ok(Err(e)) => {
                 shutdown_flag.store(true, Ordering::Release);
-                let _ = frontline_handle.join();
+                writer_wake.notify_always();
+                if let Some(h) = forwarder_handle {
+                    let _ = h.join();
+                }
+                let _ = writer_handle.join();
                 return Err(e);
             }
             Err(_) => {
                 shutdown_flag.store(true, Ordering::Release);
-                let _ = frontline_handle.join();
+                writer_wake.notify_always();
+                if let Some(h) = forwarder_handle {
+                    let _ = h.join();
+                }
+                let _ = writer_handle.join();
                 return Err(ZenonError::Io(std::io::Error::other(
-                    "frontline worker terminated during startup",
+                    "writer core terminated during startup",
                 )));
             }
+        };
+
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for (worker_id, listener) in listeners.into_iter().enumerate() {
+            let core = CoreId((worker_id % avail_cpus) as u16);
+            let w_cfg = cfg.clone();
+            let w_shutdown = Arc::clone(&shutdown_flag);
+            let w_adm = Arc::clone(&admission);
+            let w_snap = Arc::clone(&read_snapshot);
+            let w_view = Arc::clone(&local_raft_view);
+            let w_to_writer = Arc::clone(&to_writer_rings[worker_id]);
+            let w_reply_ring = Arc::clone(&reply_rings[worker_id]);
+            let w_reply_efd = Arc::clone(&worker_reply_efds[worker_id]);
+            let w_wake = Arc::clone(&writer_wake);
+            let w_metrics = Arc::clone(&worker_metrics[worker_id]);
+
+            let handle = thread::Builder::new()
+                .name(format!("zenon-worker-{worker_id}"))
+                .spawn(move || {
+                    run_frontline_worker(
+                        worker_id,
+                        core,
+                        listener,
+                        w_cfg,
+                        w_shutdown,
+                        w_adm,
+                        w_snap,
+                        w_view,
+                        w_to_writer,
+                        w_reply_ring,
+                        w_reply_efd,
+                        w_wake,
+                        w_metrics,
+                    );
+                })?;
+            worker_handles.push(handle);
         }
 
         let sh_shutdown = Arc::clone(&shutdown_flag);
         let sh_tx = cmd_tx.clone();
+        let sh_wake = Arc::clone(&writer_wake);
         let seal_threshold = cfg.seal_threshold;
         let shadow_interval = cfg.shadow_interval;
         let shadow_handle =
@@ -192,6 +665,7 @@ impl ZenonServer {
                         shadow_core,
                         sh_shutdown,
                         sh_tx,
+                        sh_wake,
                         seal_threshold,
                         shadow_interval,
                     );
@@ -200,11 +674,22 @@ impl ZenonServer {
         let admin_handle = if let Some(al) = admin_listener {
             let ad_shutdown = Arc::clone(&shutdown_flag);
             let ad_tx = cmd_tx.clone();
+            let ad_wake = Arc::clone(&writer_wake);
+            let ad_watch = topology_watch.clone();
+            let ad_view = Arc::clone(&local_raft_view);
             Some(
                 thread::Builder::new()
                     .name("zenon-admin".into())
                     .spawn(move || {
-                        run_admin_http(al, listen_addr, ad_shutdown, ad_tx);
+                        run_admin_http(
+                            al,
+                            listen_addr,
+                            ad_shutdown,
+                            ad_tx,
+                            ad_wake,
+                            ad_watch,
+                            ad_view,
+                        );
                     })?,
             )
         } else {
@@ -213,11 +698,17 @@ impl ZenonServer {
 
         Ok(Self {
             listen_addr,
+            peer_listen_addr,
             admin_addr,
             kernel_caps,
+            topology_watch,
             shutdown_flag,
             cmd_tx,
-            frontline_handle: Some(frontline_handle),
+            writer_wake,
+            worker_reply_efds,
+            worker_handles,
+            writer_handle: Some(writer_handle),
+            forwarder_handle,
             shadow_handle: Some(shadow_handle),
             admin_handle,
         })
@@ -226,6 +717,11 @@ impl ZenonServer {
     #[inline(always)]
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
+    }
+
+    #[inline(always)]
+    pub fn peer_listen_addr(&self) -> Option<SocketAddr> {
+        self.peer_listen_addr
     }
 
     #[inline(always)]
@@ -238,11 +734,27 @@ impl ZenonServer {
         self.kernel_caps
     }
 
+    #[inline]
+    pub fn topology_snapshot(&self) -> Arc<TopologySnapshot> {
+        self.topology_watch.current()
+    }
+
+    pub fn transfer_leader(&self, target: Option<NodeId>) -> Result<NodeId> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::TransferLeader { target, reply: tx })
+            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
+        rx.recv()
+            .map_err(|_| ZenonError::Io(std::io::Error::other("transfer channel closed")))?
+    }
+
     pub fn stats(&self) -> Result<AdminStats> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(EngineCmd::GetStats(tx))
             .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
         rx.recv()
             .map_err(|_| ZenonError::Io(std::io::Error::other("stats channel closed")))
     }
@@ -252,6 +764,7 @@ impl ZenonServer {
         self.cmd_tx
             .send(EngineCmd::SealAll(tx))
             .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
         rx.recv()
             .map_err(|_| ZenonError::Io(std::io::Error::other("seal channel closed")))?
     }
@@ -264,6 +777,7 @@ impl ZenonServer {
                 reply: tx,
             })
             .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
         rx.recv()
             .map_err(|_| ZenonError::Io(std::io::Error::other("snapshot channel closed")))?
     }
@@ -276,8 +790,9 @@ impl ZenonServer {
         if self.shutdown_flag.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = self.cmd_tx.send(EngineCmd::Shutdown);
-        let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(50));
+        for efd in &self.worker_reply_efds {
+            efd.signal();
+        }
         if let Some(a) = self.admin_addr {
             let _ = TcpStream::connect_timeout(&a, Duration::from_millis(50));
         }
@@ -287,7 +802,15 @@ impl ZenonServer {
         if let Some(h) = self.admin_handle.take() {
             let _ = h.join();
         }
-        if let Some(h) = self.frontline_handle.take() {
+        for h in self.worker_handles.drain(..) {
+            let _ = h.join();
+        }
+        let _ = self.cmd_tx.send(EngineCmd::Shutdown);
+        self.writer_wake.notify_always();
+        if let Some(h) = self.writer_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.forwarder_handle.take() {
             let _ = h.join();
         }
     }
@@ -307,13 +830,78 @@ struct ShadowCounters {
     sealed_tablets: u64,
 }
 
-fn run_frontline_worker(
+enum PendingProposalKind {
+    Autocommit,
+    CommitTx(TxId),
+}
+
+struct PendingProposal {
+    lsn: Lsn,
+    term: RaftTerm,
+    kind: PendingProposalKind,
+    worker_id: usize,
+    handle: ConnHandle,
+    meta: ReplyMeta,
+}
+
+struct PendingRead {
+    req_id: u64,
+    worker_id: usize,
+    handle: ConnHandle,
+    sql: String,
+    params: Vec<Value>,
+    meta: ReplyMeta,
+    deadline: Instant,
+}
+
+fn push_reply_to_worker(
+    worker_id: usize,
+    mut reply: WriteReply,
+    out_rings: &[Arc<SpscRing<WriteReply>>],
+    out_efds: &[Arc<EventFd>],
+    notify_workers: &mut [bool],
+) {
+    loop {
+        match out_rings[worker_id].try_push(reply) {
+            Ok(()) => {
+                notify_workers[worker_id] = true;
+                return;
+            }
+            Err(returned) => {
+                reply = returned;
+                out_efds[worker_id].signal();
+                thread::yield_now();
+            }
+        }
+    }
+}
+
+fn flush_worker_signals(out_efds: &[Arc<EventFd>], notify_workers: &mut [bool]) {
+    for (w, needs_sig) in notify_workers.iter_mut().enumerate() {
+        if *needs_sig {
+            out_efds[w].signal();
+            *needs_sig = false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_writer_core(
     core: CoreId,
-    listener: NetListener,
     cfg: ServerConfig,
-    shutdown: Arc<AtomicBool>,
+    bound_client_addr: SocketAddr,
     cmd_rx: mpsc::Receiver<EngineCmd>,
-    ready_tx: mpsc::SyncSender<Result<()>>,
+    writer_wake: Arc<WriterWake>,
+    read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    topology_watch: TopologyWatch,
+    local_raft_view: Arc<LocalRaftView>,
+    forward_tx: Option<mpsc::Sender<ForwardReq>>,
+    forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
+    in_rings: Vec<Arc<SpscRing<WriteReq>>>,
+    out_rings: Vec<Arc<SpscRing<WriteReply>>>,
+    out_efds: Vec<Arc<EventFd>>,
+    worker_metrics: Vec<Arc<WorkerReadMetrics>>,
+    ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
 ) {
     let _ = pin_thread_to_core(core);
 
@@ -332,18 +920,47 @@ fn run_frontline_worker(
         }
     };
 
-    if ready_tx.send(Ok(())).is_err() {
+    let mut cluster = if cfg.topology_mode != TopologyMode::Standalone {
+        match ClusterRuntime::open(
+            &cfg,
+            bound_client_addr,
+            topology_watch,
+            Arc::clone(&local_raft_view),
+        ) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let _ = engine.close();
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut current_snap = Arc::new(engine.build_read_snapshot());
+    read_snapshot.store(Arc::clone(&current_snap));
+
+    let bound_peer = cluster.as_ref().map(ClusterRuntime::peer_local_addr);
+    if ready_tx.send(Ok(bound_peer)).is_err() {
+        if let Some(c) = cluster {
+            c.close();
+        }
         let _ = engine.close();
         return;
     }
 
-    let mut slab = ConnSlab::new(cfg.max_slab_conns.max(16), READ_BUF_CAP, WRITE_BUF_CAP);
-    let mut admission = AdmissionController::new(cfg.tenant_limits);
-    let mut aux_map: HashMap<u32, ConnAux> = HashMap::new();
-    let mut active_handles: Vec<ConnHandle> = Vec::with_capacity(64);
-    let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(65);
-    let mut read_scratch = [0u8; 8192];
-    let mut next_pid: i32 = 1000;
+    let worker_count = in_rings.len();
+    let max_staleness_ns = cfg.max_staleness_ms.saturating_mul(1_000_000);
+    let mut rr_cursor = 0usize;
+    let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
+    let mut pending_replies: Vec<(usize, bool, WriteReply)> =
+        Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
+    let mut batch_dirty_keys: Vec<(zenon_core::TableId, Vec<u8>)> = Vec::with_capacity(128);
+    let mut notify_workers = vec![false; worker_count];
+    let mut pending_proposals: VecDeque<PendingProposal> = VecDeque::new();
+    let mut pending_reads: Vec<PendingRead> = Vec::new();
+    let mut tx_buffered_stmts: HashMap<TxId, Vec<ReplicatedStmt>> = HashMap::new();
     let mut shadow_stats = ShadowCounters {
         repacked_tablets: 0,
         coalesced_pairs: 0,
@@ -352,16 +969,50 @@ fn run_frontline_worker(
         sealed_tablets: 0,
     };
 
-    let listen_fd = listener.as_raw_fd();
-
+    let mut stop = false;
     loop {
-        let mut stop = shutdown.load(Ordering::Acquire);
+        let mut did_work = false;
+
+        if let Some(cl) = cluster.as_mut() {
+            let now_ns = monotonic_now_ns();
+            if cl.poll_and_step(now_ns) {
+                did_work = true;
+            }
+        }
+
+        if let Some(rx) = forwarded_reply_rx.as_ref() {
+            while let Ok(fwd) = rx.try_recv() {
+                did_work = true;
+                push_reply_to_worker(
+                    fwd.worker_id,
+                    fwd.reply,
+                    &out_rings,
+                    &out_efds,
+                    &mut notify_workers,
+                );
+            }
+            flush_worker_signals(&out_efds, &mut notify_workers);
+        }
+
         while let Ok(cmd) = cmd_rx.try_recv() {
+            did_work = true;
             match cmd {
                 EngineCmd::GetStats(reply) => {
+                    let mut es = engine.stats();
+                    let mut active_conns = 0usize;
+                    for wm in &worker_metrics {
+                        active_conns += wm.active_connections.load(Ordering::Relaxed);
+                        es.queries_executed += wm.queries_executed.load(Ordering::Relaxed);
+                        es.plan_cache_hits += wm.plan_cache_hits.load(Ordering::Relaxed);
+                        es.plan_cache_misses += wm.plan_cache_misses.load(Ordering::Relaxed);
+                        es.plan_cache_entries += wm.plan_cache_entries.load(Ordering::Relaxed);
+                        es.pre_agg_hits += wm.pre_agg_hits.load(Ordering::Relaxed);
+                        es.pages_pruned += wm.pages_pruned.load(Ordering::Relaxed);
+                        es.batches_yielded += wm.batches_yielded.load(Ordering::Relaxed);
+                    }
                     let st = AdminStats {
-                        active_connections: slab.active_count(),
-                        engine: engine.stats(),
+                        active_connections: active_conns,
+                        engine: es,
                         repacked_tablets: shadow_stats.repacked_tablets,
                         coalesced_pairs: shadow_stats.coalesced_pairs,
                         wal_reclaimed_segments: shadow_stats.wal_reclaimed_segments,
@@ -374,21 +1025,43 @@ fn run_frontline_worker(
                     let res = engine.seal_all_tables();
                     if let Ok(n) = res {
                         shadow_stats.sealed_tablets += n as u64;
+                        current_snap = Arc::new(engine.build_read_snapshot());
+                        read_snapshot.store(Arc::clone(&current_snap));
                     }
                     let _ = reply.send(res);
                 }
                 EngineCmd::CaptureSnapshot { name, reply } => {
                     let _ = reply.send(engine.capture_snapshot(&name));
                 }
+                EngineCmd::TransferLeader { target, reply } => {
+                    let res = match cluster.as_mut() {
+                        Some(cl) => cl.initiate_transfer_leader(target, monotonic_now_ns()),
+                        None => Err(ZenonError::InvalidArg(
+                            "leader transfer requires quorum mode".into(),
+                        )),
+                    };
+                    let _ = reply.send(res);
+                }
                 EngineCmd::ShadowTick { seal_threshold } => {
-                    if let Ok(sealed) = engine.seal_tables_above_threshold(seal_threshold) {
+                    let mut changed = false;
+                    if let Ok(sealed) = engine.seal_tables_above_threshold(seal_threshold)
+                        && sealed > 0
+                    {
                         shadow_stats.sealed_tablets += sealed as u64;
+                        changed = true;
                     }
                     if let Ok(rep) = engine.run_shadow_maintenance() {
                         shadow_stats.repacked_tablets += rep.repacked_tablets as u64;
                         shadow_stats.coalesced_pairs += rep.coalesced_pairs as u64;
                         shadow_stats.wal_reclaimed_segments += rep.wal_reclaimed_segments as u64;
                         shadow_stats.undo_gc_records += rep.undo_gc_records as u64;
+                        if rep.repacked_tablets > 0 || rep.coalesced_pairs > 0 {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        current_snap = Arc::new(engine.build_read_snapshot());
+                        read_snapshot.store(Arc::clone(&current_snap));
                     }
                 }
                 EngineCmd::Shutdown => {
@@ -396,13 +1069,936 @@ fn run_frontline_worker(
                 }
             }
         }
+
+        batch.clear();
+        while batch.len() < MAX_GROUP_COMMIT_BATCH {
+            let mut popped_any = false;
+            for offset in 0..worker_count {
+                if batch.len() >= MAX_GROUP_COMMIT_BATCH {
+                    break;
+                }
+                let w = (rr_cursor + offset) % worker_count;
+                if let Some(req) = in_rings[w].try_pop() {
+                    batch.push(req);
+                    popped_any = true;
+                }
+            }
+            if !popped_any {
+                break;
+            }
+            rr_cursor = (rr_cursor + 1) % worker_count;
+        }
+
+        if let Some(cl) = cluster.as_mut() {
+            if !batch.is_empty() {
+                did_work = true;
+                let now_ns = monotonic_now_ns();
+                for req in batch.drain(..) {
+                    match req {
+                        WriteReq::AbortTx { tx_id } => {
+                            tx_buffered_stmts.remove(&tx_id);
+                            engine.abort_tx(tx_id);
+                        }
+                        WriteReq::Exec {
+                            worker_id,
+                            handle,
+                            mut conn_tx,
+                            sql,
+                            params,
+                            meta,
+                        } => {
+                            let kind = engine.classify_sql(&sql);
+                            if let Some(active_tx) = conn_tx {
+                                match kind {
+                                    SqlClusterKind::TxCommit => {
+                                        let stmts = tx_buffered_stmts
+                                            .remove(&active_tx)
+                                            .unwrap_or_default();
+                                        if stmts.is_empty() {
+                                            let res = engine
+                                                .execute_sql_statement_deferred(
+                                                    &mut conn_tx,
+                                                    &sql,
+                                                    &params,
+                                                )
+                                                .map(|o| o.result);
+                                            push_reply_to_worker(
+                                                worker_id,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx,
+                                                    tx_still_pending: false,
+                                                    result: res,
+                                                },
+                                                &out_rings,
+                                                &out_efds,
+                                                &mut notify_workers,
+                                            );
+                                        } else if !cl.is_data_leader() {
+                                            engine.abort_tx(active_tx);
+                                            push_reply_to_worker(
+                                                worker_id,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx: None,
+                                                    tx_still_pending: false,
+                                                    result: Err(ZenonError::TxConflict(
+                                                        "not raft leader".into(),
+                                                    )),
+                                                },
+                                                &out_rings,
+                                                &out_efds,
+                                                &mut notify_workers,
+                                            );
+                                        } else {
+                                            let commit_ts =
+                                                engine.tx_manager().hlc().next_ts(wall_clock_ms());
+                                            let op = ReplicatedSqlOp { commit_ts, stmts };
+                                            match cl.propose_sql(&op, now_ns) {
+                                                Ok((term, lsn)) => {
+                                                    pending_proposals.push_back(PendingProposal {
+                                                        lsn,
+                                                        term,
+                                                        kind: PendingProposalKind::CommitTx(
+                                                            active_tx,
+                                                        ),
+                                                        worker_id,
+                                                        handle,
+                                                        meta,
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    engine.abort_tx(active_tx);
+                                                    push_reply_to_worker(
+                                                        worker_id,
+                                                        WriteReply {
+                                                            handle,
+                                                            meta,
+                                                            conn_tx: None,
+                                                            tx_still_pending: false,
+                                                            result: Err(e),
+                                                        },
+                                                        &out_rings,
+                                                        &out_efds,
+                                                        &mut notify_workers,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SqlClusterKind::TxRollback => {
+                                        tx_buffered_stmts.remove(&active_tx);
+                                        let res = engine
+                                            .execute_sql_statement_deferred(
+                                                &mut conn_tx,
+                                                &sql,
+                                                &params,
+                                            )
+                                            .map(|o| o.result);
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx,
+                                                tx_still_pending: false,
+                                                result: res,
+                                            },
+                                            &out_rings,
+                                            &out_efds,
+                                            &mut notify_workers,
+                                        );
+                                    }
+                                    _ => {
+                                        match engine.execute_sql_statement_deferred(
+                                            &mut conn_tx,
+                                            &sql,
+                                            &params,
+                                        ) {
+                                            Ok(outcome) => {
+                                                if kind == SqlClusterKind::Mutating {
+                                                    tx_buffered_stmts
+                                                        .entry(active_tx)
+                                                        .or_default()
+                                                        .push(ReplicatedStmt { sql, params });
+                                                }
+                                                push_reply_to_worker(
+                                                    worker_id,
+                                                    WriteReply {
+                                                        handle,
+                                                        meta,
+                                                        conn_tx,
+                                                        tx_still_pending: false,
+                                                        result: Ok(outcome.result),
+                                                    },
+                                                    &out_rings,
+                                                    &out_efds,
+                                                    &mut notify_workers,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let tx_still_pending = conn_tx
+                                                    .is_some_and(|t| engine.is_tx_pending(t));
+                                                push_reply_to_worker(
+                                                    worker_id,
+                                                    WriteReply {
+                                                        handle,
+                                                        meta,
+                                                        conn_tx,
+                                                        tx_still_pending,
+                                                        result: Err(e),
+                                                    },
+                                                    &out_rings,
+                                                    &out_efds,
+                                                    &mut notify_workers,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+
+                            match kind {
+                                SqlClusterKind::ReadOnly => {
+                                    if cl.is_data_leader() {
+                                        if cl.is_lease_valid(now_ns) {
+                                            let res = engine
+                                                .execute_sql_statement_deferred(
+                                                    &mut conn_tx,
+                                                    &sql,
+                                                    &params,
+                                                )
+                                                .map(|o| o.result);
+                                            push_reply_to_worker(
+                                                worker_id,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx,
+                                                    tx_still_pending: false,
+                                                    result: res,
+                                                },
+                                                &out_rings,
+                                                &out_efds,
+                                                &mut notify_workers,
+                                            );
+                                        } else {
+                                            match cl.request_read_index(now_ns) {
+                                                Ok((_, Some(_))) => {
+                                                    let res = engine
+                                                        .execute_sql_statement_deferred(
+                                                            &mut conn_tx,
+                                                            &sql,
+                                                            &params,
+                                                        )
+                                                        .map(|o| o.result);
+                                                    push_reply_to_worker(
+                                                        worker_id,
+                                                        WriteReply {
+                                                            handle,
+                                                            meta,
+                                                            conn_tx,
+                                                            tx_still_pending: false,
+                                                            result: res,
+                                                        },
+                                                        &out_rings,
+                                                        &out_efds,
+                                                        &mut notify_workers,
+                                                    );
+                                                }
+                                                Ok((req_id, None)) => {
+                                                    pending_reads.push(PendingRead {
+                                                        req_id,
+                                                        worker_id,
+                                                        handle,
+                                                        sql,
+                                                        params,
+                                                        meta,
+                                                        deadline: Instant::now()
+                                                            + Duration::from_secs(2),
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    push_reply_to_worker(
+                                                        worker_id,
+                                                        WriteReply {
+                                                            handle,
+                                                            meta,
+                                                            conn_tx: None,
+                                                            tx_still_pending: false,
+                                                            result: Err(e),
+                                                        },
+                                                        &out_rings,
+                                                        &out_efds,
+                                                        &mut notify_workers,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else if cl.is_within_staleness(now_ns, max_staleness_ns) {
+                                        let res = engine
+                                            .execute_sql_statement_deferred(
+                                                &mut conn_tx,
+                                                &sql,
+                                                &params,
+                                            )
+                                            .map(|o| o.result);
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx,
+                                                tx_still_pending: false,
+                                                result: res,
+                                            },
+                                            &out_rings,
+                                            &out_efds,
+                                            &mut notify_workers,
+                                        );
+                                    } else {
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: None,
+                                                tx_still_pending: false,
+                                                result: Err(ZenonError::Timeout(
+                                                    "replica exceeds max_staleness_ms".into(),
+                                                )),
+                                            },
+                                            &out_rings,
+                                            &out_efds,
+                                            &mut notify_workers,
+                                        );
+                                    }
+                                }
+                                SqlClusterKind::TxCommit | SqlClusterKind::TxRollback => {
+                                    let res = engine
+                                        .execute_sql_statement_deferred(&mut conn_tx, &sql, &params)
+                                        .map(|o| o.result);
+                                    push_reply_to_worker(
+                                        worker_id,
+                                        WriteReply {
+                                            handle,
+                                            meta,
+                                            conn_tx,
+                                            tx_still_pending: false,
+                                            result: res,
+                                        },
+                                        &out_rings,
+                                        &out_efds,
+                                        &mut notify_workers,
+                                    );
+                                }
+                                SqlClusterKind::TxBegin => {
+                                    if !cl.is_data_leader() {
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: None,
+                                                tx_still_pending: false,
+                                                result: Err(ZenonError::TxConflict(
+                                                    "explicit transactions require raft leader"
+                                                        .into(),
+                                                )),
+                                            },
+                                            &out_rings,
+                                            &out_efds,
+                                            &mut notify_workers,
+                                        );
+                                    } else {
+                                        let res = engine
+                                            .execute_sql_statement_deferred(
+                                                &mut conn_tx,
+                                                &sql,
+                                                &params,
+                                            )
+                                            .map(|o| o.result);
+                                        if let Some(tid) = conn_tx {
+                                            tx_buffered_stmts.entry(tid).or_default();
+                                        }
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx,
+                                                tx_still_pending: false,
+                                                result: res,
+                                            },
+                                            &out_rings,
+                                            &out_efds,
+                                            &mut notify_workers,
+                                        );
+                                    }
+                                }
+                                SqlClusterKind::Mutating => {
+                                    if !cl.is_data_leader() {
+                                        if let Some(ftx) = forward_tx.as_ref() {
+                                            let preferred_addr =
+                                                cl.leader_client_addr().map(|(_, a)| a);
+                                            if ftx
+                                                .send(ForwardReq {
+                                                    worker_id,
+                                                    handle,
+                                                    sql,
+                                                    params,
+                                                    meta,
+                                                    preferred_addr,
+                                                })
+                                                .is_err()
+                                            {
+                                                continue;
+                                            }
+                                        } else {
+                                            push_reply_to_worker(
+                                                worker_id,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx: None,
+                                                    tx_still_pending: false,
+                                                    result: Err(ZenonError::TxConflict(
+                                                        "not raft leader".into(),
+                                                    )),
+                                                },
+                                                &out_rings,
+                                                &out_efds,
+                                                &mut notify_workers,
+                                            );
+                                        }
+                                    } else {
+                                        let commit_ts =
+                                            engine.tx_manager().hlc().next_ts(wall_clock_ms());
+                                        let op = ReplicatedSqlOp {
+                                            commit_ts,
+                                            stmts: vec![ReplicatedStmt { sql, params }],
+                                        };
+                                        match cl.propose_sql(&op, now_ns) {
+                                            Ok((term, lsn)) => {
+                                                pending_proposals.push_back(PendingProposal {
+                                                    lsn,
+                                                    term,
+                                                    kind: PendingProposalKind::Autocommit,
+                                                    worker_id,
+                                                    handle,
+                                                    meta,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                push_reply_to_worker(
+                                                    worker_id,
+                                                    WriteReply {
+                                                        handle,
+                                                        meta,
+                                                        conn_tx: None,
+                                                        tx_still_pending: false,
+                                                        result: Err(e),
+                                                    },
+                                                    &out_rings,
+                                                    &out_efds,
+                                                    &mut notify_workers,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                flush_worker_signals(&out_efds, &mut notify_workers);
+            }
+
+            let committed = cl.drain_committed_data();
+            if !committed.is_empty() {
+                did_work = true;
+                pending_replies.clear();
+                batch_dirty_keys.clear();
+                let mut wal_dirty = false;
+                let mut full_snapshot_rebuild = false;
+
+                for entry in committed {
+                    while let Some(front) = pending_proposals.front() {
+                        if front.lsn < entry.index
+                            || (front.lsn == entry.index && front.term != entry.term)
+                        {
+                            let stale = pending_proposals.pop_front().unwrap();
+                            if let PendingProposalKind::CommitTx(tid) = stale.kind {
+                                engine.abort_tx(tid);
+                            }
+                            pending_replies.push((
+                                stale.worker_id,
+                                false,
+                                WriteReply {
+                                    handle: stale.handle,
+                                    meta: stale.meta,
+                                    conn_tx: None,
+                                    tx_still_pending: false,
+                                    result: Err(ZenonError::TxConflict(
+                                        "leadership lost before commit".into(),
+                                    )),
+                                },
+                            ));
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let matched_prop = if pending_proposals
+                        .front()
+                        .is_some_and(|p| p.lsn == entry.index && p.term == entry.term)
+                    {
+                        pending_proposals.pop_front()
+                    } else {
+                        None
+                    };
+
+                    if let EntryPayload::Data(bytes) = entry.payload
+                        && let Ok(op) = serde_json::from_slice::<ReplicatedSqlOp>(&bytes)
+                    {
+                        engine
+                            .tx_manager()
+                            .hlc()
+                            .observe_remote(op.commit_ts, wall_clock_ms());
+
+                        match matched_prop {
+                            Some(PendingProposal {
+                                kind: PendingProposalKind::CommitTx(tid),
+                                worker_id,
+                                handle,
+                                meta,
+                                ..
+                            }) => {
+                                let mut local_tx = Some(tid);
+                                match engine.execute_sql_statement_deferred(
+                                    &mut local_tx,
+                                    "COMMIT",
+                                    &[],
+                                ) {
+                                    Ok(outcome) => {
+                                        let relied = outcome.wal_dirty;
+                                        wal_dirty |= outcome.wal_dirty;
+                                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                        batch_dirty_keys.extend(outcome.dirty_keys);
+                                        pending_replies.push((
+                                            worker_id,
+                                            relied,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: local_tx,
+                                                tx_still_pending: false,
+                                                result: Ok(outcome.result),
+                                            },
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        pending_replies.push((
+                                            worker_id,
+                                            false,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: None,
+                                                tx_still_pending: false,
+                                                result: Err(e),
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                            Some(PendingProposal {
+                                kind: PendingProposalKind::Autocommit,
+                                worker_id,
+                                handle,
+                                meta,
+                                ..
+                            }) => {
+                                if let Some(stmt) = op.stmts.first() {
+                                    let mut local_tx = None;
+                                    match engine.execute_sql_statement_deferred(
+                                        &mut local_tx,
+                                        &stmt.sql,
+                                        &stmt.params,
+                                    ) {
+                                        Ok(outcome) => {
+                                            let relied = outcome.wal_dirty;
+                                            wal_dirty |= outcome.wal_dirty;
+                                            full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                            batch_dirty_keys.extend(outcome.dirty_keys);
+                                            pending_replies.push((
+                                                worker_id,
+                                                relied,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx: local_tx,
+                                                    tx_still_pending: false,
+                                                    result: Ok(outcome.result),
+                                                },
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            pending_replies.push((
+                                                worker_id,
+                                                false,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx: None,
+                                                    tx_still_pending: false,
+                                                    result: Err(e),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                if op.stmts.len() == 1 {
+                                    let mut local_tx = None;
+                                    if let Ok(outcome) = engine.execute_sql_statement_deferred(
+                                        &mut local_tx,
+                                        &op.stmts[0].sql,
+                                        &op.stmts[0].params,
+                                    ) {
+                                        wal_dirty |= outcome.wal_dirty;
+                                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                        batch_dirty_keys.extend(outcome.dirty_keys);
+                                    }
+                                } else if op.stmts.len() > 1 {
+                                    let mut local_tx = None;
+                                    let _ = engine.execute_sql_statement_deferred(
+                                        &mut local_tx,
+                                        "BEGIN",
+                                        &[],
+                                    );
+                                    let mut ok = true;
+                                    for stmt in &op.stmts {
+                                        if engine
+                                            .execute_sql_statement_deferred(
+                                                &mut local_tx,
+                                                &stmt.sql,
+                                                &stmt.params,
+                                            )
+                                            .is_err()
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if ok {
+                                        if let Ok(outcome) = engine.execute_sql_statement_deferred(
+                                            &mut local_tx,
+                                            "COMMIT",
+                                            &[],
+                                        ) {
+                                            wal_dirty |= outcome.wal_dirty;
+                                            full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                            batch_dirty_keys.extend(outcome.dirty_keys);
+                                        }
+                                    } else if let Some(tid) = local_tx {
+                                        engine.abort_tx(tid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    local_raft_view.set_applied_index(entry.index);
+                }
+
+                if wal_dirty && let Err(flush_err) = engine.flush_wal_group_commit() {
+                    let msg = flush_err.to_string();
+                    for (_, relied_on_wal, reply) in &mut pending_replies {
+                        if *relied_on_wal {
+                            reply.result = Err(ZenonError::Io(std::io::Error::other(msg.clone())));
+                        }
+                    }
+                }
+
+                if full_snapshot_rebuild {
+                    current_snap = Arc::new(engine.build_read_snapshot());
+                    read_snapshot.store(Arc::clone(&current_snap));
+                } else if !batch_dirty_keys.is_empty() {
+                    current_snap = Arc::new(
+                        engine.apply_dirty_keys_to_snapshot(&current_snap, &batch_dirty_keys),
+                    );
+                    read_snapshot.store(Arc::clone(&current_snap));
+                }
+
+                for (worker_id, _, reply) in pending_replies.drain(..) {
+                    push_reply_to_worker(
+                        worker_id,
+                        reply,
+                        &out_rings,
+                        &out_efds,
+                        &mut notify_workers,
+                    );
+                }
+                flush_worker_signals(&out_efds, &mut notify_workers);
+            }
+
+            if !pending_reads.is_empty() {
+                let completed_reads = cl.drain_completed_reads();
+                let lease_ok = cl.is_lease_valid(monotonic_now_ns());
+                let now_inst = Instant::now();
+                let mut remaining = Vec::new();
+                for pr in pending_reads.drain(..) {
+                    let matched = completed_reads.iter().find(|r| r.req_id == pr.req_id);
+                    if lease_ok || matched.is_some_and(|r| r.ok) {
+                        did_work = true;
+                        let mut local_tx = None;
+                        let res = engine
+                            .execute_sql_statement_deferred(&mut local_tx, &pr.sql, &pr.params)
+                            .map(|o| o.result);
+                        push_reply_to_worker(
+                            pr.worker_id,
+                            WriteReply {
+                                handle: pr.handle,
+                                meta: pr.meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: res,
+                            },
+                            &out_rings,
+                            &out_efds,
+                            &mut notify_workers,
+                        );
+                    } else if matched.is_some_and(|r| !r.ok)
+                        || now_inst >= pr.deadline
+                        || !cl.is_data_leader()
+                    {
+                        did_work = true;
+                        push_reply_to_worker(
+                            pr.worker_id,
+                            WriteReply {
+                                handle: pr.handle,
+                                meta: pr.meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: Err(ZenonError::TxConflict(
+                                    "leader read index failed".into(),
+                                )),
+                            },
+                            &out_rings,
+                            &out_efds,
+                            &mut notify_workers,
+                        );
+                    } else {
+                        remaining.push(pr);
+                    }
+                }
+                pending_reads = remaining;
+                flush_worker_signals(&out_efds, &mut notify_workers);
+            }
+
+            if !pending_proposals.is_empty() && !cl.is_data_leader() {
+                did_work = true;
+                while let Some(prop) = pending_proposals.pop_front() {
+                    if let PendingProposalKind::CommitTx(tid) = prop.kind {
+                        engine.abort_tx(tid);
+                    }
+                    push_reply_to_worker(
+                        prop.worker_id,
+                        WriteReply {
+                            handle: prop.handle,
+                            meta: prop.meta,
+                            conn_tx: None,
+                            tx_still_pending: false,
+                            result: Err(ZenonError::TxConflict("leadership lost".into())),
+                        },
+                        &out_rings,
+                        &out_efds,
+                        &mut notify_workers,
+                    );
+                }
+                flush_worker_signals(&out_efds, &mut notify_workers);
+            }
+
+            if stop {
+                break;
+            }
+
+            if !did_work {
+                writer_wake.sleeping.store(true, Ordering::SeqCst);
+                let any_pending = in_rings.iter().any(|r| !r.is_empty());
+                if any_pending {
+                    writer_wake.sleeping.store(false, Ordering::Release);
+                    continue;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: writer_wake.efd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd points to a single valid pollfd struct for writer_wake.efd.
+                let _ = unsafe { libc::poll(&mut pfd, 1, CLUSTER_POLL_TIMEOUT_MS) };
+                writer_wake.efd.drain();
+                writer_wake.sleeping.store(false, Ordering::Release);
+            }
+            continue;
+        }
+
+        if !batch.is_empty() {
+            pending_replies.clear();
+            batch_dirty_keys.clear();
+            let mut wal_dirty = false;
+            let mut full_snapshot_rebuild = false;
+
+            for req in batch.drain(..) {
+                match req {
+                    WriteReq::AbortTx { tx_id } => {
+                        engine.abort_tx(tx_id);
+                    }
+                    WriteReq::Exec {
+                        worker_id,
+                        handle,
+                        mut conn_tx,
+                        sql,
+                        params,
+                        meta,
+                    } => match engine.execute_sql_statement_deferred(&mut conn_tx, &sql, &params) {
+                        Ok(outcome) => {
+                            let relied_on_wal = outcome.wal_dirty;
+                            wal_dirty |= outcome.wal_dirty;
+                            full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                            batch_dirty_keys.extend(outcome.dirty_keys);
+                            pending_replies.push((
+                                worker_id,
+                                relied_on_wal,
+                                WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx,
+                                    tx_still_pending: false,
+                                    result: Ok(outcome.result),
+                                },
+                            ));
+                        }
+                        Err(e) => {
+                            let tx_still_pending = conn_tx.is_some_and(|t| engine.is_tx_pending(t));
+                            pending_replies.push((
+                                worker_id,
+                                false,
+                                WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx,
+                                    tx_still_pending,
+                                    result: Err(e),
+                                },
+                            ));
+                        }
+                    },
+                }
+            }
+
+            if wal_dirty && let Err(flush_err) = engine.flush_wal_group_commit() {
+                let msg = flush_err.to_string();
+                for (_, relied_on_wal, reply) in &mut pending_replies {
+                    if *relied_on_wal {
+                        reply.result = Err(ZenonError::Io(std::io::Error::other(msg.clone())));
+                    }
+                }
+            }
+
+            if full_snapshot_rebuild {
+                current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(&current_snap));
+            } else if !batch_dirty_keys.is_empty() {
+                current_snap =
+                    Arc::new(engine.apply_dirty_keys_to_snapshot(&current_snap, &batch_dirty_keys));
+                read_snapshot.store(Arc::clone(&current_snap));
+            }
+
+            for (worker_id, _, reply) in pending_replies.drain(..) {
+                push_reply_to_worker(worker_id, reply, &out_rings, &out_efds, &mut notify_workers);
+            }
+            flush_worker_signals(&out_efds, &mut notify_workers);
+            continue;
+        }
+
         if stop {
+            break;
+        }
+
+        if !did_work {
+            writer_wake.sleeping.store(true, Ordering::SeqCst);
+            let any_pending = in_rings.iter().any(|r| !r.is_empty());
+            if any_pending {
+                writer_wake.sleeping.store(false, Ordering::Release);
+                continue;
+            }
+            let mut pfd = libc::pollfd {
+                fd: writer_wake.efd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd points to a single valid pollfd struct for writer_wake.efd.
+            let _ = unsafe { libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
+            writer_wake.efd.drain();
+            writer_wake.sleeping.store(false, Ordering::Release);
+        }
+    }
+
+    if let Some(c) = cluster {
+        c.close();
+    }
+    let _ = engine.close();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_frontline_worker(
+    worker_id: usize,
+    core: CoreId,
+    listener: NetListener,
+    cfg: ServerConfig,
+    shutdown: Arc<AtomicBool>,
+    admission: Arc<SharedAdmission>,
+    read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    raft_view: Arc<LocalRaftView>,
+    to_writer: Arc<SpscRing<WriteReq>>,
+    reply_ring: Arc<SpscRing<WriteReply>>,
+    reply_efd: Arc<EventFd>,
+    writer_wake: Arc<WriterWake>,
+    metrics: Arc<WorkerReadMetrics>,
+) {
+    let _ = pin_thread_to_core(core);
+
+    let mut slab = ConnSlab::new(cfg.max_slab_conns.max(16), READ_BUF_CAP, WRITE_BUF_CAP);
+    let mut aux_map: HashMap<u32, ConnAux> = HashMap::new();
+    let mut active_handles: Vec<ConnHandle> = Vec::with_capacity(64);
+    let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(66);
+    let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
+    let mut row_desc_cache: HashMap<u64, PrebakedRowDesc> = HashMap::new();
+    let mut read_scratch = [0u8; 8192];
+    let mut next_pid: i32 = 1000 + (worker_id as i32) * 100_000;
+
+    let listen_fd = listener.as_raw_fd();
+    let reply_fd = reply_efd.as_raw_fd();
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
             break;
         }
 
         poll_fds.clear();
         poll_fds.push(libc::pollfd {
             fd: listen_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        poll_fds.push(libc::pollfd {
+            fd: reply_fd,
             events: libc::POLLIN,
             revents: 0,
         });
@@ -440,8 +2036,32 @@ fn run_frontline_worker(
             }
             break;
         }
-        if ready == 0 {
-            continue;
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut to_close: Vec<ConnHandle> = Vec::new();
+        let mut ctx = WorkerCtx {
+            worker_id,
+            cfg: &cfg,
+            admission: &admission,
+            read_snapshot: &read_snapshot,
+            raft_view: &raft_view,
+            metrics: &metrics,
+            to_writer: &to_writer,
+            plan_cache: &mut plan_cache,
+            row_desc_cache: &mut row_desc_cache,
+            pushed_to_writer: false,
+        };
+
+        if (poll_fds[1].revents & libc::POLLIN) != 0 || !reply_ring.is_empty() {
+            reply_efd.drain();
+            while let Some(reply) = reply_ring.try_pop() {
+                let h = reply.handle;
+                if handle_writer_reply(reply, &mut slab, &mut aux_map, &mut ctx) {
+                    to_close.push(h);
+                }
+            }
         }
 
         if (poll_fds[0].revents & libc::POLLIN) != 0 {
@@ -452,24 +2072,34 @@ fn run_frontline_worker(
                 &mut active_handles,
                 &mut next_pid,
             );
+            metrics
+                .active_connections
+                .store(slab.active_count(), Ordering::Relaxed);
         }
 
-        let mut to_close: Vec<ConnHandle> = Vec::new();
-        let conn_count = active_handles.len().min(poll_fds.len().saturating_sub(1));
+        let conn_count = active_handles.len().min(poll_fds.len().saturating_sub(2));
         for i in 0..conn_count {
-            let revents = poll_fds[i + 1].revents;
+            let handle = active_handles[i];
+            let revents = poll_fds[i + 2].revents;
+            let force_close = aux_map.get(&handle.index).is_some_and(|a| {
+                a.closing
+                    && !a.awaiting_writer
+                    && slab.get(handle).is_some_and(|s| s.write_buf.is_empty())
+                    && !a.tls.as_ref().is_some_and(|t| t.wants_write())
+            });
+            if force_close {
+                to_close.push(handle);
+                continue;
+            }
             if revents == 0 {
                 continue;
             }
-            let handle = active_handles[i];
             let close_now = drive_connection(
                 handle,
                 revents,
                 &mut slab,
                 &mut aux_map,
-                &mut admission,
-                &mut engine,
-                &cfg,
+                &mut ctx,
                 &mut read_scratch,
             );
             if close_now {
@@ -477,20 +2107,166 @@ fn run_frontline_worker(
             }
         }
 
+        if ctx.pushed_to_writer {
+            writer_wake.notify();
+        }
+
         if !to_close.is_empty() {
+            let mut sent_abort = false;
             for h in to_close {
-                close_connection(h, &mut slab, &mut aux_map, &mut admission, &mut engine);
+                if close_connection(h, &mut slab, &mut aux_map, &admission, &to_writer) {
+                    sent_abort = true;
+                }
                 if let Some(pos) = active_handles.iter().position(|&x| x == h) {
                     active_handles.swap_remove(pos);
                 }
             }
+            if sent_abort {
+                writer_wake.notify();
+            }
+            metrics
+                .active_connections
+                .store(slab.active_count(), Ordering::Relaxed);
+        }
+
+        if row_desc_cache.len() > 1024 {
+            row_desc_cache.clear();
         }
     }
 
+    let mut sent_abort = false;
     for h in active_handles {
-        close_connection(h, &mut slab, &mut aux_map, &mut admission, &mut engine);
+        if close_connection(h, &mut slab, &mut aux_map, &admission, &to_writer) {
+            sent_abort = true;
+        }
     }
-    let _ = engine.close();
+    if sent_abort {
+        writer_wake.notify();
+    }
+    metrics.active_connections.store(0, Ordering::Relaxed);
+}
+
+fn push_to_writer_ring(ring: &SpscRing<WriteReq>, mut req: WriteReq) {
+    loop {
+        match ring.try_push(req) {
+            Ok(()) => return,
+            Err(returned) => {
+                req = returned;
+                thread::yield_now();
+            }
+        }
+    }
+}
+
+fn handle_writer_reply(
+    reply: WriteReply,
+    slab: &mut ConnSlab,
+    aux_map: &mut HashMap<u32, ConnAux>,
+    ctx: &mut WorkerCtx<'_>,
+) -> bool {
+    let Some(slot) = slab.get_mut(reply.handle) else {
+        if let Some(tx_id) = reply.conn_tx {
+            push_to_writer_ring(ctx.to_writer, WriteReq::AbortTx { tx_id });
+            ctx.pushed_to_writer = true;
+        }
+        return false;
+    };
+    let aux = aux_map.entry(reply.handle.index).or_default();
+
+    if slot.inflight_query {
+        ctx.admission
+            .release_query(slot.tenant_id, slot.reserved_mem_bytes);
+        slot.inflight_query = false;
+        slot.reserved_mem_bytes = 0;
+    }
+    aux.awaiting_writer = false;
+
+    match reply.meta {
+        ReplyMeta::Simple => {
+            match reply.result {
+                Ok(exec) => {
+                    slot.tx_id = reply.conn_tx.unwrap_or(TxId(0));
+                    slot.state = if reply.conn_tx.is_some() {
+                        ConnState::InTx
+                    } else {
+                        ConnState::Idle
+                    };
+                    if !exec.columns.is_empty() {
+                        let epoch = ctx.read_snapshot.load().epoch;
+                        prebaked_row_desc_cached(ctx.row_desc_cache, epoch, &exec.columns, &[])
+                            .write_to(&mut slot.write_buf);
+                        for row in &exec.rows {
+                            encode_data_row(row, &[], &mut slot.write_buf);
+                        }
+                    }
+                    encode_command_complete(&exec.command_tag, &mut slot.write_buf);
+                }
+                Err(e) => {
+                    update_tx_state_from_reply(slot, reply.conn_tx, reply.tx_still_pending);
+                    encode_error_response(
+                        "ERROR",
+                        SqlState::from_zenon_error(&e),
+                        &e.to_string(),
+                        None,
+                        &mut slot.write_buf,
+                    );
+                    aux.pending_simple.clear();
+                }
+            }
+            drive_pending_simple(reply.handle, slot, aux, ctx);
+        }
+        ReplyMeta::Extended {
+            portal_name,
+            result_formats,
+            max_rows,
+        } => match reply.result {
+            Ok(exec) => {
+                slot.tx_id = reply.conn_tx.unwrap_or(TxId(0));
+                slot.state = if reply.conn_tx.is_some() {
+                    ConnState::InTx
+                } else {
+                    ConnState::Idle
+                };
+                let limit = if max_rows == 0 {
+                    exec.rows.len()
+                } else {
+                    (max_rows as usize).min(exec.rows.len())
+                };
+                for row in &exec.rows[..limit] {
+                    encode_data_row(row, &result_formats, &mut slot.write_buf);
+                }
+                if max_rows > 0 && exec.rows.len() > limit {
+                    encode_portal_suspended(&mut slot.write_buf);
+                } else {
+                    if let Some(p) = slot.portals.get_mut(&portal_name) {
+                        p.completed = true;
+                    }
+                    encode_command_complete(&exec.command_tag, &mut slot.write_buf);
+                }
+            }
+            Err(e) => {
+                update_tx_state_from_reply(slot, reply.conn_tx, reply.tx_still_pending);
+                encode_error_response(
+                    "ERROR",
+                    SqlState::from_zenon_error(&e),
+                    &e.to_string(),
+                    None,
+                    &mut slot.write_buf,
+                );
+                aux.extended_skip_until_sync = true;
+            }
+        },
+    }
+
+    if !aux.closing && !aux.awaiting_writer {
+        process_conn_frames(reply.handle, slot, aux, ctx);
+    }
+
+    if flush_conn(slot, aux).is_err() {
+        aux.closing = true;
+        return true;
+    }
+    false
 }
 
 fn accept_pending(
@@ -547,15 +2323,12 @@ fn accept_pending(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn drive_connection(
     handle: ConnHandle,
     revents: i16,
     slab: &mut ConnSlab,
     aux_map: &mut HashMap<u32, ConnAux>,
-    admission: &mut AdmissionController,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
-    cfg: &ServerConfig,
+    ctx: &mut WorkerCtx<'_>,
     read_scratch: &mut [u8; 8192],
 ) -> bool {
     let Some(slot) = slab.get_mut(handle) else {
@@ -576,8 +2349,8 @@ fn drive_connection(
         }
     }
 
-    if !aux.closing {
-        process_conn_frames(slot, aux, admission, engine, cfg);
+    if !aux.closing && !aux.awaiting_writer {
+        process_conn_frames(handle, slot, aux, ctx);
     }
 
     if flush_conn(slot, aux).is_err() {
@@ -585,13 +2358,14 @@ fn drive_connection(
     }
 
     if aux.closing
+        && !aux.awaiting_writer
         && slot.write_buf.is_empty()
         && !aux.tls.as_ref().is_some_and(|t| t.wants_write())
     {
         return true;
     }
 
-    peer_eof && slot.unread().is_empty() && slot.write_buf.is_empty()
+    peer_eof && !aux.awaiting_writer && slot.unread().is_empty() && slot.write_buf.is_empty()
 }
 
 fn read_conn(slot: &mut ConnSlot, aux: &mut ConnAux, scratch: &mut [u8; 8192]) -> Result<bool> {
@@ -711,44 +2485,55 @@ fn close_connection(
     handle: ConnHandle,
     slab: &mut ConnSlab,
     aux_map: &mut HashMap<u32, ConnAux>,
-    admission: &mut AdmissionController,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
-) {
-    let Some(slot) = slab.get(handle) else {
-        return;
+    admission: &SharedAdmission,
+    to_writer: &SpscRing<WriteReq>,
+) -> bool {
+    let Some(slot) = slab.get_mut(handle) else {
+        return false;
     };
     let fd = slot.fd;
     let tx_id = slot.tx_id;
+    let mut sent_abort = false;
     if tx_id.0 != 0 {
-        engine.abort_tx(tx_id);
+        push_to_writer_ring(to_writer, WriteReq::AbortTx { tx_id });
+        sent_abort = true;
     }
+    admission.release_conn_slot(slot);
     aux_map.remove(&handle.index);
-    slab.release_with_admission(handle, admission);
+    slab.release(handle);
     if fd >= 0 {
         // SAFETY: fd was uniquely owned by this ConnSlot.
         unsafe {
             libc::close(fd);
         }
     }
+    sent_abort
 }
 
 fn process_conn_frames(
+    handle: ConnHandle,
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    admission: &mut AdmissionController,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
-    cfg: &ServerConfig,
+    ctx: &mut WorkerCtx<'_>,
 ) {
     loop {
-        if aux.closing {
+        if aux.closing || aux.awaiting_writer {
             return;
         }
+        if aux.in_simple_query {
+            drive_pending_simple(handle, slot, aux, ctx);
+            if aux.awaiting_writer {
+                return;
+            }
+            continue;
+        }
+
         if slot.state == ConnState::Startup {
             match decode_startup(slot.unread()) {
                 Ok(None) => return,
                 Ok(Some((pkt, consumed))) => {
                     slot.consume_read(consumed);
-                    handle_startup_packet(slot, aux, admission, cfg, pkt);
+                    handle_startup_packet(slot, aux, ctx.admission, ctx.cfg, pkt);
                 }
                 Err(e) => {
                     encode_error_response(
@@ -838,7 +2623,7 @@ fn process_conn_frames(
             FrontendMsg::Query(sql) => {
                 let sql_owned = sql.to_owned();
                 slot.consume_read(consumed);
-                handle_simple_query(slot, admission, engine, &sql_owned);
+                handle_simple_query(handle, slot, aux, ctx, &sql_owned);
             }
             FrontendMsg::Parse {
                 name,
@@ -851,7 +2636,7 @@ fn process_conn_frames(
                 if aux.extended_skip_until_sync {
                     continue;
                 }
-                handle_parse(slot, aux, engine, name, query, param_oids);
+                handle_parse(slot, aux, ctx, name, query, param_oids);
             }
             FrontendMsg::Bind {
                 portal,
@@ -871,7 +2656,7 @@ fn process_conn_frames(
                 handle_bind(
                     slot,
                     aux,
-                    engine,
+                    ctx,
                     portal,
                     statement,
                     param_formats,
@@ -893,7 +2678,7 @@ fn process_conn_frames(
                 if aux.extended_skip_until_sync {
                     continue;
                 }
-                handle_execute(slot, aux, admission, engine, &portal, max_rows);
+                handle_execute(handle, slot, aux, ctx, &portal, max_rows);
             }
             FrontendMsg::Close { kind, name } => {
                 let name = name.to_owned();
@@ -942,7 +2727,7 @@ fn process_conn_frames(
 fn handle_startup_packet(
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    admission: &mut AdmissionController,
+    admission: &SharedAdmission,
     cfg: &ServerConfig,
     pkt: StartupPacket,
 ) {
@@ -986,7 +2771,7 @@ fn handle_startup_packet(
 fn handle_startup_auth(
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    admission: &mut AdmissionController,
+    admission: &SharedAdmission,
     cfg: &ServerConfig,
     params: StartupParams,
 ) {
@@ -1070,9 +2855,10 @@ fn finish_authentication(slot: &mut ConnSlot) {
 }
 
 fn handle_simple_query(
+    handle: ConnHandle,
     slot: &mut ConnSlot,
-    admission: &mut AdmissionController,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
+    aux: &mut ConnAux,
+    ctx: &mut WorkerCtx<'_>,
     sql: &str,
 ) {
     let stmts = split_sql_statements(sql);
@@ -1082,11 +2868,101 @@ fn handle_simple_query(
         return;
     }
 
-    for stmt_sql in stmts {
+    if stmts.len() == 1 && slot.tx_id.0 == 0 && slot.state != ConnState::TxFailed {
+        let stmt_sql = stmts[0];
+        if let Err(adm_err) = ctx
+            .admission
+            .admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM)
+        {
+            adm_err.write_error_response(&mut slot.write_buf);
+            encode_ready_for_query(slot.tx_status(), &mut slot.write_buf);
+            return;
+        }
+        let snap = ctx.read_snapshot.load();
+        let gate = ctx.read_gate();
+        match try_execute_local(
+            &snap,
+            ctx.plan_cache,
+            &mut aux.session_vars,
+            ctx.metrics,
+            gate,
+            stmt_sql,
+            &[],
+        ) {
+            LocalTryResult::Handled(res) => {
+                ctx.admission
+                    .release_query(slot.tenant_id, ESTIMATED_QUERY_MEM);
+                match res {
+                    Ok(exec) => {
+                        if !exec.columns.is_empty() {
+                            prebaked_row_desc_cached(
+                                ctx.row_desc_cache,
+                                snap.epoch,
+                                &exec.columns,
+                                &[],
+                            )
+                            .write_to(&mut slot.write_buf);
+                            for row in &exec.rows {
+                                encode_data_row(row, &[], &mut slot.write_buf);
+                            }
+                        }
+                        encode_command_complete(&exec.command_tag, &mut slot.write_buf);
+                    }
+                    Err(e) => {
+                        encode_error_response(
+                            "ERROR",
+                            SqlState::from_zenon_error(&e),
+                            &e.to_string(),
+                            None,
+                            &mut slot.write_buf,
+                        );
+                    }
+                }
+                encode_ready_for_query(slot.tx_status(), &mut slot.write_buf);
+                return;
+            }
+            LocalTryResult::NeedsWriter => {
+                slot.inflight_query = true;
+                slot.reserved_mem_bytes = ESTIMATED_QUERY_MEM;
+                aux.in_simple_query = true;
+                aux.awaiting_writer = true;
+                push_to_writer_ring(
+                    ctx.to_writer,
+                    WriteReq::Exec {
+                        worker_id: ctx.worker_id,
+                        handle,
+                        conn_tx: None,
+                        sql: stmt_sql.to_owned(),
+                        params: Vec::new(),
+                        meta: ReplyMeta::Simple,
+                    },
+                );
+                ctx.pushed_to_writer = true;
+                return;
+            }
+        }
+    }
+
+    aux.pending_simple.clear();
+    for s in stmts {
+        aux.pending_simple.push_back(s.to_owned());
+    }
+    aux.in_simple_query = true;
+    drive_pending_simple(handle, slot, aux, ctx);
+}
+
+fn drive_pending_simple(
+    handle: ConnHandle,
+    slot: &mut ConnSlot,
+    aux: &mut ConnAux,
+    ctx: &mut WorkerCtx<'_>,
+) {
+    while let Some(stmt_sql) = aux.pending_simple.pop_front() {
         if slot.state == ConnState::TxFailed {
-            if is_rollback_or_end(stmt_sql) {
+            if is_rollback_or_end(&stmt_sql) {
                 if slot.tx_id.0 != 0 {
-                    engine.abort_tx(slot.tx_id);
+                    push_to_writer_ring(ctx.to_writer, WriteReq::AbortTx { tx_id: slot.tx_id });
+                    ctx.pushed_to_writer = true;
                     slot.tx_id = TxId(0);
                 }
                 slot.state = ConnState::Idle;
@@ -1100,76 +2976,118 @@ fn handle_simple_query(
                 None,
                 &mut slot.write_buf,
             );
+            aux.pending_simple.clear();
             break;
         }
 
-        if let Err(adm_err) = admission.admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM) {
+        if let Err(adm_err) = ctx
+            .admission
+            .admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM)
+        {
             adm_err.write_error_response(&mut slot.write_buf);
+            aux.pending_simple.clear();
             break;
         }
+
+        if slot.tx_id.0 == 0 {
+            let snap = ctx.read_snapshot.load();
+            let gate = ctx.read_gate();
+            match try_execute_local(
+                &snap,
+                ctx.plan_cache,
+                &mut aux.session_vars,
+                ctx.metrics,
+                gate,
+                &stmt_sql,
+                &[],
+            ) {
+                LocalTryResult::Handled(res) => {
+                    ctx.admission
+                        .release_query(slot.tenant_id, ESTIMATED_QUERY_MEM);
+                    match res {
+                        Ok(exec) => {
+                            if !exec.columns.is_empty() {
+                                prebaked_row_desc_cached(
+                                    ctx.row_desc_cache,
+                                    snap.epoch,
+                                    &exec.columns,
+                                    &[],
+                                )
+                                .write_to(&mut slot.write_buf);
+                                for row in &exec.rows {
+                                    encode_data_row(row, &[], &mut slot.write_buf);
+                                }
+                            }
+                            encode_command_complete(&exec.command_tag, &mut slot.write_buf);
+                        }
+                        Err(e) => {
+                            encode_error_response(
+                                "ERROR",
+                                SqlState::from_zenon_error(&e),
+                                &e.to_string(),
+                                None,
+                                &mut slot.write_buf,
+                            );
+                            aux.pending_simple.clear();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                LocalTryResult::NeedsWriter => {}
+            }
+        }
+
         slot.inflight_query = true;
         slot.reserved_mem_bytes = ESTIMATED_QUERY_MEM;
-
-        let mut conn_tx = if slot.tx_id.0 != 0 {
+        aux.awaiting_writer = true;
+        let conn_tx = if slot.tx_id.0 != 0 {
             Some(slot.tx_id)
         } else {
             None
         };
-        let res = engine.execute_sql_statement(&mut conn_tx, stmt_sql, &[]);
-
-        admission.release_query(slot.tenant_id, ESTIMATED_QUERY_MEM);
-        slot.inflight_query = false;
-        slot.reserved_mem_bytes = 0;
-
-        match res {
-            Ok(exec) => {
-                slot.tx_id = conn_tx.unwrap_or(TxId(0));
-                slot.state = if conn_tx.is_some() {
-                    ConnState::InTx
-                } else {
-                    ConnState::Idle
-                };
-                if !exec.columns.is_empty() {
-                    engine
-                        .prebaked_row_desc(&exec.columns, &[])
-                        .write_to(&mut slot.write_buf);
-                    for row in &exec.rows {
-                        encode_data_row(row, &[], &mut slot.write_buf);
-                    }
-                }
-                encode_command_complete(&exec.command_tag, &mut slot.write_buf);
-            }
-            Err(e) => {
-                update_tx_state_on_error(slot, conn_tx, engine);
-                encode_error_response(
-                    "ERROR",
-                    SqlState::from_zenon_error(&e),
-                    &e.to_string(),
-                    None,
-                    &mut slot.write_buf,
-                );
-                break;
-            }
-        }
+        push_to_writer_ring(
+            ctx.to_writer,
+            WriteReq::Exec {
+                worker_id: ctx.worker_id,
+                handle,
+                conn_tx,
+                sql: stmt_sql,
+                params: Vec::new(),
+                meta: ReplyMeta::Simple,
+            },
+        );
+        ctx.pushed_to_writer = true;
+        return;
     }
 
+    aux.in_simple_query = false;
     encode_ready_for_query(slot.tx_status(), &mut slot.write_buf);
 }
 
 fn handle_parse(
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
+    ctx: &mut WorkerCtx<'_>,
     name: String,
     query: String,
     param_oids: Vec<u32>,
 ) {
-    match engine.prepare_statement(&query, &param_oids) {
+    let snap = ctx.read_snapshot.load();
+    match prepare_statement_on_snapshot(&snap, ctx.plan_cache, &query, &param_oids) {
         Ok(info) => {
             let row_desc = if info.output_cols.is_empty() {
                 None
             } else {
-                Some(engine.prebaked_row_desc(&info.output_cols, &[]).clone())
+                Some(
+                    prebaked_row_desc_cached(
+                        ctx.row_desc_cache,
+                        snap.epoch,
+                        &info.output_cols,
+                        &[],
+                    )
+                    .clone(),
+                )
             };
             aux.stmt_output_cols.insert(name.clone(), info.output_cols);
             slot.stmts.insert(
@@ -1199,7 +3117,7 @@ fn handle_parse(
 fn handle_bind(
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
+    ctx: &mut WorkerCtx<'_>,
     portal: String,
     statement: String,
     param_formats: Vec<FormatCode>,
@@ -1218,11 +3136,12 @@ fn handle_bind(
         return;
     }
 
+    let epoch = ctx.read_snapshot.load().epoch;
     let row_desc = aux.stmt_output_cols.get(&statement).and_then(|cols| {
         if cols.is_empty() {
             None
         } else {
-            Some(engine.prebaked_row_desc(cols, &result_formats).clone())
+            Some(prebaked_row_desc_cached(ctx.row_desc_cache, epoch, cols, &result_formats).clone())
         }
     });
 
@@ -1283,10 +3202,10 @@ fn handle_describe(slot: &mut ConnSlot, aux: &mut ConnAux, kind: TargetKind, nam
 }
 
 fn handle_execute(
+    handle: ConnHandle,
     slot: &mut ConnSlot,
     aux: &mut ConnAux,
-    admission: &mut AdmissionController,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
+    ctx: &mut WorkerCtx<'_>,
     portal_name: &str,
     max_rows: u32,
 ) {
@@ -1316,7 +3235,8 @@ fn handle_execute(
     if slot.state == ConnState::TxFailed {
         if is_rollback_or_end(&stmt.sql) {
             if slot.tx_id.0 != 0 {
-                engine.abort_tx(slot.tx_id);
+                push_to_writer_ring(ctx.to_writer, WriteReq::AbortTx { tx_id: slot.tx_id });
+                ctx.pushed_to_writer = true;
                 slot.tx_id = TxId(0);
             }
             slot.state = ConnState::Idle;
@@ -1355,71 +3275,95 @@ fn handle_execute(
         }
     }
 
-    if let Err(adm_err) = admission.admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM) {
+    if let Err(adm_err) = ctx
+        .admission
+        .admit_query(slot.tenant_id, ESTIMATED_QUERY_MEM)
+    {
         adm_err.write_error_response(&mut slot.write_buf);
         aux.extended_skip_until_sync = true;
         return;
     }
+
+    if slot.tx_id.0 == 0 {
+        let snap = ctx.read_snapshot.load();
+        let gate = ctx.read_gate();
+        match try_execute_local(
+            &snap,
+            ctx.plan_cache,
+            &mut aux.session_vars,
+            ctx.metrics,
+            gate,
+            &stmt.sql,
+            &decoded_params,
+        ) {
+            LocalTryResult::Handled(res) => {
+                ctx.admission
+                    .release_query(slot.tenant_id, ESTIMATED_QUERY_MEM);
+                match res {
+                    Ok(exec) => {
+                        let limit = if max_rows == 0 {
+                            exec.rows.len()
+                        } else {
+                            (max_rows as usize).min(exec.rows.len())
+                        };
+                        for row in &exec.rows[..limit] {
+                            encode_data_row(row, &portal.result_formats, &mut slot.write_buf);
+                        }
+                        if max_rows > 0 && exec.rows.len() > limit {
+                            encode_portal_suspended(&mut slot.write_buf);
+                        } else {
+                            if let Some(p) = slot.portals.get_mut(portal_name) {
+                                p.completed = true;
+                            }
+                            encode_command_complete(&exec.command_tag, &mut slot.write_buf);
+                        }
+                    }
+                    Err(e) => {
+                        encode_error_response(
+                            "ERROR",
+                            SqlState::from_zenon_error(&e),
+                            &e.to_string(),
+                            None,
+                            &mut slot.write_buf,
+                        );
+                        aux.extended_skip_until_sync = true;
+                    }
+                }
+                return;
+            }
+            LocalTryResult::NeedsWriter => {}
+        }
+    }
+
     slot.inflight_query = true;
     slot.reserved_mem_bytes = ESTIMATED_QUERY_MEM;
-
-    let mut conn_tx = if slot.tx_id.0 != 0 {
+    aux.awaiting_writer = true;
+    let conn_tx = if slot.tx_id.0 != 0 {
         Some(slot.tx_id)
     } else {
         None
     };
-    let res = engine.execute_sql_statement(&mut conn_tx, &stmt.sql, &decoded_params);
-
-    admission.release_query(slot.tenant_id, ESTIMATED_QUERY_MEM);
-    slot.inflight_query = false;
-    slot.reserved_mem_bytes = 0;
-
-    match res {
-        Ok(exec) => {
-            slot.tx_id = conn_tx.unwrap_or(TxId(0));
-            slot.state = if conn_tx.is_some() {
-                ConnState::InTx
-            } else {
-                ConnState::Idle
-            };
-            let limit = if max_rows == 0 {
-                exec.rows.len()
-            } else {
-                (max_rows as usize).min(exec.rows.len())
-            };
-            for row in &exec.rows[..limit] {
-                encode_data_row(row, &portal.result_formats, &mut slot.write_buf);
-            }
-            if max_rows > 0 && exec.rows.len() > limit {
-                encode_portal_suspended(&mut slot.write_buf);
-            } else {
-                if let Some(p) = slot.portals.get_mut(portal_name) {
-                    p.completed = true;
-                }
-                encode_command_complete(&exec.command_tag, &mut slot.write_buf);
-            }
-        }
-        Err(e) => {
-            update_tx_state_on_error(slot, conn_tx, engine);
-            encode_error_response(
-                "ERROR",
-                SqlState::from_zenon_error(&e),
-                &e.to_string(),
-                None,
-                &mut slot.write_buf,
-            );
-            aux.extended_skip_until_sync = true;
-        }
-    }
+    push_to_writer_ring(
+        ctx.to_writer,
+        WriteReq::Exec {
+            worker_id: ctx.worker_id,
+            handle,
+            conn_tx,
+            sql: stmt.sql,
+            params: decoded_params,
+            meta: ReplyMeta::Extended {
+                portal_name: portal_name.to_owned(),
+                result_formats: portal.result_formats,
+                max_rows,
+            },
+        },
+    );
+    ctx.pushed_to_writer = true;
 }
 
-fn update_tx_state_on_error(
-    slot: &mut ConnSlot,
-    conn_tx: Option<TxId>,
-    engine: &ZenonEngine<LinuxKernelEnv>,
-) {
+fn update_tx_state_from_reply(slot: &mut ConnSlot, conn_tx: Option<TxId>, tx_still_pending: bool) {
     match conn_tx {
-        Some(tx_id) if engine.is_tx_pending(tx_id) => {
+        Some(tx_id) if tx_still_pending => {
             slot.tx_id = tx_id;
             slot.state = ConnState::TxFailed;
         }
@@ -1506,6 +3450,7 @@ fn run_shadow_worker(
     core: CoreId,
     shutdown: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<EngineCmd>,
+    writer_wake: Arc<WriterWake>,
     seal_threshold: usize,
     interval: Duration,
 ) {
@@ -1526,6 +3471,7 @@ fn run_shadow_worker(
             {
                 break;
             }
+            writer_wake.notify_always();
         }
     }
 }
@@ -1535,6 +3481,9 @@ fn run_admin_http(
     pg_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<EngineCmd>,
+    writer_wake: Arc<WriterWake>,
+    topology_watch: TopologyWatch,
+    local_raft_view: Arc<LocalRaftView>,
 ) {
     let fd = listener.as_raw_fd();
     while !shutdown.load(Ordering::Acquire) {
@@ -1575,13 +3524,56 @@ fn run_admin_http(
                 "200 OK",
                 format!("{{\"status\":\"ok\",\"listen\":\"{pg_addr}\"}}"),
             ),
+            ("GET", "/topology") => (
+                "200 OK",
+                format_topology_json(&topology_watch, &local_raft_view),
+            ),
+            ("POST", "/transfer-leader") => {
+                let target = req_str
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b.trim()).ok())
+                    .and_then(|v| v.get("target").and_then(|t| t.as_u64()))
+                    .map(|id| NodeId(id as u32));
+                let (tx, rx) = mpsc::sync_channel(1);
+                if cmd_tx
+                    .send(EngineCmd::TransferLeader { target, reply: tx })
+                    .is_ok()
+                {
+                    writer_wake.notify_always();
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(Ok(dst)) => (
+                            "200 OK",
+                            format!("{{\"status\":\"transfer_initiated\",\"target\":{}}}", dst.0),
+                        ),
+                        Ok(Err(ZenonError::TxConflict(msg))) => {
+                            ("409 Conflict", format!("{{\"error\":\"{msg}\"}}"))
+                        }
+                        Ok(Err(e)) => ("400 Bad Request", format!("{{\"error\":\"{e}\"}}")),
+                        Err(_) => (
+                            "503 Service Unavailable",
+                            "{\"error\":\"unavailable\"}".into(),
+                        ),
+                    }
+                } else {
+                    (
+                        "503 Service Unavailable",
+                        "{\"error\":\"unavailable\"}".into(),
+                    )
+                }
+            }
             ("GET", "/metrics") => {
                 let (tx, rx) = mpsc::sync_channel(1);
-                if cmd_tx.send(EngineCmd::GetStats(tx)).is_ok()
-                    && let Ok(stats) = rx.recv_timeout(Duration::from_secs(2))
-                {
-                    let json = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".into());
-                    ("200 OK", json)
+                if cmd_tx.send(EngineCmd::GetStats(tx)).is_ok() {
+                    writer_wake.notify_always();
+                    if let Ok(stats) = rx.recv_timeout(Duration::from_secs(2)) {
+                        let json = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".into());
+                        ("200 OK", json)
+                    } else {
+                        (
+                            "503 Service Unavailable",
+                            "{\"error\":\"unavailable\"}".into(),
+                        )
+                    }
                 } else {
                     (
                         "503 Service Unavailable",
@@ -1591,10 +3583,16 @@ fn run_admin_http(
             }
             ("POST", "/seal") => {
                 let (tx, rx) = mpsc::sync_channel(1);
-                if cmd_tx.send(EngineCmd::SealAll(tx)).is_ok()
-                    && let Ok(Ok(sealed)) = rx.recv_timeout(Duration::from_secs(5))
-                {
-                    ("200 OK", format!("{{\"sealed_tablets\":{sealed}}}"))
+                if cmd_tx.send(EngineCmd::SealAll(tx)).is_ok() {
+                    writer_wake.notify_always();
+                    if let Ok(Ok(sealed)) = rx.recv_timeout(Duration::from_secs(5)) {
+                        ("200 OK", format!("{{\"sealed_tablets\":{sealed}}}"))
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            "{\"error\":\"seal failed\"}".into(),
+                        )
+                    }
                 } else {
                     (
                         "500 Internal Server Error",
@@ -1604,21 +3602,29 @@ fn run_admin_http(
             }
             ("POST", "/snapshot") => {
                 let (tx, rx) = mpsc::sync_channel(1);
-                let name = format!("http_snap_{}", std::process::id());
                 if cmd_tx
-                    .send(EngineCmd::CaptureSnapshot { name, reply: tx })
+                    .send(EngineCmd::CaptureSnapshot {
+                        name: "admin_snapshot".into(),
+                        reply: tx,
+                    })
                     .is_ok()
-                    && let Ok(Ok(manifest)) = rx.recv_timeout(Duration::from_secs(5))
                 {
-                    (
-                        "200 OK",
-                        format!(
-                            "{{\"snapshot_id\":{},\"read_ts\":{},\"tables\":{}}}",
-                            manifest.snapshot_id,
-                            manifest.read_ts.0,
-                            manifest.tables.len()
-                        ),
-                    )
+                    writer_wake.notify_always();
+                    if let Ok(Ok(manifest)) = rx.recv_timeout(Duration::from_secs(5)) {
+                        (
+                            "200 OK",
+                            format!(
+                                "{{\"snapshot_id\":{},\"tables\":{}}}",
+                                manifest.snapshot_id,
+                                manifest.tables.len()
+                            ),
+                        )
+                    } else {
+                        (
+                            "500 Internal Server Error",
+                            "{\"error\":\"snapshot failed\"}".into(),
+                        )
+                    }
                 } else {
                     (
                         "500 Internal Server Error",
