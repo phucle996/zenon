@@ -3,6 +3,7 @@ use std::ffi::CString;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, mpsc};
@@ -12,6 +13,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
+use zenon_config::ZenonConfig;
 use zenon_core::{
     AlignedBuf, BootstrapHardwareProfile, ColType, CoreClock, CoreId, DEFAULT_LOGISTICS_RING_CAP,
     FrontlineLaneHandle, KernelCapabilities, LinuxKernelEnv, LogisticsLaneInbox, LogisticsTask,
@@ -30,25 +32,28 @@ use zenon_planner::{
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager, set_current_thread_lane};
 use zenon_storage::CowSnapshotManifest;
 use zenon_tls::{
-    ClientAuthMode, KtlsUpgrade, TlsEngine, TlsHandshakeLimiter, TlsSessionMeta, TlsStream,
-    install_sighup_flag, parse_peer_cert_der, try_upgrade_server_to_ktls,
+    ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_PEER, CertSerial, ClientAuthMode, KtlsUpgrade,
+    TlsEngine, TlsFilePaths, TlsHandshakeLimiter, TlsSessionMeta, TlsStream, install_sighup_flag,
+    parse_peer_cert_der, try_upgrade_server_to_ktls,
 };
 use zenon_topology::{
-    EntryPayload, NodeId, RaftConfig, TopologyMode, TopologySnapshot, TopologyWatch,
+    EntryPayload, FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode, TopologySnapshot,
+    TopologyWatch,
 };
 use zenon_transport::{
-    L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqOp, SockListener,
-    decode_l4_auth_payload, decode_l4_req, tune_accepted_socket,
+    CtlOp, CtlStatus, L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqOp, SockListener,
+    UdsListener, decode_l4_auth_payload, decode_l4_req, read_ctl_frame, tune_accepted_socket,
+    write_ctl_frame,
 };
 use zenon_wal::{TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits, WalConfig};
 use zenon_wire::{
     AdmissionController, AdmissionError, AuthCredential, AuthOutcome, AuthSession, CancelKey,
-    ConnHandle, ConnSlab, ConnSlot, ConnState, FormatCode, FrontendMsg, Portal, PrebakedRowDesc,
-    PreparedStmt, ScramCredentials, SqlState, StartupPacket, StartupParams, TargetKind,
-    TenantLimits, TxStatus, decode_frontend, decode_param_value, decode_startup,
-    encode_backend_key_data, encode_bind_complete, encode_close_complete, encode_command_complete,
-    encode_data_row, encode_empty_query_response, encode_error_response, encode_no_data,
-    encode_parameter_description, encode_parameter_status, encode_parse_complete,
+    ConnHandle, ConnSlab, ConnSlot, ConnState, DEFAULT_SCRAM_ITERATIONS, FormatCode, FrontendMsg,
+    Portal, PrebakedRowDesc, PreparedStmt, ScramCredentials, SqlState, StartupPacket,
+    StartupParams, TargetKind, TenantLimits, TxStatus, decode_frontend, decode_param_value,
+    decode_startup, encode_backend_key_data, encode_bind_complete, encode_close_complete,
+    encode_command_complete, encode_data_row, encode_empty_query_response, encode_error_response,
+    encode_no_data, encode_parameter_description, encode_parameter_status, encode_parse_complete,
     encode_portal_suspended, encode_ready_for_query, new_tls_server_connection, resolve_format,
     write_ssl_response,
 };
@@ -77,6 +82,8 @@ const MAX_GROUP_COMMIT_BATCH: usize = 128;
 const WORKER_PLAN_CACHE_CAP: usize = 512;
 const DEFAULT_TENANT_ID: u32 = 1;
 const DEFAULT_MAX_STALENESS_MS: u64 = 5000;
+const MAX_UDS_CTL_CONNS: usize = 16;
+const MAX_LOGISTICS_POLLFDS: usize = 2 + MAX_UDS_CTL_CONNS;
 
 #[derive(Debug, Clone)]
 pub enum AuthMode {
@@ -112,6 +119,7 @@ pub struct ServerConfig {
     pub l4_tls: Option<Arc<TlsEngine>>,
     pub peer_tls: Option<Arc<TlsEngine>>,
     pub pg_tls: Option<Arc<TlsEngine>>,
+    pub uds_socket: Option<PathBuf>,
     pub admin_addr: Option<SocketAddr>,
     pub wal_config: WalConfig,
     pub tenant_limits: TenantLimits,
@@ -139,6 +147,7 @@ impl Default for ServerConfig {
             l4_tls: None,
             peer_tls: None,
             pg_tls: None,
+            uds_socket: None,
             admin_addr: None,
             wal_config: WalConfig::default(),
             tenant_limits: TenantLimits::default(),
@@ -153,6 +162,215 @@ impl Default for ServerConfig {
             max_staleness_ms: DEFAULT_MAX_STALENESS_MS,
             raft_config: RaftConfig::default(),
         }
+    }
+}
+
+impl ServerConfig {
+    pub fn from_zenon_config(cfg: &ZenonConfig, hw: &BootstrapHardwareProfile) -> Result<Self> {
+        cfg.validate_against_sot(hw)?;
+
+        let listen_addr = cfg
+            .transport
+            .pg_listen
+            .parse::<SocketAddr>()
+            .map_err(|e| ZenonError::InvalidArg(format!("invalid transport.pg_listen: {e}")))?;
+        let l4_listen_addr = cfg
+            .transport
+            .l4_listen
+            .as_deref()
+            .map(|s| {
+                s.parse::<SocketAddr>().map_err(|e| {
+                    ZenonError::InvalidArg(format!("invalid transport.l4_listen: {e}"))
+                })
+            })
+            .transpose()?;
+        let admin_addr = cfg
+            .node
+            .admin_http
+            .as_deref()
+            .map(|s| {
+                s.parse::<SocketAddr>()
+                    .map_err(|e| ZenonError::InvalidArg(format!("invalid node.admin_http: {e}")))
+            })
+            .transpose()?;
+        let peer_listen_addr = cfg
+            .topology
+            .peer_listen
+            .as_deref()
+            .map(|s| {
+                s.parse::<SocketAddr>().map_err(|e| {
+                    ZenonError::InvalidArg(format!("invalid topology.peer_listen: {e}"))
+                })
+            })
+            .transpose()?;
+
+        let topology_mode = match cfg.topology.mode.as_str() {
+            "standalone" => TopologyMode::Standalone,
+            "quorum" => TopologyMode::Quorum,
+            "local_async" => TopologyMode::LocalAsync,
+            other => {
+                return Err(ZenonError::InvalidArg(format!(
+                    "invalid topology.mode '{other}'"
+                )));
+            }
+        };
+
+        let mut peers = Vec::with_capacity(cfg.topology.peers.len());
+        for p in &cfg.topology.peers {
+            let peer_addr = p.peer_addr.parse::<SocketAddr>().map_err(|e| {
+                ZenonError::InvalidArg(format!("invalid peer_addr '{}': {e}", p.peer_addr))
+            })?;
+            let client_addr = p.client_addr.parse::<SocketAddr>().map_err(|e| {
+                ZenonError::InvalidArg(format!("invalid client_addr '{}': {e}", p.client_addr))
+            })?;
+            let role = match p.role.as_str() {
+                "voter" => ReplicaRole::Voter,
+                "hot_standby" => ReplicaRole::HotStandby,
+                "learner" => ReplicaRole::Learner,
+                other => {
+                    return Err(ZenonError::InvalidArg(format!(
+                        "invalid peer role '{other}'"
+                    )));
+                }
+            };
+            peers.push(PeerSpec {
+                node_id: NodeId(p.id),
+                peer_addr,
+                client_addr,
+                role,
+                domain: FailureDomain {
+                    region: p.region.clone(),
+                    zone: p.zone.clone(),
+                    rack: p.rack.clone(),
+                },
+            });
+        }
+
+        let auth = match cfg.identity.auth_mode.as_str() {
+            "trust" => AuthMode::Trust,
+            "cleartext" => AuthMode::Cleartext {
+                user: cfg.identity.user.clone(),
+                password: cfg.identity.password.clone(),
+            },
+            "scram" => {
+                let creds = ScramCredentials::from_password_random_salt(
+                    &cfg.identity.password,
+                    DEFAULT_SCRAM_ITERATIONS,
+                )?;
+                AuthMode::ScramSha256 {
+                    user: cfg.identity.user.clone(),
+                    creds,
+                }
+            }
+            "identity" => {
+                let root_password = if cfg.identity.password.is_empty() {
+                    String::from("zenon")
+                } else {
+                    cfg.identity.password.clone()
+                };
+                AuthMode::Identity { root_password }
+            }
+            other => {
+                return Err(ZenonError::InvalidArg(format!(
+                    "invalid identity.auth_mode '{other}'"
+                )));
+            }
+        };
+
+        let enable_ktls = match cfg.tls.ktls_mode.as_str() {
+            "force" => true,
+            "off" => false,
+            _ => hw.kernel.ktls_available,
+        };
+        let client_auth = match cfg.tls.client_auth.as_str() {
+            "mtls-scram" => ClientAuthMode::MtlsWithScram,
+            "mtls-cert" => ClientAuthMode::MtlsCertIdentity,
+            _ => ClientAuthMode::None,
+        };
+
+        let (l4_tls, pg_tls) = match (&cfg.tls.cert_path, &cfg.tls.key_path) {
+            (Some(cert_path), Some(key_path)) => {
+                let paths = TlsFilePaths {
+                    cert_path: cert_path.clone(),
+                    key_path: key_path.clone(),
+                    client_ca_path: cfg.tls.client_ca_path.clone(),
+                    peer_ca_path: None,
+                };
+                let l4_eng = TlsEngine::from_files(
+                    paths.clone(),
+                    client_auth,
+                    vec![ALPN_ZENON_L4.to_vec()],
+                    enable_ktls,
+                )?;
+                let pg_eng = TlsEngine::from_files(
+                    paths,
+                    client_auth,
+                    vec![ALPN_POSTGRESQL.to_vec()],
+                    enable_ktls,
+                )?;
+                (Some(Arc::new(l4_eng)), Some(Arc::new(pg_eng)))
+            }
+            _ => (None, None),
+        };
+
+        let peer_tls = match (
+            &cfg.tls.peer_cert_path,
+            &cfg.tls.peer_key_path,
+            &cfg.tls.peer_ca_path,
+        ) {
+            (Some(cert_path), Some(key_path), Some(ca_path)) => {
+                let paths = TlsFilePaths {
+                    cert_path: cert_path.clone(),
+                    key_path: key_path.clone(),
+                    client_ca_path: Some(ca_path.clone()),
+                    peer_ca_path: Some(ca_path.clone()),
+                };
+                let eng = TlsEngine::from_files(
+                    paths,
+                    ClientAuthMode::MtlsCertIdentity,
+                    vec![ALPN_ZENON_PEER.to_vec()],
+                    enable_ktls,
+                )?;
+                Some(Arc::new(eng))
+            }
+            _ => None,
+        };
+
+        let wal_config = WalConfig {
+            segment_size: cfg.wal.segment_size_mb * 1024 * 1024,
+            batch_buf_size: cfg.wal.batch_buf_kb * 1024,
+            gc_live_ratio_threshold: 0.5,
+        };
+
+        Ok(Self {
+            listen_addr,
+            l4_listen_addr,
+            data_dir: cfg.node.data_dir.clone(),
+            cores: cfg.node.cores.max(1),
+            auth,
+            tls_config: None,
+            l4_tls,
+            peer_tls,
+            pg_tls,
+            uds_socket: Some(cfg.effective_uds_socket()),
+            admin_addr,
+            wal_config,
+            tenant_limits: TenantLimits::default(),
+            max_slab_conns: cfg.transport.max_conns,
+            seal_threshold: cfg.storage.seal_threshold,
+            shadow_interval: Duration::from_millis(cfg.storage.logistics_interval_ms),
+            topology_mode,
+            node_id: NodeId(cfg.node.node_id),
+            peer_listen_addr,
+            peers,
+            peer_psk: cfg
+                .topology
+                .peer_psk
+                .as_ref()
+                .map(|s| s.as_bytes().to_vec()),
+            max_staleness_ms: cfg.topology.max_staleness_ms,
+            raft_config: RaftConfig::default(),
+        })
     }
 }
 
@@ -556,6 +774,7 @@ pub struct ZenonServer {
     listen_addr: SocketAddr,
     l4_listen_addr: Option<SocketAddr>,
     peer_listen_addr: Option<SocketAddr>,
+    uds_socket_path: Option<PathBuf>,
     admin_addr: Option<SocketAddr>,
     l4_tls: Option<Arc<TlsEngine>>,
     peer_tls: Option<Arc<TlsEngine>>,
@@ -563,6 +782,7 @@ pub struct ZenonServer {
     hardware: &'static BootstrapHardwareProfile,
     topology_watch: TopologyWatch,
     shutdown_flag: Arc<AtomicBool>,
+    joined: bool,
     cmd_tx: mpsc::Sender<EngineCmd>,
     writer_wake: Arc<WriterWake>,
     worker_reply_efds: Vec<Arc<EventFd>>,
@@ -612,6 +832,15 @@ impl ZenonServer {
                 let l = TcpListener::bind(addr)?;
                 l.set_nonblocking(true)?;
                 let bound = l.local_addr()?;
+                (Some(l), Some(bound))
+            }
+            None => (None, None),
+        };
+
+        let (mut uds_listener_opt, uds_socket_path) = match cfg.uds_socket.as_ref() {
+            Some(path) => {
+                let l = UdsListener::bind(path)?;
+                let bound = l.path().to_path_buf();
                 (Some(l), Some(bound))
             }
             None => (None, None),
@@ -894,6 +1123,8 @@ impl ZenonServer {
 
         let seal_threshold = cfg.seal_threshold;
         let logistics_interval = cfg.shadow_interval;
+        let node_id = cfg.node_id;
+        let topology_mode = cfg.topology_mode;
         let mut writer_inbox_opt = Some(writer_logistics_inbox);
         let mut logistics_handles = Vec::with_capacity(worker_count);
         for (lane_id, inbox) in logistics_inboxes.into_iter().enumerate() {
@@ -909,6 +1140,26 @@ impl ZenonServer {
             };
             let lg_writer_inbox = if lane_id == 0 {
                 writer_inbox_opt.take()
+            } else {
+                None
+            };
+            let lg_uds_ctl = if lane_id == 0 {
+                uds_listener_opt.take().map(|listener| UdsCtlServer {
+                    listener,
+                    conns: Vec::with_capacity(MAX_UDS_CTL_CONNS),
+                    req_buf: Vec::with_capacity(1024),
+                    resp_scratch: Vec::with_capacity(4096),
+                    node_id,
+                    topology_mode,
+                    cores: worker_count,
+                    hardware,
+                    topology_watch: topology_watch.clone(),
+                    local_raft_view: Arc::clone(&local_raft_view),
+                    identity: Arc::clone(&identity),
+                    l4_tls: l4_tls_ref.clone(),
+                    peer_tls: peer_tls_ref.clone(),
+                    pg_tls: pg_tls_ref.clone(),
+                })
             } else {
                 None
             };
@@ -928,6 +1179,7 @@ impl ZenonServer {
                         logistics_interval,
                         lg_tls,
                         lg_preconverted,
+                        lg_uds_ctl,
                     );
                 })?;
             logistics_handles.push(handle);
@@ -965,6 +1217,7 @@ impl ZenonServer {
             listen_addr,
             l4_listen_addr,
             peer_listen_addr,
+            uds_socket_path,
             admin_addr,
             l4_tls: l4_tls_ref,
             peer_tls: peer_tls_ref,
@@ -972,6 +1225,7 @@ impl ZenonServer {
             hardware,
             topology_watch,
             shutdown_flag,
+            joined: false,
             cmd_tx,
             writer_wake,
             worker_reply_efds,
@@ -1000,8 +1254,18 @@ impl ZenonServer {
     }
 
     #[inline(always)]
+    pub fn uds_socket_path(&self) -> Option<&Path> {
+        self.uds_socket_path.as_deref()
+    }
+
+    #[inline(always)]
     pub fn admin_addr(&self) -> Option<SocketAddr> {
         self.admin_addr
+    }
+
+    #[inline(always)]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -1082,9 +1346,11 @@ impl ZenonServer {
     }
 
     fn shutdown_inner(&mut self) {
-        if self.shutdown_flag.swap(true, Ordering::AcqRel) {
+        if self.joined {
             return;
         }
+        self.joined = true;
+        self.shutdown_flag.store(true, Ordering::Release);
         for efd in &self.worker_reply_efds {
             efd.signal();
         }
@@ -6748,6 +7014,23 @@ fn flush_l4_conn(conn: &mut L4Conn) -> Result<()> {
 
 const PRECONVERT_CHUNK_BYTES: usize = 512 * 1024;
 
+struct UdsCtlServer {
+    listener: UdsListener,
+    conns: Vec<UnixStream>,
+    req_buf: Vec<u8>,
+    resp_scratch: Vec<u8>,
+    node_id: NodeId,
+    topology_mode: TopologyMode,
+    cores: usize,
+    hardware: &'static BootstrapHardwareProfile,
+    topology_watch: TopologyWatch,
+    local_raft_view: Arc<LocalRaftView>,
+    identity: Arc<IdentityEngine>,
+    l4_tls: Option<Arc<TlsEngine>>,
+    peer_tls: Option<Arc<TlsEngine>>,
+    pg_tls: Option<Arc<TlsEngine>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_logistics_lane(
     inbox: LogisticsLaneInbox,
@@ -6761,6 +7044,7 @@ fn run_logistics_lane(
     interval: Duration,
     tls_engines: Vec<Arc<TlsEngine>>,
     wal_preconverted_slots: Arc<AtomicU64>,
+    mut uds_ctl: Option<UdsCtlServer>,
 ) {
     let binding = inbox.binding;
     let _ = configure_logistics_thread(binding.logistics_core);
@@ -6770,6 +7054,11 @@ fn run_logistics_lane(
     let mut tasks: Vec<LogisticsTask> = Vec::with_capacity(64);
     let mut prezero_buf = AlignedBuf::new_zeroed(PRECONVERT_CHUNK_BYTES, SECTOR_SIZE);
     let wake_fd = wake_efd.as_raw_fd();
+    let mut pollfds = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; MAX_LOGISTICS_POLLFDS];
 
     loop {
         tasks.clear();
@@ -6855,14 +7144,540 @@ fn run_logistics_lane(
             }
         }
 
-        let mut pfd = libc::pollfd {
+        pollfds[0] = libc::pollfd {
             fd: wake_fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: pfd points to a single valid pollfd struct for wake_fd.
-        let _ = unsafe { libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
-        wake_efd.drain();
+        let mut nfds = 1usize;
+        let mut listener_idx = 0usize;
+        let mut conn_base = 0usize;
+        let mut conn_count = 0usize;
+        if let Some(ctl) = uds_ctl.as_ref() {
+            listener_idx = nfds;
+            pollfds[nfds] = libc::pollfd {
+                fd: ctl.listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+            conn_base = nfds;
+            conn_count = ctl.conns.len().min(MAX_UDS_CTL_CONNS);
+            for stream in ctl.conns.iter().take(conn_count) {
+                pollfds[nfds] = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                nfds += 1;
+            }
+        }
+
+        // SAFETY: pollfds holds nfds <= MAX_LOGISTICS_POLLFDS valid open file descriptors.
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds as libc::nfds_t, POLL_TIMEOUT_MS) };
+        if pollfds[0].revents & libc::POLLIN != 0 {
+            wake_efd.drain();
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if rc <= 0 {
+            continue;
+        }
+
+        if let Some(ctl) = uds_ctl.as_mut() {
+            let mut drop_mask = [false; MAX_UDS_CTL_CONNS];
+            let mut shutdown_requested = false;
+            for (idx, drop_slot) in drop_mask.iter_mut().enumerate().take(conn_count) {
+                let revents = pollfds[conn_base + idx].revents;
+                if revents == 0 {
+                    continue;
+                }
+                if revents & libc::POLLIN != 0 {
+                    match read_ctl_frame(&mut ctl.conns[idx], &mut ctl.req_buf) {
+                        Ok(hdr) => {
+                            let (status, resp_body, do_shutdown) = handle_uds_ctl_op(
+                                hdr.op,
+                                &ctl.req_buf,
+                                ctl,
+                                &cmd_tx,
+                                &writer_wake,
+                                &forward_pool,
+                                &shutdown,
+                            );
+                            if write_ctl_frame(
+                                &mut ctl.conns[idx],
+                                hdr.op,
+                                status,
+                                &resp_body,
+                                &mut ctl.resp_scratch,
+                            )
+                            .is_err()
+                            {
+                                *drop_slot = true;
+                            }
+                            if do_shutdown {
+                                shutdown_requested = true;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            *drop_slot = true;
+                        }
+                    }
+                } else if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    *drop_slot = true;
+                }
+            }
+            for idx in (0..conn_count).rev() {
+                if drop_mask[idx] {
+                    ctl.conns.swap_remove(idx);
+                }
+            }
+            if shutdown_requested {
+                break;
+            }
+            if pollfds[listener_idx].revents & libc::POLLIN != 0 {
+                loop {
+                    match ctl.listener.accept_verified() {
+                        Ok(Some((stream, _cred))) => {
+                            if ctl.conns.len() < MAX_UDS_CTL_CONNS {
+                                ctl.conns.push(stream);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => continue,
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn query_admin_stats(
+    cmd_tx: &mpsc::Sender<EngineCmd>,
+    writer_wake: &WriterWake,
+) -> Option<AdminStats> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if cmd_tx.send(EngineCmd::GetStats(tx)).is_err() {
+        return None;
+    }
+    writer_wake.notify_always();
+    rx.recv_timeout(Duration::from_secs(2)).ok()
+}
+
+fn max_tls_epoch(
+    l4_tls: Option<&TlsEngine>,
+    peer_tls: Option<&TlsEngine>,
+    pg_tls: Option<&TlsEngine>,
+) -> u64 {
+    let e1 = l4_tls.map_or(0, TlsEngine::epoch);
+    let e2 = peer_tls.map_or(0, TlsEngine::epoch);
+    let e3 = pg_tls.map_or(0, TlsEngine::epoch);
+    e1.max(e2).max(e3)
+}
+
+fn parse_cert_serial_hex(raw: &str) -> Result<CertSerial> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let mut digits = [0u8; 40];
+    let mut dlen = 0usize;
+    for b in hex.bytes() {
+        if b == b':' {
+            continue;
+        }
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => {
+                return Err(ZenonError::InvalidArg(format!(
+                    "invalid hex digit in certificate serial '{trimmed}'"
+                )));
+            }
+        };
+        if dlen >= digits.len() {
+            return Err(ZenonError::InvalidArg(
+                "certificate serial exceeds 20 bytes".into(),
+            ));
+        }
+        digits[dlen] = nibble;
+        dlen += 1;
+    }
+    if dlen == 0 {
+        return Err(ZenonError::InvalidArg(
+            "certificate serial must not be empty".into(),
+        ));
+    }
+    let mut bytes = [0u8; 20];
+    let mut blen = 0usize;
+    let mut pos = 0usize;
+    if dlen % 2 == 1 {
+        bytes[0] = digits[0];
+        blen = 1;
+        pos = 1;
+    }
+    while pos < dlen {
+        bytes[blen] = (digits[pos] << 4) | digits[pos + 1];
+        blen += 1;
+        pos += 2;
+    }
+    CertSerial::from_slice(&bytes[..blen])
+}
+
+fn ctl_error_json(msg: &str) -> Vec<u8> {
+    serde_json::json!({ "error": msg }).to_string().into_bytes()
+}
+
+fn handle_uds_ctl_op(
+    op: CtlOp,
+    payload: &[u8],
+    ctl: &UdsCtlServer,
+    cmd_tx: &mpsc::Sender<EngineCmd>,
+    writer_wake: &WriterWake,
+    forward_pool: &ZenonPoolManager<PgForwardConn>,
+    shutdown: &AtomicBool,
+) -> (CtlStatus, Vec<u8>, bool) {
+    match op {
+        CtlOp::Ping => (CtlStatus::Ok, b"pong".to_vec(), false),
+        CtlOp::Status => {
+            let Some(stats) = query_admin_stats(cmd_tx, writer_wake) else {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("writer stats unavailable"),
+                    false,
+                );
+            };
+            let topo_mode = match ctl.topology_mode {
+                TopologyMode::Standalone => "standalone",
+                TopologyMode::Quorum => "quorum",
+                TopologyMode::LocalAsync => "local_async",
+            };
+            let tls_epoch = max_tls_epoch(
+                ctl.l4_tls.as_deref(),
+                ctl.peer_tls.as_deref(),
+                ctl.pg_tls.as_deref(),
+            );
+            let identity_epoch = ctl.identity.snapshot_guard().epoch;
+            let body = serde_json::json!({
+                "status": "ok",
+                "node_id": ctl.node_id.0,
+                "topology_mode": topo_mode,
+                "cores": ctl.cores,
+                "pax_manifest_gen": stats.pax_manifest_gen,
+                "boot_recovery_ms": stats.boot_recovery_ms,
+                "tls_epoch": tls_epoch,
+                "identity_epoch": identity_epoch,
+            })
+            .to_string()
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        CtlOp::Hardware => match serde_json::to_vec(ctl.hardware) {
+            Ok(bytes) => (CtlStatus::Ok, bytes, false),
+            Err(e) => (
+                CtlStatus::InternalError,
+                ctl_error_json(&e.to_string()),
+                false,
+            ),
+        },
+        CtlOp::Metrics => {
+            let Some(stats) = query_admin_stats(cmd_tx, writer_wake) else {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("writer stats unavailable"),
+                    false,
+                );
+            };
+            match serde_json::to_vec(&stats) {
+                Ok(bytes) => (CtlStatus::Ok, bytes, false),
+                Err(e) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json(&e.to_string()),
+                    false,
+                ),
+            }
+        }
+        CtlOp::Topology => (
+            CtlStatus::Ok,
+            format_topology_json(&ctl.topology_watch, &ctl.local_raft_view).into_bytes(),
+            false,
+        ),
+        CtlOp::IdentityEpoch => {
+            let snap = ctl.identity.snapshot_guard();
+            let body = format!(
+                "{{\"epoch\":{},\"users\":{},\"global_roles\":{}}}",
+                snap.epoch,
+                snap.active_user_count(),
+                snap.active_global_role_count(),
+            )
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        CtlOp::WalStats => {
+            let Some(stats) = query_admin_stats(cmd_tx, writer_wake) else {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("writer stats unavailable"),
+                    false,
+                );
+            };
+            let body = serde_json::json!({
+                "wal_reclaimed_segments": stats.wal_reclaimed_segments,
+                "wal_preconverted_slots": stats.wal_preconverted_slots,
+                "pax_checkpoint_lsn": stats.pax_checkpoint_lsn,
+                "pax_manifest_gen": stats.pax_manifest_gen,
+            })
+            .to_string()
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        CtlOp::Seal => {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx.send(EngineCmd::SealAll(tx)).is_err() {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("seal dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(sealed_tablets)) => {
+                    let (manifest_gen, lsn) = query_admin_stats(cmd_tx, writer_wake)
+                        .map_or((0, 0), |s| (s.pax_manifest_gen, s.pax_checkpoint_lsn));
+                    let body = serde_json::json!({
+                        "sealed_tablets": sealed_tablets,
+                        "pax_manifest_gen": manifest_gen,
+                        "pax_checkpoint_lsn": lsn,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    (CtlStatus::Ok, body, false)
+                }
+                Ok(Err(e)) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json(&e.to_string()),
+                    false,
+                ),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("seal timed out"),
+                    false,
+                ),
+            }
+        }
+        CtlOp::Snapshot => {
+            let Ok(name_raw) = std::str::from_utf8(payload) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("snapshot name must be valid UTF-8"),
+                    false,
+                );
+            };
+            let name = name_raw.trim();
+            if name.is_empty() {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("snapshot name must not be empty"),
+                    false,
+                );
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx
+                .send(EngineCmd::CaptureSnapshot {
+                    name: name.to_string(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(manifest)) => match serde_json::to_vec(&manifest) {
+                    Ok(bytes) => (CtlStatus::Ok, bytes, false),
+                    Err(e) => (
+                        CtlStatus::InternalError,
+                        ctl_error_json(&e.to_string()),
+                        false,
+                    ),
+                },
+                Ok(Err(e)) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json(&e.to_string()),
+                    false,
+                ),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot timed out"),
+                    false,
+                ),
+            }
+        }
+        CtlOp::TransferLeader => {
+            let Ok(raw) = std::str::from_utf8(payload) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("target node_id must be valid UTF-8"),
+                    false,
+                );
+            };
+            let trimmed = raw.trim();
+            let target = if trimmed.is_empty() {
+                None
+            } else {
+                match trimmed.parse::<u32>() {
+                    Ok(id) if id > 0 => Some(NodeId(id)),
+                    _ => {
+                        return (
+                            CtlStatus::InvalidArg,
+                            ctl_error_json("invalid target node_id"),
+                            false,
+                        );
+                    }
+                }
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx
+                .send(EngineCmd::TransferLeader { target, reply: tx })
+                .is_err()
+            {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("transfer-leader dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(dst)) => {
+                    let body = serde_json::json!({
+                        "status": "transfer_initiated",
+                        "target": dst.0,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    (CtlStatus::Ok, body, false)
+                }
+                Ok(Err(ZenonError::InvalidArg(msg))) => {
+                    (CtlStatus::InvalidArg, ctl_error_json(&msg), false)
+                }
+                Ok(Err(e)) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json(&e.to_string()),
+                    false,
+                ),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("transfer-leader timed out"),
+                    false,
+                ),
+            }
+        }
+        CtlOp::TlsReload => {
+            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(3);
+            for eng in [
+                ctl.l4_tls.as_ref(),
+                ctl.peer_tls.as_ref(),
+                ctl.pg_tls.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
+                    engines.push(eng);
+                }
+            }
+            if engines.is_empty() {
+                return (
+                    CtlStatus::Unsupported,
+                    ctl_error_json("no TLS engines configured"),
+                    false,
+                );
+            }
+            for eng in engines {
+                if let Err(e) = eng.reload_from_files() {
+                    return (
+                        CtlStatus::InternalError,
+                        ctl_error_json(&e.to_string()),
+                        false,
+                    );
+                }
+            }
+            let body = serde_json::json!({
+                "reloaded": true,
+                "l4_tls_epoch": ctl.l4_tls.as_deref().map_or(0, TlsEngine::epoch),
+                "peer_tls_epoch": ctl.peer_tls.as_deref().map_or(0, TlsEngine::epoch),
+                "pg_tls_epoch": ctl.pg_tls.as_deref().map_or(0, TlsEngine::epoch),
+            })
+            .to_string()
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        CtlOp::TlsRevoke => {
+            let Ok(raw) = std::str::from_utf8(payload) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("certificate serial must be valid UTF-8"),
+                    false,
+                );
+            };
+            let serial = match parse_cert_serial_hex(raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    return (CtlStatus::InvalidArg, ctl_error_json(&e.to_string()), false);
+                }
+            };
+            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(3);
+            for eng in [
+                ctl.l4_tls.as_ref(),
+                ctl.peer_tls.as_ref(),
+                ctl.pg_tls.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
+                    engines.push(eng);
+                }
+            }
+            if engines.is_empty() {
+                return (
+                    CtlStatus::Unsupported,
+                    ctl_error_json("no TLS engines configured"),
+                    false,
+                );
+            }
+            for eng in engines {
+                eng.revoke_serial(serial);
+            }
+            let _ = forward_pool.core().poison_matching(|_| true);
+            let tls_epoch = max_tls_epoch(
+                ctl.l4_tls.as_deref(),
+                ctl.peer_tls.as_deref(),
+                ctl.pg_tls.as_deref(),
+            );
+            let body = serde_json::json!({
+                "revoked": serial.to_hex(),
+                "tls_epoch": tls_epoch,
+            })
+            .to_string()
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        CtlOp::Shutdown => {
+            shutdown.store(true, Ordering::Release);
+            writer_wake.notify_always();
+            (CtlStatus::Ok, b"{\"shutting_down\":true}".to_vec(), true)
+        }
     }
 }
 

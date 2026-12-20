@@ -891,3 +891,65 @@ probe_frontline_dispatch:
 
 ### Minor Low-Severity Observation (`zenon-storage/src/pax_store.rs:324-344`)
 - **Low (`decode_manifest`)**: The 40-byte entry decode loop indexes `payload[off..off+4]` through `payload[off+32..off+40]` as 6 separate slices, emitting 6 redundant bounds checks per entry (`.LBB223_22`) plus a cold `RawVec::grow_one` check. Iterating `payload[MANIFEST_HEADER_BYTES..].as_chunks::<40>().0` and `.collect()`ing removes all 6 per-entry bounds checks and the inner-loop `grow_one` check.
+
+---
+
+## Phase 9 — UDS Control Protocol (ZCTL) x86-64-v3 ASM Audit
+
+### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-transport --release --lib -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_transport-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-transport` | `uds::proto::encode_ctl_frame` | 148 | 3 *(cold `Vec::reserve` + 1 cold `format_inner`)* | 0 | 0 | 0 | 9 / 4 *(cold paths only)* | 0 / 0 | 0 / 0 | 0 | 2x `crc32q` + 5x `crc32b` (inline, reg-SROA'd hdr) | **PASS** (inline `crc32q`, 0 GOT calls, 0 `div`, 0 `lock`, 0 allocs on pre-sized `out`) |
+| `zenon-transport` | `uds::proto::decode_ctl_frame` | 107 | 0 *(1 cold `format_inner`)* | 0 | 0 | 0 | 13 / 3 *(cold `format!` + hdr sret)* | 0 / 0 | 0 / 0 | 0 | 2x `crc32q` + 5x `crc32b` (inline) | **PASS** (inline `crc32q`, 0 GOT calls, 0 happy-path allocs, 0 `div`, 0 `lock`) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions for both symbols.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `uds::proto::encode_ctl_frame` — Register-SROA'd 16B Header + Inline `crc32q` (0 GOT calls)
+```asm
+	movl	$4294967295, %r13d
+	crc32q	%rbp, %r13                 # header [0..8] directly from reg (SROA'd hdr)
+	crc32b	%r8b, %r13d                # header [8..12] payload_len bytes
+	crc32b	%r15b, %r13d
+	crc32b	%r12b, %r13d
+	xorl	%eax, %eax
+	crc32b	%al, %r13d
+	...
+.LBB32_3:
+	crc32q	(%rcx,%rsi), %r13          # payload 8B/iter
+	addq	$8, %rsi
+	cmpq	%rsi, %rax
+	jne	.LBB32_3
+```
+
+#### `uds::proto::decode_ctl_frame` — Zero-Copy Payload Slice + Inline `crc32q` (0 GOT calls)
+```asm
+.LBB31_5:
+	movl	$4294967295, %esi
+	movq	%r14, %r9
+	crc32q	(%r14), %rsi               # header [0..8]
+	crc32b	8(%r14), %esi              # header [8..12] unrolled
+	crc32b	9(%r14), %esi
+	crc32b	10(%r14), %esi
+	crc32b	11(%r14), %esi
+	...
+.LBB31_7:
+	crc32q	(%rdi,%r11), %rsi          # payload 8B/iter
+	addq	$8, %r11
+	cmpq	%r11, %r10
+	jne	.LBB31_7
+```
+
+### Minor Low-Severity Observation (`zenon-transport/src/uds/proto.rs:192`)
+- **Low (`decode_ctl_frame` -> `parse_ctl_header`)**: `parse_ctl_header` lacks `#[inline]`, so `decode_ctl_frame` calls `parse_ctl_header@GOTPCREL(%rip)` across a 40-byte stack sret slot (`16..40(%rsp)`). Adding `#[inline]` to `parse_ctl_header` folds it directly into `decode_ctl_frame` without the GOT call or sret copy.

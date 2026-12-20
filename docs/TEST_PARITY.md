@@ -163,3 +163,16 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_logistics_pax`)** | `+3` | 20,000-row Cold-PAX checkpoint + instant restart + post-checkpoint WAL tail bit-exact recovery, torn `manifest_a`/`manifest_b` fallback with 0 data loss, 2-core `(FrontlineLane, LogisticsLane)` async WAL pre-conversion & `SIGHUP` reload (5/5 consecutive runs zero flakiness) | **3/3 PASS** |
 | **`zenon-sim` Theorem 15 (`phase8_pax_checkpoint_dst`)** | `+1` | **200 deterministic seeds × 6 generations (1,200 real `PaxDiskStore` checkpoints)** verifying torn-manifest fallback, orphan GC, Cold-PAX + WAL-tail vs full-WAL oracle equivalence, 1-bit WAL reclaim watermark, `CoreClock`, and SPSC backpressure | **1/1 PASS** (`0.37s`) |
 | **Workspace Total (13 Crates)** | **`121`** | **2,000+ DST/security/DER/manifest crash cases** + **360 Hot-vs-Cold checks** + **15 Formal Theorems** | **121/121 PASS**, **0 warnings** |
+
+---
+
+## Phase 9 Verification Addendum (`zenon.toml` + `zenon-transport/uds` + Standalone `zenonctl` Debugger CLI)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-transport` (`uds/`)** | `+2` | `ZCTL` binary CRC32C frame codec (`decode_ctl_frame` 107 insns, `0` alloc, inline `crc32q`), `UdsListener` (`0o600` + kernel `SO_PEERCRED` UID enforcement + stale-socket safety + `Drop` cleanup) & `UdsClient` | **7/7 PASS** |
+| **`zenon-config`** | `+5` | Zero-dep strict line-numbered `zenon.toml` parser (`docs/zenon.example.toml`), SOT fail-fast validation (`ktls_mode="force"`, quorum peers, TLS pairs), `0o600` atomic `config.lkg.bin` (`ZCF1` CRC32C) & `load_with_lkg_fallback` | **5/5 PASS** |
+| **`zenon-ctl` (`tests/cli_e2e.rs`)** | `+2` | Standalone `672 KiB` `zenonctl` binary (`config validate`, one-shot commands, non-Ok exit codes, multi-command interactive REPL `attach`) | **2/2 PASS** |
+| **`zenon-server` E2E (`e2e_config_uds_ctl`)** | `+3` | Boot from `zenon.toml` without `zenonctl`, LKG fallback on corrupt TOML, `UdsListener` on `LogisticsLane[0]` (`0o600` + `SO_PEERCRED`) serving all 13 `CtlOp`s including live `TlsReload` epoch bump, live `TlsRevoke` kicking open mTLS L4 session, and graceful `Shutdown` (5/5 runs zero flakiness) | **3/3 PASS** |
+| **`zenon-sim` Theorem 16 (`phase9_config_uds_invariants`)** | `+1` | **570 randomized fuzz checks** (300 malformed TOML + 120 `ZCF1` LKG + 150 `ZCTL` UDS frames, `0` panics), 5-gen LKG fallback recovery, `UdsListener` regular-file/symlink refusal & `SO_PEERCRED` check | **1/1 PASS** (`0.00s`) |
+| **Workspace Total (15 Crates)** | **`134`** | **2,570+ DST/security/DER/manifest/TOML fuzz cases** + **360 Hot-vs-Cold checks** + **16 Formal Theorems** | **134/134 PASS**, **0 warnings** |

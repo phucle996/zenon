@@ -1,6 +1,7 @@
 pub mod proto;
 pub mod rdma;
 pub mod sock;
+pub mod uds;
 pub mod xdp;
 
 pub use proto::{
@@ -11,6 +12,11 @@ pub use rdma::{
     QpState, RdmaCompletion, RdmaMemoryRegion, RdmaQueuePair, RdmaWorkReq, open_hardware_device,
 };
 pub use sock::{SockChunkLink, SockListener, tune_accepted_socket};
+pub use uds::{
+    CtlFrameHeader, CtlOp, CtlStatus, UDS_CTL_HEADER_SIZE, UDS_CTL_MAGIC, UDS_CTL_MAX_PAYLOAD,
+    UdsClient, UdsListener, UdsPeerCred, decode_ctl_frame, encode_ctl_frame, peer_cred,
+    read_ctl_frame, write_ctl_frame,
+};
 pub use xdp::{
     SteerAction, XDP_FRAME_SIZE, XDP_FRAMES_PER_CHUNK, XdpBucketSteerer, XdpDesc, XdpUmemArena,
     open_af_xdp_socket,
@@ -286,5 +292,95 @@ mod tests {
 
         assert!(decode_l4_auth_payload(&[1]).is_err());
         assert!(decode_l4_auth_payload(&payload[..payload.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn uds_ctl_frame_roundtrip_and_crc() {
+        assert_eq!(CtlOp::from_u16(1), Some(CtlOp::Ping));
+        assert_eq!(CtlOp::from_u16(13), Some(CtlOp::Shutdown));
+        assert_eq!(CtlOp::from_u16(0), None);
+        assert_eq!(CtlOp::TransferLeader.as_str(), "transfer-leader");
+        assert_eq!(CtlStatus::from_u16(0), Some(CtlStatus::Ok));
+        assert_eq!(CtlStatus::from_u16(5), Some(CtlStatus::Unsupported));
+        assert_eq!(CtlStatus::from_u16(6), None);
+
+        let mut frame = Vec::new();
+        encode_ctl_frame(CtlOp::Status, CtlStatus::Ok, b"{\"ok\":true}", &mut frame).unwrap();
+        assert_eq!(frame.len(), UDS_CTL_HEADER_SIZE + 11);
+
+        let (hdr, body) = decode_ctl_frame(&frame).unwrap();
+        assert_eq!(hdr.op, CtlOp::Status);
+        assert_eq!(hdr.status, CtlStatus::Ok);
+        assert_eq!(hdr.payload_len, 11);
+        assert_eq!(body, b"{\"ok\":true}");
+
+        frame[UDS_CTL_HEADER_SIZE] ^= 0x01;
+        assert!(matches!(
+            decode_ctl_frame(&frame),
+            Err(ZenonError::Corruption(_))
+        ));
+    }
+
+    #[test]
+    fn uds_listener_client_peercred_and_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("zenon-uds-{}", std::process::id()));
+        let sock_path = dir.join("ctl.sock");
+        let regular_path = dir.join("not-a-sock");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&regular_path, b"keep").unwrap();
+        assert!(matches!(
+            UdsListener::bind(&regular_path),
+            Err(ZenonError::InvalidArg(_))
+        ));
+
+        let listener = UdsListener::bind(&sock_path).unwrap();
+        assert_eq!(listener.path(), sock_path.as_path());
+        assert!(listener.as_raw_fd() >= 0);
+
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(listener.accept_verified().unwrap().is_none());
+
+        // SAFETY: geteuid is always safe to call and has no preconditions.
+        let expected_uid = unsafe { libc::geteuid() };
+        let expected_pid = std::process::id() as i32;
+        assert_eq!(listener.allowed_uid(), expected_uid);
+
+        let server = thread::spawn(move || {
+            let (mut stream, cred) = loop {
+                if let Some(pair) = listener.accept_verified().unwrap() {
+                    break pair;
+                }
+                thread::yield_now();
+            };
+            assert_eq!(cred.pid, expected_pid);
+            assert_eq!(cred.uid, expected_uid);
+
+            let mut req_payload = Vec::new();
+            let req_hdr = read_ctl_frame(&mut stream, &mut req_payload).unwrap();
+            assert_eq!(req_hdr.op, CtlOp::Ping);
+            assert_eq!(req_payload, b"hello");
+
+            let mut scratch = Vec::new();
+            write_ctl_frame(
+                &mut stream,
+                CtlOp::Ping,
+                CtlStatus::Ok,
+                b"pong",
+                &mut scratch,
+            )
+            .unwrap();
+        });
+
+        let mut client = UdsClient::connect(&sock_path).unwrap();
+        let (status, resp) = client.request(CtlOp::Ping, b"hello").unwrap();
+        assert_eq!(status, CtlStatus::Ok);
+        assert_eq!(resp, b"pong");
+
+        server.join().unwrap();
+        assert!(!sock_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

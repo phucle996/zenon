@@ -24,14 +24,15 @@ Zenon is **not** a PostgreSQL clone. It exposes PostgreSQL Wire Protocol v3 (`ps
 
 ---
 
-## Workspace Layout (12 + 1 Crates)
+## Workspace Layout (14 + 1 Crates)
 
 | Crate | Responsibility |
 | :--- | :--- |
 | [`zenon-core`](crates/zenon-core) | Zero-IO vocabulary, **Bootstrap Hardware/Kernel SOT (`src/probe/{kernel,cpu,net}.rs` for Linux 6.1–7.0+, CPU ISA/SMT/NUMA, Frontline+Logistics core plan, NIC RDMA/XDP)**, unified **`CoreClock`** (4-insn `RDTSCP`, vDSO `CLOCK_MONOTONIC_COARSE`), 1-to-1 **`FrontlineLane` / `LogisticsLane`** (`!Sync` SPSC `LogisticsTask` contract), single-source AVX2 **`vmovntdq` + `sfence`**, `LinuxKernelEnv` (`io_uring` `O_DIRECT` + `RWF_DSYNC`), `HugeSlab`, SSE4.2 CRC32C, `SpscRing` |
+| [`zenon-config`](crates/zenon-config) | Zero-dep strict line-numbered **`zenon.toml`** parser, fail-fast validation against `BootstrapHardwareProfile` SOT, and atomic `0600` binary **`config.lkg.bin`** (`ZCF1` CRC32C) fallback |
 | [`zenon-identity`](crates/zenon-identity) | Flat strict-hierarchy RBAC & SCRAM-SHA-256 auth: bit-packed `RoleId(u16)` (`bit 15` Global/Tenant, `bits 0..14` dense O(1) index), hidden `role_level: u16` ("Thượng tôn thứ bậc" — peer invisibility, strict `<` create/mutate, indestructible Root), 2-tier 64-bit `PermMask` (6-insn branchless BMI1 `andnq`), preemptive `AuthRateLimiter`, zero-JSON binary `ZID1` CRC32C store, RCU `ArcSwap<IdentitySnapshot>` & `identity_epoch` live revocation |
 | [`zenon-tls`](crates/zenon-tls) | TLS 1.3-only mTLS engine & Linux `kTLS` offload: zero-dep ASN.1 DER X.509 v3 parser (`CertSerial`, `CN`, `SAN` `NodeId`/`username`), `SOL_TLS` (`TLS_TX`/`TLS_RX`) kernel offload dropping `rustls` state post-handshake, `ArcSwap<TlsBundle>` + `tls_epoch` + `SIGHUP` zero-downtime rotation, 6-insn `check_tls_epoch_asm` serial revocation, `TlsHandshakeLimiter`, pure-Rust ECDSA-P256 PKI test gen |
-| [`zenon-transport`](crates/zenon-transport) | L4 transport mechanics & Uniform `32 KiB` Binary Chunk framing (`proto.rs` incl. `AuthPassword`, `sock/` `SO_REUSEPORT` + `SEND_ZC` + `PoolableResource`, `rdma/` Verbs MR/QP over `IsolatedWorkerArena`, `xdp/` `AF_XDP` `8 × 4 KiB` UMEM + 31-insn `XdpBucketSteerer`) |
+| [`zenon-transport`](crates/zenon-transport) | L4 transport mechanics & Uniform `32 KiB` Binary Chunk framing (`proto.rs`, `sock/` `SO_REUSEPORT` + `SEND_ZC` + `PoolableResource`, `rdma/` Verbs MR/QP over `IsolatedWorkerArena`, `xdp/` `AF_XDP` `8 × 4 KiB` UMEM + 31-insn `XdpBucketSteerer`, **`uds/` `AF_UNIX` `0600` + kernel `SO_PEERCRED` + `ZCTL` CRC32C control protocol**) |
 | [`zenon-wal`](crates/zenon-wal) | **Zero-Unlink Ring WAL** (`ring_wal.rs` `4 MiB` `O_DIRECT` fixed buffers, 1-bit `TX_FLAG_DURABLE` + `slot_free_mask` `tzcnt`, AVX2 `vmovntdq` + `sfence`, `RWF_DSYNC`, `InOrderCommitBarrier`, `RaftTruncate`, `WalChunk`) + `CoreWal` (`raft-engine` layout with zero-unlink slot recycling & torn-tail crash recovery) |
 | [`zenon-topology`](crates/zenon-topology) | Unified `Standalone`/`Quorum`/`LocalAsync` topology engine: Pure Zero-IO `MultiRaftCore`, Pre-Vote, Hot-Standby, Quiescent Raft, Coalesced Heartbeats, Lease Reads, Meta-Raft Tablet `0` (incl. `MetaCommand::IdentityOp`), flat RCU `TopologySnapshot`/`TopologyWatch`, `LinuxPeerMesh` (**Mutual TLS 1.3 + `kTLS` + cryptographic `NodeId` SAN binding**), `PlacementDriver` |
 | [`zenon-storage`](crates/zenon-storage) | HugePage Buffer Pool (10% clean runway), Hot-Row B-Tree + 64-bit Undo MVCC, Hash-Prefix + Disjoint Range Auto-Split, Cold-Sealed-PAX + Delete Overlay + Repack/Coalesce, **`PaxDiskStore` (`ZPX1` `*.pax` `O_DIRECT` + dual-buffer atomic `manifest_a/b.bin` CRC32C Instant Recovery)**, CoW Snapshots |
@@ -39,8 +40,9 @@ Zenon is **not** a PostgreSQL clone. It exposes PostgreSQL Wire Protocol v3 (`ps
 | [`zenon-planner`](crates/zenon-planner) | SQL & RBAC DDL frontend, Pre-Bound Planner, O(1) `required_permission` classifier, `PlanCache`, `CompiledProgram` Flat Op-Tape & TX Fast-Path/2PC compiler, `TopologySnapshot` Scatter & 32 KiB Gather Merger |
 | [`zenon-worker`](crates/zenon-worker) | Pre-warmed pinned-core execution engine: MMU Guard-Page `IsolatedWorkerArena`, Uniform `32 KiB` Chunk Slots + Credit Backpressure + DRR OLTP Preemption + SPSC Triad, 64-bit HLC/MVCC/Parallel Commits 2PC, audited x86-64 AVX2 SIMD kernels |
 | [`zenon-wire`](crates/zenon-wire) | Temporary isolated PGv3 wire protocol (StartTLS mTLS, SCRAM-SHA-256 server & client, Simple & Extended Query, Binary/Text, `COPY`, `PrebakedRowDesc`), contiguous `ConnSlab` multiplexer with inline 32B `SessionIdentityCache`, Preemptive Admission Control |
-| [`zenon-server`](crates/zenon-server) | `zenond` binary, bootstrap hardware SOT, N-core 1-to-1 `zenon-frontline` + `zenon-logistics` (`SCHED_IDLE`), Uniform `32 KiB` L4 Direct TLS/mTLS + `kTLS` Server (`--l4-listen`), `--auth identity` live RBAC & Meta-Raft Tablet `0` sync, `SIGHUP` zero-downtime cert reload, `PaxDiskStore` Instant Boot (`65 ms` KVM) + async WAL pre-conversion & 1-bit reclaim |
-| [`zenon-sim`](crates/zenon-sim) | Dev-only `SimulatedEnv` & `SimulatedCluster` DST fault injectors, PG/`pgrust` SQL & Hermitage compatibility suite, Hot-vs-Cold differential oracle, Elle SI checker, Theorem 10–15 invariant suites (incl. 200-seed Dual-Manifest crash DST), `zenon_bench`, and `wal_poc_bench` |
+| [`zenon-server`](crates/zenon-server) | `zenond` binary (`--config zenon.toml` + `--lkg-fallback`), bootstrap hardware SOT, N-core 1-to-1 `zenon-frontline` + `zenon-logistics` (`SCHED_IDLE`, hosting UDS `0600`/`SO_PEERCRED` debugger), Uniform `32 KiB` L4 Direct TLS/mTLS + `kTLS` Server, `--auth identity` live RBAC & Meta-Raft Tablet `0` sync, `PaxDiskStore` Instant Boot (`65 ms` KVM) |
+| [`zenon-ctl`](crates/zenon-ctl) | Standalone `672 KiB` **`zenonctl`** UDS debugger & operator CLI (zero server engine linkage; one-shot commands + interactive `attach` REPL + offline `config validate`) |
+| [`zenon-sim`](crates/zenon-sim) | Dev-only `SimulatedEnv` & `SimulatedCluster` DST fault injectors, PG/`pgrust` SQL & Hermitage compatibility suite, Hot-vs-Cold differential oracle, Elle SI checker, Theorem 10–16 invariant suites (incl. 570 TOML/LKG/ZCTL fuzz checks), `zenon_bench`, and `wal_poc_bench` |
 
 ---
 
@@ -48,7 +50,7 @@ Zenon is **not** a PostgreSQL clone. It exposes PostgreSQL Wire Protocol v3 (`ps
 
 Testbed: `velda-obs` → `velda-gw` (`Linux 6.8`, 4 vCPUs pinned disjointly, `host-passthrough`, `virtio-blk cache=none`, strict `fdatasync`/`RWF_DSYNC` / `synchronous_commit = on`):
 
-- **Correctness:** **`121/121` workspace tests pass (`0` warnings)**, **2,000+ DST, RBAC security, DER fuzz & Dual-Manifest crash seeds**, **360 Hot-vs-Cold differential oracle checks**, and **15 formal theorems**.
+- **Correctness:** **`134/134` workspace tests pass (`0` warnings)**, **2,570+ DST, RBAC security, DER/TOML/LKG/ZCTL fuzz & Dual-Manifest crash seeds**, **360 Hot-vs-Cold differential oracle checks**, and **16 formal theorems**.
 - **Zenon Surpasses PostgreSQL 17.12 Across 100% of Benchmark Categories (`20,000` rows):**
   - `point_select` (16c): **`76,994 QPS`** (`P50 164 µs`, `P99 468 µs`) vs PG17 `26,908 QPS` (**`2.86× PG17`**).
   - `point_select` (64c): **`183,080 QPS`** (`P50 294 µs`) vs PG17 `52,953 QPS` (**`3.46× PG17`**, **`4.03× lower P50`**).
@@ -82,8 +84,8 @@ kill -HUP $(pgrep -x zenond)
 ## Documentation
 
 - [Architecture Blueprint (RFC v1)](docs/ARCHITECTURE.md)
-- [Formal Mathematical Proofs (Theorems 1–15)](docs/FORMAL_PROOFS.md)
-- [x86-64-v3 Assembly Audit (Phases 1–8)](docs/ASM_AUDIT.md)
+- [Formal Mathematical Proofs (Theorems 1–16)](docs/FORMAL_PROOFS.md)
+- [x86-64-v3 Assembly Audit (Phases 1–9)](docs/ASM_AUDIT.md)
 - [PostgreSQL & `pgrust` Test Parity Report](docs/TEST_PARITY.md)
 - [Dual-VM KVM Benchmark & Kernel PMU Report](docs/BENCHMARK.md)
 - [Operations & Verification Runbook](docs/RUNBOOK.md)
@@ -92,6 +94,8 @@ kill -HUP $(pgrep -x zenond)
 - [Phase 6 RFC — `zenon-tls` (TLS 1.3 / mTLS, Linux `kTLS` & Hot Rotation)](docs/PHASE6_TLS_RFC.md)
 - [Phase 7 RFC — Zero-Unlink Ring WAL, `RWF_DSYNC` & AVX2 `vmovntdq`](docs/PHASE7_WAL_PIPELINE_RFC.md)
 - [Phase 8 RFC — `FrontlineLane`/`LogisticsLane`, `CoreClock` & Cold-PAX On-Disk](docs/PHASE8_LOGISTICS_PAX_RFC.md)
+- [Phase 9 RFC — `zenon.toml`, `zenon-transport/uds` & Standalone `zenonctl`](docs/PHASE9_CONFIG_CLI_RFC.md)
+- [Example `zenon.toml` Configuration](docs/zenon.example.toml)
 - [Engineering & Coding Style Contract](AGENTS.md)
 
 ## Roadmap
@@ -104,8 +108,8 @@ kill -HUP $(pgrep -x zenond)
 - **Phase 6 (Complete):** `zenon-tls` (TLS 1.3-only mTLS, zero-dep X.509 DER parser, Linux `kTLS` `SOL_TLS` TX/RX offload cutting userspace insns `-53%`, `MtlsPeerAuth` cryptographic `NodeId` SAN binding, `Cert-Identity` & 2-factor mTLS, `ArcSwap` + `tls_epoch` + `SIGHUP` zero-downtime rotation, 6-insn `check_tls_epoch_asm`, Theorem 13, 300+ DER fuzz cases, 3-node mTLS E2E & KVM PMU).
 - **Phase 7 (Complete):** Zero-Unlink Ring WAL, pre-converted written extents, single-SQE `WriteFixed(RWF_DSYNC)`, single-source AVX2 `vmovntdq` + `sfence` (`-34.6%` LLC misses, `+46%` user IPC), 1-bit `TX_FLAG_DURABLE` + `slot_free_mask` `tzcnt` (26 insns), 512 out-of-order NVMe crash DST seeds, Theorem 14 & KVM `oltp_update` **`10,371 TPS` (`1.30×` PG17)**.
 - **Phase 8 (Complete):** 1-to-1 `FrontlineLane` + `LogisticsLane` (`!Sync` SPSC `LogisticsTask`, `SCHED_IDLE + IOPRIO_CLASS_IDLE`), unified `CoreClock` (4-insn `RDTSCP`, vDSO `CLOCK_MONOTONIC_COARSE`), `PaxDiskStore` (`ZPX1` `*.pax` `O_DIRECT` + dual-buffer atomic `manifest_a/b.bin` CRC32C, `65 ms` KVM Instant Boot, `80k QPS` immediate post-boot `agg_full`, `19.7k TPS` 64c `oltp_update`, Theorem 15 & 200-seed manifest crash DST).
-- **Phase 9 (In Progress):** `zenon.toml` (`zenon-config` fail-fast validation + `config.lkg.bin`) + `zenon-transport/src/uds/` (`SO_PEERCRED` + `0600`) + standalone **`zenonctl`** UDS Debugger CLI.
-- **Phase 10 (Planned):** Tenant Namespace Isolation (`1 Tenant = 1 Namespace` hard memory/storage/PAX/quota/RBAC isolation).
+- **Phase 9 (Complete):** Zero-dep strict **`zenon.toml`** (`zenon-config` + SOT fail-fast validation + `0600` atomic `config.lkg.bin`), **`zenon-transport/src/uds/`** (`0600` + kernel `SO_PEERCRED` + `ZCTL` 107-insn zero-alloc CRC32C framing on `LogisticsLane[0]`), and standalone `672 KiB` **`zenonctl`** debugger CLI (one-shot + interactive REPL `attach`, Theorem 16, 570 fuzz checks & KVM live verification).
+- **Phase 10 (Next):** Tenant Namespace Isolation (`NamespaceId(u32)` / `ns_id` unified vocabulary, `NamespaceId(0)` = `system` global views, hard per-namespace `namespaces/ns_<id>/` PAX/manifest/quota/RBAC isolation).
 - **Phase 11 (Planned):** Zenon Native Binary Wire v1 + `zenon-client` SDK (for `velda-pack` & `velda-etp`, retiring PGv3).
 
 ## License

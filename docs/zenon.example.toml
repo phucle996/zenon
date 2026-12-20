@@ -1,0 +1,52 @@
+# Zenon declarative configuration example
+
+[node]
+node_id = 1
+data_dir = "./zenon_data"
+cores = 1
+# uds_socket = "/var/run/zenon/zenond.sock"
+# admin_http = "127.0.0.1:8080"
+
+[topology]
+mode = "standalone"
+# peer_listen = "127.0.0.1:9432"
+# peer_psk = "change-me-cluster-secret"
+max_staleness_ms = 5_000
+
+# Clustered Raft peers (required when mode = "quorum" or "local_async"):
+# [[topology.peers]]
+# id = 1
+# peer_addr = "10.0.0.1:9432"
+# client_addr = "10.0.0.1:5432"
+# role = "voter"
+# region = "us-east-1"
+# zone = "us-east-1a"
+# rack = "rack-1"
+
+[transport]
+pg_listen = "127.0.0.1:5432"
+l4_listen = "127.0.0.1:5433"
+max_conns = 1_024
+
+[wal]
+segment_size_mb = 64
+batch_buf_kb = 256
+
+[storage]
+seal_threshold = 4_096
+logistics_interval_ms = 2_000
+
+[identity]
+auth_mode = "trust"
+user = "zenon"
+password = ""
+
+[tls]
+# cert_path = "/etc/zenon/tls/server.crt"
+# key_path = "/etc/zenon/tls/server.key"
+# client_ca_path = "/etc/zenon/tls/client-ca.crt"
+client_auth = "none"
+ktls_mode = "auto"
+# peer_cert_path = "/etc/zenon/tls/peer.crt"
+# peer_key_path = "/etc/zenon/tls/peer.key"
+# peer_ca_path = "/etc/zenon/tls/cluster-ca.crt"

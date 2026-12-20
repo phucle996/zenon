@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 zenon-core = { workspace = true }
+zenon-config = { workspace = true }
 zenon-identity = { workspace = true }
 zenon-tls = { workspace = true }
 zenon-transport = { workspace = true }

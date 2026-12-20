@@ -13,10 +13,12 @@ zenon-tls = { workspace = true }
 [dev-dependencies]
 rustls-pemfile = { workspace = true }
 serde_json = { workspace = true }
+zenon-config = { workspace = true }
 zenon-storage = { workspace = true }
 zenon-identity = { workspace = true }
 zenon-pool = { workspace = true }
 zenon-planner = { workspace = true }
 zenon-worker = { workspace = true }
+zenon-transport = { workspace = true }
 zenon-wire = { workspace = true }
 zenon-server = { workspace = true }
