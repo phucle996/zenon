@@ -11,7 +11,7 @@ pub mod undo;
 pub use btree::{HotBTree, HotRowEntry};
 pub use buffer_pool::{BufferPool, FrameMeta};
 pub use namespace::{
-    ActiveNamespaceSlot, DEFAULT_NS_ID, NS_REGISTRY_MAGIC, NS_REGISTRY_VERSION,
+    ActiveNamespaceSlot, DEFAULT_NS_ID, LocalSnapshotInfo, NS_REGISTRY_MAGIC, NS_REGISTRY_VERSION,
     NamespaceLifecycleManager, NamespaceMeta, NamespaceQuota, NamespaceRegistry, NamespaceState,
     SYSTEM_NS_ID, check_quota_ram_asm, decode_registry_bin, encode_registry_bin, namespace_dir,
     namespace_fanout_bucket_asm,
@@ -1179,6 +1179,148 @@ mod tests {
             elapsed.as_millis() < 150,
             "100k namespace registry boot took {:?} (limit 150 ms)",
             elapsed
+        );
+    }
+
+    #[test]
+    fn namespace_snapshot_rollback_clone_and_drop() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDirGuard::new("ns_snap_ops");
+        let mut mgr = NamespaceLifecycleManager::open(&dir.0, 16, 4).unwrap();
+        let src_id = mgr
+            .registry
+            .create_namespace("orders_prod", None, NamespaceQuota::default(), 10)
+            .unwrap()
+            .ns_id;
+
+        assert!(mgr.list_snapshots(src_id).unwrap().is_empty());
+
+        let table_id = TableId(5);
+        let schema = all_types_schema(table_id);
+        let t_v1 = seal_all_types_tablet(&schema, TabletId(1), 1, 100, TxId(50));
+        let t_v2 = seal_all_types_tablet(&schema, TabletId(1), 1, 250, TxId(80));
+
+        let m1 = mgr
+            .activate_lazy(src_id, 20)
+            .unwrap()
+            .pax_store
+            .commit_checkpoint(&[(table_id, &t_v1)], Lsn(100))
+            .unwrap();
+        let v1_bytes: u64 = m1.entries.iter().map(|e| e.file_bytes).sum();
+        let v1_pax_id = m1.entries[0].pax_file_id;
+        mgr.create_hardlink_snapshot(src_id, "snap_v1", 25).unwrap();
+
+        let m2 = mgr
+            .activate_lazy(src_id, 30)
+            .unwrap()
+            .pax_store
+            .commit_checkpoint(&[(table_id, &t_v2)], Lsn(200))
+            .unwrap();
+        let v2_bytes: u64 = m2.entries.iter().map(|e| e.file_bytes).sum();
+        let v2_pax_id = m2.entries[0].pax_file_id;
+        mgr.create_hardlink_snapshot(src_id, "snap_v2", 35).unwrap();
+
+        let listed = mgr.list_snapshots(src_id).unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                LocalSnapshotInfo {
+                    name: "snap_v1".into(),
+                    manifest_gen: m1.manifest_gen,
+                    pax_file_count: 1,
+                    total_bytes: v1_bytes,
+                },
+                LocalSnapshotInfo {
+                    name: "snap_v2".into(),
+                    manifest_gen: m2.manifest_gen,
+                    pax_file_count: 1,
+                    total_bytes: v2_bytes,
+                },
+            ]
+        );
+
+        let t0 = std::time::Instant::now();
+        let clone_id = mgr
+            .clone_from_snapshot(src_id, "snap_v1", "orders_clone", 40)
+            .unwrap();
+        assert!(t0.elapsed().as_millis() < 50);
+        assert_eq!(
+            mgr.registry.get_by_id(clone_id).unwrap().pax_disk_bytes,
+            v1_bytes
+        );
+
+        let snap_v1_pax = namespace_dir(&dir.0, src_id)
+            .join("snapshots/snap_v1")
+            .join(format!("pax_{v1_pax_id:016x}.pax"));
+        let clone_pax = namespace_dir(&dir.0, clone_id)
+            .join("pax")
+            .join(format!("pax_{v1_pax_id:016x}.pax"));
+        assert_eq!(
+            std::fs::metadata(&snap_v1_pax).unwrap().ino(),
+            std::fs::metadata(&clone_pax).unwrap().ino()
+        );
+
+        let t_v3 = seal_all_types_tablet(&schema, TabletId(1), 1, 400, TxId(120));
+        mgr.hibernate_namespace(src_id, &[(table_id, &t_v3)], Lsn(300), 50)
+            .unwrap();
+        let (clone_lsn, clone_tablets) = mgr
+            .activate_lazy(clone_id, 55)
+            .unwrap()
+            .pax_store
+            .load_all_tablets()
+            .unwrap();
+        assert_eq!(clone_lsn, Lsn(100));
+        assert_eq!(clone_tablets, vec![(table_id, (*t_v1).clone())]);
+
+        let restored_gen = mgr.rollback_to_snapshot(src_id, "snap_v1", 60).unwrap();
+        assert_eq!(restored_gen, m1.manifest_gen);
+        assert_eq!(
+            mgr.registry.get_by_id(src_id).unwrap().pax_disk_bytes,
+            v1_bytes
+        );
+        assert!(
+            !namespace_dir(&dir.0, src_id)
+                .join("pax")
+                .join(format!("pax_{v2_pax_id:016x}.pax"))
+                .exists()
+        );
+        let (rb_lsn, rb_tablets) = mgr
+            .active_slot(src_id)
+            .unwrap()
+            .pax_store
+            .load_all_tablets()
+            .unwrap();
+        assert_eq!(rb_lsn, Lsn(100));
+        assert_eq!(rb_tablets, vec![(table_id, (*t_v1).clone())]);
+
+        assert!(matches!(
+            mgr.drop_snapshot(src_id, "../escape"),
+            Err(zenon_core::ZenonError::InvalidArg(_))
+        ));
+        mgr.drop_snapshot(src_id, "snap_v1").unwrap();
+        assert_eq!(
+            mgr.list_snapshots(src_id).unwrap(),
+            vec![LocalSnapshotInfo {
+                name: "snap_v2".into(),
+                manifest_gen: m2.manifest_gen,
+                pax_file_count: 1,
+                total_bytes: v2_bytes,
+            }]
+        );
+        assert!(
+            mgr.active_slot(src_id)
+                .unwrap()
+                .pax_store
+                .load_all_tablets()
+                .is_ok()
+        );
+        assert!(
+            mgr.active_slot(clone_id)
+                .unwrap()
+                .pax_store
+                .load_all_tablets()
+                .is_ok()
         );
     }
 }

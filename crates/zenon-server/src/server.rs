@@ -13,6 +13,12 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
+use zenon_backup::{
+    BackupProfile, BackupProfileRegistry, BackupRequest, BackupTargetKind, CoreWalArchiveQueue,
+    DEFAULT_ARCHIVE_MAX_RAM_BYTES, DEFAULT_ARCHIVE_TIMEOUT_MS, DEFAULT_CHUNK_SIZE_BYTES,
+    RedactedBackupProfile, RestoreRequest, TargetBackend, WalArchiveEntry, run_parallel_backup,
+    run_parallel_restore, verify_backup,
+};
 use zenon_config::ZenonConfig;
 use zenon_core::{
     AlignedBuf, BootstrapHardwareProfile, ColType, CoreClock, CoreId, DEFAULT_LOGISTICS_RING_CAP,
@@ -30,7 +36,10 @@ use zenon_planner::{
     Expr, OutputCol, PlanCache, QueryStmt, SelectItem, Statement, parse_sql, required_permission,
 };
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager, set_current_thread_lane};
-use zenon_storage::{CowSnapshotManifest, NamespaceQuota, SYSTEM_NS_ID};
+use zenon_storage::{
+    CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota, SYSTEM_NS_ID, decode_registry_bin,
+    namespace_dir,
+};
 use zenon_tls::{
     ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_PEER, CertSerial, ClientAuthMode, KtlsUpgrade,
     TlsEngine, TlsFilePaths, TlsHandshakeLimiter, TlsSessionMeta, TlsStream, install_sighup_flag,
@@ -63,10 +72,10 @@ use zenon_worker::{
 };
 
 use crate::backend::{
-    EngineStats, LocalTryResult, NamespaceSnapshotEntry, ReadGate, ReadSnapshot, SqlClusterKind,
-    WorkerReadMetrics, ZenonEngine, col_type_from_pg_oid, encode_l4_exec_result,
-    l4_agg_filtered_gt_i64, l4_agg_full, l4_point_lookup_i64, prebaked_row_desc_cached,
-    prepare_statement_on_snapshot, try_execute_local,
+    EngineStats, LocalTryResult, NamespaceSnapshotEntry, PreparedBackupView, ReadGate,
+    ReadSnapshot, SqlClusterKind, WorkerReadMetrics, ZenonEngine, col_type_from_pg_oid,
+    encode_l4_exec_result, l4_agg_filtered_gt_i64, l4_agg_full, l4_point_lookup_i64,
+    prebaked_row_desc_cached, prepare_statement_on_snapshot, try_execute_local,
 };
 use crate::topology_runtime::{
     ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, PeerSpec, PgForwardConn,
@@ -426,6 +435,8 @@ pub struct AdminStats {
     pub pax_checkpoint_lsn: u64,
     pub boot_recovery_ms: u64,
     pub wal_preconverted_slots: u64,
+    pub pitr_archived_segments: u64,
+    pub pitr_archive_gaps: u64,
 }
 
 struct EventFd {
@@ -687,6 +698,42 @@ enum EngineCmd {
         name: String,
         reply: mpsc::SyncSender<Result<PathBuf>>,
     },
+    ListNamespaceSnapshots {
+        ns_id: NamespaceId,
+        reply: mpsc::SyncSender<Result<Vec<LocalSnapshotInfo>>>,
+    },
+    RollbackNamespaceSnapshot {
+        ns_id: NamespaceId,
+        name: String,
+        reply: mpsc::SyncSender<Result<u64>>,
+    },
+    CloneNamespaceSnapshot {
+        src_ns_id: NamespaceId,
+        snap_name: String,
+        dst_ns_name: String,
+        reply: mpsc::SyncSender<Result<NamespaceId>>,
+    },
+    DropNamespaceSnapshot {
+        ns_id: NamespaceId,
+        name: String,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    PrepareBackupSnapshot {
+        backup_id: u64,
+        namespace_filter: Option<NamespaceId>,
+        reply: mpsc::SyncSender<Result<PreparedBackupView>>,
+    },
+    CleanupBackupSnapshots {
+        snap_name: String,
+        ns_ids: Vec<u32>,
+    },
+    MountRestoredNamespace {
+        ns_name: String,
+        archived_ns_id: u32,
+        quota: NamespaceQuota,
+        staged_ns_dir: PathBuf,
+        reply: mpsc::SyncSender<Result<NamespaceId>>,
+    },
     Shutdown,
 }
 
@@ -723,6 +770,7 @@ enum WriteReq {
     NamespaceDdl {
         worker_id: usize,
         handle: ConnHandle,
+        ns_id: NamespaceId,
         actor: ActorContext,
         stmt: Box<Statement>,
         meta: ReplyMeta,
@@ -779,6 +827,9 @@ struct WorkerCtx<'a> {
     hardware: &'static BootstrapHardwareProfile,
     topology_watch: &'a TopologyWatch,
     wal_preconverted_slots: &'a AtomicU64,
+    pitr_archived_segments: &'a AtomicU64,
+    pitr_archive_gaps: &'a AtomicU64,
+    backup_profiles_redacted: &'a ArcSwap<Vec<RedactedBackupProfile>>,
     admission: &'a SharedAdmission,
     read_snapshot: &'a ArcSwap<ReadSnapshot>,
     raft_view: &'a LocalRaftView,
@@ -927,6 +978,11 @@ impl ZenonServer {
         let (writer_logistics_tx, writer_logistics_inbox) =
             create_lane_pair(lane_bindings[0], DEFAULT_LOGISTICS_RING_CAP);
         let wal_preconverted_slots = Arc::new(AtomicU64::new(0));
+        let pitr_archived_segments = Arc::new(AtomicU64::new(0));
+        let pitr_archive_gaps = Arc::new(AtomicU64::new(0));
+        let backup_reg = BackupProfileRegistry::open(&cfg.data_dir)?;
+        let backup_profiles_redacted = Arc::new(ArcSwap::from_pointee(backup_reg.list_redacted()));
+        let backup_profiles = Arc::new(Mutex::new(backup_reg));
 
         let writer_wake = Arc::new(WriterWake::new()?);
         let read_snapshot = Arc::new(ArcSwap::from_pointee(ReadSnapshot::empty()));
@@ -1048,6 +1104,10 @@ impl ZenonServer {
         let wr_metrics = worker_metrics.clone();
         let wr_logistics_wake = Arc::clone(&logistics_wakes[0]);
         let wr_preconverted = Arc::clone(&wal_preconverted_slots);
+        let wr_pitr_archived = Arc::clone(&pitr_archived_segments);
+        let wr_pitr_gaps = Arc::clone(&pitr_archive_gaps);
+        let wr_backup_profiles = Arc::clone(&backup_profiles);
+        let wr_backup_redacted = Arc::clone(&backup_profiles_redacted);
 
         let writer_handle =
             thread::Builder::new()
@@ -1073,6 +1133,10 @@ impl ZenonServer {
                         writer_logistics_tx,
                         wr_logistics_wake,
                         wr_preconverted,
+                        wr_pitr_archived,
+                        wr_pitr_gaps,
+                        wr_backup_profiles,
+                        wr_backup_redacted,
                         ready_tx,
                     );
                 })?;
@@ -1128,6 +1192,9 @@ impl ZenonServer {
             let w_sighup = if worker_id == 0 { sighup_flag } else { None };
             let w_topology_watch = topology_watch.clone();
             let w_preconverted = Arc::clone(&wal_preconverted_slots);
+            let w_pitr_archived = Arc::clone(&pitr_archived_segments);
+            let w_pitr_gaps = Arc::clone(&pitr_archive_gaps);
+            let w_backup_redacted = Arc::clone(&backup_profiles_redacted);
 
             let handle = thread::Builder::new()
                 .name(format!("zenon-frontline-{worker_id}"))
@@ -1142,6 +1209,9 @@ impl ZenonServer {
                         hardware,
                         w_topology_watch,
                         w_preconverted,
+                        w_pitr_archived,
+                        w_pitr_gaps,
+                        w_backup_redacted,
                         w_shutdown,
                         w_adm,
                         w_snap,
@@ -1194,10 +1264,15 @@ impl ZenonServer {
                     node_id,
                     topology_mode,
                     cores: worker_count,
+                    data_dir: cfg.data_dir.clone(),
                     hardware,
                     topology_watch: topology_watch.clone(),
                     local_raft_view: Arc::clone(&local_raft_view),
                     identity: Arc::clone(&identity),
+                    read_snapshot: Arc::clone(&read_snapshot),
+                    backup_profiles: Arc::clone(&backup_profiles),
+                    pitr_archived_segments: Arc::clone(&pitr_archived_segments),
+                    pitr_archive_gaps: Arc::clone(&pitr_archive_gaps),
                     l4_tls: l4_tls_ref.clone(),
                     peer_tls: peer_tls_ref.clone(),
                     pg_tls: pg_tls_ref.clone(),
@@ -1206,6 +1281,11 @@ impl ZenonServer {
                 None
             };
             let lg_preconverted = Arc::clone(&wal_preconverted_slots);
+            let lg_pitr_archived = Arc::clone(&pitr_archived_segments);
+            let lg_pitr_gaps = Arc::clone(&pitr_archive_gaps);
+            let lg_backup_profiles = Arc::clone(&backup_profiles);
+            let lg_backup_redacted = Arc::clone(&backup_profiles_redacted);
+            let lg_data_dir = cfg.data_dir.clone();
             let handle = thread::Builder::new()
                 .name(format!("zenon-logistics-{lane_id}"))
                 .spawn(move || {
@@ -1221,6 +1301,11 @@ impl ZenonServer {
                         logistics_interval,
                         lg_tls,
                         lg_preconverted,
+                        lg_pitr_archived,
+                        lg_pitr_gaps,
+                        lg_backup_profiles,
+                        lg_backup_redacted,
+                        lg_data_dir,
                         lg_uds_ctl,
                     );
                 })?;
@@ -1436,6 +1521,73 @@ impl ZenonServer {
         self.writer_wake.notify_always();
         rx.recv()
             .map_err(|_| ZenonError::Io(std::io::Error::other("ns snapshot channel closed")))?
+    }
+
+    pub fn list_namespace_snapshots(&self, ns_id: NamespaceId) -> Result<Vec<LocalSnapshotInfo>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::ListNamespaceSnapshots { ns_id, reply: tx })
+            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
+        rx.recv()
+            .map_err(|_| ZenonError::Io(std::io::Error::other("list snapshots channel closed")))?
+    }
+
+    pub fn rollback_namespace_snapshot(
+        &self,
+        ns_id: NamespaceId,
+        name: impl Into<String>,
+    ) -> Result<u64> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::RollbackNamespaceSnapshot {
+                ns_id,
+                name: name.into(),
+                reply: tx,
+            })
+            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
+        rx.recv().map_err(|_| {
+            ZenonError::Io(std::io::Error::other("rollback snapshot channel closed"))
+        })?
+    }
+
+    pub fn clone_namespace_snapshot(
+        &self,
+        src_ns_id: NamespaceId,
+        snap_name: impl Into<String>,
+        dst_ns_name: impl Into<String>,
+    ) -> Result<NamespaceId> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::CloneNamespaceSnapshot {
+                src_ns_id,
+                snap_name: snap_name.into(),
+                dst_ns_name: dst_ns_name.into(),
+                reply: tx,
+            })
+            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
+        rx.recv()
+            .map_err(|_| ZenonError::Io(std::io::Error::other("clone snapshot channel closed")))?
+    }
+
+    pub fn drop_namespace_snapshot(
+        &self,
+        ns_id: NamespaceId,
+        name: impl Into<String>,
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::DropNamespaceSnapshot {
+                ns_id,
+                name: name.into(),
+                reply: tx,
+            })
+            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
+        rx.recv()
+            .map_err(|_| ZenonError::Io(std::io::Error::other("drop snapshot channel closed")))?
     }
 
     pub fn shutdown(mut self) {
@@ -1670,11 +1822,175 @@ fn identity_op_affected_tenant(identity: &IdentityEngine, op_bytes: &[u8]) -> Op
     }
 }
 
+fn parse_hex_32(hex: &str) -> Result<[u8; 32]> {
+    let trimmed = hex.trim();
+    let raw = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if raw.len() != 64 {
+        return Err(ZenonError::InvalidArg(
+            "AEAD key must be exactly 64 hex characters (32 bytes)".into(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(ZenonError::InvalidArg(
+            "invalid hex character in key".into(),
+        )),
+    }
+}
+
+fn parse_backup_target_uri(
+    uri: &str,
+    s3_access: Option<&str>,
+    s3_secret: Option<&str>,
+    s3_region: Option<&str>,
+) -> Result<BackupTargetKind> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(ZenonError::InvalidArg(
+            "backup target URI must not be empty".into(),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        if rest.is_empty() {
+            return Err(ZenonError::InvalidArg(
+                "file:// backup target path is empty".into(),
+            ));
+        }
+        return Ok(BackupTargetKind::LocalFs {
+            path: rest.to_owned(),
+        });
+    }
+    let s3_parsed = if let Some(rest) = trimmed.strip_prefix("s3://") {
+        Some((rest, true))
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        Some((rest, true))
+    } else {
+        trimmed.strip_prefix("http://").map(|rest| (rest, false))
+    };
+    if let Some((rest, use_tls)) = s3_parsed {
+        let (endpoint, path_part) = rest.split_once('/').ok_or_else(|| {
+            ZenonError::InvalidArg(
+                "S3 target URI requires <host[:port]>/<bucket>[/<prefix>]".into(),
+            )
+        })?;
+        if endpoint.is_empty() {
+            return Err(ZenonError::InvalidArg(
+                "S3 target URI missing endpoint host".into(),
+            ));
+        }
+        let (bucket, prefix_raw) = path_part.split_once('/').unwrap_or((path_part, ""));
+        if bucket.is_empty() {
+            return Err(ZenonError::InvalidArg(
+                "S3 target URI missing bucket name".into(),
+            ));
+        }
+        let access_key = s3_access
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ZenonError::InvalidArg("S3 backup target requires S3_ACCESS".into()))?;
+        let secret_key = s3_secret
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ZenonError::InvalidArg("S3 backup target requires S3_SECRET".into()))?;
+        let region = s3_region.filter(|s| !s.is_empty()).unwrap_or("us-east-1");
+        return Ok(BackupTargetKind::S3 {
+            endpoint: endpoint.to_owned(),
+            bucket: bucket.to_owned(),
+            prefix: prefix_raw.trim_matches('/').to_owned(),
+            region: region.to_owned(),
+            access_key: access_key.to_owned(),
+            secret_key: secret_key.to_owned(),
+            use_tls,
+        });
+    }
+    if trimmed.contains("://") {
+        return Err(ZenonError::InvalidArg(format!(
+            "unsupported backup target scheme in '{trimmed}'"
+        )));
+    }
+    Ok(BackupTargetKind::LocalFs {
+        path: trimmed.to_owned(),
+    })
+}
+
+fn check_snapshot_ns_access(
+    identity: &IdentityEngine,
+    auth_is_identity: bool,
+    session_ns: NamespaceId,
+    actor: &ActorContext,
+    target_ns_id: u32,
+    require_write: bool,
+) -> Result<()> {
+    if !auth_is_identity {
+        return Ok(());
+    }
+    let id_snap = identity.snapshot_guard();
+    let target_cache = id_snap
+        .resolve_session_for_namespace(actor.user_id, target_ns_id)
+        .map_err(|_| ZenonError::NotFound("namespace not found".into()))?;
+    if !require_write {
+        return Ok(());
+    }
+    if session_ns.0 == target_ns_id || session_ns.is_system() {
+        let ok = target_cache.base_mask.contains_all(PermMask::CREATE_TABLE)
+            || target_cache.base_mask.contains_all(PermMask::SYSTEM_ADMIN);
+        if ok {
+            return Ok(());
+        }
+    }
+    Err(ZenonError::AuthFailed("permission denied".into()))
+}
+
+fn check_backup_profile_admin(
+    identity: &IdentityEngine,
+    auth_is_identity: bool,
+    session_ns: NamespaceId,
+    actor: &ActorContext,
+) -> Result<()> {
+    if !auth_is_identity {
+        return Ok(());
+    }
+    if !session_ns.is_system() {
+        return Err(ZenonError::AuthFailed(
+            "backup profiles require system namespace".into(),
+        ));
+    }
+    let id_snap = identity.snapshot_guard();
+    let sys_cache = id_snap
+        .resolve_session_for_namespace(actor.user_id, SYSTEM_NS_ID)
+        .map_err(|_| ZenonError::AuthFailed("permission denied".into()))?;
+    if !sys_cache.base_mask.contains_all(PermMask::BACKUP_ADMIN)
+        && !sys_cache.base_mask.contains_all(PermMask::SYSTEM_ADMIN)
+    {
+        return Err(ZenonError::AuthFailed("permission denied".into()));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_namespace_ddl_standalone(
     identity: &IdentityEngine,
     engine: &mut ZenonEngine<LinuxKernelEnv>,
     pool: &ZenonPoolManager<PgForwardConn>,
+    backup_profiles: &Mutex<BackupProfileRegistry>,
+    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
     auth_is_identity: bool,
+    session_ns: NamespaceId,
     actor: &ActorContext,
     stmt: &Statement,
 ) -> Result<(ExecResult, bool)> {
@@ -1714,6 +2030,181 @@ fn exec_namespace_ddl_standalone(
                 }
             }
             Ok((rbac_ok_result("DROP NAMESPACE"), dropped.is_some()))
+        }
+        Statement::SnapshotNamespace { ns_name, snap_name } => {
+            let ns_id = engine
+                .namespace_id_by_name(ns_name)
+                .ok_or_else(|| ZenonError::NotFound(format!("namespace '{ns_name}' not found")))?;
+            check_snapshot_ns_access(identity, auth_is_identity, session_ns, actor, ns_id, true)?;
+            engine.snapshot_namespace(NamespaceId(ns_id), snap_name)?;
+            Ok((rbac_ok_result("SNAPSHOT NAMESPACE"), true))
+        }
+        Statement::ShowSnapshots { ns_name } => {
+            let (target_ns_id, resolved_name) = match ns_name {
+                Some(name) => {
+                    let id = engine.namespace_id_by_name(name).ok_or_else(|| {
+                        ZenonError::NotFound(format!("namespace '{name}' not found"))
+                    })?;
+                    (id, name.to_ascii_lowercase())
+                }
+                None => {
+                    let id = session_ns.0;
+                    let name = engine
+                        .list_namespaces()
+                        .into_iter()
+                        .find(|n| n.ns_id == id)
+                        .map_or_else(|| format!("ns_{id}"), |n| n.name);
+                    (id, name)
+                }
+            };
+            check_snapshot_ns_access(
+                identity,
+                auth_is_identity,
+                session_ns,
+                actor,
+                target_ns_id,
+                false,
+            )?;
+            let snaps = engine.list_namespace_snapshots(NamespaceId(target_ns_id))?;
+            let cols = vec![
+                OutputCol {
+                    name: "namespace".into(),
+                    col_type: ColType::Text,
+                },
+                OutputCol {
+                    name: "snapshot_name".into(),
+                    col_type: ColType::Text,
+                },
+                OutputCol {
+                    name: "manifest_gen".into(),
+                    col_type: ColType::Int64,
+                },
+                OutputCol {
+                    name: "pax_file_count".into(),
+                    col_type: ColType::Int64,
+                },
+                OutputCol {
+                    name: "total_bytes".into(),
+                    col_type: ColType::Int64,
+                },
+            ];
+            let rows: Vec<Vec<Value>> = snaps
+                .into_iter()
+                .map(|s| {
+                    vec![
+                        Value::Text(resolved_name.clone()),
+                        Value::Text(s.name),
+                        Value::Int64(s.manifest_gen as i64),
+                        Value::Int64(s.pax_file_count as i64),
+                        Value::Int64(s.total_bytes as i64),
+                    ]
+                })
+                .collect();
+            let count = rows.len() as u64;
+            Ok((
+                ExecResult {
+                    columns: cols,
+                    rows,
+                    rows_affected: count,
+                    command_tag: format!("SELECT {count}"),
+                    batches_yielded: 0,
+                },
+                false,
+            ))
+        }
+        Statement::RollbackSnapshot { ns_name, snap_name } => {
+            let ns_id = engine
+                .namespace_id_by_name(ns_name)
+                .ok_or_else(|| ZenonError::NotFound(format!("namespace '{ns_name}' not found")))?;
+            check_snapshot_ns_access(identity, auth_is_identity, session_ns, actor, ns_id, true)?;
+            engine.rollback_namespace_snapshot(NamespaceId(ns_id), snap_name)?;
+            Ok((rbac_ok_result("ROLLBACK NAMESPACE"), true))
+        }
+        Statement::CloneNamespace {
+            src_ns,
+            snap_name,
+            dst_ns,
+        } => {
+            let src_ns_id = engine
+                .namespace_id_by_name(src_ns)
+                .ok_or_else(|| ZenonError::NotFound(format!("namespace '{src_ns}' not found")))?;
+            check_snapshot_ns_access(
+                identity,
+                auth_is_identity,
+                session_ns,
+                actor,
+                src_ns_id,
+                true,
+            )?;
+            let dst_ns_id =
+                engine.clone_namespace_snapshot(NamespaceId(src_ns_id), snap_name, dst_ns)?;
+            if auth_is_identity {
+                let bind_role = if actor.user_id == UserId::ROOT_USER_ID {
+                    RoleId::ROOT
+                } else {
+                    actor.role_id
+                };
+                let ep = identity.bind_namespace_creator(actor.user_id, dst_ns_id.0, bind_role)?;
+                pool.on_identity_epoch_change(ep, Some(dst_ns_id.0));
+            }
+            Ok((rbac_ok_result("CLONE NAMESPACE"), true))
+        }
+        Statement::DropSnapshot { ns_name, snap_name } => {
+            let ns_id = engine
+                .namespace_id_by_name(ns_name)
+                .ok_or_else(|| ZenonError::NotFound(format!("namespace '{ns_name}' not found")))?;
+            check_snapshot_ns_access(identity, auth_is_identity, session_ns, actor, ns_id, true)?;
+            engine.drop_namespace_snapshot(NamespaceId(ns_id), snap_name)?;
+            Ok((rbac_ok_result("DROP SNAPSHOT"), false))
+        }
+        Statement::CreateBackupProfile {
+            name,
+            target_uri,
+            aead_key_hex,
+            s3_access,
+            s3_secret,
+            s3_region,
+            pitr_enabled,
+            timeout_ms,
+        } => {
+            check_backup_profile_admin(identity, auth_is_identity, session_ns, actor)?;
+            let target = parse_backup_target_uri(
+                target_uri,
+                s3_access.as_deref(),
+                s3_secret.as_deref(),
+                s3_region.as_deref(),
+            )?;
+            let aead_key = match aead_key_hex.as_deref() {
+                Some(h) => Some(parse_hex_32(h)?),
+                None => None,
+            };
+            let profile = BackupProfile {
+                name: name.to_ascii_lowercase(),
+                target,
+                aead_key,
+                zstd_level: 3,
+                chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+                pitr_enabled: *pitr_enabled,
+                archive_timeout_ms: timeout_ms.unwrap_or(DEFAULT_ARCHIVE_TIMEOUT_MS),
+                archive_max_ram_bytes: DEFAULT_ARCHIVE_MAX_RAM_BYTES,
+                created_at_ms: CoreClock::wall_ms(),
+            };
+            let mut reg = backup_profiles.lock().unwrap_or_else(|e| e.into_inner());
+            reg.upsert(profile)?;
+            backup_profiles_redacted.store(Arc::new(reg.list_redacted()));
+            Ok((rbac_ok_result("CREATE BACKUP PROFILE"), false))
+        }
+        Statement::DropBackupProfile { name } => {
+            check_backup_profile_admin(identity, auth_is_identity, session_ns, actor)?;
+            let mut reg = backup_profiles.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = reg.remove(&name.to_ascii_lowercase())?;
+            if !removed {
+                return Err(ZenonError::NotFound(format!(
+                    "backup profile '{name}' not found"
+                )));
+            }
+            backup_profiles_redacted.store(Arc::new(reg.list_redacted()));
+            Ok((rbac_ok_result("DROP BACKUP PROFILE"), false))
         }
         _ => Err(ZenonError::InvalidSql(
             "unsupported namespace DDL statement".into(),
@@ -2127,6 +2618,10 @@ fn run_writer_core(
     logistics_tx: FrontlineLaneHandle,
     logistics_wake: Arc<EventFd>,
     wal_preconverted_slots: Arc<AtomicU64>,
+    pitr_archived_segments: Arc<AtomicU64>,
+    pitr_archive_gaps: Arc<AtomicU64>,
+    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
+    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
     ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
 ) {
     let _ = pin_thread_to_core(core);
@@ -2336,6 +2831,8 @@ fn run_writer_core(
                         pax_checkpoint_lsn: engine.pax_checkpoint_lsn().0,
                         boot_recovery_ms: engine.boot_recovery_ms(),
                         wal_preconverted_slots: wal_preconverted_slots.load(Ordering::Acquire),
+                        pitr_archived_segments: pitr_archived_segments.load(Ordering::Acquire),
+                        pitr_archive_gaps: pitr_archive_gaps.load(Ordering::Acquire),
                     };
                     let _ = reply.send(st);
                 }
@@ -2475,8 +2972,87 @@ fn run_writer_core(
                     let _ = reply.send(engine.set_namespace_quota(ns_id, quota));
                 }
                 EngineCmd::SnapshotNamespaceHardlink { ns_id, name, reply } => {
-                    let res = engine.snapshot_namespace_hardlink(ns_id, &name);
+                    let res = engine.snapshot_namespace(ns_id, &name);
                     if res.is_ok() {
+                        current_snap = Arc::new(engine.build_read_snapshot());
+                        read_snapshot.store(Arc::clone(&current_snap));
+                    }
+                    let _ = reply.send(res);
+                }
+                EngineCmd::ListNamespaceSnapshots { ns_id, reply } => {
+                    let _ = reply.send(engine.list_namespace_snapshots(ns_id));
+                }
+                EngineCmd::RollbackNamespaceSnapshot { ns_id, name, reply } => {
+                    let res = engine.rollback_namespace_snapshot(ns_id, &name);
+                    if res.is_ok() {
+                        current_snap = Arc::new(engine.build_read_snapshot());
+                        read_snapshot.store(Arc::clone(&current_snap));
+                    }
+                    let _ = reply.send(res);
+                }
+                EngineCmd::CloneNamespaceSnapshot {
+                    src_ns_id,
+                    snap_name,
+                    dst_ns_name,
+                    reply,
+                } => {
+                    let res = engine.clone_namespace_snapshot(src_ns_id, &snap_name, &dst_ns_name);
+                    if let Ok(dst_ns) = res {
+                        if cfg.auth.is_identity()
+                            && let Ok(ep) = identity.bind_namespace_creator(
+                                UserId::ROOT_USER_ID,
+                                dst_ns.0,
+                                RoleId::ROOT,
+                            )
+                        {
+                            forward_pool.on_identity_epoch_change(ep, Some(dst_ns.0));
+                        }
+                        current_snap = Arc::new(engine.build_read_snapshot());
+                        read_snapshot.store(Arc::clone(&current_snap));
+                    }
+                    let _ = reply.send(res);
+                }
+                EngineCmd::DropNamespaceSnapshot { ns_id, name, reply } => {
+                    let _ = reply.send(engine.drop_namespace_snapshot(ns_id, &name));
+                }
+                EngineCmd::PrepareBackupSnapshot {
+                    backup_id,
+                    namespace_filter,
+                    reply,
+                } => {
+                    let res = engine.prepare_backup_snapshot_view(backup_id, namespace_filter);
+                    if res.is_ok() {
+                        current_snap = Arc::new(engine.build_read_snapshot());
+                        read_snapshot.store(Arc::clone(&current_snap));
+                    }
+                    let _ = reply.send(res);
+                }
+                EngineCmd::CleanupBackupSnapshots { snap_name, ns_ids } => {
+                    engine.cleanup_backup_snapshots(&snap_name, &ns_ids);
+                }
+                EngineCmd::MountRestoredNamespace {
+                    ns_name,
+                    archived_ns_id,
+                    quota,
+                    staged_ns_dir,
+                    reply,
+                } => {
+                    let res = engine.mount_restored_namespace(
+                        &ns_name,
+                        archived_ns_id,
+                        quota,
+                        &staged_ns_dir,
+                    );
+                    if let Ok(mounted_ns) = res {
+                        if cfg.auth.is_identity()
+                            && let Ok(ep) = identity.bind_namespace_creator(
+                                UserId::ROOT_USER_ID,
+                                mounted_ns.0,
+                                RoleId::ROOT,
+                            )
+                        {
+                            forward_pool.on_identity_epoch_change(ep, Some(mounted_ns.0));
+                        }
                         current_snap = Arc::new(engine.build_read_snapshot());
                         read_snapshot.store(Arc::clone(&current_snap));
                     }
@@ -2590,6 +3166,7 @@ fn run_writer_core(
                         WriteReq::NamespaceDdl {
                             worker_id,
                             handle,
+                            ns_id,
                             actor,
                             stmt,
                             meta,
@@ -2598,7 +3175,10 @@ fn run_writer_core(
                                 &identity,
                                 &mut engine,
                                 &forward_pool,
+                                &backup_profiles,
+                                &backup_profiles_redacted,
                                 cfg.auth.is_identity(),
+                                ns_id,
                                 &actor,
                                 &stmt,
                             );
@@ -3568,6 +4148,7 @@ fn run_writer_core(
                     WriteReq::NamespaceDdl {
                         worker_id,
                         handle,
+                        ns_id,
                         actor,
                         stmt,
                         meta,
@@ -3576,7 +4157,10 @@ fn run_writer_core(
                             &identity,
                             &mut engine,
                             &forward_pool,
+                            &backup_profiles,
+                            &backup_profiles_redacted,
                             cfg.auth.is_identity(),
+                            ns_id,
                             &actor,
                             &stmt,
                         );
@@ -3977,6 +4561,9 @@ fn run_frontline_worker(
     hardware: &'static BootstrapHardwareProfile,
     topology_watch: TopologyWatch,
     wal_preconverted_slots: Arc<AtomicU64>,
+    pitr_archived_segments: Arc<AtomicU64>,
+    pitr_archive_gaps: Arc<AtomicU64>,
+    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
     shutdown: Arc<AtomicBool>,
     admission: Arc<SharedAdmission>,
     read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
@@ -4120,6 +4707,9 @@ fn run_frontline_worker(
             hardware,
             topology_watch: &topology_watch,
             wal_preconverted_slots: &wal_preconverted_slots,
+            pitr_archived_segments: &pitr_archived_segments,
+            pitr_archive_gaps: &pitr_archive_gaps,
+            backup_profiles_redacted: &backup_profiles_redacted,
             admission: &admission,
             read_snapshot: &read_snapshot,
             raft_view: &raft_view,
@@ -5408,7 +5998,7 @@ fn match_system_view_query(ns_id: NamespaceId, stmt: &Statement) -> Option<(Stri
     };
     if matches!(
         view,
-        "namespaces" | "roles" | "users" | "nodes" | "wal" | "hardware"
+        "namespaces" | "roles" | "users" | "nodes" | "wal" | "hardware" | "backup_profiles"
     ) {
         Some((view.to_owned(), q.clone()))
     } else {
@@ -5500,7 +6090,14 @@ fn exec_system_view(
             .map_err(|_| {
                 ZenonError::NotFound(format!("relation 'system.{view_name}' does not exist"))
             })?;
-        if !sys_cache.base_mask.contains_all(PermMask::SELECT) {
+        let has_perm = if view_name == "backup_profiles" {
+            sys_cache.base_mask.contains_all(PermMask::SELECT)
+                || sys_cache.base_mask.contains_all(PermMask::BACKUP_ADMIN)
+                || sys_cache.base_mask.contains_all(PermMask::SYSTEM_ADMIN)
+        } else {
+            sys_cache.base_mask.contains_all(PermMask::SELECT)
+        };
+        if !has_perm {
             return Err(ZenonError::AuthFailed("permission denied".into()));
         }
         sys_cache.to_actor()
@@ -5677,6 +6274,8 @@ fn exec_system_view(
         "wal" => {
             let rsnap = ctx.read_snapshot.load();
             let preconverted = ctx.wal_preconverted_slots.load(Ordering::Acquire);
+            let pitr_archived = ctx.pitr_archived_segments.load(Ordering::Acquire);
+            let pitr_gaps = ctx.pitr_archive_gaps.load(Ordering::Acquire);
             let cols = vec![
                 OutputCol {
                     name: "wal_checkpoint_lsn".into(),
@@ -5694,13 +6293,66 @@ fn exec_system_view(
                     name: "wal_preconverted_slots".into(),
                     col_type: ColType::Int64,
                 },
+                OutputCol {
+                    name: "pitr_archived_segments".into(),
+                    col_type: ColType::Int64,
+                },
+                OutputCol {
+                    name: "pitr_archive_gaps".into(),
+                    col_type: ColType::Int64,
+                },
             ];
             let rows = vec![vec![
                 Value::Int64(rsnap.wal_checkpoint_lsn as i64),
                 Value::Int64(rsnap.pax_checkpoint_lsn as i64),
                 Value::Int64(rsnap.pax_manifest_gen as i64),
                 Value::Int64(preconverted as i64),
+                Value::Int64(pitr_archived as i64),
+                Value::Int64(pitr_gaps as i64),
             ]];
+            (cols, rows)
+        }
+        "backup_profiles" => {
+            let profiles = ctx.backup_profiles_redacted.load();
+            let cols = vec![
+                OutputCol {
+                    name: "name".into(),
+                    col_type: ColType::Text,
+                },
+                OutputCol {
+                    name: "target_kind".into(),
+                    col_type: ColType::Text,
+                },
+                OutputCol {
+                    name: "target_summary".into(),
+                    col_type: ColType::Text,
+                },
+                OutputCol {
+                    name: "encrypted".into(),
+                    col_type: ColType::Bool,
+                },
+                OutputCol {
+                    name: "pitr_enabled".into(),
+                    col_type: ColType::Bool,
+                },
+                OutputCol {
+                    name: "archive_timeout_ms".into(),
+                    col_type: ColType::Int64,
+                },
+            ];
+            let rows = profiles
+                .iter()
+                .map(|p| {
+                    vec![
+                        Value::Text(p.name.clone()),
+                        Value::Text(p.target_kind.clone()),
+                        Value::Text(p.target_summary.clone()),
+                        Value::Bool(p.encryption_enabled),
+                        Value::Bool(p.pitr_enabled),
+                        Value::Int64(p.archive_timeout_ms as i64),
+                    ]
+                })
+                .collect();
             (cols, rows)
         }
         "hardware" => {
@@ -5938,7 +6590,29 @@ fn authorize_pg_sql(
                 stmt,
                 Statement::BindUserNamespace { .. } | Statement::UnbindUserNamespace { .. }
             );
-            let allowed = if is_ns_bind {
+            let is_backup_profile = matches!(
+                stmt,
+                Statement::CreateBackupProfile { .. } | Statement::DropBackupProfile { .. }
+            );
+            let is_snap_ddl = matches!(
+                stmt,
+                Statement::SnapshotNamespace { .. }
+                    | Statement::RollbackSnapshot { .. }
+                    | Statement::CloneNamespace { .. }
+                    | Statement::DropSnapshot { .. }
+            );
+            let allowed = if is_backup_profile {
+                slot.tenant_id.is_system()
+                    && (check_base_perm_fast(&slot.identity, id_snap.epoch, PermMask::BACKUP_ADMIN)
+                        || check_base_perm_fast(
+                            &slot.identity,
+                            id_snap.epoch,
+                            PermMask::SYSTEM_ADMIN,
+                        ))
+            } else if is_snap_ddl {
+                check_base_perm_fast(&slot.identity, id_snap.epoch, PermMask::CREATE_TABLE)
+                    || check_base_perm_fast(&slot.identity, id_snap.epoch, PermMask::SYSTEM_ADMIN)
+            } else if is_ns_bind {
                 check_base_perm_fast(&slot.identity, id_snap.epoch, PermMask::USER_ADMIN)
                     || check_base_perm_fast(&slot.identity, id_snap.epoch, PermMask::SYSTEM_ADMIN)
             } else if check_base_perm_fast(&slot.identity, id_snap.epoch, req_mask) {
@@ -5946,7 +6620,9 @@ fn authorize_pg_sql(
             } else {
                 let table_id = table_name.and_then(|t| {
                     let rsnap = ctx.read_snapshot.load();
-                    rsnap.table_by_name_in_ns(slot.tenant_id, t).map(|s| s.id.0)
+                    rsnap
+                        .table_id_by_name_in_ns(slot.tenant_id, t)
+                        .map(|id| id.0)
                 });
                 check_perm_fast(&slot.identity, &id_snap, req_mask, table_id).is_ok()
             };
@@ -5968,9 +6644,15 @@ fn authorize_pg_sql(
         Statement::ShowUsers => PgAuthzAction::ShowUsers,
         Statement::ShowNamespaces => PgAuthzAction::ShowNamespaces,
         Statement::UseNamespace { name } => PgAuthzAction::UseNamespace(name),
-        Statement::CreateNamespace(_) | Statement::DropNamespace { .. } => {
-            PgAuthzAction::NamespaceDdl(Box::new(stmt))
-        }
+        Statement::CreateNamespace(_)
+        | Statement::DropNamespace { .. }
+        | Statement::SnapshotNamespace { .. }
+        | Statement::ShowSnapshots { .. }
+        | Statement::RollbackSnapshot { .. }
+        | Statement::CloneNamespace { .. }
+        | Statement::DropSnapshot { .. }
+        | Statement::CreateBackupProfile { .. }
+        | Statement::DropBackupProfile { .. } => PgAuthzAction::NamespaceDdl(Box::new(stmt)),
         Statement::CreateRole(_)
         | Statement::DropRole(_)
         | Statement::CreateUser(_)
@@ -6091,6 +6773,7 @@ fn handle_simple_query(
                     WriteReq::NamespaceDdl {
                         worker_id: ctx.worker_id,
                         handle,
+                        ns_id: slot.tenant_id,
                         actor: slot.identity.to_actor(),
                         stmt,
                         meta: ReplyMeta::Simple,
@@ -6285,6 +6968,7 @@ fn drive_pending_simple(
                     WriteReq::NamespaceDdl {
                         worker_id: ctx.worker_id,
                         handle,
+                        ns_id: slot.tenant_id,
                         actor: slot.identity.to_actor(),
                         stmt,
                         meta: ReplyMeta::Simple,
@@ -6694,6 +7378,7 @@ fn handle_execute(
                 WriteReq::NamespaceDdl {
                     worker_id: ctx.worker_id,
                     handle,
+                    ns_id: slot.tenant_id,
                     actor: slot.identity.to_actor(),
                     stmt: ns_stmt,
                     meta: ReplyMeta::Extended {
@@ -8192,13 +8877,52 @@ struct UdsCtlServer {
     node_id: NodeId,
     topology_mode: TopologyMode,
     cores: usize,
+    data_dir: PathBuf,
     hardware: &'static BootstrapHardwareProfile,
     topology_watch: TopologyWatch,
     local_raft_view: Arc<LocalRaftView>,
     identity: Arc<IdentityEngine>,
+    read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
+    pitr_archived_segments: Arc<AtomicU64>,
+    pitr_archive_gaps: Arc<AtomicU64>,
     l4_tls: Option<Arc<TlsEngine>>,
     peer_tls: Option<Arc<TlsEngine>>,
     pg_tls: Option<Arc<TlsEngine>>,
+}
+
+#[derive(Deserialize)]
+struct BackupCtlReq {
+    profile: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    base_archive: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BackupVerifyCtlReq {
+    profile: String,
+    archive: String,
+}
+
+#[derive(Deserialize)]
+struct NamespaceSnapshotCtlReq {
+    action: String,
+    namespace: String,
+    #[serde(default)]
+    snapshot: Option<String>,
+    #[serde(default)]
+    target_namespace: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RestoreNamespaceCtlReq {
+    profile: String,
+    archive: String,
+    namespace: String,
+    #[serde(default)]
+    base_archive: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8214,6 +8938,11 @@ fn run_logistics_lane(
     interval: Duration,
     tls_engines: Vec<Arc<TlsEngine>>,
     wal_preconverted_slots: Arc<AtomicU64>,
+    pitr_archived_segments: Arc<AtomicU64>,
+    pitr_archive_gaps: Arc<AtomicU64>,
+    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
+    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
+    data_dir: PathBuf,
     mut uds_ctl: Option<UdsCtlServer>,
 ) {
     let binding = inbox.binding;
@@ -8223,6 +8952,14 @@ fn run_logistics_lane(
     let mut last_tick_ns = CoreClock::coarse_ns();
     let mut tasks: Vec<LogisticsTask> = Vec::with_capacity(64);
     let mut prezero_buf = AlignedBuf::new_zeroed(PRECONVERT_CHUNK_BYTES, SECTOR_SIZE);
+    let mut pitr_queue = CoreWalArchiveQueue::new(
+        lane_id as u16,
+        DEFAULT_ARCHIVE_MAX_RAM_BYTES,
+        DEFAULT_ARCHIVE_TIMEOUT_MS,
+    );
+    let mut pitr_seen_segs: hashbrown::HashSet<u64> = hashbrown::HashSet::new();
+    let mut pitr_reported_archived = 0u64;
+    let mut pitr_reported_gaps = 0usize;
     let wake_fd = wake_efd.as_raw_fd();
     let mut pollfds = [libc::pollfd {
         fd: -1,
@@ -8311,6 +9048,18 @@ fn run_logistics_lane(
         if now_ns.saturating_sub(last_tick_ns) >= interval_ns {
             last_tick_ns = now_ns;
             let _ = forward_pool.sweep_lane(lane_id, CoreClock::wall_ms());
+            poll_pitr_archive_tick(
+                lane_id,
+                &data_dir,
+                &backup_profiles,
+                &backup_profiles_redacted,
+                &mut pitr_queue,
+                &mut pitr_seen_segs,
+                &mut pitr_reported_archived,
+                &mut pitr_reported_gaps,
+                &pitr_archived_segments,
+                &pitr_archive_gaps,
+            );
             if lane_id == 0 {
                 if cmd_tx
                     .send(EngineCmd::ShadowTick { seal_threshold })
@@ -8549,6 +9298,8 @@ fn handle_uds_ctl_op(
                 "boot_recovery_ms": stats.boot_recovery_ms,
                 "tls_epoch": tls_epoch,
                 "identity_epoch": identity_epoch,
+                "pitr_archived_segments": ctl.pitr_archived_segments.load(Ordering::Acquire),
+                "pitr_archive_gaps": ctl.pitr_archive_gaps.load(Ordering::Acquire),
             })
             .to_string()
             .into_bytes();
@@ -8608,6 +9359,8 @@ fn handle_uds_ctl_op(
                 "wal_preconverted_slots": stats.wal_preconverted_slots,
                 "pax_checkpoint_lsn": stats.pax_checkpoint_lsn,
                 "pax_manifest_gen": stats.pax_manifest_gen,
+                "pitr_archived_segments": ctl.pitr_archived_segments.load(Ordering::Acquire),
+                "pitr_archive_gaps": ctl.pitr_archive_gaps.load(Ordering::Acquire),
             })
             .to_string()
             .into_bytes();
@@ -8881,11 +9634,727 @@ fn handle_uds_ctl_op(
                 ),
             }
         }
+        CtlOp::Backup => handle_uds_backup(payload, ctl, cmd_tx, writer_wake),
+        CtlOp::BackupVerify => handle_uds_backup_verify(payload, ctl),
+        CtlOp::NamespaceSnapshot => {
+            handle_uds_namespace_snapshot(payload, ctl, cmd_tx, writer_wake)
+        }
+        CtlOp::RestoreNamespace => handle_uds_restore_namespace(payload, ctl, cmd_tx, writer_wake),
         CtlOp::Shutdown => {
             shutdown.store(true, Ordering::Release);
             writer_wake.notify_always();
             (CtlStatus::Ok, b"{\"shutting_down\":true}".to_vec(), true)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_pitr_archive_tick(
+    lane_id: usize,
+    data_dir: &Path,
+    backup_profiles: &Mutex<BackupProfileRegistry>,
+    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
+    pitr_queue: &mut CoreWalArchiveQueue,
+    seen_segs: &mut hashbrown::HashSet<u64>,
+    reported_archived: &mut u64,
+    reported_gaps: &mut usize,
+    pitr_archived_segments: &AtomicU64,
+    pitr_archive_gaps: &AtomicU64,
+) {
+    let redacted = backup_profiles_redacted.load();
+    let Some(profile_name) = redacted
+        .iter()
+        .find(|p| p.pitr_enabled)
+        .map(|p| p.name.clone())
+    else {
+        return;
+    };
+    let profile = {
+        let reg = backup_profiles.lock().unwrap_or_else(|e| e.into_inner());
+        reg.get(&profile_name).cloned()
+    };
+    let Some(profile) = profile else {
+        return;
+    };
+    pitr_queue.max_ram_bytes = profile.archive_max_ram_bytes;
+    pitr_queue.archive_timeout_ms = profile.archive_timeout_ms;
+
+    if lane_id == 0 {
+        let wal_dir = data_dir.join("wal");
+        if let Ok(rd) = std::fs::read_dir(&wal_dir) {
+            let mut segs: Vec<(u64, PathBuf)> = Vec::new();
+            for entry in rd.flatten() {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if let Some(hex) = s.strip_prefix("wal-").and_then(|x| x.strip_suffix(".seg"))
+                    && hex.len() == 16
+                    && let Ok(seg_id) = u64::from_str_radix(hex, 16)
+                {
+                    segs.push((seg_id, entry.path()));
+                }
+            }
+            segs.sort_unstable_by_key(|(id, _)| *id);
+            if segs.len() > 1 {
+                let sealed_count = segs.len() - 1;
+                let now_ms = CoreClock::wall_ms();
+                for (seg_id, path) in segs.into_iter().take(sealed_count) {
+                    if !seen_segs.insert(seg_id) {
+                        continue;
+                    }
+                    if let Ok(raw_bytes) = std::fs::read(&path)
+                        && !raw_bytes.is_empty()
+                    {
+                        let _ = pitr_queue.enqueue_sealed_segment(WalArchiveEntry {
+                            core_id: 0,
+                            segment_seq: seg_id,
+                            min_lsn: seg_id,
+                            max_lsn: seg_id,
+                            max_tx_id: 0,
+                            sealed_at_ms: now_ms,
+                            raw_bytes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if pitr_queue.pending_count() > 0 {
+        let target = TargetBackend::from_kind(&profile.target, 1);
+        let _ = pitr_queue.poll_upload(
+            CoreClock::wall_ms(),
+            &target,
+            profile.aead_key,
+            profile.zstd_level,
+        );
+    }
+
+    if pitr_queue.archived_count > *reported_archived {
+        let delta = pitr_queue.archived_count - *reported_archived;
+        *reported_archived = pitr_queue.archived_count;
+        pitr_archived_segments.fetch_add(delta, Ordering::Release);
+    }
+    if pitr_queue.gaps.len() > *reported_gaps {
+        let delta = (pitr_queue.gaps.len() - *reported_gaps) as u64;
+        *reported_gaps = pitr_queue.gaps.len();
+        pitr_archive_gaps.fetch_add(delta, Ordering::Release);
+    }
+}
+
+fn next_backup_id() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) & 0xfff;
+    (CoreClock::wall_ms() << 12) | seq
+}
+
+fn map_zenon_err_to_ctl(err: ZenonError) -> (CtlStatus, Vec<u8>, bool) {
+    let status = match err {
+        ZenonError::InvalidArg(_) | ZenonError::InvalidSql(_) | ZenonError::DuplicateKey(_) => {
+            CtlStatus::InvalidArg
+        }
+        ZenonError::AuthFailed(_) => CtlStatus::Unauthorized,
+        ZenonError::NotFound(_) => CtlStatus::NotFound,
+        _ => CtlStatus::InternalError,
+    };
+    (status, ctl_error_json(&err.to_string()), false)
+}
+
+fn resolve_ctl_ns_id(snap: &ReadSnapshot, name_or_id: &str) -> Result<NamespaceId> {
+    if let Some(id) = snap.ns_id_by_name(name_or_id) {
+        return Ok(NamespaceId(id));
+    }
+    if let Ok(id) = name_or_id.parse::<u32>()
+        && snap.namespaces.iter().any(|n| n.ns_id == id)
+    {
+        return Ok(NamespaceId(id));
+    }
+    Err(ZenonError::NotFound(format!(
+        "namespace '{name_or_id}' not found"
+    )))
+}
+
+fn handle_uds_backup(
+    payload: &[u8],
+    ctl: &UdsCtlServer,
+    cmd_tx: &mpsc::Sender<EngineCmd>,
+    writer_wake: &WriterWake,
+) -> (CtlStatus, Vec<u8>, bool) {
+    let req: BackupCtlReq = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                CtlStatus::InvalidArg,
+                ctl_error_json(&format!("invalid backup request JSON: {e}")),
+                false,
+            );
+        }
+    };
+    let profile = {
+        let reg = ctl
+            .backup_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.get(&req.profile.to_ascii_lowercase()).cloned()
+    };
+    let Some(profile) = profile else {
+        return (
+            CtlStatus::NotFound,
+            ctl_error_json(&format!("backup profile '{}' not found", req.profile)),
+            false,
+        );
+    };
+
+    let ns_filter = match req.namespace.as_deref() {
+        Some(ns_name) => {
+            let snap = ctl.read_snapshot.load();
+            match resolve_ctl_ns_id(&snap, ns_name) {
+                Ok(id) => Some(id),
+                Err(e) => return map_zenon_err_to_ctl(e),
+            }
+        }
+        None => None,
+    };
+
+    let backup_id = next_backup_id();
+    let (tx, rx) = mpsc::sync_channel(1);
+    if cmd_tx
+        .send(EngineCmd::PrepareBackupSnapshot {
+            backup_id,
+            namespace_filter: ns_filter,
+            reply: tx,
+        })
+        .is_err()
+    {
+        return (
+            CtlStatus::InternalError,
+            ctl_error_json("backup snapshot dispatch failed"),
+            false,
+        );
+    }
+    writer_wake.notify_always();
+    let view = match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return map_zenon_err_to_ctl(e),
+        Err(_) => {
+            return (
+                CtlStatus::InternalError,
+                ctl_error_json("backup snapshot preparation timed out"),
+                false,
+            );
+        }
+    };
+
+    let target = TargetBackend::from_kind(&profile.target, ctl.cores);
+    let backup_res = run_parallel_backup(
+        &BackupRequest {
+            data_dir: view.view_dir.clone(),
+            backup_id,
+            base_archive: req.base_archive,
+            namespace_filter: view.namespace_filter,
+            worker_threads: ctl.cores,
+            zstd_level: profile.zstd_level,
+            chunk_size_bytes: profile.chunk_size_bytes,
+            aead_key: profile.aead_key,
+            checkpoint_lsn: view.checkpoint_lsn,
+        },
+        &target,
+    );
+
+    let _ = std::fs::remove_dir_all(&view.view_dir);
+    let _ = cmd_tx.send(EngineCmd::CleanupBackupSnapshots {
+        snap_name: view.snap_name,
+        ns_ids: view.snapshotted_ns_ids,
+    });
+    writer_wake.notify_always();
+
+    match backup_res {
+        Ok(report) => {
+            let body = serde_json::json!({
+                "backup_id": report.backup_id,
+                "archive_name": report.archive_name,
+                "total_chunks": report.total_chunks,
+                "reused_chunks": report.reused_chunks,
+                "raw_bytes": report.raw_bytes,
+                "archive_bytes": report.archive_bytes,
+                "elapsed_ms": report.elapsed_ms,
+                "worker_threads": report.worker_threads,
+                "master_sha256_hex": report.master_sha256_hex,
+            })
+            .to_string()
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        Err(e) => map_zenon_err_to_ctl(e),
+    }
+}
+
+fn handle_uds_backup_verify(payload: &[u8], ctl: &UdsCtlServer) -> (CtlStatus, Vec<u8>, bool) {
+    let req: BackupVerifyCtlReq = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                CtlStatus::InvalidArg,
+                ctl_error_json(&format!("invalid backup-verify request JSON: {e}")),
+                false,
+            );
+        }
+    };
+    let profile = {
+        let reg = ctl
+            .backup_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.get(&req.profile.to_ascii_lowercase()).cloned()
+    };
+    let Some(profile) = profile else {
+        return (
+            CtlStatus::NotFound,
+            ctl_error_json(&format!("backup profile '{}' not found", req.profile)),
+            false,
+        );
+    };
+
+    let target = TargetBackend::from_kind(&profile.target, ctl.cores);
+    match verify_backup(&req.archive, profile.aead_key, &target, ctl.cores) {
+        Ok(report) => {
+            let body = serde_json::json!({
+                "archive_name": report.archive_name,
+                "backup_id": report.backup_id,
+                "chunk_count": report.chunk_count,
+                "verified_chunks": report.verified_chunks,
+                "reused_chunks": report.reused_chunks,
+                "total_raw_bytes": report.total_raw_bytes,
+                "master_sha256_hex": report.master_sha256_hex,
+            })
+            .to_string()
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        Err(e) => map_zenon_err_to_ctl(e),
+    }
+}
+
+fn handle_uds_namespace_snapshot(
+    payload: &[u8],
+    ctl: &UdsCtlServer,
+    cmd_tx: &mpsc::Sender<EngineCmd>,
+    writer_wake: &WriterWake,
+) -> (CtlStatus, Vec<u8>, bool) {
+    let req: NamespaceSnapshotCtlReq = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                CtlStatus::InvalidArg,
+                ctl_error_json(&format!("invalid namespace-snapshot request JSON: {e}")),
+                false,
+            );
+        }
+    };
+    let snap = ctl.read_snapshot.load();
+    let ns_id = match resolve_ctl_ns_id(&snap, &req.namespace) {
+        Ok(id) => id,
+        Err(e) => return map_zenon_err_to_ctl(e),
+    };
+
+    match req.action.as_str() {
+        "create" => {
+            let Some(snap_name) = req.snapshot.filter(|s| !s.is_empty()) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("snapshot name is required for action 'create'"),
+                    false,
+                );
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx
+                .send(EngineCmd::SnapshotNamespaceHardlink {
+                    ns_id,
+                    name: snap_name.clone(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(path)) => {
+                    let body = serde_json::json!({
+                        "action": "create",
+                        "namespace": req.namespace,
+                        "ns_id": ns_id.0,
+                        "snapshot": snap_name,
+                        "path": path.display().to_string(),
+                    })
+                    .to_string()
+                    .into_bytes();
+                    (CtlStatus::Ok, body, false)
+                }
+                Ok(Err(e)) => map_zenon_err_to_ctl(e),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot create timed out"),
+                    false,
+                ),
+            }
+        }
+        "list" => {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx
+                .send(EngineCmd::ListNamespaceSnapshots { ns_id, reply: tx })
+                .is_err()
+            {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot list dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(snaps)) => {
+                    let list: Vec<serde_json::Value> = snaps
+                        .into_iter()
+                        .map(|s| {
+                            serde_json::json!({
+                                "name": s.name,
+                                "manifest_gen": s.manifest_gen,
+                                "pax_file_count": s.pax_file_count,
+                                "total_bytes": s.total_bytes,
+                            })
+                        })
+                        .collect();
+                    let body = serde_json::json!({
+                        "action": "list",
+                        "namespace": req.namespace,
+                        "ns_id": ns_id.0,
+                        "snapshots": list,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    (CtlStatus::Ok, body, false)
+                }
+                Ok(Err(e)) => map_zenon_err_to_ctl(e),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot list timed out"),
+                    false,
+                ),
+            }
+        }
+        "rollback" => {
+            let Some(snap_name) = req.snapshot.filter(|s| !s.is_empty()) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("snapshot name is required for action 'rollback'"),
+                    false,
+                );
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx
+                .send(EngineCmd::RollbackNamespaceSnapshot {
+                    ns_id,
+                    name: snap_name.clone(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot rollback dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(manifest_gen)) => {
+                    let body = serde_json::json!({
+                        "action": "rollback",
+                        "namespace": req.namespace,
+                        "ns_id": ns_id.0,
+                        "snapshot": snap_name,
+                        "manifest_gen": manifest_gen,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    (CtlStatus::Ok, body, false)
+                }
+                Ok(Err(e)) => map_zenon_err_to_ctl(e),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot rollback timed out"),
+                    false,
+                ),
+            }
+        }
+        "clone" => {
+            let Some(snap_name) = req.snapshot.filter(|s| !s.is_empty()) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("snapshot name is required for action 'clone'"),
+                    false,
+                );
+            };
+            let Some(dst_ns) = req.target_namespace.filter(|s| !s.is_empty()) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("target_namespace is required for action 'clone'"),
+                    false,
+                );
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx
+                .send(EngineCmd::CloneNamespaceSnapshot {
+                    src_ns_id: ns_id,
+                    snap_name: snap_name.clone(),
+                    dst_ns_name: dst_ns.clone(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot clone dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(dst_ns_id)) => {
+                    let body = serde_json::json!({
+                        "action": "clone",
+                        "namespace": req.namespace,
+                        "snapshot": snap_name,
+                        "target_namespace": dst_ns,
+                        "target_ns_id": dst_ns_id.0,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    (CtlStatus::Ok, body, false)
+                }
+                Ok(Err(e)) => map_zenon_err_to_ctl(e),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot clone timed out"),
+                    false,
+                ),
+            }
+        }
+        "drop" => {
+            let Some(snap_name) = req.snapshot.filter(|s| !s.is_empty()) else {
+                return (
+                    CtlStatus::InvalidArg,
+                    ctl_error_json("snapshot name is required for action 'drop'"),
+                    false,
+                );
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            if cmd_tx
+                .send(EngineCmd::DropNamespaceSnapshot {
+                    ns_id,
+                    name: snap_name.clone(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot drop dispatch failed"),
+                    false,
+                );
+            }
+            writer_wake.notify_always();
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(())) => {
+                    let body = serde_json::json!({
+                        "action": "drop",
+                        "namespace": req.namespace,
+                        "ns_id": ns_id.0,
+                        "snapshot": snap_name,
+                        "dropped": true,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    (CtlStatus::Ok, body, false)
+                }
+                Ok(Err(e)) => map_zenon_err_to_ctl(e),
+                Err(_) => (
+                    CtlStatus::InternalError,
+                    ctl_error_json("snapshot drop timed out"),
+                    false,
+                ),
+            }
+        }
+        other => (
+            CtlStatus::InvalidArg,
+            ctl_error_json(&format!(
+                "invalid snapshot action '{other}' (expected create|list|rollback|clone|drop)"
+            )),
+            false,
+        ),
+    }
+}
+
+fn handle_uds_restore_namespace(
+    payload: &[u8],
+    ctl: &UdsCtlServer,
+    cmd_tx: &mpsc::Sender<EngineCmd>,
+    writer_wake: &WriterWake,
+) -> (CtlStatus, Vec<u8>, bool) {
+    let req: RestoreNamespaceCtlReq = match serde_json::from_slice(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                CtlStatus::InvalidArg,
+                ctl_error_json(&format!("invalid restore-namespace request JSON: {e}")),
+                false,
+            );
+        }
+    };
+    let profile = {
+        let reg = ctl
+            .backup_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reg.get(&req.profile.to_ascii_lowercase()).cloned()
+    };
+    let Some(profile) = profile else {
+        return (
+            CtlStatus::NotFound,
+            ctl_error_json(&format!("backup profile '{}' not found", req.profile)),
+            false,
+        );
+    };
+
+    let target = TargetBackend::from_kind(&profile.target, ctl.cores);
+    let stage_id = next_backup_id();
+    let stage_root = ctl
+        .data_dir
+        .join(format!(".online_ns_restore_{stage_id:016x}"));
+    let meta_stage = stage_root.join("sys_meta");
+    let ns_stage = stage_root.join("ns_data");
+    if let Err(e) = std::fs::create_dir_all(&meta_stage) {
+        return map_zenon_err_to_ctl(ZenonError::Io(e));
+    }
+
+    let resolve_res: Result<(u32, String, NamespaceQuota)> = (|| {
+        let _ = run_parallel_restore(
+            &RestoreRequest {
+                archive_name: req.archive.clone(),
+                base_archive: req.base_archive.clone(),
+                target_data_dir: meta_stage.clone(),
+                namespace_filter: Some(NamespaceId::SYSTEM),
+                aead_key: profile.aead_key,
+                worker_threads: ctl.cores,
+                pitr_to_tx: None,
+                pitr_to_ts_ms: None,
+            },
+            &target,
+        )?;
+        let reg_path = meta_stage.join("namespaces/registry.bin");
+        if reg_path.is_file() {
+            let entries = decode_registry_bin(&std::fs::read(&reg_path)?)?;
+            let lower = req.namespace.to_ascii_lowercase();
+            if let Some(meta) = entries.iter().find(|m| m.name.eq_ignore_ascii_case(&lower)) {
+                return Ok((meta.ns_id, meta.name.clone(), meta.quota));
+            }
+            if let Ok(parsed_id) = req.namespace.parse::<u32>()
+                && let Some(meta) = entries.iter().find(|m| m.ns_id == parsed_id)
+            {
+                return Ok((meta.ns_id, meta.name.clone(), meta.quota));
+            }
+        }
+        let snap = ctl.read_snapshot.load();
+        if let Ok(live_id) = resolve_ctl_ns_id(&snap, &req.namespace) {
+            return Ok((
+                live_id.0,
+                req.namespace.to_ascii_lowercase(),
+                NamespaceQuota::default(),
+            ));
+        }
+        Err(ZenonError::NotFound(format!(
+            "namespace '{}' not found in archive '{}'",
+            req.namespace, req.archive
+        )))
+    })();
+
+    let (archived_ns_id, resolved_name, quota) = match resolve_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return map_zenon_err_to_ctl(e);
+        }
+    };
+
+    let restore_res = run_parallel_restore(
+        &RestoreRequest {
+            archive_name: req.archive.clone(),
+            base_archive: req.base_archive,
+            target_data_dir: ns_stage.clone(),
+            namespace_filter: Some(NamespaceId(archived_ns_id)),
+            aead_key: profile.aead_key,
+            worker_threads: ctl.cores,
+            pitr_to_tx: None,
+            pitr_to_ts_ms: None,
+        },
+        &target,
+    );
+    let report = match restore_res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return map_zenon_err_to_ctl(e);
+        }
+    };
+
+    let staged_ns_dir = namespace_dir(&ns_stage, archived_ns_id);
+    let (tx, rx) = mpsc::sync_channel(1);
+    if cmd_tx
+        .send(EngineCmd::MountRestoredNamespace {
+            ns_name: resolved_name.clone(),
+            archived_ns_id,
+            quota,
+            staged_ns_dir,
+            reply: tx,
+        })
+        .is_err()
+    {
+        let _ = std::fs::remove_dir_all(&stage_root);
+        return (
+            CtlStatus::InternalError,
+            ctl_error_json("restore-namespace mount dispatch failed"),
+            false,
+        );
+    }
+    writer_wake.notify_always();
+    let mount_res = rx.recv_timeout(Duration::from_secs(30));
+    let _ = std::fs::remove_dir_all(&stage_root);
+
+    match mount_res {
+        Ok(Ok(mounted_ns_id)) => {
+            let body = serde_json::json!({
+                "archive_name": report.archive_name,
+                "namespace": resolved_name,
+                "ns_id": mounted_ns_id.0,
+                "restored_files": report.restored_files,
+                "restored_chunks": report.restored_chunks,
+                "bytes_written": report.bytes_written,
+                "elapsed_ms": report.elapsed_ms,
+            })
+            .to_string()
+            .into_bytes();
+            (CtlStatus::Ok, body, false)
+        }
+        Ok(Err(e)) => map_zenon_err_to_ctl(e),
+        Err(_) => (
+            CtlStatus::InternalError,
+            ctl_error_json("restore-namespace mount timed out"),
+            false,
+        ),
     }
 }
 

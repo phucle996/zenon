@@ -292,3 +292,18 @@ Directly verified on KVM (`velda-gw`, `Linux 6.8.0`, 4 vCPUs auto-probed from `B
 | **Hard Multi-NS Isolation (Live KVM)** | `ns_alpha.orders` (`6 rows, sum=2100`) vs `ns_beta.orders` (`2 rows, sum=18500`) | Independent `namespaces/00/02/ns_00000002/pax` & `00/03/ns_00000003/pax`; untouched `ns_gamma` uses `0` dirs / `0 B` RAM |
 | **Zero-Fallback `UserNsBinding` (Live KVM)** | `alice` (`ns_alpha` Admin, `ns_beta` RO, `system` Auditor) → `ns_gamma` **`28P01` rejected** | Zero implicit fallback from `ns_0`; `system.roles` hides `role_level`; `52`-insn zero-alloc binary search |
 | **`LogisticsLane` Auto-Hibernation (Live KVM)** | `ns_alpha` (`ram=0`, `pax=2873 B`), `ns_beta` (`ram=0`, `pax=2236 B`) → **`Dormant`** | Lazy reactivation returns bit-exact `[['6', '2100']]`; `DROP NAMESPACE` cleans physical hex dir; `zenonctl` `672 KiB` |
+
+---
+
+## 15. Phase 11 — Local CoW Snapshot vs Multi-Core NT-Chunk `ZBK1` Backup, Bare-Metal DR Restore & In-RAM PITR
+
+Directly verified on KVM (`velda-gw`, `Linux 6.8.0`, 4 auto-probed vCPUs, `auth_mode = "identity"`):
+
+| Verification Dimension | Directly Measured Result | Notes |
+| :--- | ---: | :--- |
+| **Local CoW Snapshot / Rollback / Clone (Live KVM)** | `ns_alpha` bad write `[['6','101499']]` → rollback **`[['5','1500']]`** → clone `ns_staging` **`[['5','1500']]`** | Zero-copy `hard_link` CoW (`< 1 ms`), isolated from sibling `ns_beta` |
+| **`ns_0` `BACKUP_ADMIN` Profile & Redaction (Live KVM)** | `system.backup_profiles` → `encrypted='t'`, `pitr_enabled='t'`, `0` secret bytes exposed | `ZBP1` binary CRC32C (`0o600`), strictly gated to `ns_0` `PermMask::BACKUP_ADMIN` |
+| **4-Core NT-Chunk `ZBK1` Backup (`zenonctl backup --profile`)** | **`23 ms`** (`worker_threads = 4`, `24` chunks, `52,845 B → 8,394 B` = **`6.30×` Zstd + AES-256-GCM**) | Single `0o600` `.zbk` file; `nt_stage_backup_chunk_asm` (`vmovntdq` + `sfence`), `zbk_parse_footer_asm` (`31` insns unrolled `7× crc32q`) |
+| **Tamper Detection (`zenonctl backup verify`)** | 1-bit flip rejected: `corruption: chunk frame crc32c mismatch` | Verified live on KVM + 260 randomized fuzz cases (`0` panics) |
+| **Total Wipe + Offline Bare-Metal DR (`zenonctl restore`)** | **`40 ms`** (`worker_threads = 4`, `24` chunks / `24` files restored) | Fresh `zenond` recovered `ns_alpha`, `ns_beta`, `ns_staging`, `ops` RBAC & `system.backup_profiles` 100% bit-identically |
+| **In-RAM PITR & Selective `Range` Restore (DST)** | `150` seeds: `450` WAL archives, `0` disk spill; selective NS read `4,468 / 8,394 B` (`0` full reads) | Bounded RAM queue (`PitrArchiveGap` on timeout/cap), zero NVMe write amplification |

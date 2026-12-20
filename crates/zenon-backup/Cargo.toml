@@ -1,0 +1,18 @@
+[package]
+name = "zenon-backup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+zenon-storage = { workspace = true }
+zenon-tls = { workspace = true }
+zenon-wal = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+zstd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }

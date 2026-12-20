@@ -299,9 +299,18 @@ mod tests {
         assert_eq!(CtlOp::from_u16(1), Some(CtlOp::Ping));
         assert_eq!(CtlOp::from_u16(13), Some(CtlOp::Shutdown));
         assert_eq!(CtlOp::from_u16(14), Some(CtlOp::Namespaces));
+        assert_eq!(CtlOp::from_u16(15), Some(CtlOp::Backup));
+        assert_eq!(CtlOp::from_u16(16), Some(CtlOp::BackupVerify));
+        assert_eq!(CtlOp::from_u16(17), Some(CtlOp::NamespaceSnapshot));
+        assert_eq!(CtlOp::from_u16(18), Some(CtlOp::RestoreNamespace));
+        assert_eq!(CtlOp::from_u16(19), None);
         assert_eq!(CtlOp::from_u16(0), None);
         assert_eq!(CtlOp::TransferLeader.as_str(), "transfer-leader");
         assert_eq!(CtlOp::Namespaces.as_str(), "namespaces");
+        assert_eq!(CtlOp::Backup.as_str(), "backup");
+        assert_eq!(CtlOp::BackupVerify.as_str(), "backup-verify");
+        assert_eq!(CtlOp::NamespaceSnapshot.as_str(), "namespace-snapshot");
+        assert_eq!(CtlOp::RestoreNamespace.as_str(), "restore-namespace");
         assert_eq!(CtlStatus::from_u16(0), Some(CtlStatus::Ok));
         assert_eq!(CtlStatus::from_u16(5), Some(CtlStatus::Unsupported));
         assert_eq!(CtlStatus::from_u16(6), None);

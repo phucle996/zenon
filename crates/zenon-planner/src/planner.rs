@@ -68,7 +68,15 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         Statement::BindUserNamespace { .. } | Statement::UnbindUserNamespace { .. } => {
             (PermMask::USER_ADMIN, None)
         }
+        Statement::SnapshotNamespace { .. }
+        | Statement::RollbackSnapshot { .. }
+        | Statement::CloneNamespace { .. }
+        | Statement::DropSnapshot { .. } => (PermMask::CREATE_TABLE, None),
+        Statement::CreateBackupProfile { .. } | Statement::DropBackupProfile { .. } => {
+            (PermMask::BACKUP_ADMIN, None)
+        }
         Statement::ShowNamespaces
+        | Statement::ShowSnapshots { .. }
         | Statement::UseNamespace { .. }
         | Statement::ShowRoles
         | Statement::ShowUsers
@@ -181,9 +189,19 @@ pub fn plan_statement<C: CatalogProvider>(catalog: &C, stmt: &Statement) -> Resu
         | Statement::ShowNamespaces
         | Statement::UseNamespace { .. }
         | Statement::BindUserNamespace { .. }
-        | Statement::UnbindUserNamespace { .. } => Err(ZenonError::InvalidSql(
+        | Statement::UnbindUserNamespace { .. }
+        | Statement::SnapshotNamespace { .. }
+        | Statement::ShowSnapshots { .. }
+        | Statement::RollbackSnapshot { .. }
+        | Statement::CloneNamespace { .. }
+        | Statement::DropSnapshot { .. } => Err(ZenonError::InvalidSql(
             "namespace DDL statements must be executed by the namespace coordinator".into(),
         )),
+        Statement::CreateBackupProfile { .. } | Statement::DropBackupProfile { .. } => {
+            Err(ZenonError::InvalidSql(
+                "backup profile DDL statements must be executed by the backup coordinator".into(),
+            ))
+        }
     }
 }
 

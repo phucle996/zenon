@@ -23,6 +23,10 @@ pub enum CtlOp {
     WalStats = 12,
     Shutdown = 13,
     Namespaces = 14,
+    Backup = 15,
+    BackupVerify = 16,
+    NamespaceSnapshot = 17,
+    RestoreNamespace = 18,
 }
 
 impl CtlOp {
@@ -43,6 +47,10 @@ impl CtlOp {
             12 => Some(Self::WalStats),
             13 => Some(Self::Shutdown),
             14 => Some(Self::Namespaces),
+            15 => Some(Self::Backup),
+            16 => Some(Self::BackupVerify),
+            17 => Some(Self::NamespaceSnapshot),
+            18 => Some(Self::RestoreNamespace),
             _ => None,
         }
     }
@@ -64,6 +72,10 @@ impl CtlOp {
             Self::WalStats => "wal-stats",
             Self::Shutdown => "shutdown",
             Self::Namespaces => "namespaces",
+            Self::Backup => "backup",
+            Self::BackupVerify => "backup-verify",
+            Self::NamespaceSnapshot => "namespace-snapshot",
+            Self::RestoreNamespace => "restore-namespace",
         }
     }
 }

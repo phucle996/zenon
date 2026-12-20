@@ -11,5 +11,6 @@ path = "src/main.rs"
 [dependencies]
 zenon-core = { workspace = true }
 zenon-config = { workspace = true }
+zenon-backup = { workspace = true }
 zenon-transport = { workspace = true }
 serde_json = { workspace = true }

@@ -12,6 +12,7 @@ members = [
     "crates/zenon-worker",
     "crates/zenon-transport",
     "crates/zenon-storage",
+    "crates/zenon-backup",
     "crates/zenon-wire",
     "crates/zenon-server",
     "crates/zenon-ctl",
@@ -36,6 +37,7 @@ zenon-planner = { path = "crates/zenon-planner" }
 zenon-worker = { path = "crates/zenon-worker" }
 zenon-transport = { path = "crates/zenon-transport" }
 zenon-storage = { path = "crates/zenon-storage" }
+zenon-backup = { path = "crates/zenon-backup" }
 zenon-wire = { path = "crates/zenon-wire" }
 zenon-server = { path = "crates/zenon-server" }
 zenon-sim = { path = "crates/zenon-sim" }
@@ -52,6 +54,7 @@ rustls-pki-types = "1.16"
 base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+zstd = "0.13"
 
 [profile.release]
 opt-level = 3

@@ -68,10 +68,16 @@ mod tests {
             "select".into(),
             "CREATE_TABLE".into(),
             "grant_perm".into(),
+            "BACKUP_ADMIN".into(),
             "SYSTEM_ADMIN".into(),
         ])
         .unwrap();
-        assert!(m.contains_all(PermMask::SELECT | PermMask::CREATE_TABLE));
+        assert!(m.contains_all(PermMask::SELECT | PermMask::CREATE_TABLE | PermMask::BACKUP_ADMIN));
+        assert_eq!(
+            PermMask::from_name("backup_admin"),
+            Some(PermMask::BACKUP_ADMIN)
+        );
+        assert_eq!(PermMask::BACKUP_ADMIN.0, 1u64 << 41);
         assert!(!m.contains_all(PermMask::DELETE));
         assert!((PermMask::SELECT | PermMask::GRANT_PERM).is_subset_of(m));
         assert!(PermMask::from_name("NOT_A_PERM").is_none());

@@ -152,7 +152,11 @@ impl Parser {
                 | Keyword::Permissions
                 | Keyword::Namespace
                 | Keyword::Namespaces
-                | Keyword::Use => Ok(format!("{kw:?}").to_ascii_lowercase()),
+                | Keyword::Use
+                | Keyword::Snapshots
+                | Keyword::Clone
+                | Keyword::Backup
+                | Keyword::Profile => Ok(format!("{kw:?}").to_ascii_lowercase()),
                 Keyword::MaxRamMb => Ok("max_ram_mb".into()),
                 Keyword::MaxDiskMb => Ok("max_disk_mb".into()),
                 Keyword::MaxConns => Ok("max_conns".into()),
@@ -290,14 +294,50 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::Rollback) => {
                 self.advance();
+                if self.consume_kw(Keyword::Namespace) {
+                    let ns_name = self.expect_ident()?;
+                    self.expect_kw(Keyword::To)?;
+                    let snap_name = self.expect_ident()?;
+                    return Ok(Statement::RollbackSnapshot { ns_name, snap_name });
+                }
                 let _ = self.consume_kw(Keyword::Transaction) || self.consume_kw(Keyword::Work);
                 Ok(Statement::Rollback)
+            }
+            TokenKind::Keyword(Keyword::Snapshot) => {
+                self.advance();
+                self.expect_kw(Keyword::Namespace)?;
+                let ns_name = self.expect_ident()?;
+                self.expect_kw(Keyword::As)?;
+                let snap_name = self.expect_ident()?;
+                Ok(Statement::SnapshotNamespace { ns_name, snap_name })
+            }
+            TokenKind::Keyword(Keyword::Clone) => {
+                self.advance();
+                self.expect_kw(Keyword::Namespace)?;
+                let src_ns = self.expect_ident()?;
+                self.expect_kw(Keyword::From)?;
+                let snap_name = self.expect_ident()?;
+                self.expect_kw(Keyword::As)?;
+                let dst_ns = self.expect_ident()?;
+                Ok(Statement::CloneNamespace {
+                    src_ns,
+                    snap_name,
+                    dst_ns,
+                })
             }
             TokenKind::Keyword(Keyword::Set) => self.parse_set(),
             TokenKind::Keyword(Keyword::Show) => {
                 self.advance();
                 if self.consume_kw(Keyword::Namespaces) {
                     return Ok(Statement::ShowNamespaces);
+                }
+                if self.consume_kw(Keyword::Snapshots) {
+                    let ns_name = if self.consume_kw(Keyword::On) {
+                        Some(self.expect_ident()?)
+                    } else {
+                        None
+                    };
+                    return Ok(Statement::ShowSnapshots { ns_name });
                 }
                 if let TokenKind::Ident(s) = self.peek_kind() {
                     if s.eq_ignore_ascii_case("roles") {
@@ -467,6 +507,10 @@ impl Parser {
                 table,
             }));
         }
+        if self.consume_kw(Keyword::Backup) {
+            self.expect_kw(Keyword::Profile)?;
+            return self.parse_create_backup_profile();
+        }
         if self.consume_kw(Keyword::User) {
             return Ok(Statement::CreateUser(self.parse_create_user()?));
         }
@@ -520,6 +564,73 @@ impl Parser {
             max_ram_mb,
             max_disk_mb,
             max_conns,
+        })
+    }
+
+    fn parse_create_backup_profile(&mut self) -> Result<Statement> {
+        let name = self.expect_ident()?;
+        let mut target_uri = None;
+        let mut aead_key_hex = None;
+        let mut s3_access = None;
+        let mut s3_secret = None;
+        let mut s3_region = None;
+        let mut pitr_enabled = false;
+        let mut timeout_ms = None;
+
+        loop {
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("target")) {
+                self.advance();
+                target_uri = Some(self.expect_string()?);
+            } else if self.consume_kw(Keyword::Key) {
+                aead_key_hex = Some(self.expect_string()?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("s3_access"))
+            {
+                self.advance();
+                s3_access = Some(self.expect_string()?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("s3_secret"))
+            {
+                self.advance();
+                s3_secret = Some(self.expect_string()?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("s3_region"))
+            {
+                self.advance();
+                s3_region = Some(self.expect_string()?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("pitr"))
+            {
+                self.advance();
+                if self.consume_kw(Keyword::On) {
+                    pitr_enabled = true;
+                } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("off"))
+                {
+                    self.advance();
+                    pitr_enabled = false;
+                } else {
+                    return Err(ZenonError::InvalidSql("PITR requires ON or OFF".into()));
+                }
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("timeout"))
+            {
+                self.advance();
+                timeout_ms = Some(self.expect_u64()?);
+            } else {
+                break;
+            }
+        }
+
+        let Some(target_uri) = target_uri else {
+            return Err(ZenonError::InvalidSql(
+                "CREATE BACKUP PROFILE requires TARGET '<uri>'".into(),
+            ));
+        };
+
+        Ok(Statement::CreateBackupProfile {
+            name,
+            target_uri,
+            aead_key_hex,
+            s3_access,
+            s3_secret,
+            s3_region,
+            pitr_enabled,
+            timeout_ms,
         })
     }
 
@@ -814,6 +925,15 @@ impl Parser {
             };
             let name = self.expect_ident()?;
             Ok(Statement::DropIndex(DropIndexStmt { if_exists, name }))
+        } else if self.consume_kw(Keyword::Snapshot) {
+            let snap_name = self.expect_ident()?;
+            self.expect_kw(Keyword::On)?;
+            let ns_name = self.expect_ident()?;
+            Ok(Statement::DropSnapshot { ns_name, snap_name })
+        } else if self.consume_kw(Keyword::Backup) {
+            self.expect_kw(Keyword::Profile)?;
+            let name = self.expect_ident()?;
+            Ok(Statement::DropBackupProfile { name })
         } else if self.consume_kw(Keyword::User) {
             let username = self.expect_ident()?;
             Ok(Statement::DropUser { username })
@@ -842,7 +962,8 @@ impl Parser {
             }))
         } else {
             Err(ZenonError::InvalidSql(
-                "DROP requires TABLE, INDEX, NAMESPACE, ROLE, or USER".into(),
+                "DROP requires TABLE, INDEX, SNAPSHOT, BACKUP PROFILE, NAMESPACE, ROLE, or USER"
+                    .into(),
             ))
         }
     }
@@ -1587,7 +1708,11 @@ impl Parser {
                 | Keyword::Use
                 | Keyword::MaxRamMb
                 | Keyword::MaxDiskMb
-                | Keyword::MaxConns,
+                | Keyword::MaxConns
+                | Keyword::Snapshots
+                | Keyword::Clone
+                | Keyword::Backup
+                | Keyword::Profile,
             ) => {
                 let name = self.expect_ident()?;
                 if self.consume_kind(&TokenKind::Dot) {

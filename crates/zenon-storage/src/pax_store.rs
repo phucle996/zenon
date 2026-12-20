@@ -576,7 +576,7 @@ pub(crate) fn pax_file_path(dir: &Path, pax_file_id: u64) -> PathBuf {
     ))
 }
 
-fn parse_pax_file_id(name: &str) -> Option<u64> {
+pub(crate) fn parse_pax_file_id(name: &str) -> Option<u64> {
     let hex = name
         .strip_prefix(PAX_FILE_PREFIX)?
         .strip_suffix(PAX_FILE_SUFFIX)?;

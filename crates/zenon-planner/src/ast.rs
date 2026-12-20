@@ -61,6 +61,39 @@ pub enum Statement {
         ns_name: String,
         username: String,
     },
+    SnapshotNamespace {
+        ns_name: String,
+        snap_name: String,
+    },
+    ShowSnapshots {
+        ns_name: Option<String>,
+    },
+    RollbackSnapshot {
+        ns_name: String,
+        snap_name: String,
+    },
+    CloneNamespace {
+        src_ns: String,
+        snap_name: String,
+        dst_ns: String,
+    },
+    DropSnapshot {
+        ns_name: String,
+        snap_name: String,
+    },
+    CreateBackupProfile {
+        name: String,
+        target_uri: String,
+        aead_key_hex: Option<String>,
+        s3_access: Option<String>,
+        s3_secret: Option<String>,
+        s3_region: Option<String>,
+        pitr_enabled: bool,
+        timeout_ms: Option<u64>,
+    },
+    DropBackupProfile {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

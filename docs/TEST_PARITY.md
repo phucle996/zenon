@@ -189,3 +189,16 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_namespaces`)** | `+3` | Hard table/PAX/hex-dir/quota isolation (`ns_alpha.orders` vs `ns_beta.orders`), multi-namespace `alice` + zero-fallback rejection (`SQLSTATE 28P01`/`42P01`) despite `system` binding, `ns_0`-gated `system.*` views, `Dormant ↔ Active` hibernation + `<1ms` hardlink CoW + `DROP NAMESPACE` cleanup + `zenonctl namespaces` UDS | **3/3 PASS** |
 | **`zenon-sim` Theorem 17 (`phase10_namespace_scale_dst`)** | `+2` | **100,000-NS release boot in `13.99 ms`** (`6.77 MiB` `registry.bin`, `0` active PAX slots, hex bucket depth `min=1, max=2`) + **200-seed DST** (`2,400` zero-fallback binding checks, `800` quota checks, `200` hibernation + CoW snapshot cycles, `0.89s` release) | **2/2 PASS** |
 | **Workspace Total (15 Crates)** | **`147`** | **2,770+ DST/security/DER/manifest/TOML/namespace cases** + **360 Hot-vs-Cold checks** + **17 Formal Theorems** | **147/147 PASS**, **0 warnings** |
+
+---
+
+## Phase 11 Verification Addendum (Local CoW Snapshot vs Off-Node NT-Chunk `ZBK1` Backup, S3 Multipart & In-RAM PITR)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-backup`** | `+4` | `ZBP1` `ns_0` profile registry (`0o600` + redaction), multi-core NT-chunk (`vmovntdq`) Zstd + AES-256-GCM `ZBK1` single-file archive + incremental `O(Δ PAX)` + selective `Range` restore, zero-SDK AWS SigV4 S3 Multipart (`CreateMultipartUpload`/`UploadPart`/`CompleteMultipartUpload`), per-core bounded in-RAM `CoreWalArchiveQueue` PITR (`0` disk spill, retry & `PitrArchiveGap` timeout) | **4/4 PASS** (`0.03s`) |
+| **`zenon-storage` (`namespace.rs`)** | `+1` | First-class local CoW hardlink snapshots (`list_snapshots`, `<5 ms` `rollback_to_snapshot`, `<1 ms` `clone_from_snapshot`, `drop_snapshot`) | **17/17 PASS** |
+| **`zenon-planner` (`Backup/Snapshot DDL`)** | `+1` | `SNAPSHOT/ROLLBACK/CLONE/DROP SNAPSHOT`, `SHOW SNAPSHOTS`, `CREATE/DROP BACKUP PROFILE`, `PermMask::BACKUP_ADMIN` | **8/8 PASS** |
+| **`zenon-server` E2E (`e2e_backup_snapshot`)** | `+3` | Local CoW snapshot/rollback/clone isolation; `ns_0` `BACKUP_ADMIN` profile + redacted `system.backup_profiles` + 4-core `ZBK1` backup/verify/tamper-reject + total-wipe bare-metal offline DR restore; zero-SDK S3 Multipart backup + online selective single-NS `Range` restore with zero disruption to sibling namespace | **3/3 PASS** |
+| **`zenon-sim` Theorem 18 (`phase11_backup_snapshot_dst`)** | `+2` | **260 tamper/swap/wrong-key fuzz cases** (`200` `ZBK1` + `60` `ZBP1`, `0` panics, 100% rejection, live target dir untouched), incremental `13`-chunk reuse & selective `Range` (`4,468/8,394 B`, `0` full reads), **150-seed In-RAM PITR chaos + CoW snapshot DST** (`450` WAL archives, `672` timeout + `1,728` RAM-cap `PitrArchiveGap`s, `0` disk spill) | **2/2 PASS** (`0.16s`) |
+| **Workspace Total (16 Crates)** | **`158`** | **3,180+ DST/security/DER/manifest/TOML/namespace/backup fuzz cases** + **360 Hot-vs-Cold checks** + **18 Formal Theorems** | **158/158 PASS**, **0 warnings** |

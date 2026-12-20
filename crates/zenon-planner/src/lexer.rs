@@ -103,6 +103,10 @@ pub enum Keyword {
     MaxRamMb,
     MaxDiskMb,
     MaxConns,
+    Snapshots,
+    Clone,
+    Backup,
+    Profile,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -251,6 +255,10 @@ pub fn lookup_keyword(word: &str) -> Option<Keyword> {
         b"MAX_RAM_MB" => Some(Keyword::MaxRamMb),
         b"MAX_DISK_MB" => Some(Keyword::MaxDiskMb),
         b"MAX_CONNS" => Some(Keyword::MaxConns),
+        b"SNAPSHOTS" => Some(Keyword::Snapshots),
+        b"CLONE" => Some(Keyword::Clone),
+        b"BACKUP" => Some(Keyword::Backup),
+        b"PROFILE" => Some(Keyword::Profile),
         _ => None,
     }
 }

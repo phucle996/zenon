@@ -1266,3 +1266,146 @@ fn parse_namespace_ddl() {
         (PermMask::USER_ADMIN, None)
     );
 }
+
+#[test]
+fn parse_snapshot_and_backup_profile_ddl() {
+    use zenon_identity::PermMask;
+
+    let snap_ns = parse_sql("SNAPSHOT NAMESPACE prod_orders AS pre_deploy_v1").unwrap();
+    assert_eq!(
+        snap_ns,
+        Statement::SnapshotNamespace {
+            ns_name: "prod_orders".into(),
+            snap_name: "pre_deploy_v1".into(),
+        }
+    );
+    assert_eq!(
+        required_permission(&snap_ns),
+        (PermMask::CREATE_TABLE, None)
+    );
+
+    let show_all = parse_sql("SHOW SNAPSHOTS").unwrap();
+    assert_eq!(show_all, Statement::ShowSnapshots { ns_name: None });
+    assert_eq!(required_permission(&show_all), (PermMask::NONE, None));
+
+    let show_one = parse_sql("SHOW SNAPSHOTS ON prod_orders").unwrap();
+    assert_eq!(
+        show_one,
+        Statement::ShowSnapshots {
+            ns_name: Some("prod_orders".into()),
+        }
+    );
+
+    let rollback = parse_sql("ROLLBACK NAMESPACE prod_orders TO pre_deploy_v1").unwrap();
+    assert_eq!(
+        rollback,
+        Statement::RollbackSnapshot {
+            ns_name: "prod_orders".into(),
+            snap_name: "pre_deploy_v1".into(),
+        }
+    );
+    assert_eq!(
+        required_permission(&rollback),
+        (PermMask::CREATE_TABLE, None)
+    );
+    assert_eq!(parse_sql("ROLLBACK").unwrap(), Statement::Rollback);
+
+    let cloned =
+        parse_sql("CLONE NAMESPACE prod_orders FROM pre_deploy_v1 AS staging_orders").unwrap();
+    assert_eq!(
+        cloned,
+        Statement::CloneNamespace {
+            src_ns: "prod_orders".into(),
+            snap_name: "pre_deploy_v1".into(),
+            dst_ns: "staging_orders".into(),
+        }
+    );
+    assert_eq!(required_permission(&cloned), (PermMask::CREATE_TABLE, None));
+
+    let drop_snap = parse_sql("DROP SNAPSHOT pre_deploy_v1 ON prod_orders").unwrap();
+    assert_eq!(
+        drop_snap,
+        Statement::DropSnapshot {
+            ns_name: "prod_orders".into(),
+            snap_name: "pre_deploy_v1".into(),
+        }
+    );
+    assert_eq!(
+        required_permission(&drop_snap),
+        (PermMask::CREATE_TABLE, None)
+    );
+
+    let create_bp = parse_sql(
+        "CREATE BACKUP PROFILE dr_s3 TARGET 's3://bucket/zenon' KEY '00112233' S3_ACCESS 'ak' S3_SECRET 'sk' S3_REGION 'us-east-1' PITR ON TIMEOUT 15000",
+    )
+    .unwrap();
+    assert_eq!(
+        create_bp,
+        Statement::CreateBackupProfile {
+            name: "dr_s3".into(),
+            target_uri: "s3://bucket/zenon".into(),
+            aead_key_hex: Some("00112233".into()),
+            s3_access: Some("ak".into()),
+            s3_secret: Some("sk".into()),
+            s3_region: Some("us-east-1".into()),
+            pitr_enabled: true,
+            timeout_ms: Some(15000),
+        }
+    );
+    assert_eq!(
+        required_permission(&create_bp),
+        (PermMask::BACKUP_ADMIN, None)
+    );
+
+    let create_bp_local =
+        parse_sql("CREATE BACKUP PROFILE nfs_local TARGET 'file:///mnt/backups' PITR OFF").unwrap();
+    assert_eq!(
+        create_bp_local,
+        Statement::CreateBackupProfile {
+            name: "nfs_local".into(),
+            target_uri: "file:///mnt/backups".into(),
+            aead_key_hex: None,
+            s3_access: None,
+            s3_secret: None,
+            s3_region: None,
+            pitr_enabled: false,
+            timeout_ms: None,
+        }
+    );
+
+    assert!(parse_sql("CREATE BACKUP PROFILE missing_target PITR ON").is_err());
+
+    let drop_bp = parse_sql("DROP BACKUP PROFILE dr_s3").unwrap();
+    assert_eq!(
+        drop_bp,
+        Statement::DropBackupProfile {
+            name: "dr_s3".into(),
+        }
+    );
+    assert_eq!(
+        required_permission(&drop_bp),
+        (PermMask::BACKUP_ADMIN, None)
+    );
+
+    let role_stmt =
+        parse_sql("CREATE GLOBAL ROLE backup_ops LEVEL 80 WITH PERMISSIONS BACKUP_ADMIN, SELECT")
+            .unwrap();
+    match role_stmt {
+        Statement::CreateRole(ref r) => {
+            assert_eq!(r.perms, vec!["backup_admin", "select"]);
+            let mask = PermMask::parse_perm_list(&r.perms).unwrap();
+            assert_eq!(mask, PermMask::BACKUP_ADMIN | PermMask::SELECT);
+        }
+        other => panic!("expected CreateRole, got {other:?}"),
+    }
+
+    let ident_check =
+        parse_sql("SELECT snapshots, clone, backup, profile FROM system.backup_profiles").unwrap();
+    assert!(matches!(
+        ident_check,
+        Statement::Query(QueryStmt {
+            from: Some(TableRef { ref name, .. }),
+            ..
+        }) if name == "system.backup_profiles"
+    ));
+}

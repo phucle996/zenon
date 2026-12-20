@@ -119,6 +119,7 @@ impl PermMask {
     pub const RESET_PASSWORD: Self = Self(1 << 38);
     pub const VIEW_AUDIT: Self = Self(1 << 39);
     pub const USER_ADMIN: Self = Self(1 << 40);
+    pub const BACKUP_ADMIN: Self = Self(1 << 41);
 
     pub const VIEW_TOPOLOGY: Self = Self(1 << 48);
     pub const TRANSFER_LEADER: Self = Self(1 << 49);
@@ -140,7 +141,7 @@ impl PermMask {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        const TABLE: [(&str, PermMask); 36] = [
+        const TABLE: [(&str, PermMask); 37] = [
             ("NONE", PermMask::NONE),
             ("ALL", PermMask::ALL),
             ("SELECT", PermMask::SELECT),
@@ -169,6 +170,7 @@ impl PermMask {
             ("RESET_PASSWORD", PermMask::RESET_PASSWORD),
             ("VIEW_AUDIT", PermMask::VIEW_AUDIT),
             ("USER_ADMIN", PermMask::USER_ADMIN),
+            ("BACKUP_ADMIN", PermMask::BACKUP_ADMIN),
             ("VIEW_TOPOLOGY", PermMask::VIEW_TOPOLOGY),
             ("TRANSFER_LEADER", PermMask::TRANSFER_LEADER),
             ("MANAGE_REPLICAS", PermMask::MANAGE_REPLICAS),
