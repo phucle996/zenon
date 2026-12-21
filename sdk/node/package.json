@@ -1,0 +1,11 @@
+{
+  "name": "@zenon/client",
+  "version": "0.3.0",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "scripts": {
+    "build": "make",
+    "test": "node test/test_zenon.mjs"
+  }
+}

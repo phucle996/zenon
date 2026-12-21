@@ -1,0 +1,492 @@
+package zenon
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestABI(t *testing.T) {
+	if got := Version(); got != "0.3.0" {
+		t.Fatalf("Version() = %q, want %q", got, "0.3.0")
+	}
+
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	uStr := UUID("01950000-0000-7000-8000-000000000001")
+	lStr := ULID("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+	var uRaw UUIDBytes
+	var lRaw ULIDBytes
+	uRaw[0] = 0x01
+	lRaw[15] = 0x7f
+	rawBytes := []byte{1, 2, 3}
+	params, err := buildParams([]any{
+		nil,
+		true,
+		int(1),
+		int32(2),
+		int64(3),
+		float64(4.5),
+		Timestamp(5),
+		uStr,
+		lStr,
+		uRaw,
+		lRaw,
+		"hello",
+		rawBytes,
+	}, &pinner)
+	if err != nil {
+		t.Fatalf("buildParams failed: %v", err)
+	}
+	wantTags := []ColType{
+		ColNull,
+		ColBool,
+		ColInt64,
+		ColInt64,
+		ColInt64,
+		ColFloat64,
+		ColTimestamp,
+		ColUUID,
+		ColULID,
+		ColUUID,
+		ColULID,
+		ColText,
+		ColBytes,
+	}
+	if len(params) != len(wantTags) {
+		t.Fatalf("len(params) = %d, want %d", len(params), len(wantTags))
+	}
+	for i, want := range wantTags {
+		if got := ColType(params[i].tag); got != want {
+			t.Fatalf("params[%d].tag = %d, want %d", i, got, want)
+		}
+	}
+	if int(params[7].bytes_len) != len(uStr) || int(params[8].bytes_len) != len(lStr) {
+		t.Fatalf("unexpected UUID/ULID string lengths: %d %d", params[7].bytes_len, params[8].bytes_len)
+	}
+	if int(params[9].bytes_len) != 16 || int(params[10].bytes_len) != 16 {
+		t.Fatalf("unexpected UUID/ULID raw lengths: %d %d", params[9].bytes_len, params[10].bytes_len)
+	}
+	if _, err := buildParams([]any{struct{}{}}, &pinner); err == nil {
+		t.Fatal("expected error for unsupported param type")
+	}
+
+	var nilPool *Pool
+	nilPool.Close()
+	if err := nilPool.Ping(); err == nil {
+		t.Fatal("expected error from nil Pool.Ping")
+	}
+	if _, err := nilPool.Query("SELECT 1"); err == nil {
+		t.Fatal("expected error from nil Pool.Query")
+	}
+	if _, err := nilPool.QueryParams("SELECT $1", 1); err == nil {
+		t.Fatal("expected error from nil Pool.QueryParams")
+	}
+	if _, err := nilPool.ExecParams("SELECT $1", 1); err == nil {
+		t.Fatal("expected error from nil Pool.ExecParams")
+	}
+	if _, err := nilPool.Prepare("SELECT $1"); err == nil {
+		t.Fatal("expected error from nil Pool.Prepare")
+	}
+	if _, err := nilPool.BeginTx(); err == nil {
+		t.Fatal("expected error from nil Pool.BeginTx")
+	}
+
+	var nilStmt *Stmt
+	nilStmt.Close()
+	if _, err := nilStmt.Query(1); err == nil {
+		t.Fatal("expected error from nil Stmt.Query")
+	}
+
+	var nilTx *Tx
+	if err := nilTx.Rollback(); err != nil {
+		t.Fatalf("nil Tx.Rollback = %v", err)
+	}
+	if err := nilTx.Commit(); err == nil {
+		t.Fatal("expected error from nil Tx.Commit")
+	}
+	if _, err := nilTx.Query("SELECT 1"); err == nil {
+		t.Fatal("expected error from nil Tx.Query")
+	}
+	if _, err := nilTx.QueryParams("SELECT $1", 1); err == nil {
+		t.Fatal("expected error from nil Tx.QueryParams")
+	}
+	if _, err := nilTx.ExecParams("SELECT $1", 1); err == nil {
+		t.Fatal("expected error from nil Tx.ExecParams")
+	}
+	if _, err := nilTx.ExecPrepared(nil, 1); err == nil {
+		t.Fatal("expected error from nil Tx.ExecPrepared")
+	}
+
+	var nilRes *Result
+	nilRes.Close()
+	if nilRes.RowCount() != 0 || nilRes.ColCount() != 0 || nilRes.RowsAffected() != 0 || nilRes.ChunkCount() != 0 {
+		t.Fatal("expected zero counts for nil Result")
+	}
+	if nilRes.ColName(0) != "" || nilRes.ColType(0) != ColNull || !nilRes.IsNull(0, 0) {
+		t.Fatal("unexpected metadata for nil Result")
+	}
+	if _, _, err := nilRes.RawChunk(0); err == nil {
+		t.Fatal("expected error from nil Result.RawChunk")
+	}
+}
+
+func TestLiveE2E(t *testing.T) {
+	addr := os.Getenv("ZENON_ADDR")
+	if addr == "" {
+		t.Skip("ZENON_ADDR unset")
+	}
+	if got := Version(); got != "0.3.0" {
+		t.Fatalf("Version() = %q, want 0.3.0", got)
+	}
+
+	ns := os.Getenv("ZENON_NS")
+	if ns == "" {
+		ns = "default"
+	}
+	user := os.Getenv("ZENON_USER")
+	if user == "" {
+		user = "zenon"
+	}
+	pool, err := Open(Config{
+		Addr:     addr,
+		NsName:   ns,
+		User:     user,
+		Password: os.Getenv("ZENON_PASSWORD"),
+		MaxConns: 8,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+
+	ddls := []string{
+		`CREATE TABLE IF NOT EXISTS sdk_go_items (
+			id BIGSERIAL PRIMARY KEY,
+			sf SNOWFLAKE NOT NULL,
+			u7 UUID7 NOT NULL,
+			u4 UUID4 NOT NULL,
+			ul ULID NOT NULL,
+			active BOOLEAN NOT NULL,
+			score DOUBLE PRECISION,
+			label TEXT NOT NULL,
+			raw BYTEA
+		)`,
+		`CREATE TABLE IF NOT EXISTS sdk_go_audit (
+			id BIGSERIAL PRIMARY KEY,
+			item_id BIGINT NOT NULL,
+			kind TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS sdk_go_likes (
+			item_id BIGINT NOT NULL,
+			username TEXT NOT NULL,
+			PRIMARY KEY (item_id, username)
+		)`,
+	}
+	for _, ddl := range ddls {
+		if _, err := pool.Exec(ddl); err != nil {
+			t.Fatalf("DDL failed: %v", err)
+		}
+	}
+
+	runTag := fmt.Sprintf("%d", time.Now().UnixNano())
+	u7In := UUID("01950000-0000-7000-8000-000000000001")
+	ulIn := ULID("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+	rawIn := []byte{1, 2, 3}
+
+	insRes, err := pool.QueryParams(
+		`INSERT INTO sdk_go_items (sf, u7, u4, ul, active, score, label, raw)
+		 VALUES (SNOWFLAKE(), $1, UUID4(), $2, $3, $4, $5, $6)
+		 RETURNING id, sf, u7, u4, ul, active, score, label, raw`,
+		u7In, ulIn, true, 42.5, "alpha", rawIn,
+	)
+	if err != nil {
+		t.Fatalf("QueryParams insert: %v", err)
+	}
+	defer insRes.Close()
+
+	if insRes.RowCount() != 1 {
+		t.Fatalf("RowCount = %d, want 1", insRes.RowCount())
+	}
+	itemID, err := insRes.GetInt64(0, 0)
+	if err != nil || itemID < 1 {
+		t.Fatalf("itemID = %d, err = %v", itemID, err)
+	}
+	sf, err := insRes.GetInt64(0, 1)
+	if err != nil || sf <= 0 {
+		t.Fatalf("sf = %d, err = %v", sf, err)
+	}
+	gotU7, err := insRes.GetString(0, 2)
+	if err != nil || gotU7 != string(u7In) {
+		t.Fatalf("u7 = %q, want %q, err = %v", gotU7, u7In, err)
+	}
+	gotU4, err := insRes.GetString(0, 3)
+	if err != nil || len(gotU4) != 36 {
+		t.Fatalf("u4 = %q, err = %v", gotU4, err)
+	}
+	gotUL, err := insRes.GetString(0, 4)
+	if err != nil || gotUL != string(ulIn) {
+		t.Fatalf("ul = %q, want %q, err = %v", gotUL, ulIn, err)
+	}
+	gotActive, err := insRes.GetBool(0, 5)
+	if err != nil || !gotActive {
+		t.Fatalf("active = %v, err = %v", gotActive, err)
+	}
+	gotScore, err := insRes.GetFloat64(0, 6)
+	if err != nil || gotScore != 42.5 {
+		t.Fatalf("score = %v, err = %v", gotScore, err)
+	}
+	gotLabel, err := insRes.GetString(0, 7)
+	if err != nil || gotLabel != "alpha" {
+		t.Fatalf("label = %q, err = %v", gotLabel, err)
+	}
+	gotRaw, err := insRes.GetBytes(0, 8)
+	if err != nil || !bytes.Equal(gotRaw, rawIn) {
+		t.Fatalf("raw = %v, err = %v", gotRaw, err)
+	}
+	if insRes.ChunkCount() < 1 {
+		t.Fatalf("ChunkCount = %d, want >= 1", insRes.ChunkCount())
+	}
+	chunk, _, err := insRes.RawChunk(0)
+	if err != nil || len(chunk) == 0 {
+		t.Fatalf("RawChunk len = %d, err = %v", len(chunk), err)
+	}
+
+	nullRes, err := pool.QueryParams(
+		`INSERT INTO sdk_go_items (sf, u7, u4, ul, active, score, label, raw)
+		 VALUES (SNOWFLAKE(), UUID7(), UUID4(), ULID(), FALSE, $1, $2, $3)
+		 RETURNING id, score, raw`,
+		nil, "nullable", nil,
+	)
+	if err != nil {
+		t.Fatalf("QueryParams null insert: %v", err)
+	}
+	if !nullRes.IsNull(0, 1) || !nullRes.IsNull(0, 2) {
+		nullRes.Close()
+		t.Fatal("expected NULL score and raw")
+	}
+	nullRes.Close()
+
+	stmt, err := pool.Prepare("SELECT id, label, score FROM sdk_go_items WHERE id = $1")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	defer stmt.Close()
+	selRes, err := stmt.Query(itemID)
+	if err != nil {
+		t.Fatalf("Stmt.Query: %v", err)
+	}
+	selLabel, err := selRes.GetString(0, 1)
+	selRes.Close()
+	if err != nil || selLabel != "alpha" {
+		t.Fatalf("selLabel = %q, err = %v", selLabel, err)
+	}
+
+	wcteRes, err := pool.QueryParams(
+		`WITH ins AS (
+			INSERT INTO sdk_go_items (sf, u7, u4, ul, active, score, label, raw)
+			VALUES (SNOWFLAKE(), UUID7(), UUID4(), ULID(), TRUE, 9.5, $1, NULL)
+			RETURNING id, label
+		 ), aud AS (
+			INSERT INTO sdk_go_audit (item_id, kind)
+			SELECT id, 'created' FROM ins RETURNING id
+		 )
+		 SELECT id, label FROM ins`,
+		"wcte_post",
+	)
+	if err != nil {
+		t.Fatalf("wCTE: %v", err)
+	}
+	wcteID, err := wcteRes.GetInt64(0, 0)
+	if err != nil {
+		wcteRes.Close()
+		t.Fatalf("wcteID: %v", err)
+	}
+	wcteLabel, err := wcteRes.GetString(0, 1)
+	wcteRes.Close()
+	if err != nil || wcteLabel != "wcte_post" {
+		t.Fatalf("wcteLabel = %q, err = %v", wcteLabel, err)
+	}
+	audCnt := queryCount(t, pool, "SELECT COUNT(*) FROM sdk_go_audit WHERE item_id = $1", wcteID)
+	if audCnt != 1 {
+		t.Fatalf("wCTE audit count = %d, want 1", audCnt)
+	}
+
+	toggleSQL := `WITH del AS (
+			DELETE FROM sdk_go_likes WHERE item_id = $1 AND username = $2 RETURNING item_id
+		), ins AS (
+			INSERT INTO sdk_go_likes (item_id, username)
+			SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM del) RETURNING item_id
+		), aud AS (
+			INSERT INTO sdk_go_audit (item_id, kind)
+			SELECT item_id, 'like' FROM ins RETURNING id
+		)
+		SELECT EXISTS (SELECT 1 FROM ins) AS liked`
+	t1, err := pool.QueryParams(toggleSQL, wcteID, "alice")
+	if err != nil {
+		t.Fatalf("toggle 1: %v", err)
+	}
+	liked1, err := t1.GetBool(0, 0)
+	t1.Close()
+	if err != nil || !liked1 {
+		t.Fatalf("liked1 = %v, err = %v", liked1, err)
+	}
+	t2, err := pool.QueryParams(toggleSQL, wcteID, "alice")
+	if err != nil {
+		t.Fatalf("toggle 2: %v", err)
+	}
+	liked2, err := t2.GetBool(0, 0)
+	t2.Close()
+	if err != nil || liked2 {
+		t.Fatalf("liked2 = %v, err = %v", liked2, err)
+	}
+	if got := queryCount(t, pool, "SELECT COUNT(*) FROM sdk_go_audit WHERE item_id = $1 AND kind = 'like'", wcteID); got != 1 {
+		t.Fatalf("like audit count = %d, want 1", got)
+	}
+
+	rbKind := "rb_" + runTag
+	txRB, err := pool.BeginTx()
+	if err != nil {
+		t.Fatalf("BeginTx rb: %v", err)
+	}
+	rbRes, err := txRB.QueryParams("INSERT INTO sdk_go_audit (item_id, kind) VALUES ($1, $2) RETURNING id", wcteID, rbKind)
+	if err != nil {
+		_ = txRB.Rollback()
+		t.Fatalf("txRB.QueryParams: %v", err)
+	}
+	rbRes.Close()
+	if err := txRB.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if got := queryCount(t, pool, "SELECT COUNT(*) FROM sdk_go_audit WHERE kind = $1", rbKind); got != 0 {
+		t.Fatalf("rolled back count = %d, want 0", got)
+	}
+
+	cmKind := "cm_" + runTag
+	txCM, err := pool.BeginTx()
+	if err != nil {
+		t.Fatalf("BeginTx cm: %v", err)
+	}
+	if _, err := txCM.ExecParams("INSERT INTO sdk_go_audit (item_id, kind) VALUES ($1, $2)", wcteID, cmKind); err != nil {
+		_ = txCM.Rollback()
+		t.Fatalf("txCM.ExecParams: %v", err)
+	}
+	if err := txCM.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if got := queryCount(t, pool, "SELECT COUNT(*) FROM sdk_go_audit WHERE kind = $1", cmKind); got != 1 {
+		t.Fatalf("committed count = %d, want 1", got)
+	}
+
+	roUser := os.Getenv("ZENON_RO_USER")
+	roPass := os.Getenv("ZENON_RO_PASSWORD")
+	if roUser != "" && roPass != "" {
+		roPool, err := Open(Config{
+			Addr:     addr,
+			NsName:   ns,
+			User:     roUser,
+			Password: roPass,
+			MaxConns: 2,
+		})
+		if err != nil {
+			t.Fatalf("Open RO: %v", err)
+		}
+		defer roPool.Close()
+		_, err = roPool.Query("INSERT INTO sdk_go_audit (item_id, kind) VALUES (1, 'deny')")
+		var zerr *Error
+		if !errors.As(err, &zerr) || zerr.Status != StatusPermissionDenied {
+			t.Fatalf("expected StatusPermissionDenied, got %v", err)
+		}
+	}
+
+	concKind := "conc_" + runTag
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := range 8 {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for i := range 5 {
+				r, err := pool.QueryParams(
+					"INSERT INTO sdk_go_audit (item_id, kind) VALUES ($1, $2) RETURNING id",
+					int64(gid*100+i), concKind,
+				)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				rc := r.RowCount()
+				r.Close()
+				if rc != 1 {
+					errCh <- fmt.Errorf("row count = %d, want 1", rc)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent insert failed: %v", err)
+	}
+	if got := queryCount(t, pool, "SELECT COUNT(*) FROM sdk_go_audit WHERE kind = $1", concKind); got != 40 {
+		t.Fatalf("concurrent count = %d, want 40", got)
+	}
+
+	sqliPayload := "'; DROP TABLE sdk_go_items; --"
+	sqliRes, err := pool.QueryParams(
+		`INSERT INTO sdk_go_items (sf, u7, u4, ul, active, score, label, raw)
+		 VALUES (SNOWFLAKE(), UUID7(), UUID4(), ULID(), TRUE, 1.0, $1, NULL)
+		 RETURNING label`,
+		sqliPayload,
+	)
+	if err != nil {
+		t.Fatalf("SQLi payload insert failed: %v", err)
+	}
+	gotSQLiLabel, err := sqliRes.GetString(0, 0)
+	sqliRes.Close()
+	if err != nil || gotSQLiLabel != sqliPayload {
+		t.Fatalf("SQLi roundtrip = %q, want %q, err = %v", gotSQLiLabel, sqliPayload, err)
+	}
+	tautRes, err := pool.QueryParams(
+		"SELECT id FROM sdk_go_items WHERE label = $1",
+		"alpha' OR '1'='1",
+	)
+	if err != nil {
+		t.Fatalf("tautology query failed: %v", err)
+	}
+	tautCount := tautRes.RowCount()
+	tautRes.Close()
+	if tautCount != 0 {
+		t.Fatalf("tautology row count = %d, want 0", tautCount)
+	}
+	if _, err := pool.Query("SELECT 1; DROP TABLE sdk_go_items"); err == nil {
+		t.Fatal("expected stacked multi-statement query to return error")
+	}
+	if got := queryCount(t, pool, "SELECT COUNT(*) FROM sdk_go_items"); got < 1 {
+		t.Fatalf("sdk_go_items count = %d, want >= 1", got)
+	}
+}
+
+func queryCount(t *testing.T, pool *Pool, sql string, args ...any) int64 {
+	t.Helper()
+	res, err := pool.QueryParams(sql, args...)
+	if err != nil {
+		t.Fatalf("queryCount %q: %v", sql, err)
+	}
+	defer res.Close()
+	n, err := res.GetInt64(0, 0)
+	if err != nil {
+		t.Fatalf("queryCount GetInt64: %v", err)
+	}
+	return n
+}

@@ -17,7 +17,8 @@ pub use conn::{
     zenon_pool_connect, zenon_pool_ping, zenon_tx_begin, zenon_tx_commit, zenon_tx_rollback,
 };
 pub use query::{
-    zenon_exec_prepared, zenon_prepare, zenon_query, zenon_tx_exec_prepared, zenon_tx_query,
+    zenon_exec_prepared, zenon_prepare, zenon_query, zenon_query_params, zenon_tx_exec_prepared,
+    zenon_tx_query, zenon_tx_query_params,
 };
 pub use result::{
     zenon_result_chunk_count, zenon_result_chunk_raw, zenon_result_col_count,
@@ -204,6 +205,13 @@ pub(crate) fn read_req_cstr(ptr: *const c_char, field: &str) -> Result<String, Z
         )
     })?;
     Ok(s.to_owned())
+}
+
+const SDK_VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zenon_sdk_version() -> *const c_char {
+    SDK_VERSION_CSTR.as_ptr().cast::<c_char>()
 }
 
 #[unsafe(no_mangle)]

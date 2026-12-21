@@ -4,7 +4,7 @@ import ctypes
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple, Union
 
 ZENON_OK = 0
 ZENON_INVALID_ARG = 1
@@ -31,6 +31,16 @@ class ZenonError(RuntimeError):
         super().__init__(f"zenon error ({status}): {message}")
         self.status = status
         self.message = message
+
+
+@dataclass(frozen=True)
+class UUID:
+    value: Union[str, bytes]
+
+
+@dataclass(frozen=True)
+class ULID:
+    value: Union[str, bytes]
 
 
 class _CZenonConfig(ctypes.Structure):
@@ -86,6 +96,8 @@ def _load_library() -> ctypes.CDLL:
     if lib is None:
         raise OSError(f"unable to load libzenon.so: {last_err}")
 
+    lib.zenon_sdk_version.argtypes = []
+    lib.zenon_sdk_version.restype = ctypes.c_char_p
     lib.zenon_last_error.argtypes = []
     lib.zenon_last_error.restype = ctypes.c_char_p
 
@@ -98,6 +110,14 @@ def _load_library() -> ctypes.CDLL:
 
     lib.zenon_query.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.zenon_query.restype = ctypes.c_int32
+    lib.zenon_query_params.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_CZenonParam),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.zenon_query_params.restype = ctypes.c_int32
     lib.zenon_prepare.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.zenon_prepare.restype = ctypes.c_int32
     lib.zenon_stmt_close.argtypes = [ctypes.c_void_p]
@@ -115,6 +135,14 @@ def _load_library() -> ctypes.CDLL:
     lib.zenon_tx_begin.restype = ctypes.c_int32
     lib.zenon_tx_query.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.zenon_tx_query.restype = ctypes.c_int32
+    lib.zenon_tx_query_params.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(_CZenonParam),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.zenon_tx_query_params.restype = ctypes.c_int32
     lib.zenon_tx_exec_prepared.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -188,6 +216,11 @@ def _load_library() -> ctypes.CDLL:
     return lib
 
 
+def version() -> str:
+    raw = _load_library().zenon_sdk_version()
+    return raw.decode("utf-8") if raw else ""
+
+
 def _check_status(lib: ctypes.CDLL, status: int) -> None:
     if status != ZENON_OK:
         raw = lib.zenon_last_error()
@@ -218,6 +251,20 @@ def _encode_params(params: Sequence[Any]) -> Tuple[Any, int, list]:
         elif isinstance(val, float):
             p.tag = COL_FLOAT64
             p.f64_val = val
+        elif isinstance(val, UUID):
+            raw = val.value.encode("utf-8") if isinstance(val.value, str) else bytes(val.value)
+            buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
+            p.tag = COL_UUID
+            p.bytes_ptr = buf
+            p.bytes_len = len(raw)
+            keepalive.append(buf)
+        elif isinstance(val, ULID):
+            raw = val.value.encode("utf-8") if isinstance(val.value, str) else bytes(val.value)
+            buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
+            p.tag = COL_ULID
+            p.bytes_ptr = buf
+            p.bytes_len = len(raw)
+            keepalive.append(buf)
         elif isinstance(val, str):
             raw = val.encode("utf-8")
             buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
@@ -324,6 +371,37 @@ class Result:
     def get_str(self, row_idx: int, col_idx: int) -> str:
         return self.get_bytes(row_idx, col_idx).decode("utf-8")
 
+    def get_value(self, row_idx: int, col_idx: int) -> Any:
+        if self.is_null(row_idx, col_idx):
+            return None
+        col_type = self.col_type(col_idx)
+        if col_type == COL_NULL:
+            return None
+        if col_type == COL_BOOL:
+            return self.get_bool(row_idx, col_idx)
+        if col_type in (COL_INT64, COL_TIMESTAMP):
+            return self.get_i64(row_idx, col_idx)
+        if col_type == COL_FLOAT64:
+            return self.get_f64(row_idx, col_idx)
+        if col_type in (COL_TEXT, COL_UUID, COL_ULID):
+            return self.get_str(row_idx, col_idx)
+        return self.get_bytes(row_idx, col_idx)
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        ncols = self.col_count
+        return [
+            tuple(self.get_value(r, c) for c in range(ncols))
+            for r in range(self.row_count)
+        ]
+
+    def rows(self) -> list[dict[str, Any]]:
+        ncols = self.col_count
+        names = [self.col_name(c) or f"col_{c}" for c in range(ncols)]
+        return [
+            {names[c]: self.get_value(r, c) for c in range(ncols)}
+            for r in range(self.row_count)
+        ]
+
     def raw_chunk(self, chunk_idx: int) -> Tuple[bytes, bool]:
         ptr = ctypes.POINTER(ctypes.c_uint8)()
         length = ctypes.c_size_t()
@@ -377,11 +455,22 @@ class Tx:
         self._lib = lib
         self._ptr = ptr
 
-    def query(self, sql: str) -> Result:
+    def query(self, sql: str, params: Optional[Sequence[Any]] = None) -> Result:
+        if params is not None:
+            return self.query_params(sql, params)
         out = ctypes.c_void_p()
         _check_status(
             self._lib,
             self._lib.zenon_tx_query(self._ptr, sql.encode("utf-8"), ctypes.byref(out)),
+        )
+        return Result(self._lib, out)
+
+    def query_params(self, sql: str, params: Sequence[Any]) -> Result:
+        arr, n, _keep = _encode_params(params)
+        out = ctypes.c_void_p()
+        _check_status(
+            self._lib,
+            self._lib.zenon_tx_query_params(self._ptr, sql.encode("utf-8"), arr, n, ctypes.byref(out)),
         )
         return Result(self._lib, out)
 
@@ -457,11 +546,22 @@ class Pool:
     def ping(self) -> None:
         _check_status(self._lib, self._lib.zenon_pool_ping(self._ptr))
 
-    def query(self, sql: str) -> Result:
+    def query(self, sql: str, params: Optional[Sequence[Any]] = None) -> Result:
+        if params is not None:
+            return self.query_params(sql, params)
         out = ctypes.c_void_p()
         _check_status(
             self._lib,
             self._lib.zenon_query(self._ptr, sql.encode("utf-8"), ctypes.byref(out)),
+        )
+        return Result(self._lib, out)
+
+    def query_params(self, sql: str, params: Sequence[Any]) -> Result:
+        arr, n, _keep = _encode_params(params)
+        out = ctypes.c_void_p()
+        _check_status(
+            self._lib,
+            self._lib.zenon_query_params(self._ptr, sql.encode("utf-8"), arr, n, ctypes.byref(out)),
         )
         return Result(self._lib, out)
 
@@ -494,6 +594,8 @@ __all__ = [
     "Result",
     "Stmt",
     "Tx",
+    "ULID",
+    "UUID",
     "ZENON_AUTH_FAILED",
     "ZENON_CORRUPTION",
     "ZENON_INTERNAL",
@@ -503,4 +605,5 @@ __all__ = [
     "ZENON_OK",
     "ZENON_PERMISSION_DENIED",
     "ZenonError",
+    "version",
 ]

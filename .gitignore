@@ -8,4 +8,9 @@ zenon_data/
 perf.data*
 .DS_Store
 sdk/c/test_zenon_c
+sdk/cpp/test_zenon_cpp
+sdk/node/build/
+sdk/java/build/
+sdk/zig/zig-out/
+sdk/zig/.zig-cache/
 **/__pycache__/

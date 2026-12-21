@@ -10,6 +10,8 @@ pub use result::{QueryResult, RawChunk, decode_raw_chunk, decode_raw_chunks};
 pub use zenon_core::{Result, ZenonError};
 pub use zenon_transport::{WireColDesc, WireColType, WireValue};
 
+pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};

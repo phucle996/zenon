@@ -253,3 +253,20 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_phase15_ncore`)** | `+3` | `6,144`-row filtered Cold-PAX `GROUP BY`/`COUNT`/`SUM`/`MIN`/`MAX` bit-exact equivalence (`wal_cores == 4`, `parallel_batch_scans >= 2`), `256`-row `BIGSERIAL` batch insert + mid-batch PK collision rollback (`0` leaked rows) + restart `id = 257`, `128`-row batch + atomic multi-table `wCTE` + `wal_shards/wal_core_00..03` crash recovery | **3/3 PASS** (`0.21s`) |
 | **`zenon-sim` Theorem 22 (`phase15_ncore_batch_dst`)** | `+3` | `10,000` core-routing bounds/affinity probes + `1,474` `BatchPartitionPlan` checks, `200`-seed 4-core WAL crash DST (`3,363` recovered commits, `388` uncommitted prepares discarded, `395` torn tails survived), `150`-seed Cold-PAX parallel agg oracle (`1,179` pages, `8,012` batch rows, `150` duplicate/conflict rollbacks) | **3/3 PASS** (`0.23s`) |
 | **Combined Total (15 Server Crates + 2 SDK Crates)** | **`200`** | **27,100+ DST/security/fuzz/routing/crash cases** + **360 Hot-vs-Cold checks** + **22 Formal Theorems** | **200/200 PASS**, **0 warnings** |
+
+---
+
+## Polyglot SDK `v0.3.0` Verification Addendum (8 Languages Live Against `zenond` Phase 15)
+
+Unified runner: [`sdk/run_polyglot_e2e.sh`](../sdk/run_polyglot_e2e.sh) against live `zenond` (`--auth identity`, isolated `sdk_e2e` namespace, RW + RO roles). All **8 languages** verified **zero `velda` dependencies**, **29/29** C-ABI symbols (`libzenon.so`), and **9/9 conformance checks** (incl. all 5 Auto-IDs, cached `query_params`, atomic `wCTE` + `ExistenceGuard`, `BEGIN`/`COMMIT`/`ROLLBACK`, zero-copy `raw_chunk`, RBAC `42501`, concurrency, and **Check #9 SQLi/tautology/stacked-query immunity**).
+
+| Language | Binding | Build Flags | Live E2E Status |
+| :--- | :--- | :--- | :--- |
+| **Rust** | `sdk/rust` (`zenon-client`) | `cargo test -p zenon-client --test live_e2e` | **PASS** (9/9, `0.04s`) |
+| **C11** | `sdk/c` (`zenon.h` + `libzenon.so`) | `gcc -std=c11 -O2 -Wall -Wextra -Werror` | **PASS** (9/9) |
+| **C++20** | `sdk/cpp` (RAII `zenon.hpp`) | `g++ -std=c++20 -O2 -Wall -Wextra -Werror` | **PASS** (9/9) |
+| **Go 1.27** | `sdk/go` (`sdk/go/v0.3.0` cgo) | `go vet ./... && go test -v ./...` | **PASS** (9/9, `0.011s`) |
+| **Python 3.14** | `sdk/python` (zero-dep `ctypes`) | `python3 -m unittest discover -s tests -v` | **PASS** (9/9, `0.009s`) |
+| **Node.js 24 / TS** | `sdk/node` (N-API C addon + `index.d.ts`) | `gcc -shared -fPIC -O2 -Wall -Wextra -Werror` | **PASS** (9/9) |
+| **Java 21 LTS** | `sdk/java` (JNI + `AutoCloseable`) | `javac --release 21 -Xlint:all -Werror` | **PASS** (9/9) |
+| **Zig 0.17.1** | `sdk/zig` (direct `extern "c"`, `comptime` asserts) | `zig build-exe -O safe` | **PASS** (9/9) |

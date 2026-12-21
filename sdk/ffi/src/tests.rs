@@ -21,7 +21,20 @@ fn ffi_null_safety_and_last_error() {
 
         assert_eq!(zenon_pool_ping(ptr::null_mut()), ZenonStatus::InvalidArg);
         assert_eq!(
+            CStr::from_ptr(zenon_sdk_version()).to_str().unwrap(),
+            "0.3.0"
+        );
+        assert_eq!(
             zenon_query(ptr::null_mut(), ptr::null(), ptr::null_mut()),
+            ZenonStatus::InvalidArg
+        );
+        let mut out_res: *mut ZenonResult = ptr::null_mut();
+        assert_eq!(
+            zenon_query_params(ptr::null_mut(), ptr::null(), ptr::null(), 0, &mut out_res),
+            ZenonStatus::InvalidArg
+        );
+        assert_eq!(
+            zenon_tx_query_params(ptr::null_mut(), ptr::null(), ptr::null(), 0, &mut out_res),
             ZenonStatus::InvalidArg
         );
         assert_eq!(zenon_result_chunk_count(ptr::null()), 0);

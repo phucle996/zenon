@@ -344,3 +344,121 @@ pub unsafe extern "C" fn zenon_tx_exec_prepared(
         }
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zenon_query_params(
+    pool: *mut ZenonPool,
+    sql: *const c_char,
+    params: *const ZenonParam,
+    param_count: usize,
+    out_res: *mut *mut ZenonResult,
+) -> ZenonStatus {
+    guard_status(|| {
+        if out_res.is_null() {
+            return fail(ZenonStatus::InvalidArg, "out_res must not be null");
+        }
+        // SAFETY: `out_res` was verified non-null above.
+        unsafe {
+            *out_res = ptr::null_mut();
+        }
+        if pool.is_null() {
+            return fail(ZenonStatus::InvalidArg, "pool must not be null");
+        }
+        let sql_str = match read_req_cstr(sql, "sql") {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        let wire_params = match decode_ffi_params(params, param_count) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        // SAFETY: `pool` was verified non-null above.
+        let p = unsafe { &*pool };
+        match p.inner.query_params(&sql_str, &wire_params) {
+            Ok(res) => {
+                clear_last_error();
+                let handle = Box::new(ZenonResult::from_query_result(res));
+                // SAFETY: `out_res` was verified non-null above.
+                unsafe {
+                    *out_res = Box::into_raw(handle);
+                }
+                ZenonStatus::Ok
+            }
+            Err(e) => map_error(&e),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zenon_tx_query_params(
+    tx: *mut ZenonTx,
+    sql: *const c_char,
+    params: *const ZenonParam,
+    param_count: usize,
+    out_res: *mut *mut ZenonResult,
+) -> ZenonStatus {
+    guard_status(|| {
+        if out_res.is_null() {
+            return fail(ZenonStatus::InvalidArg, "out_res must not be null");
+        }
+        // SAFETY: `out_res` was verified non-null above.
+        unsafe {
+            *out_res = ptr::null_mut();
+        }
+        if tx.is_null() {
+            return fail(ZenonStatus::InvalidArg, "tx must not be null");
+        }
+        let sql_str = match read_req_cstr(sql, "sql") {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        let wire_params = match decode_ffi_params(params, param_count) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        // SAFETY: `tx` was verified non-null above and caller provides exclusive access.
+        let t = unsafe { &mut *tx };
+        let Some(conn) = t.conn.as_mut() else {
+            return fail(ZenonStatus::InvalidArg, "transaction already closed");
+        };
+        let stmt_id = match conn.prepare(&sql_str) {
+            Ok(info) => info.stmt_id,
+            Err(e) => return map_error(&e),
+        };
+        let res = match conn.exec_prepared_tx(t.tx_id, stmt_id, &wire_params) {
+            Err(e) => {
+                let stale = matches!(
+                    &e,
+                    zenon_client::ZenonError::NotFound(msg)
+                    | zenon_client::ZenonError::WireProtocol(msg)
+                    if {
+                        let lower = msg.to_ascii_lowercase();
+                        lower.contains("statement") || lower.contains("stmt")
+                    }
+                );
+                if stale {
+                    conn.stmt_cache.remove(&sql_str);
+                    match conn.prepare(&sql_str) {
+                        Ok(info) => conn.exec_prepared_tx(t.tx_id, info.stmt_id, &wire_params),
+                        Err(prep_err) => Err(prep_err),
+                    }
+                } else {
+                    Err(e)
+                }
+            }
+            ok => ok,
+        };
+        match res {
+            Ok(qr) => {
+                clear_last_error();
+                let handle = Box::new(ZenonResult::from_query_result(qr));
+                // SAFETY: `out_res` was verified non-null above.
+                unsafe {
+                    *out_res = Box::into_raw(handle);
+                }
+                ZenonStatus::Ok
+            }
+            Err(e) => map_error(&e),
+        }
+    })
+}

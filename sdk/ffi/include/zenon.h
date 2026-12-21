@@ -60,6 +60,7 @@ typedef struct ZenonStmt ZenonStmt;
 typedef struct ZenonTx ZenonTx;
 typedef struct ZenonResult ZenonResult;
 
+const char *zenon_sdk_version(void);
 const char *zenon_last_error(void);
 
 ZenonStatus zenon_pool_connect(const ZenonConfig *cfg, ZenonPool **out_pool);
@@ -67,6 +68,13 @@ void zenon_pool_close(ZenonPool *pool);
 ZenonStatus zenon_pool_ping(ZenonPool *pool);
 
 ZenonStatus zenon_query(ZenonPool *pool, const char *sql, ZenonResult **out_res);
+ZenonStatus zenon_query_params(
+    ZenonPool *pool,
+    const char *sql,
+    const ZenonParam *params,
+    size_t param_count,
+    ZenonResult **out_res
+);
 ZenonStatus zenon_prepare(ZenonPool *pool, const char *sql, ZenonStmt **out_stmt);
 void zenon_stmt_close(ZenonStmt *stmt);
 ZenonStatus zenon_exec_prepared(
@@ -79,6 +87,13 @@ ZenonStatus zenon_exec_prepared(
 
 ZenonStatus zenon_tx_begin(ZenonPool *pool, ZenonTx **out_tx);
 ZenonStatus zenon_tx_query(ZenonTx *tx, const char *sql, ZenonResult **out_res);
+ZenonStatus zenon_tx_query_params(
+    ZenonTx *tx,
+    const char *sql,
+    const ZenonParam *params,
+    size_t param_count,
+    ZenonResult **out_res
+);
 ZenonStatus zenon_tx_exec_prepared(
     ZenonTx *tx,
     const ZenonStmt *stmt,

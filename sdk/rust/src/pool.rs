@@ -33,6 +33,7 @@ pub struct ZenonPool {
     core_pool: CorePool<ZenonPoolKey, ZenonConn>,
     state: Mutex<PoolEndpointState>,
     stmt_sql: Mutex<HashMap<u32, String>>,
+    stmt_by_sql: Mutex<HashMap<String, PreparedStmt>>,
 }
 
 impl ZenonPool {
@@ -77,6 +78,7 @@ impl ZenonPool {
                 closed: false,
             }),
             stmt_sql: Mutex::new(HashMap::new()),
+            stmt_by_sql: Mutex::new(HashMap::new()),
         })
     }
 
@@ -162,6 +164,14 @@ impl ZenonPool {
 
         if identity_changed {
             self.core_pool.poison_matching(|_| true);
+            self.stmt_sql
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.stmt_by_sql
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         } else if topo_changed {
             self.core_pool
                 .poison_matching(|k| k.topology_epoch < new_topo);
@@ -214,20 +224,44 @@ impl ZenonPool {
         res
     }
 
+    pub(crate) fn is_stale_stmt_error(err: &ZenonError) -> bool {
+        match err {
+            ZenonError::NotFound(msg) | ZenonError::WireProtocol(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("statement") || lower.contains("stmt")
+            }
+            _ => false,
+        }
+    }
+
     pub fn prepare(&self, sql: &str) -> Result<PreparedStmt> {
+        if let Some(cached) = self
+            .stmt_by_sql
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(sql)
+            .cloned()
+        {
+            return Ok(cached);
+        }
         let mut conn = self.acquire()?;
         let info_res = conn.prepare(sql);
         self.release(conn);
         let info = info_res?;
+        let stmt = PreparedStmt {
+            stmt_id: info.stmt_id,
+            param_count: info.param_count,
+            columns: info.columns,
+        };
         self.stmt_sql
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(info.stmt_id, sql.to_owned());
-        Ok(PreparedStmt {
-            stmt_id: info.stmt_id,
-            param_count: info.param_count,
-            columns: info.columns,
-        })
+        self.stmt_by_sql
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sql.to_owned(), stmt.clone());
+        Ok(stmt)
     }
 
     pub fn exec_prepared(&self, stmt: &PreparedStmt, params: &[WireValue]) -> Result<QueryResult> {
@@ -240,6 +274,33 @@ impl ZenonPool {
             }
         };
         let res = conn.exec_prepared(stmt_id, params);
+        self.release(conn);
+        res
+    }
+
+    pub fn query_params(&self, sql: &str, params: &[WireValue]) -> Result<QueryResult> {
+        let mut conn = self.acquire()?;
+        let stmt_id = match conn.prepare(sql) {
+            Ok(info) => info.stmt_id,
+            Err(e) => {
+                self.release(conn);
+                return Err(e);
+            }
+        };
+        let res = match conn.exec_prepared(stmt_id, params) {
+            Err(ref e) if Self::is_stale_stmt_error(e) => {
+                conn.stmt_cache.remove(sql);
+                self.stmt_by_sql
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .remove(sql);
+                match conn.prepare(sql) {
+                    Ok(info) => conn.exec_prepared(info.stmt_id, params),
+                    Err(prep_err) => Err(prep_err),
+                }
+            }
+            other => other,
+        };
         self.release(conn);
         res
     }
@@ -311,6 +372,22 @@ impl<'a> ZenonTx<'a> {
             .as_mut()
             .ok_or_else(|| ZenonError::TxAborted("transaction already closed".into()))?;
         conn.query_tx(self.tx_id, sql)
+    }
+
+    pub fn query_params(&mut self, sql: &str, params: &[WireValue]) -> Result<QueryResult> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| ZenonError::TxAborted("transaction already closed".into()))?;
+        let stmt_id = conn.prepare(sql)?.stmt_id;
+        match conn.exec_prepared_tx(self.tx_id, stmt_id, params) {
+            Err(e) if ZenonPool::is_stale_stmt_error(&e) => {
+                conn.stmt_cache.remove(sql);
+                let new_id = conn.prepare(sql)?.stmt_id;
+                conn.exec_prepared_tx(self.tx_id, new_id, params)
+            }
+            other => other,
+        }
     }
 
     pub fn exec_prepared(

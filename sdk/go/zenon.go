@@ -2,7 +2,7 @@ package zenon
 
 /*
 #cgo CFLAGS: -I${SRCDIR}
-#cgo LDFLAGS: -L${SRCDIR}/../target/release -L/usr/local/lib -lzenon -Wl,-rpath,/usr/local/lib
+#cgo LDFLAGS: -L${SRCDIR}/../target/release -L/usr/local/lib -lzenon -Wl,-rpath,${SRCDIR}/../target/release -Wl,-rpath,/usr/local/lib
 #include <stdlib.h>
 #include "zenon.h"
 */
@@ -49,6 +49,10 @@ type Error struct {
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("zenon error (%d): %s", e.Status, e.Message)
+}
+
+func Version() string {
+	return C.GoString(C.zenon_sdk_version())
 }
 
 func statusErr(st C.ZenonStatus) error {
@@ -161,6 +165,39 @@ func (p *Pool) Exec(sql string) (uint64, error) {
 	return res.RowsAffected(), nil
 }
 
+func (p *Pool) QueryParams(sql string, args ...any) (*Result, error) {
+	if p == nil || p.ptr == nil {
+		return nil, errors.New("zenon: pool is closed")
+	}
+	cs := C.CString(sql)
+	defer C.free(unsafe.Pointer(cs))
+
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	params, err := buildParams(args, &pinner)
+	if err != nil {
+		return nil, err
+	}
+	var paramPtr *C.ZenonParam
+	if len(params) > 0 {
+		paramPtr = &params[0]
+	}
+	var out *C.ZenonResult
+	if err := statusErr(C.zenon_query_params(p.ptr, cs, paramPtr, C.size_t(len(params)), &out)); err != nil {
+		return nil, err
+	}
+	return &Result{ptr: out}, nil
+}
+
+func (p *Pool) ExecParams(sql string, args ...any) (uint64, error) {
+	res, err := p.QueryParams(sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Close()
+	return res.RowsAffected(), nil
+}
+
 func (p *Pool) Prepare(sql string) (*Stmt, error) {
 	if p == nil || p.ptr == nil {
 		return nil, errors.New("zenon: pool is closed")
@@ -187,6 +224,10 @@ func (p *Pool) BeginTx() (*Tx, error) {
 }
 
 type Timestamp int64
+type UUID string
+type ULID string
+type UUIDBytes [16]byte
+type ULIDBytes [16]byte
 
 func buildParams(args []any, pinner *runtime.Pinner) ([]C.ZenonParam, error) {
 	if len(args) == 0 {
@@ -217,6 +258,36 @@ func buildParams(args []any, pinner *runtime.Pinner) ([]C.ZenonParam, error) {
 		case Timestamp:
 			params[i].tag = C.uint8_t(ColTimestamp)
 			params[i].i64_val = C.int64_t(v)
+		case UUID:
+			params[i].tag = C.uint8_t(ColUUID)
+			if len(v) > 0 {
+				b := []byte(v)
+				pinner.Pin(&b[0])
+				params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
+				params[i].bytes_len = C.size_t(len(b))
+			}
+		case ULID:
+			params[i].tag = C.uint8_t(ColULID)
+			if len(v) > 0 {
+				b := []byte(v)
+				pinner.Pin(&b[0])
+				params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
+				params[i].bytes_len = C.size_t(len(b))
+			}
+		case UUIDBytes:
+			params[i].tag = C.uint8_t(ColUUID)
+			b := make([]byte, 16)
+			copy(b, v[:])
+			pinner.Pin(&b[0])
+			params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
+			params[i].bytes_len = C.size_t(16)
+		case ULIDBytes:
+			params[i].tag = C.uint8_t(ColULID)
+			b := make([]byte, 16)
+			copy(b, v[:])
+			pinner.Pin(&b[0])
+			params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
+			params[i].bytes_len = C.size_t(16)
 		case string:
 			params[i].tag = C.uint8_t(ColText)
 			if len(v) > 0 {
@@ -292,6 +363,39 @@ func (t *Tx) Query(sql string) (*Result, error) {
 
 func (t *Tx) Exec(sql string) (uint64, error) {
 	res, err := t.Query(sql)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Close()
+	return res.RowsAffected(), nil
+}
+
+func (t *Tx) QueryParams(sql string, args ...any) (*Result, error) {
+	if t == nil || t.ptr == nil {
+		return nil, errors.New("zenon: tx is closed")
+	}
+	cs := C.CString(sql)
+	defer C.free(unsafe.Pointer(cs))
+
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	params, err := buildParams(args, &pinner)
+	if err != nil {
+		return nil, err
+	}
+	var paramPtr *C.ZenonParam
+	if len(params) > 0 {
+		paramPtr = &params[0]
+	}
+	var out *C.ZenonResult
+	if err := statusErr(C.zenon_tx_query_params(t.ptr, cs, paramPtr, C.size_t(len(params)), &out)); err != nil {
+		return nil, err
+	}
+	return &Result{ptr: out}, nil
+}
+
+func (t *Tx) ExecParams(sql string, args ...any) (uint64, error) {
+	res, err := t.QueryParams(sql, args...)
 	if err != nil {
 		return 0, err
 	}

@@ -1,6 +1,6 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -I../ffi/include
-LDFLAGS ?= -L../target/release -lzenon -Wl,-rpath,'$$ORIGIN/../target/release'
+LDFLAGS ?= -L../target/release -lzenon -Wl,-rpath,'$$ORIGIN/../target/release' -pthread
 
 .PHONY: all clean check
 
