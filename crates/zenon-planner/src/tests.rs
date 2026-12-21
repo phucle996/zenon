@@ -49,13 +49,7 @@ impl CatalogProvider for TestCatalog {
 }
 
 fn col(name: &str, ty: ColType, nullable: bool) -> ColDef {
-    ColDef {
-        name: name.into(),
-        col_type: ty,
-        nullable,
-        fixed_offset: 0,
-        var_slot: 0,
-    }
+    ColDef::new(name, ty, nullable)
 }
 
 fn make_catalog() -> TestCatalog {
@@ -1408,4 +1402,128 @@ fn parse_snapshot_and_backup_profile_ddl() {
             ..
         }) if name == "system.backup_profiles"
     ));
+}
+
+#[test]
+fn parse_and_plan_auto_ids() {
+    use zenon_core::{AutoIdKind, ZenonError};
+
+    let ddl = parse_sql(
+        "CREATE TABLE events (\
+            id BIGSERIAL PRIMARY KEY, \
+            sf SNOWFLAKE, \
+            u7 UUID7, \
+            u4 UUID4, \
+            ul ULID, \
+            plain_uuid UUID, \
+            def_sf BIGINT DEFAULT SNOWFLAKE(), \
+            def_u7 UUID DEFAULT UUID7(), \
+            def_u4 UUID DEFAULT UUID4(), \
+            def_ul ULID DEFAULT ULID(), \
+            seq SERIAL\
+        )",
+    )
+    .unwrap();
+    let Statement::CreateTable(ct) = ddl else {
+        panic!("expected CreateTable");
+    };
+    let expected = [
+        ("id", ColType::Int64, AutoIdKind::BigSerial, true),
+        ("sf", ColType::Int64, AutoIdKind::Snowflake, true),
+        ("u7", ColType::Uuid, AutoIdKind::Uuid7, true),
+        ("u4", ColType::Uuid, AutoIdKind::Uuid4, true),
+        ("ul", ColType::Ulid, AutoIdKind::Ulid, true),
+        ("plain_uuid", ColType::Uuid, AutoIdKind::None, false),
+        ("def_sf", ColType::Int64, AutoIdKind::Snowflake, false),
+        ("def_u7", ColType::Uuid, AutoIdKind::Uuid7, false),
+        ("def_u4", ColType::Uuid, AutoIdKind::Uuid4, false),
+        ("def_ul", ColType::Ulid, AutoIdKind::Ulid, true),
+        ("seq", ColType::Int64, AutoIdKind::BigSerial, true),
+    ];
+    for (col_ast, (name, ty, kind, nn)) in ct.columns.iter().zip(expected.iter()) {
+        assert_eq!(col_ast.name, *name);
+        assert_eq!(col_ast.col_type, *ty);
+        assert_eq!(col_ast.auto_id, *kind);
+        assert_eq!(col_ast.not_null, *nn);
+    }
+
+    assert!(parse_sql("CREATE TABLE bad (id TEXT DEFAULT UUID7())").is_err());
+
+    let mut cat = TestCatalog::new();
+    let schema = TableSchema::new(
+        TableId(50),
+        TenantId(1),
+        DbId(1),
+        "auto_items".into(),
+        vec![
+            ColDef::new("id", ColType::Uuid, false).with_auto_id(AutoIdKind::Uuid7),
+            ColDef::new("ulid", ColType::Ulid, false).with_auto_id(AutoIdKind::Ulid),
+            ColDef::new("sf", ColType::Int64, false).with_auto_id(AutoIdKind::Snowflake),
+            ColDef::new("label", ColType::Text, false),
+        ],
+        vec![0],
+        vec![0],
+        4,
+        false,
+    );
+    cat.add_table(schema);
+
+    let ins = plan_sql(
+        &cat,
+        "INSERT INTO auto_items (label) VALUES ('hello') RETURNING id, ulid, sf, label",
+    )
+    .unwrap();
+    let PhysicalPlan::DmlInsert {
+        col_indices, rows, ..
+    } = ins
+    else {
+        panic!("expected DmlInsert");
+    };
+    assert_eq!(col_indices, vec![3, 0, 1, 2]);
+    assert_eq!(
+        rows[0],
+        vec![
+            BoundExpr::Literal(Value::Text("hello".into())),
+            BoundExpr::AutoId(AutoIdKind::Uuid7),
+            BoundExpr::AutoId(AutoIdKind::Ulid),
+            BoundExpr::AutoId(AutoIdKind::Snowflake),
+        ]
+    );
+
+    let uid_str = "01950123-4567-7000-8000-0123456789ab";
+    let ulid_str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let sel = plan_sql(
+        &cat,
+        &format!("SELECT id, ulid FROM auto_items WHERE id = '{uid_str}' AND ulid >= '{ulid_str}'"),
+    )
+    .unwrap();
+    let PhysicalPlan::PkPointLookup {
+        key_exprs,
+        residual_filter,
+        ..
+    } = sel
+    else {
+        panic!("expected PkPointLookup");
+    };
+    assert_eq!(
+        key_exprs[0],
+        BoundExpr::Literal(Value::Uuid(zenon_core::parse_uuid_str(uid_str).unwrap()))
+    );
+    assert!(residual_filter.is_some());
+
+    let bad = plan_sql(&cat, "SELECT * FROM auto_items WHERE id = 'not-a-uuid'");
+    assert!(matches!(bad, Err(ZenonError::InvalidArg(_))));
+    let bad_ulid = plan_sql(
+        &cat,
+        "INSERT INTO auto_items (ulid, label) VALUES ('bad-ulid', 'x')",
+    );
+    assert!(matches!(bad_ulid, Err(ZenonError::InvalidArg(_))));
+
+    let funcs = plan_sql(&cat, "SELECT SNOWFLAKE(), UUID7(), UUID4(), ULID()").unwrap();
+    let cols = funcs.output_cols();
+    assert_eq!(cols[0].col_type, ColType::Int64);
+    assert_eq!(cols[1].col_type, ColType::Uuid);
+    assert_eq!(cols[2].col_type, ColType::Uuid);
+    assert_eq!(cols[3].col_type, ColType::Ulid);
+    assert!(plan_sql(&cat, "SELECT UUID7(1)").is_err());
 }

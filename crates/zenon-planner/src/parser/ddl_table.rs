@@ -1,4 +1,4 @@
-use zenon_core::{ColType, Result, ZenonError};
+use zenon_core::{AutoIdKind, ColType, Result, ZenonError};
 
 use crate::ast::*;
 use crate::lexer::{Keyword, TokenKind};
@@ -26,8 +26,8 @@ impl Parser {
                 self.expect_kind(TokenKind::RParen)?;
             } else {
                 let col_name = self.expect_ident()?;
-                let col_type = self.parse_col_type()?;
-                let mut not_null = false;
+                let (col_type, mut auto_id) = self.parse_col_type_and_auto_id()?;
+                let mut not_null = auto_id != AutoIdKind::None;
                 let mut col_pk = false;
                 let mut unique = false;
                 loop {
@@ -42,6 +42,59 @@ impl Parser {
                         not_null = true;
                     } else if self.consume_kw(Keyword::Unique) {
                         unique = true;
+                    } else if self.consume_kw(Keyword::Default) {
+                        let default_expr = self.parse_expr()?;
+                        let Expr::Function { name, args } = default_expr else {
+                            return Err(ZenonError::InvalidSql(
+                                "DEFAULT only supports SNOWFLAKE(), UUID7(), UUID4(), ULID()"
+                                    .into(),
+                            ));
+                        };
+                        if !args.is_empty() {
+                            return Err(ZenonError::InvalidSql(format!(
+                                "DEFAULT {}() takes 0 arguments",
+                                name.to_ascii_uppercase()
+                            )));
+                        }
+                        auto_id = match name.as_str() {
+                            "snowflake" => {
+                                if col_type != ColType::Int64 {
+                                    return Err(ZenonError::InvalidSql(
+                                        "DEFAULT SNOWFLAKE() requires BIGINT/INT8 column".into(),
+                                    ));
+                                }
+                                AutoIdKind::Snowflake
+                            }
+                            "uuid7" => {
+                                if col_type != ColType::Uuid {
+                                    return Err(ZenonError::InvalidSql(
+                                        "DEFAULT UUID7() requires UUID column".into(),
+                                    ));
+                                }
+                                AutoIdKind::Uuid7
+                            }
+                            "uuid4" => {
+                                if col_type != ColType::Uuid {
+                                    return Err(ZenonError::InvalidSql(
+                                        "DEFAULT UUID4() requires UUID column".into(),
+                                    ));
+                                }
+                                AutoIdKind::Uuid4
+                            }
+                            "ulid" => {
+                                if col_type != ColType::Ulid {
+                                    return Err(ZenonError::InvalidSql(
+                                        "DEFAULT ULID() requires ULID column".into(),
+                                    ));
+                                }
+                                AutoIdKind::Ulid
+                            }
+                            _ => {
+                                return Err(ZenonError::InvalidSql(format!(
+                                    "unsupported DEFAULT function '{name}'"
+                                )));
+                            }
+                        };
                     } else {
                         break;
                     }
@@ -55,6 +108,7 @@ impl Parser {
                     not_null,
                     primary_key: col_pk,
                     unique,
+                    auto_id,
                 });
             }
             if !self.consume_kind(&TokenKind::Comma) {
@@ -178,19 +232,25 @@ impl Parser {
     }
 
     pub(super) fn parse_col_type(&mut self) -> Result<ColType> {
+        Ok(self.parse_col_type_and_auto_id()?.0)
+    }
+
+    fn parse_col_type_and_auto_id(&mut self) -> Result<(ColType, AutoIdKind)> {
         let name = self.expect_ident()?;
         let upper = name.to_ascii_uppercase();
-        let ty = match upper.as_str() {
-            "BOOL" | "BOOLEAN" => ColType::Bool,
-            "INT" | "INT4" | "INTEGER" | "SMALLINT" | "INT2" | "SERIAL" => ColType::Int32,
-            "BIGINT" | "INT8" | "BIGSERIAL" => ColType::Int64,
+        let res = match upper.as_str() {
+            "BOOL" | "BOOLEAN" => (ColType::Bool, AutoIdKind::None),
+            "INT" | "INT4" | "INTEGER" | "SMALLINT" | "INT2" => (ColType::Int32, AutoIdKind::None),
+            "BIGINT" | "INT8" => (ColType::Int64, AutoIdKind::None),
+            "BIGSERIAL" | "SERIAL" => (ColType::Int64, AutoIdKind::BigSerial),
+            "SNOWFLAKE" => (ColType::Int64, AutoIdKind::Snowflake),
             "DOUBLE" => {
                 if let TokenKind::Ident(next) = self.peek_kind()
                     && next.eq_ignore_ascii_case("precision")
                 {
                     self.advance();
                 }
-                ColType::Float64
+                (ColType::Float64, AutoIdKind::None)
             }
             "FLOAT" | "FLOAT8" | "FLOAT4" | "REAL" | "NUMERIC" | "DECIMAL" => {
                 if self.consume_kind(&TokenKind::LParen) {
@@ -200,9 +260,9 @@ impl Parser {
                     }
                     self.expect_kind(TokenKind::RParen)?;
                 }
-                ColType::Float64
+                (ColType::Float64, AutoIdKind::None)
             }
-            "TEXT" | "STRING" => ColType::Text,
+            "TEXT" | "STRING" => (ColType::Text, AutoIdKind::None),
             "VARCHAR" | "CHAR" | "CHARACTER" => {
                 if upper == "CHARACTER"
                     && let TokenKind::Ident(next) = self.peek_kind()
@@ -214,25 +274,28 @@ impl Parser {
                     let _ = self.expect_usize()?;
                     self.expect_kind(TokenKind::RParen)?;
                 }
-                ColType::Text
+                (ColType::Text, AutoIdKind::None)
             }
-            "BYTEA" | "BYTES" | "BLOB" | "BINARY" => ColType::Bytes,
+            "BYTEA" | "BYTES" | "BLOB" | "BINARY" => (ColType::Bytes, AutoIdKind::None),
             "TIMESTAMP" | "TIMESTAMPTZ" => {
                 if self.consume_kw(Keyword::With) {
                     for _ in 0..2 {
                         let _ = self.expect_ident()?;
                     }
                 }
-                ColType::Timestamp
+                (ColType::Timestamp, AutoIdKind::None)
             }
-            "UUID" => ColType::Uuid,
-            "JSONB" | "JSON" => ColType::Jsonb,
+            "UUID" => (ColType::Uuid, AutoIdKind::None),
+            "UUID7" => (ColType::Uuid, AutoIdKind::Uuid7),
+            "UUID4" => (ColType::Uuid, AutoIdKind::Uuid4),
+            "ULID" => (ColType::Ulid, AutoIdKind::Ulid),
+            "JSONB" | "JSON" => (ColType::Jsonb, AutoIdKind::None),
             _ => {
                 return Err(ZenonError::InvalidSql(format!(
                     "unsupported column type '{name}'"
                 )));
             }
         };
-        Ok(ty)
+        Ok(res)
     }
 }

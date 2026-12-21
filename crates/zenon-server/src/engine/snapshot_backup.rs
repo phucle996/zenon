@@ -100,6 +100,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             if self.tx_mgr.table(*tid).is_some() {
                 let _ = self.tx_mgr.drop_table(*tid);
             }
+            self.remove_table_bigserial_counters(*tid);
             if let Some(removed) = self.catalog.by_id.remove(tid) {
                 self.catalog
                     .by_name
@@ -195,6 +196,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     let _ = self.tx_mgr.create_rollup(rollup.clone());
                 }
             }
+            self.seed_table_bigserial_counters(tid);
             if let Some(store) = self.tx_mgr.table(tid) {
                 restored_ram = restored_ram.saturating_add(estimate_table_store_ram(store));
             }
@@ -474,6 +476,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 if self.tx_mgr.table(tid).is_some() {
                     let _ = self.tx_mgr.drop_table(tid);
                 }
+                self.remove_table_bigserial_counters(tid);
                 if let Some(removed) = self.catalog.by_id.remove(&tid) {
                     self.catalog
                         .by_name

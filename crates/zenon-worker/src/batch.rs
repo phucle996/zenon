@@ -89,6 +89,10 @@ pub enum ColumnVector {
         data: Vec<[u8; 16]>,
         nulls: NullMask,
     },
+    Ulid {
+        data: Vec<[u8; 16]>,
+        nulls: NullMask,
+    },
     Jsonb {
         data: Vec<Vec<u8>>,
         nulls: NullMask,
@@ -131,6 +135,10 @@ impl ColumnVector {
                 data: Vec::with_capacity(cap),
                 nulls,
             },
+            ColType::Ulid => Self::Ulid {
+                data: Vec::with_capacity(cap),
+                nulls,
+            },
             ColType::Jsonb => Self::Jsonb {
                 data: Vec::with_capacity(cap),
                 nulls,
@@ -149,6 +157,7 @@ impl ColumnVector {
             Self::Bytes { .. } => ColType::Bytes,
             Self::Timestamp { .. } => ColType::Timestamp,
             Self::Uuid { .. } => ColType::Uuid,
+            Self::Ulid { .. } => ColType::Ulid,
             Self::Jsonb { .. } => ColType::Jsonb,
         }
     }
@@ -164,6 +173,7 @@ impl ColumnVector {
             Self::Bytes { data, .. } => data.len(),
             Self::Timestamp { data, .. } => data.len(),
             Self::Uuid { data, .. } => data.len(),
+            Self::Ulid { data, .. } => data.len(),
             Self::Jsonb { data, .. } => data.len(),
         }
     }
@@ -184,6 +194,7 @@ impl ColumnVector {
             | Self::Bytes { nulls, .. }
             | Self::Timestamp { nulls, .. }
             | Self::Uuid { nulls, .. }
+            | Self::Ulid { nulls, .. }
             | Self::Jsonb { nulls, .. } => nulls,
         }
     }
@@ -270,6 +281,14 @@ impl ColumnVector {
                 data.push(*u);
                 nulls.push(false);
             }
+            (Self::Ulid { data, nulls }, Value::Null) => {
+                data.push([0u8; 16]);
+                nulls.push(true);
+            }
+            (Self::Ulid { data, nulls }, Value::Ulid(u)) => {
+                data.push(*u);
+                nulls.push(false);
+            }
             (Self::Jsonb { data, nulls }, Value::Null) => {
                 data.push(Vec::new());
                 nulls.push(true);
@@ -306,6 +325,7 @@ impl ColumnVector {
             Self::Bytes { data, .. } => Value::Bytes(data[row_idx].clone()),
             Self::Timestamp { data, .. } => Value::Timestamp(data[row_idx]),
             Self::Uuid { data, .. } => Value::Uuid(data[row_idx]),
+            Self::Ulid { data, .. } => Value::Ulid(data[row_idx]),
             Self::Jsonb { data, .. } => Value::Jsonb(data[row_idx].clone()),
         }
     }
@@ -341,6 +361,10 @@ impl ColumnVector {
                 nulls.clear();
             }
             Self::Uuid { data, nulls } => {
+                data.clear();
+                nulls.clear();
+            }
+            Self::Ulid { data, nulls } => {
                 data.clear();
                 nulls.clear();
             }

@@ -565,12 +565,8 @@ impl QueryBackend for MockBackend {
                 let cols: Vec<ColDef> = ct
                     .columns
                     .iter()
-                    .map(|c| ColDef {
-                        name: c.name.clone(),
-                        col_type: c.col_type,
-                        nullable: !c.not_null,
-                        fixed_offset: 0,
-                        var_slot: 0,
+                    .map(|c| {
+                        ColDef::new(c.name.clone(), c.col_type, !c.not_null).with_auto_id(c.auto_id)
                     })
                     .collect();
                 let pk_cols: Vec<u16> = ct
@@ -625,13 +621,7 @@ impl QueryBackend for MockBackend {
 }
 
 fn col(name: &str, ty: ColType, nullable: bool) -> ColDef {
-    ColDef {
-        name: name.into(),
-        col_type: ty,
-        nullable,
-        fixed_offset: 0,
-        var_slot: 0,
-    }
+    ColDef::new(name, ty, nullable)
 }
 
 fn make_test_backend() -> MockBackend {
@@ -901,20 +891,8 @@ fn test_wal_cfg() -> WalConfig {
 
 fn kv_schema(id: u32, name: &str, buckets: u16, pure_range: bool) -> TableSchema {
     let cols = vec![
-        ColDef {
-            name: "id".into(),
-            col_type: ColType::Int64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "val".into(),
-            col_type: ColType::Int64,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
+        ColDef::new("id", ColType::Int64, false),
+        ColDef::new("val", ColType::Int64, true),
     ];
     TableSchema::new(
         TableId(id),
@@ -931,34 +909,10 @@ fn kv_schema(id: u32, name: &str, buckets: u16, pure_range: bool) -> TableSchema
 
 fn account_schema(id: u32, buckets: u16) -> TableSchema {
     let cols = vec![
-        ColDef {
-            name: "id".into(),
-            col_type: ColType::Int64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "tenant".into(),
-            col_type: ColType::Int64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "email".into(),
-            col_type: ColType::Text,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "balance".into(),
-            col_type: ColType::Int64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
+        ColDef::new("id", ColType::Int64, false),
+        ColDef::new("tenant", ColType::Int64, false),
+        ColDef::new("email", ColType::Text, true),
+        ColDef::new("balance", ColType::Int64, false),
     ];
     TableSchema::new(
         TableId(id),
@@ -1479,27 +1433,9 @@ fn incremental_rollup_consistency() {
     let mut mgr = TxManager::open(env, &dir, test_wal_cfg()).unwrap();
 
     let cols = vec![
-        ColDef {
-            name: "id".into(),
-            col_type: ColType::Int64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "dept".into(),
-            col_type: ColType::Text,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "amount".into(),
-            col_type: ColType::Int64,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
+        ColDef::new("id", ColType::Int64, false),
+        ColDef::new("dept", ColType::Text, false),
+        ColDef::new("amount", ColType::Int64, true),
     ];
     mgr.create_table(TableSchema::new(
         TableId(1),
@@ -1817,4 +1753,90 @@ fn dst_parallel_commits_crash_recovery() {
         }
         recovered.commit_tx(rtx).unwrap();
     }
+}
+
+#[test]
+fn exec_auto_ids_and_uuid_ulid_queries() {
+    let mut b = MockBackend::new();
+    zenon_core::set_global_node_id(7);
+    let run_sql = |backend: &mut MockBackend, sql: &str| {
+        let plan = plan_sql(backend, sql).unwrap();
+        execute_plan(backend, &plan, &[]).unwrap()
+    };
+
+    run_sql(
+        &mut b,
+        "CREATE TABLE docs (id UUID7 PRIMARY KEY, ul ULID, sf SNOWFLAKE, seq BIGSERIAL, grp TEXT)",
+    );
+
+    let r1 = run_sql(
+        &mut b,
+        "INSERT INTO docs (grp) VALUES ('a'), ('a'), ('b') RETURNING id, ul, sf, seq, grp",
+    );
+    assert_eq!(r1.rows.len(), 3);
+    let Value::Uuid(u0) = r1.rows[0][0] else {
+        panic!("expected uuid");
+    };
+    let Value::Uuid(u1) = r1.rows[1][0] else {
+        panic!("expected uuid");
+    };
+    let Value::Uuid(u2) = r1.rows[2][0] else {
+        panic!("expected uuid");
+    };
+    assert!(u0 < u1 && u1 < u2);
+    let Value::Ulid(l0) = r1.rows[0][1] else {
+        panic!("expected ulid");
+    };
+    let Value::Ulid(l1) = r1.rows[1][1] else {
+        panic!("expected ulid");
+    };
+    let Value::Ulid(l2) = r1.rows[2][1] else {
+        panic!("expected ulid");
+    };
+    assert!(l0 < l1 && l1 < l2);
+    let sf0 = r1.rows[0][2].as_i64().unwrap();
+    let sf1 = r1.rows[1][2].as_i64().unwrap();
+    assert!(sf0 < sf1);
+    assert_eq!(((sf0 as u64) >> 12) & 0x03FF, 7);
+    assert!(r1.rows[0][3].as_i64().unwrap() < r1.rows[1][3].as_i64().unwrap());
+
+    let u1_str = zenon_core::format_uuid_string(&u1);
+    let l1_str = zenon_core::format_ulid_string(&l1);
+    let point = run_sql(
+        &mut b,
+        &format!("SELECT CAST(id AS TEXT), CAST(ul AS TEXT) FROM docs WHERE id = '{u1_str}'"),
+    );
+    assert_eq!(point.rows.len(), 1);
+    assert_eq!(point.rows[0][0], Value::Text(u1_str.clone()));
+    assert_eq!(point.rows[0][1], Value::Text(l1_str.clone()));
+
+    let range = run_sql(
+        &mut b,
+        &format!("SELECT id FROM docs WHERE ul >= '{l1_str}' ORDER BY id DESC"),
+    );
+    assert_eq!(
+        range.rows,
+        vec![vec![Value::Uuid(u2)], vec![Value::Uuid(u1)]]
+    );
+
+    let agg = run_sql(
+        &mut b,
+        "SELECT grp, COUNT(*), MIN(id), MAX(ul) FROM docs GROUP BY grp ORDER BY grp ASC",
+    );
+    assert_eq!(agg.rows.len(), 2);
+    assert_eq!(
+        agg.rows[0],
+        vec![
+            Value::Text("a".into()),
+            Value::Int64(2),
+            Value::Uuid(u0),
+            Value::Ulid(l1),
+        ]
+    );
+
+    let funcs = run_sql(&mut b, "SELECT SNOWFLAKE(), UUID7(), UUID4(), ULID()");
+    assert!(matches!(funcs.rows[0][0], Value::Int64(v) if v > 0));
+    assert!(matches!(funcs.rows[0][1], Value::Uuid(_)));
+    assert!(matches!(funcs.rows[0][2], Value::Uuid(_)));
+    assert!(matches!(funcs.rows[0][3], Value::Ulid(_)));
 }

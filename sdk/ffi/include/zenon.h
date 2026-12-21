@@ -26,8 +26,13 @@ typedef enum ZenonColType {
     ZENON_COL_FLOAT64 = 3,
     ZENON_COL_TEXT = 4,
     ZENON_COL_BYTES = 5,
-    ZENON_COL_TIMESTAMP = 6
+    ZENON_COL_TIMESTAMP = 6,
+    ZENON_COL_UUID = 7,
+    ZENON_COL_ULID = 8
 } ZenonColType;
+
+#define ZENON_TYPE_UUID ZENON_COL_UUID
+#define ZENON_TYPE_ULID ZENON_COL_ULID
 
 typedef struct ZenonConfig {
     const char *addr;

@@ -625,9 +625,10 @@ impl QueryBackend for SnapshotBackend<'_> {
                     if page.row_count == 0 {
                         continue;
                     }
-                    let pruned = zone_preds
-                        .iter()
-                        .any(|zp| !zp.may_match(&page.zone_maps[zp.col_idx as usize]));
+                    let pruned = zone_preds.iter().any(|zp| {
+                        !zp.may_match(&page.zone_maps[zp.col_idx as usize])
+                            || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
+                    });
                     if pruned {
                         pruned_pages += 1;
                         continue;

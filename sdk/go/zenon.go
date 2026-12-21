@@ -38,6 +38,8 @@ const (
 	ColText      ColType = C.ZENON_COL_TEXT
 	ColBytes     ColType = C.ZENON_COL_BYTES
 	ColTimestamp ColType = C.ZENON_COL_TIMESTAMP
+	ColUUID      ColType = C.ZENON_COL_UUID
+	ColULID      ColType = C.ZENON_COL_ULID
 )
 
 type Error struct {

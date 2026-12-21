@@ -53,7 +53,7 @@ Zenon is **not** a PostgreSQL clone. Its SQL dialect is built 100% from scratch 
 
 Testbed: `velda-obs` → `velda-gw` (`Linux 6.8`, 4 vCPUs pinned disjointly, `host-passthrough`, `virtio-blk cache=none`, strict `fdatasync`/`RWF_DSYNC` / `synchronous_commit = on`):
 
-- **Correctness:** **`158/158` workspace + SDK tests pass (`0` warnings)**, **3,680+ DST, RBAC security, DER/TOML/LKG/ZCTL/ZBK1/ZBP1/ZNW1 fuzz, Dual-Manifest, 100k-NS & PITR chaos seeds**, **360 Hot-vs-Cold differential oracle checks**, and **19 formal theorems**.
+- **Correctness:** **`173/173` workspace + SDK tests pass (`0` warnings)**, **4,480+ DST, RBAC security, DER/TOML/LKG/ZCTL/ZBK1/ZBP1/ZNW1/Auto-ID fuzz, Dual-Manifest, 100k-NS & PITR chaos seeds**, **360 Hot-vs-Cold differential oracle checks**, and **20 formal theorems**.
 - **Zenon Pure `ZNW1` Surpasses PostgreSQL 17.12 Across 100% of Benchmark Categories (`20,000` rows, `0` errors):**
   - `point_select` (16c): **`100,749 QPS`** (`P50 145 µs`, **`P99 350 µs`**) vs PG17 `26,908 QPS` (**`3.74× PG17`**).
   - `point_select` (64c): **`131,663 QPS`** (`P50 420 µs`) vs PG17 `52,953 QPS` (**`2.49× PG17`**).
@@ -88,8 +88,8 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond --bin zen
 ## Documentation
 
 - [Architecture Blueprint (RFC v1)](docs/ARCHITECTURE.md)
-- [Formal Mathematical Proofs (Theorems 1–19)](docs/FORMAL_PROOFS.md)
-- [x86-64-v3 Assembly Audit (Phases 1–12)](docs/ASM_AUDIT.md)
+- [Formal Mathematical Proofs (Theorems 1–20)](docs/FORMAL_PROOFS.md)
+- [x86-64-v3 Assembly Audit (Phases 1–13)](docs/ASM_AUDIT.md)
 - [PostgreSQL & `pgrust` Test Parity Report](docs/TEST_PARITY.md)
 - [Dual-VM KVM Benchmark & Kernel PMU Report](docs/BENCHMARK.md)
 - [Operations & Verification Runbook](docs/RUNBOOK.md)
@@ -119,6 +119,9 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond --bin zen
 - **Phase 10 (Complete):** Hard Namespace Isolation (`NamespaceId(u32)` / `ns_id` unified vocabulary, `NamespaceId(0)` = `system` global views, uniform multi-namespace **`UserNsBinding`** with **strict zero-fallback** entry, 2-level hex fanout `namespaces/{hi}/{lo}/ns_{id:08x}/pax/`, `ZNS1` `registry.bin` **100k-NS `13.99 ms` boot** with `0` per-NS FDs, `LogisticsLane` `Dormant ↔ Active` auto-hibernation, `<1 ms` hardlink CoW snapshots, per-NS `NamespaceQuota`, `zenonctl namespaces`, 100% SOT auto-probed cores with zero `cores` knob, Theorem 17, 200-seed DST & live KVM verification).
 - **Phase 11 (Complete):** Strict separation of **Local CoW Checkpoint/Snapshot (`zenon-storage`: `create`/`list`/`rollback`/`clone`/`drop`)** vs **Off-Node Multi-Core Chunked Backup/Restore & In-RAM PITR (`zenon-backup`)** — `ns_0` RBAC Backup Profiles (`ZBP1`, `PermMask::BACKUP_ADMIN`, redacted `system.backup_profiles`), `LogisticsLane[0..C-1]` parallel Zstd + AES-256-GCM chunking with AVX2 `vmovntdq` + `sfence` zero-LLC-pollution staging into single `0600` `*.zbk` archives (`LocalFs` + zero-SDK S3 Multipart/SigV4), selective single-NS `Range` restore, per-core bounded in-RAM `CoreWalArchiveQueue` PITR (`0` disk spill), `zenonctl backup --profile` / `restore` bare-metal DR (`40 ms` KVM), Theorem 18, 260 tamper fuzz + 150-seed PITR/CoW DST & live KVM verification.
 - **Phase 12 (Complete):** Unified **Zenon Native Binary Wire v1 (`ZNW1`)** (32B zero-padding header, 19-insn `kTLS` fast path, 64-stream multiplexing, Row Binary + PAX-native `FLAG_COLUMNAR` dual-acc AVX2 `2x vpaddq`, AOT `Prepare`/`ExecPrepared`, explicit `tx_id` + disconnect auto-rollback, `TopologyHint`), **complete retirement of PGv3 (`crates/zenon-wire/`, `pgwire.rs`, `l4.rs`)**, **standalone `/sdk/` workspace** (`sdk/rust` `zenon-client`, `sdk/ffi` `libzenon.so` `4.5 MiB` + `zenon.h`, live-verified **C11 / Go / Python** bindings), Theorem 19, 500-case fuzz/columnar DST, and Dual-VM KVM **`100,749 QPS` `point_select` (`3.74×` PG17)** / **`111,014 QPS` `agg_full` (`58.6×` PG17)** / **`14,964 TPS` 16c & `25,439 TPS` 64c `oltp_update` (`1.87×` PG17)** @ **`77.9 MiB` RSS**!
+- **Phase 13 (Complete):** **Native Auto-ID Engine** (`BIGSERIAL`, `SNOWFLAKE`, `UUID7`, `UUID4`, `ULID`) — per-table lock-free `AtomicI64` `BIGSERIAL` with boot/PAX/rollback/restore recovery & `fetch_max`, `35`-insn lock-free `SNOWFLAKE` (BMI2 `bzhiq` + `lock cmpxchgq`, clock-rollback safe), fixed **16-byte binary** `UUID7`/`UUID4`/`ULID` across Hot B-Tree, Cold-PAX `Fixed16` (`ZoneMap` + `BloomFilter64`, `0` false negatives), `ZNW1`, and `/sdk/` (branchless `format_uuid_36_asm` & `encode_ulid_26_asm` `0B` stack), Theorem 20 & 800-case DST.
+- **Phase 14 (Next):** `zenon-core/src/vocab.rs` 2-digit SQL `KeywordId(u8)` LUT (`00..99`) + Semantic Micro-Query Data-Modifying CTE (`wCTE` with `MicroPlanCache`, `ExistenceGuard` short-circuiting, flat `CteRegister[0..K]`, and single `RWF_DSYNC` atomic commit).
+- **Phase 15 (Planned):** N-Core Share-Nothing Partitioned `wal_writer` & Parallel Intra-Table Batch Scan/Write (`PerCoreRingWal[0..C-1]`).
 
 ## License
 

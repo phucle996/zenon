@@ -71,6 +71,8 @@ pub fn wire_value_to_text(v: &WireValue) -> Option<String> {
         WireValue::Float64(f) => Some(f.to_string()),
         WireValue::Text(s) => Some(s.clone()),
         WireValue::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        WireValue::Uuid(u) => Some(zenon_core::format_uuid_string(u)),
+        WireValue::Ulid(u) => Some(zenon_core::format_ulid_string(u)),
     }
 }
 

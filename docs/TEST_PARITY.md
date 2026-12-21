@@ -215,3 +215,16 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-sim` Theorem 19 (`phase12_native_wire_dst`)** | `+2` | **300 `ZNW1` header/frame/codec tamper & truncation fuzz cases** (`0` panics, 100% rejection) + **200-seed Row-vs-Columnar DST** (`6,297` rows, `23,831` cells bit-identical) | **2/2 PASS** (`0.02s`) |
 | **Standalone `/sdk` Workspace (`sdk/Cargo.toml`)** | `+2` + **3 live lang E2E** | `sdk/rust` (`zenon-client` w/ `zenon-pool` + `kTLS`), `sdk/ffi` (`libzenon.so` `4.5 MiB`, 26 `zenon_*` C-ABI symbols, zero-copy `32 KiB` batch pointer), plus **live E2E verified against `zenond`** in **C11 (`gcc -Werror`)**, **Python 3 (`ctypes`)**, and **Go (`cgo`)** | **100% PASS** |
 | **Combined Total (15 Server Crates + 2 SDK Crates)** | **`158`** | **3,680+ DST/security/fuzz cases** + **360 Hot-vs-Cold checks** + **19 Formal Theorems** + **PGv3 Retired** | **158/158 PASS**, **0 warnings** |
+
+---
+
+## Phase 13 Verification Addendum (Native Auto-ID Engine: `BIGSERIAL`, `SNOWFLAKE`, `UUID7`, `UUID4`, `ULID`)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-core` (`auto_id.rs`)** | `+4` | Lock-free `SnowflakeGen` (`35`-insn BMI2 `bzhiq` + single `lock cmpxchgq`), sub-ms monotonic `Uuid7Gen` + branchless `format_uuid_36_asm` (`0B` stack), batched 4 KiB CSPRNG `Uuid4Gen`, monotonic 80-bit `UlidGen` + branchless `encode_ulid_26_asm` (`2x movbeq`, `0B` stack) & 1-branch `decode_ulid_26_asm` | **14/14 PASS** |
+| **`zenon-storage` + `zenon-worker` + `zenon-planner` + `zenon-transport`** | `+4` | Fixed 16-byte `PaxColumn::Fixed16` (`ZPX1` tag `6`, `0` offset array) + `ZoneMap` `[u8; 16]` + `BloomFilter64`, SQL uppercase types `BIGSERIAL`/`SNOWFLAKE`/`UUID7`/`UUID4`/`ULID` + 0-arg scalar fns, `ZNW1` 16B `WireColType::{Uuid, Ulid}` | **50/50 PASS** |
+| **`zenon-server` E2E (`e2e_auto_ids`)** | `+3` | All 5 types + `INSERT ... RETURNING` + `SELECT SNOWFLAKE()/UUID7()/UUID4()/ULID()`, **16-thread × 20 concurrent inserts = 320 unique rows (`0` collisions)**, explicit `5000 -> 5001` sync + Cold-PAX `Fixed16` restart recovery -> `5002` | **3/3 PASS** (`0.09s`) |
+| **`zenon-sim` Theorem 20 (`phase13_auto_id_dst`)** | `+2` | **200-seed clock-rollback & multi-thread DST** (`49,497` Snowflakes, `7,700` UUID7, `3,200` UUID4, `3,200` ULID), **500 UUID/ULID codec fuzz cases** (`0` panics), **100-seed `Fixed16` Cold-PAX ZoneMap & BloomFilter64 DST** (`9,423` probes, **`0` false negatives**) | **2/2 PASS** (`0.04s`) |
+| **Standalone `/sdk` (`sdk/rust`, `sdk/ffi`, `sdk/go`, `sdk/python`)** | `+2` | `ZENON_TYPE_UUID = 7` / `ZENON_TYPE_ULID = 8`, zero-copy 16B raw chunks + cached canonical 36B/26B string getters across C/Go/Python/Rust | **4/4 PASS** |
+| **Combined Total (15 Server Crates + 2 SDK Crates)** | **`173`** | **4,480+ DST/security/fuzz cases** + **360 Hot-vs-Cold checks** + **20 Formal Theorems** | **173/173 PASS**, **0 warnings** |

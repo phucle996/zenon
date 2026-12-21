@@ -1,8 +1,8 @@
 use ahash::RandomState;
 use hashbrown::HashMap;
 use zenon_core::{
-    BucketId, IndexId, Result, TableId, TableSchema, VECTOR_BATCH_SIZE, Value, ZenonError, ZoneMap,
-    encode_key_into, hash_partition_bucket,
+    BloomFilter64, BucketId, IndexId, Result, TableId, TableSchema, VECTOR_BATCH_SIZE, Value,
+    ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
 };
 use zenon_planner::{BinOpAst, BoundExpr, JoinType, PhysicalPlan, ZoneOp, ZonePredicate};
 
@@ -60,6 +60,35 @@ impl EvaluatedZonePred {
                     zm.max_f64 >= v && zm.min_f64 <= hi
                 }
             };
+        }
+        if let Some(v) = self.val.as_bytes16()
+            && zm.has_bytes16
+        {
+            return match self.op {
+                ZoneOp::Eq => zm.may_match_eq_bytes16(v),
+                ZoneOp::Gt => zm.may_match_gt_bytes16(v),
+                ZoneOp::Ge => zm.may_match_ge_bytes16(v),
+                ZoneOp::Lt => zm.may_match_lt_bytes16(v),
+                ZoneOp::Le => zm.may_match_le_bytes16(v),
+                ZoneOp::Between => {
+                    let hi = self
+                        .hi_val
+                        .as_ref()
+                        .and_then(Value::as_bytes16)
+                        .unwrap_or(v);
+                    zm.max_bytes16 >= v && zm.min_bytes16 <= hi
+                }
+            };
+        }
+        true
+    }
+
+    #[inline]
+    pub fn may_match_bloom(&self, bf: &BloomFilter64) -> bool {
+        if self.op == ZoneOp::Eq
+            && let Some(v) = self.val.as_bytes16()
+        {
+            return bf.may_contain_bytes16(&v);
         }
         true
     }

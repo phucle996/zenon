@@ -22,6 +22,8 @@ COL_FLOAT64 = 3
 COL_TEXT = 4
 COL_BYTES = 5
 COL_TIMESTAMP = 6
+COL_UUID = 7
+COL_ULID = 8
 
 
 class ZenonError(RuntimeError):
@@ -485,6 +487,8 @@ __all__ = [
     "COL_NULL",
     "COL_TEXT",
     "COL_TIMESTAMP",
+    "COL_ULID",
+    "COL_UUID",
     "Config",
     "Pool",
     "Result",

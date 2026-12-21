@@ -1,10 +1,11 @@
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use hashbrown::HashMap;
 use zenon_core::{
-    BucketId, ColDef, ColType, CoreClock, DbId, IndexDef, IndexId, IndexKind, NamespaceId,
-    PreAggregates, Result, StorageEnv, TableId, TableSchema, TxId, VECTOR_BATCH_SIZE, Value,
-    ZenonError, decode_tuple, encode_key_into, hash_partition_bucket,
+    AutoIdKind, BucketId, ColDef, ColType, CoreClock, DbId, IndexDef, IndexId, IndexKind,
+    NamespaceId, PreAggregates, Result, StorageEnv, TableId, TableSchema, TxId, VECTOR_BATCH_SIZE,
+    Value, ZenonError, decode_tuple, encode_key_into, hash_partition_bucket,
 };
 use zenon_planner::{
     CatalogProvider, CompiledPlan, DdlPlan, OutputCol, PartitionSpec, PhysicalPlan, PlanCache,
@@ -26,7 +27,7 @@ use super::{
     CREATE_TABLE_RAM_OVERHEAD, DEFAULT_HASH_BUCKETS, DeferredExecOutcome, LocalTryResult,
     NsCatalogView, PreparedPlanInfo, ReadGate, SqlClusterKind, WorkerReadMetrics, ZenonEngine,
     ZenonScanCursor, default_session_var, estimate_row_ram, estimate_table_store_ram,
-    resolve_param_oids, strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
+    resolve_param_meta, strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
 };
 
 impl<E: StorageEnv> ZenonEngine<E> {
@@ -437,9 +438,10 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                         if page.row_count == 0 {
                             continue;
                         }
-                        let pruned = zone_preds
-                            .iter()
-                            .any(|zp| !zp.may_match(&page.zone_maps[zp.col_idx as usize]));
+                        let pruned = zone_preds.iter().any(|zp| {
+                            !zp.may_match(&page.zone_maps[zp.col_idx as usize])
+                                || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
+                        });
                         if pruned {
                             self.pages_pruned.set(self.pages_pruned.get() + 1);
                             continue;
@@ -540,6 +542,14 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         self.batches_yielded.set(self.batches_yielded.get() + 1);
     }
 
+    fn next_bigserial(&mut self, table_id: TableId, col_idx: u16) -> Result<i64> {
+        let counter = self
+            .bigserial_counters
+            .entry((table_id, col_idx))
+            .or_insert_with(|| Arc::new(AtomicI64::new(0)));
+        Ok(counter.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
     fn insert_row(&mut self, table_id: TableId, row: Vec<Value>) -> Result<InsertOutcome> {
         let tx_id = self
             .active_tx
@@ -568,6 +578,13 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
 
         match self.tx_mgr.tx_put(tx_id, table_id, row.clone()) {
             Ok(()) => {
+                for (col_idx, col) in schema.cols.iter().enumerate() {
+                    if col.auto_id == AutoIdKind::BigSerial
+                        && let Value::Int64(v) = row[col_idx]
+                    {
+                        self.sync_bigserial_max(table_id, col_idx as u16, v);
+                    }
+                }
                 self.add_ns_ram_usage(schema.tenant_id, row_ram);
                 let mut pk_bytes = Vec::with_capacity(32);
                 encode_key_into(&pk_vals, &mut pk_bytes);
@@ -621,6 +638,13 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
         let ns_id = schema.tenant_id;
         let pk_cols = schema.layout.pk_cols.clone();
+        let bigserial_cols: Vec<u16> = schema
+            .cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.auto_id == AutoIdKind::BigSerial)
+            .map(|(i, _)| i as u16)
+            .collect();
         let row_ram = estimate_row_ram(&new_row);
         self.check_ns_write_quota(ns_id, row_ram)?;
 
@@ -635,6 +659,11 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             self.mark_tx_dirty(tx_id, table_id, old_pk_bytes);
         }
         self.tx_mgr.tx_put(tx_id, table_id, new_row.clone())?;
+        for col_idx in bigserial_cols {
+            if let Some(Value::Int64(v)) = new_row.get(col_idx as usize) {
+                self.sync_bigserial_max(table_id, col_idx, *v);
+            }
+        }
         self.add_ns_ram_usage(ns_id, row_ram);
         let mut new_pk_bytes = Vec::with_capacity(32);
         encode_key_into(&new_pk, &mut new_pk_bytes);
@@ -695,6 +724,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                         nullable: !c.not_null && !c.primary_key,
                         fixed_offset: 0,
                         var_slot: 0,
+                        auto_id: c.auto_id,
                     });
                 }
 
@@ -781,6 +811,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 self.add_ns_ram_usage(ns_id, CREATE_TABLE_RAM_OVERHEAD);
                 let final_schema = self.tx_mgr.table(table_id).unwrap().schema.clone();
                 self.catalog.insert_table(final_schema);
+                self.seed_table_bigserial_counters(table_id);
                 self.persist_catalog()?;
                 Ok("CREATE TABLE".into())
             }
@@ -800,6 +831,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                     .table(table_id)
                     .map_or(CREATE_TABLE_RAM_OVERHEAD, estimate_table_store_ram);
                 self.tx_mgr.drop_table(table_id)?;
+                self.remove_table_bigserial_counters(table_id);
                 self.sub_ns_ram_usage(ns_id, freed);
                 self.catalog.by_name.remove(&(ns_id, lower));
                 if let Some(removed) = self.catalog.by_id.remove(&table_id) {
@@ -1028,12 +1060,14 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
     if trimmed.is_empty() {
         return Ok(PreparedPlanInfo {
             param_oids: Vec::new(),
+            param_types: Vec::new(),
             output_cols: Vec::new(),
         });
     }
     if let Some(res) = try_probe_query_common(trimmed, None, last_tx_id) {
         return Ok(PreparedPlanInfo {
             param_oids: client_param_oids.to_vec(),
+            param_types: vec![None; client_param_oids.len()],
             output_cols: res.columns,
         });
     }
@@ -1042,6 +1076,7 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
             Statement::ShowRoles => {
                 return Ok(PreparedPlanInfo {
                     param_oids: Vec::new(),
+                    param_types: Vec::new(),
                     output_cols: vec![
                         OutputCol {
                             name: "role_id".into(),
@@ -1069,6 +1104,7 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
             Statement::ShowUsers => {
                 return Ok(PreparedPlanInfo {
                     param_oids: Vec::new(),
+                    param_types: Vec::new(),
                     output_cols: vec![
                         OutputCol {
                             name: "user_id".into(),
@@ -1092,6 +1128,7 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
             Statement::ShowNamespaces => {
                 return Ok(PreparedPlanInfo {
                     param_oids: Vec::new(),
+                    param_types: Vec::new(),
                     output_cols: vec![
                         OutputCol {
                             name: "ns_id".into(),
@@ -1130,6 +1167,7 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
             | Statement::UnbindUserNamespace { .. } => {
                 return Ok(PreparedPlanInfo {
                     param_oids: Vec::new(),
+                    param_types: Vec::new(),
                     output_cols: Vec::new(),
                 });
             }
@@ -1137,7 +1175,7 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
         }
     }
     let compiled = plan_sql_cached(catalog, plan_cache, trimmed)?;
-    let param_oids = resolve_param_oids(&compiled.plan, client_param_oids);
+    let (param_oids, param_types) = resolve_param_meta(&compiled.plan, client_param_oids);
     let output_cols = match &compiled.plan {
         PhysicalPlan::TxControl(TxControlPlan::Show { key }) => vec![OutputCol {
             name: key.to_ascii_lowercase(),
@@ -1147,6 +1185,7 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
     };
     Ok(PreparedPlanInfo {
         param_oids,
+        param_types,
         output_cols,
     })
 }

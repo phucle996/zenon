@@ -5,7 +5,10 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::sync::Mutex;
 
 use hashbrown::HashMap;
-use zenon_core::{ColType, CoreClock, NamespaceId, Result, SpscRing, TxId, Value, ZenonError};
+use zenon_core::{
+    ColType, CoreClock, NamespaceId, Result, SpscRing, TxId, Value, ZenonError, parse_ulid_str,
+    parse_uuid_str,
+};
 use zenon_identity::{
     PermMask, SCRAM_MECHANISM, ScramCredentials, ScramServer, SessionIdentityCache, UserId,
     check_base_perm_fast, check_perm_fast, verify_password_direct,
@@ -82,6 +85,7 @@ impl NativeConnIo {
 struct PreparedNativeStmt {
     sql: String,
     param_oids: Vec<u32>,
+    param_types: Vec<Option<ColType>>,
 }
 
 struct ActiveNativeTx {
@@ -1213,7 +1217,25 @@ fn handle_single_frame(
                         return (close, false);
                     }
                     let sql = stmt.sql.clone();
-                    let params = convert_wire_params(&req.params, &stmt.param_oids);
+                    let params =
+                        match convert_wire_params(&req.params, &stmt.param_oids, &stmt.param_types)
+                        {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let crc_flag = conn.crc_flag();
+                                let close = send_zenon_error(
+                                    conn,
+                                    hdr.stream_id,
+                                    hdr.ns_id,
+                                    hdr.tx_id,
+                                    &e,
+                                    crc_flag,
+                                    frame_slot,
+                                    payload_scratch,
+                                );
+                                return (close, false);
+                            }
+                        };
                     dispatch_native_sql(
                         handle,
                         conn,
@@ -2443,6 +2465,7 @@ fn handle_prepare(
         PreparedNativeStmt {
             sql: req.sql,
             param_oids: info.param_oids,
+            param_types: info.param_types,
         },
     );
 
@@ -2921,8 +2944,10 @@ fn col_type_to_wire(ty: ColType) -> WireColType {
         ColType::Int32 | ColType::Int64 => WireColType::Int64,
         ColType::Float64 => WireColType::Float64,
         ColType::Text => WireColType::Text,
-        ColType::Bytes | ColType::Uuid | ColType::Jsonb => WireColType::Bytes,
+        ColType::Bytes | ColType::Jsonb => WireColType::Bytes,
         ColType::Timestamp => WireColType::Timestamp,
+        ColType::Uuid => WireColType::Uuid,
+        ColType::Ulid => WireColType::Ulid,
     }
 }
 
@@ -2961,7 +2986,13 @@ fn value_to_wire(col_type: WireColType, val: &Value) -> WireValue {
         },
         Value::Uuid(u) => match col_type {
             WireColType::Text => WireValue::Text(val.to_pg_text().unwrap_or_default()),
-            _ => WireValue::Bytes(u.to_vec()),
+            WireColType::Bytes => WireValue::Bytes(u.to_vec()),
+            _ => WireValue::Uuid(*u),
+        },
+        Value::Ulid(u) => match col_type {
+            WireColType::Text => WireValue::Text(val.to_pg_text().unwrap_or_default()),
+            WireColType::Bytes => WireValue::Bytes(u.to_vec()),
+            _ => WireValue::Ulid(*u),
         },
         Value::Jsonb(j) => match col_type {
             WireColType::Text => WireValue::Text(String::from_utf8_lossy(j).into_owned()),
@@ -2970,15 +3001,20 @@ fn value_to_wire(col_type: WireColType, val: &Value) -> WireValue {
     }
 }
 
-fn convert_wire_params(wire_params: &[WireValue], param_oids: &[u32]) -> Vec<Value> {
+fn convert_wire_params(
+    wire_params: &[WireValue],
+    param_oids: &[u32],
+    param_types: &[Option<ColType>],
+) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(wire_params.len());
     for (i, wv) in wire_params.iter().enumerate() {
         let expected_oid = param_oids.get(i).copied().unwrap_or(0);
+        let expected_ty = param_types.get(i).copied().flatten();
         let v = match wv {
             WireValue::Null => Value::Null,
             WireValue::Bool(b) => Value::Bool(*b),
             WireValue::Int64(n) => {
-                if expected_oid == ColType::Int32.pg_oid()
+                if (expected_ty == Some(ColType::Int32) || expected_oid == ColType::Int32.pg_oid())
                     && let Ok(n32) = i32::try_from(*n)
                 {
                     Value::Int32(n32)
@@ -2987,13 +3023,39 @@ fn convert_wire_params(wire_params: &[WireValue], param_oids: &[u32]) -> Vec<Val
                 }
             }
             WireValue::Float64(f) => Value::Float64(*f),
-            WireValue::Text(s) => Value::Text(s.clone()),
-            WireValue::Bytes(b) => Value::Bytes(b.clone()),
+            WireValue::Text(s) => {
+                if expected_ty == Some(ColType::Uuid) || expected_oid == ColType::Uuid.pg_oid() {
+                    let b = parse_uuid_str(s).ok_or_else(|| {
+                        ZenonError::InvalidArg(format!("invalid UUID literal '{s}'"))
+                    })?;
+                    Value::Uuid(b)
+                } else if expected_ty == Some(ColType::Ulid) {
+                    let b = parse_ulid_str(s).ok_or_else(|| {
+                        ZenonError::InvalidArg(format!("invalid ULID literal '{s}'"))
+                    })?;
+                    Value::Ulid(b)
+                } else {
+                    Value::Text(s.clone())
+                }
+            }
+            WireValue::Bytes(b) => {
+                if (expected_ty == Some(ColType::Uuid) || expected_oid == ColType::Uuid.pg_oid())
+                    && b.len() == 16
+                {
+                    Value::Uuid(b.as_slice().try_into().unwrap())
+                } else if expected_ty == Some(ColType::Ulid) && b.len() == 16 {
+                    Value::Ulid(b.as_slice().try_into().unwrap())
+                } else {
+                    Value::Bytes(b.clone())
+                }
+            }
             WireValue::Timestamp(t) => Value::Timestamp(*t),
+            WireValue::Uuid(u) => Value::Uuid(*u),
+            WireValue::Ulid(u) => Value::Ulid(*u),
         };
         out.push(v);
     }
-    out
+    Ok(out)
 }
 
 fn schema_encoded_bytes(cols: &[WireColDesc]) -> usize {
@@ -3010,6 +3072,7 @@ fn row_encoded_bytes(cols: &[WireColDesc], row: &[WireValue]) -> usize {
             (WireColType::Null, _) => 0,
             (WireColType::Bool, _) => 1,
             (WireColType::Int64 | WireColType::Float64 | WireColType::Timestamp, _) => 8,
+            (WireColType::Uuid | WireColType::Ulid, _) => 16,
             (WireColType::Text, WireValue::Text(s)) => 4 + s.len(),
             (WireColType::Bytes, WireValue::Bytes(b)) => 4 + b.len(),
             _ => 8,
@@ -3024,6 +3087,7 @@ fn columnar_fixed_bytes_per_row(cols: &[WireColDesc]) -> usize {
             WireColType::Null => 0,
             WireColType::Bool => 1,
             WireColType::Int64 | WireColType::Float64 | WireColType::Timestamp => 8,
+            WireColType::Uuid | WireColType::Ulid => 16,
             WireColType::Text | WireColType::Bytes => 0,
         })
         .sum()

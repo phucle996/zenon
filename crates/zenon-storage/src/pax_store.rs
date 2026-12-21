@@ -24,7 +24,7 @@ const PAX_HEADER_BYTES: usize = 28;
 const MANIFEST_HEADER_BYTES: usize = 32;
 const MANIFEST_ENTRY_BYTES: usize = 40;
 const CRC_BYTES: usize = 4;
-const ZONE_MAP_BYTES: usize = 42;
+const ZONE_MAP_BYTES: usize = 75;
 const BLOOM_BYTES: usize = 64;
 const PRE_AGG_BYTES: usize = 74;
 
@@ -745,6 +745,7 @@ fn estimate_tablet_bytes(tablet: &ColdPaxTablet) -> usize {
                 PaxColumn::I32 { values, nulls } => 9 + values.len() * 4 + nulls.len() * 8,
                 PaxColumn::I64 { values, nulls } => 9 + values.len() * 8 + nulls.len() * 8,
                 PaxColumn::F64 { values, nulls } => 9 + values.len() * 8 + nulls.len() * 8,
+                PaxColumn::Fixed16 { values, nulls } => 9 + values.len() * 16 + nulls.len() * 8,
                 PaxColumn::Bytes {
                     offsets,
                     data,

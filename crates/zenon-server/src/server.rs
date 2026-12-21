@@ -160,6 +160,7 @@ pub struct ZenonServer {
 
 impl ZenonServer {
     pub fn start(cfg: ServerConfig) -> Result<Self> {
+        zenon_core::set_global_node_id((cfg.node_id.0 & 0x03FF) as u16);
         let hardware = bootstrap_probe()?;
         let worker_count = cfg.cores.max(1);
 

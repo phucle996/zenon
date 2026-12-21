@@ -1,4 +1,4 @@
-use zenon_core::ColType;
+use zenon_core::{AutoIdKind, ColType};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -120,6 +120,7 @@ pub struct ColumnDefAst {
     pub not_null: bool,
     pub primary_key: bool,
     pub unique: bool,
+    pub auto_id: AutoIdKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -10,13 +10,14 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    ColType, CoreClock, IndexDef, IndexId, Lsn, NamespaceId, PreAggregates, Result, StorageEnv,
-    TableId, TableSchema, TxId, Value, ZenonError,
+    AutoIdKind, ColType, CoreClock, IndexDef, IndexId, Lsn, NamespaceId, PreAggregates, Result,
+    StorageEnv, TableId, TableSchema, TxId, Value, ZenonError, decode_tuple,
 };
 use zenon_planner::{
     BoundExpr, BoundOnConflict, CatalogProvider, OutputCol, PhysicalPlan, PlanCache,
@@ -88,6 +89,7 @@ pub(crate) struct PreparedBackupView {
 #[derive(Debug, Clone)]
 pub struct PreparedPlanInfo {
     pub param_oids: Vec<u32>,
+    pub param_types: Vec<Option<ColType>>,
     pub output_cols: Vec<OutputCol>,
 }
 
@@ -271,6 +273,7 @@ pub struct ZenonEngine<E: StorageEnv> {
     boot_recovery_ms: u64,
     data_dir: PathBuf,
     catalog: Catalog,
+    bigserial_counters: HashMap<(TableId, u16), Arc<AtomicI64>>,
     plan_cache: PlanCache,
     active_tx: Option<TxId>,
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
@@ -473,7 +476,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let session_vars = default_session_vars_map();
         let boot_recovery_ms = CoreClock::now_ns().saturating_sub(boot_start_ns) / 1_000_000;
 
-        Ok(Self {
+        let mut engine = Self {
             tx_mgr,
             pax_store,
             ns_mgr,
@@ -485,6 +488,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             boot_recovery_ms,
             data_dir,
             catalog,
+            bigserial_counters: HashMap::new(),
             plan_cache: PlanCache::new(DEFAULT_PLAN_CACHE_CAP),
             active_tx: None,
             tx_dirty_tables: HashMap::new(),
@@ -494,7 +498,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
             pre_agg_hits: Cell::new(0),
             pages_pruned: Cell::new(0),
             batches_yielded: Cell::new(0),
-        })
+        };
+        let active_tids: Vec<TableId> = engine.catalog.by_id.keys().copied().collect();
+        for tid in active_tids {
+            engine.seed_table_bigserial_counters(tid);
+        }
+        Ok(engine)
     }
 
     #[inline(always)]
@@ -598,6 +607,85 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .entry(tx_id)
             .or_default()
             .push((table_id, pk_bytes));
+    }
+
+    #[inline]
+    pub(super) fn sync_bigserial_max(&mut self, table_id: TableId, col_idx: u16, val: i64) {
+        self.bigserial_counters
+            .entry((table_id, col_idx))
+            .or_insert_with(|| Arc::new(AtomicI64::new(0)))
+            .fetch_max(val, Ordering::Relaxed);
+    }
+
+    pub(super) fn remove_table_bigserial_counters(&mut self, table_id: TableId) {
+        self.bigserial_counters
+            .retain(|&(tid, _), _| tid != table_id);
+    }
+
+    pub(super) fn seed_table_bigserial_counters(&mut self, table_id: TableId) {
+        let Some(store) = self.tx_mgr.table(table_id) else {
+            return;
+        };
+        let bigserial_cols: Vec<u16> = store
+            .schema
+            .cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.auto_id == AutoIdKind::BigSerial)
+            .map(|(i, _)| i as u16)
+            .collect();
+        if bigserial_cols.is_empty() {
+            return;
+        }
+        let mut max_vals = vec![0i64; bigserial_cols.len()];
+        for tablet in store.tablets_iter() {
+            if let Some(cold) = tablet.cold.as_ref() {
+                for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
+                    if let Some(zm) = cold.tablet_zone_maps.get(col_idx as usize)
+                        && zm.has_i64
+                        && zm.max_i64 > max_vals[slot]
+                    {
+                        max_vals[slot] = zm.max_i64;
+                    }
+                }
+            }
+            if !tablet.delta.overlay.is_empty() {
+                for (_k, meta, payload) in tablet.delta.overlay.scan_raw() {
+                    if !meta.deleted
+                        && let Ok(row) = decode_tuple(&store.schema, payload)
+                    {
+                        for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
+                            if let Some(Value::Int64(v)) = row.get(col_idx as usize)
+                                && *v > max_vals[slot]
+                            {
+                                max_vals[slot] = *v;
+                            }
+                        }
+                    }
+                }
+            }
+            if !tablet.hot.is_empty() {
+                for (_k, meta, payload) in tablet.hot.scan_raw() {
+                    if !meta.deleted
+                        && let Ok(row) = decode_tuple(&store.schema, payload)
+                    {
+                        for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
+                            if let Some(Value::Int64(v)) = row.get(col_idx as usize)
+                                && *v > max_vals[slot]
+                            {
+                                max_vals[slot] = *v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
+            self.bigserial_counters.insert(
+                (table_id, col_idx),
+                Arc::new(AtomicI64::new(max_vals[slot])),
+            );
+        }
     }
 
     fn tx_has_pending_writes(&self, tx_id: TxId, table_id: TableId) -> bool {
@@ -822,22 +910,28 @@ fn collapse_ws_lower(sql: &str) -> String {
     out
 }
 
-fn resolve_param_oids(plan: &PhysicalPlan, client_oids: &[u32]) -> Vec<u32> {
+fn resolve_param_meta(
+    plan: &PhysicalPlan,
+    client_oids: &[u32],
+) -> (Vec<u32>, Vec<Option<ColType>>) {
     let mut inferred: Vec<Option<ColType>> = Vec::new();
     collect_plan_params(plan, &mut inferred);
     let count = inferred.len().max(client_oids.len());
-    let mut out = Vec::with_capacity(count);
+    let mut oids = Vec::with_capacity(count);
+    let mut types = Vec::with_capacity(count);
     for i in 0..count {
         let client = client_oids.get(i).copied().unwrap_or(0);
+        let inf = inferred.get(i).copied().flatten();
+        types.push(inf);
         if client != 0 {
-            out.push(client);
-        } else if let Some(Some(ty)) = inferred.get(i) {
-            out.push(ty.pg_oid());
+            oids.push(client);
+        } else if let Some(ty) = inf {
+            oids.push(ty.pg_oid());
         } else {
-            out.push(ColType::Text.pg_oid());
+            oids.push(ColType::Text.pg_oid());
         }
     }
-    out
+    (oids, types)
 }
 
 fn collect_expr_params(expr: &BoundExpr, out: &mut Vec<Option<ColType>>) {
@@ -851,7 +945,7 @@ fn collect_expr_params(expr: &BoundExpr, out: &mut Vec<Option<ColType>>) {
                 out[pos] = *expected_type;
             }
         }
-        BoundExpr::Col { .. } | BoundExpr::Literal(_) => {}
+        BoundExpr::Col { .. } | BoundExpr::Literal(_) | BoundExpr::AutoId(_) => {}
         BoundExpr::Binary { left, right, .. } => {
             collect_expr_params(left, out);
             collect_expr_params(right, out);
@@ -1138,7 +1232,7 @@ fn estimate_row_ram(row: &[Value]) -> u64 {
         bytes = bytes.saturating_add(match v {
             Value::Null | Value::Bool(_) => 8,
             Value::Int32(_) | Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 16,
-            Value::Uuid(_) => 24,
+            Value::Uuid(_) | Value::Ulid(_) => 24,
             Value::Text(s) => 24 + s.len() as u64,
             Value::Bytes(b) | Value::Jsonb(b) => 24 + b.len() as u64,
         });

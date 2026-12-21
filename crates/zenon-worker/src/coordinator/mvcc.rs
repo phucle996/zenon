@@ -1137,13 +1137,7 @@ pub(super) fn concat_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn build_global_index_schema(base: &TableSchema, idx: &IndexDef) -> TableSchema {
-    let cols = vec![ColDef {
-        name: "pk_ref".into(),
-        col_type: ColType::Bytes,
-        nullable: false,
-        fixed_offset: 0,
-        var_slot: 0,
-    }];
+    let cols = vec![ColDef::new("pk_ref", ColType::Bytes, false)];
     TableSchema::new(
         TableId(GLOBAL_INDEX_TABLE_MASK | idx.id.0),
         base.tenant_id,

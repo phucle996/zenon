@@ -1431,7 +1431,8 @@ fn value_to_wire(val: &Value) -> WireValue {
         Value::Text(s) => WireValue::Text(s.clone()),
         Value::Bytes(b) => WireValue::Bytes(b.clone()),
         Value::Timestamp(t) => WireValue::Timestamp(*t),
-        Value::Uuid(u) => WireValue::Bytes(u.to_vec()),
+        Value::Uuid(u) => WireValue::Uuid(*u),
+        Value::Ulid(u) => WireValue::Ulid(*u),
         Value::Jsonb(j) => WireValue::Bytes(j.clone()),
     }
 }
@@ -1445,6 +1446,8 @@ fn wire_to_value(val: WireValue) -> Value {
         WireValue::Text(s) => Value::Text(s),
         WireValue::Bytes(b) => Value::Bytes(b),
         WireValue::Timestamp(t) => Value::Timestamp(t),
+        WireValue::Uuid(u) => Value::Uuid(u),
+        WireValue::Ulid(u) => Value::Ulid(u),
     }
 }
 
@@ -1456,6 +1459,8 @@ fn wire_col_type_to_core(t: WireColType) -> ColType {
         WireColType::Text | WireColType::Null => ColType::Text,
         WireColType::Bytes => ColType::Bytes,
         WireColType::Timestamp => ColType::Timestamp,
+        WireColType::Uuid => ColType::Uuid,
+        WireColType::Ulid => ColType::Ulid,
     }
 }
 

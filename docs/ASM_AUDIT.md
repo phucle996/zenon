@@ -1202,3 +1202,64 @@ decode_znw1_chunk_meta_asm:            # 16 insns, packs Option<(u16, u32, bool)
 
 ### Phase 12 Post-Audit Optimization Resolved (`crates/zenon-transport/src/native/rows.rs`)
 - **P12-1 & P12-2 Fixed & Re-Verified (`audit_asm.py`):** Replaced scalar loop with explicit AVX2 dual-accumulator `sum_i64_le_avx2` + shared `#[inline(always)]` `parse_chunk_meta` + `.get()` bounds-safe indexing -> emitted **`vpaddq -32(%rax,%rsi), %ymm1, %ymm1` + `vpaddq (%rax,%rsi), %ymm0, %ymm0`** (8× `i64`/iter), **`0` GOT calls**, **`0` `panic_bounds_check` stubs**, **`0` spills**, **`0` allocs**!
+
+---
+
+## Phase 13 — Native Auto-ID Engine (`BIGSERIAL`, `SNOWFLAKE`, `UUID7`, `UUID4`, `ULID`) x86-64-v3 ASM Audit
+
+### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-core --release --lib -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_core-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Stack Bytes | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-core` | `auto_id::next_snowflake_asm` | 35 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 1 *(`lock cmpxchgq`)* | BMI2 **`bzhiq`** (41-bit mask) + single **`lock cmpxchgq`** CAS loop | **PASS** (35-insn leaf fn, 0B stack, 0 mutex, 0 alloc, 0 `div`, 0 syscall) |
+| `zenon-core` | `auto_id::format_uuid_36_asm` *(post-fix)* | 134 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | Fully unrolled `HEX_LOWER` 16B LUT, **0 branches, 0 bounds checks** | **PASS** (0B stack, 0 branches, 0 bounds, 0 alloc, 0 `div`, 0 `lock`, 0 spill) |
+| `zenon-core` | `auto_id::encode_ulid_26_asm` | 130 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **`2x movbeq`** + 100% unrolled 26-char `CROCKFORD_ENC` LUT, **0 branches** | **PASS** (0B stack, 0 branches, 0 bounds, 0 alloc, 0 `div`, 0 `lock`) |
+| `zenon-core` | `auto_id::decode_ulid_26_asm` *(post-fix)* | 251 | 0 B *(red-zone)* | 0 | 0 | 0 | 0 | 1 / 2 | 0 / 0 | 0 / 0 | 0 | Fully unrolled 26-char `CROCKFORD_DEC` LUT, **1 branch (`err \|= d`)**, **0 bounds checks** | **PASS** (26 branches collapsed to 1, 0 alloc, 0 `div`, 0 `lock`, 0 bounds) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions across all 4 symbols.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `auto_id::next_snowflake_asm` (35 insns, 0B stack — BMI2 `bzhiq` + single `lock cmpxchgq` CAS loop)
+```asm
+_RNvNtCsVLv66h0YYr_10zenon_core7auto_id18next_snowflake_asm:
+	xorl	%eax, %eax
+	movabsq	$1735689600000, %rcx       # ZENON_EPOCH_MS
+	subq	%rcx, %rsi
+	cmovaeq	%rsi, %rax
+	movb	$41, %sil
+	bzhiq	%rsi, %rax, %r8            # BMI2 zero high bits >= 41
+	movq	(%rdi), %rax               # state.load(Relaxed)
+	jmp	.LBB81_4
+...
+.LBB81_3:
+	movq	%rcx, %r10
+	shlq	$12, %r10
+	orq	%r9, %r10
+	lock		cmpxchgq	%r10, (%rdi)   # single lock-free CAS
+	je	.LBB81_8
+```
+
+#### `auto_id::encode_ulid_26_asm` (130 insns, 0B stack — `movbeq` + branchless unrolled Base32 LUT)
+```asm
+_RNvNtCsVLv66h0YYr_10zenon_core7auto_id18encode_ulid_26_asm:
+	movbeq	8(%rdi), %rax              # x86-64-v3 hardware big-endian 64-bit load (lo)
+	movbeq	(%rdi), %rdx               # x86-64-v3 hardware big-endian 64-bit load (hi)
+	movq	%rdx, %rdi
+	shrq	$61, %rdi
+	leaq	CROCKFORD_ENC(%rip), %rcx
+	movzbl	(%rdi,%rcx), %edi
+	movb	%dil, (%rsi)
+```
+
+### Phase 13 Post-Audit Optimization Resolved (`crates/zenon-core/src/auto_id.rs`)
+- **P13-1 & P13-2 Fixed & Re-Verified (`audit_asm.py`):** Fixed hyphen slots in `format_uuid_36_asm` eliminated all 3 `panic_bounds_check` stubs, all inner branches, and the stack push (**0 B stack, 0 branches, 0 spills**); accumulating `err |= d` in `decode_ulid_26_asm` collapsed 26 branches to 1 single check and removed the 14 red-zone byte spills.

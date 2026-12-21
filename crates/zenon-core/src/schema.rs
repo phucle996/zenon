@@ -1,5 +1,9 @@
+use std::fmt;
+use std::hash::{Hash, Hasher};
+
 use serde::{Deserialize, Serialize};
 
+use crate::auto_id::{AutoIdKind, format_ulid_string, format_uuid_string};
 use crate::error::{Result, ZenonError};
 use crate::ids::{BucketId, DbId, IndexId, TableId, TenantId};
 
@@ -15,6 +19,7 @@ pub enum ColType {
     Timestamp = 7,
     Uuid = 8,
     Jsonb = 9,
+    Ulid = 10,
 }
 
 impl ColType {
@@ -24,7 +29,7 @@ impl ColType {
             Self::Bool => Some(1),
             Self::Int32 => Some(4),
             Self::Int64 | Self::Float64 | Self::Timestamp => Some(8),
-            Self::Uuid => Some(16),
+            Self::Uuid | Self::Ulid => Some(16),
             Self::Text | Self::Bytes | Self::Jsonb => None,
         }
     }
@@ -36,7 +41,7 @@ impl ColType {
             Self::Int32 => 23,
             Self::Int64 => 20,
             Self::Float64 => 701,
-            Self::Text => 25,
+            Self::Text | Self::Ulid => 25,
             Self::Bytes => 17,
             Self::Timestamp => 1184,
             Self::Uuid => 2950,
@@ -51,7 +56,7 @@ impl ColType {
             Self::Int32 => 4,
             Self::Int64 | Self::Float64 | Self::Timestamp => 8,
             Self::Uuid => 16,
-            Self::Text | Self::Bytes | Self::Jsonb => -1,
+            Self::Text | Self::Bytes | Self::Jsonb | Self::Ulid => -1,
         }
     }
 }
@@ -63,6 +68,26 @@ pub struct ColDef {
     pub nullable: bool,
     pub fixed_offset: u16,
     pub var_slot: u16,
+    #[serde(default)]
+    pub auto_id: AutoIdKind,
+}
+
+impl ColDef {
+    pub fn new(name: impl Into<String>, col_type: ColType, nullable: bool) -> Self {
+        Self {
+            name: name.into(),
+            col_type,
+            nullable,
+            fixed_offset: 0,
+            var_slot: 0,
+            auto_id: AutoIdKind::None,
+        }
+    }
+
+    pub fn with_auto_id(mut self, kind: AutoIdKind) -> Self {
+        self.auto_id = kind;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,7 +205,7 @@ impl TableSchema {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Value {
     Null,
     Bool(bool),
@@ -192,9 +217,157 @@ pub enum Value {
     Timestamp(i64),
     Uuid([u8; 16]),
     Jsonb(Vec<u8>),
+    Ulid([u8; 16]),
+}
+
+#[inline(always)]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int32(a), Self::Int32(b)) => a == b,
+            (Self::Int64(a), Self::Int64(b)) => a == b,
+            (Self::Float64(a), Self::Float64(b)) => {
+                canonical_f64_bits(*a) == canonical_f64_bits(*b)
+            }
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
+            (Self::Uuid(a), Self::Uuid(b)) => a == b,
+            (Self::Jsonb(a), Self::Jsonb(b)) => a == b,
+            (Self::Ulid(a), Self::Ulid(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let ord = self.discriminant().cmp(&other.discriminant());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        match (self, other) {
+            (Self::Null, Self::Null) => std::cmp::Ordering::Equal,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Int32(a), Self::Int32(b)) => a.cmp(b),
+            (Self::Int64(a), Self::Int64(b)) => a.cmp(b),
+            (Self::Float64(a), Self::Float64(b)) => {
+                let fa = if *a == 0.0 { 0.0 } else { *a };
+                let fb = if *b == 0.0 { 0.0 } else { *b };
+                fa.total_cmp(&fb)
+            }
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
+            (Self::Uuid(a), Self::Uuid(b)) => a.cmp(b),
+            (Self::Jsonb(a), Self::Jsonb(b)) => a.cmp(b),
+            (Self::Ulid(a), Self::Ulid(b)) => a.cmp(b),
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.discriminant().hash(state);
+        match self {
+            Self::Null => {}
+            Self::Bool(b) => b.hash(state),
+            Self::Int32(v) => v.hash(state),
+            Self::Int64(v) | Self::Timestamp(v) => v.hash(state),
+            Self::Float64(f) => canonical_f64_bits(*f).hash(state),
+            Self::Text(s) => s.hash(state),
+            Self::Bytes(b) | Self::Jsonb(b) => b.hash(state),
+            Self::Uuid(u) | Self::Ulid(u) => u.hash(state),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("NULL"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int32(v) => write!(f, "{v}"),
+            Self::Int64(v) | Self::Timestamp(v) => write!(f, "{v}"),
+            Self::Float64(v) => write!(f, "{v}"),
+            Self::Text(s) => f.write_str(s),
+            Self::Bytes(b) => {
+                f.write_str("\\x")?;
+                for byte in b {
+                    write!(f, "{byte:02x}")?;
+                }
+                Ok(())
+            }
+            Self::Uuid(u) => f.write_str(&format_uuid_string(u)),
+            Self::Ulid(u) => f.write_str(&format_ulid_string(u)),
+            Self::Jsonb(b) => f.write_str(&String::from_utf8_lossy(b)),
+        }
+    }
 }
 
 impl Value {
+    #[inline(always)]
+    const fn discriminant(&self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int32(_) => 2,
+            Self::Int64(_) => 3,
+            Self::Float64(_) => 4,
+            Self::Text(_) => 5,
+            Self::Bytes(_) => 6,
+            Self::Timestamp(_) => 7,
+            Self::Uuid(_) => 8,
+            Self::Jsonb(_) => 9,
+            Self::Ulid(_) => 10,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn col_type(&self) -> Option<ColType> {
+        match self {
+            Self::Null => None,
+            Self::Bool(_) => Some(ColType::Bool),
+            Self::Int32(_) => Some(ColType::Int32),
+            Self::Int64(_) => Some(ColType::Int64),
+            Self::Float64(_) => Some(ColType::Float64),
+            Self::Text(_) => Some(ColType::Text),
+            Self::Bytes(_) => Some(ColType::Bytes),
+            Self::Timestamp(_) => Some(ColType::Timestamp),
+            Self::Uuid(_) => Some(ColType::Uuid),
+            Self::Jsonb(_) => Some(ColType::Jsonb),
+            Self::Ulid(_) => Some(ColType::Ulid),
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes16(&self) -> Option<[u8; 16]> {
+        match *self {
+            Self::Uuid(u) | Self::Ulid(u) => Some(u),
+            _ => None,
+        }
+    }
     #[inline]
     pub fn as_i64(&self) -> Option<i64> {
         match *self {
@@ -238,7 +411,7 @@ impl Value {
             (Self::Float64(a), Self::Int32(b)) => a.total_cmp(&(*b as f64)),
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
             (Self::Bytes(a), Self::Bytes(b)) | (Self::Jsonb(a), Self::Jsonb(b)) => a.cmp(b),
-            (Self::Uuid(a), Self::Uuid(b)) => a.cmp(b),
+            (Self::Uuid(a), Self::Uuid(b)) | (Self::Ulid(a), Self::Ulid(b)) => a.cmp(b),
             _ => Ordering::Equal,
         }
     }
@@ -261,25 +434,8 @@ impl Value {
                 Some(s)
             }
             Self::Timestamp(v) => Some(v.to_string()),
-            Self::Uuid(u) => Some(format!(
-                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                u[0],
-                u[1],
-                u[2],
-                u[3],
-                u[4],
-                u[5],
-                u[6],
-                u[7],
-                u[8],
-                u[9],
-                u[10],
-                u[11],
-                u[12],
-                u[13],
-                u[14],
-                u[15]
-            )),
+            Self::Uuid(u) => Some(format_uuid_string(u)),
+            Self::Ulid(u) => Some(format_ulid_string(u)),
             Self::Jsonb(b) => Some(String::from_utf8_lossy(b).into_owned()),
         }
     }
@@ -359,6 +515,10 @@ pub fn encode_key_into(values: &[Value], out: &mut Vec<u8>) {
                 out.push(0x07);
                 out.extend_from_slice(u);
             }
+            Value::Ulid(u) => {
+                out.push(0x08);
+                out.extend_from_slice(u);
+            }
         }
     }
 }
@@ -416,7 +576,9 @@ pub fn encode_tuple_into(schema: &TableSchema, row: &[Value], out: &mut Vec<u8>)
                 | (ColType::Timestamp, Value::Int64(t)) => {
                     out[pos..pos + 8].copy_from_slice(&t.to_le_bytes());
                 }
-                (ColType::Uuid, Value::Uuid(u)) => out[pos..pos + 16].copy_from_slice(u),
+                (ColType::Uuid, Value::Uuid(u)) | (ColType::Ulid, Value::Ulid(u)) => {
+                    out[pos..pos + 16].copy_from_slice(u);
+                }
                 _ => {
                     return Err(ZenonError::InvalidArg(format!(
                         "type mismatch for fixed column '{}'",
@@ -477,6 +639,7 @@ pub fn decode_tuple(schema: &TableSchema, raw: &[u8]) -> Result<Vec<Value>> {
                     Value::Timestamp(i64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()))
                 }
                 ColType::Uuid => Value::Uuid(raw[pos..pos + 16].try_into().unwrap()),
+                ColType::Ulid => Value::Ulid(raw[pos..pos + 16].try_into().unwrap()),
                 _ => unreachable!(),
             };
             vals.push(v);
@@ -516,27 +679,11 @@ mod tests {
     #[test]
     fn tuple_and_key_order() {
         let cols = vec![
-            ColDef {
-                name: "id".into(),
-                col_type: ColType::Int64,
-                nullable: false,
-                fixed_offset: 0,
-                var_slot: 0,
-            },
-            ColDef {
-                name: "name".into(),
-                col_type: ColType::Text,
-                nullable: true,
-                fixed_offset: 0,
-                var_slot: 0,
-            },
-            ColDef {
-                name: "score".into(),
-                col_type: ColType::Float64,
-                nullable: false,
-                fixed_offset: 0,
-                var_slot: 0,
-            },
+            ColDef::new("id", ColType::Int64, false),
+            ColDef::new("name", ColType::Text, true),
+            ColDef::new("score", ColType::Float64, false),
+            ColDef::new("uid", ColType::Uuid, false).with_auto_id(AutoIdKind::Uuid7),
+            ColDef::new("ulid", ColType::Ulid, false).with_auto_id(AutoIdKind::Ulid),
         ];
         let schema = TableSchema::new(
             TableId(1),
@@ -549,19 +696,43 @@ mod tests {
             64,
             false,
         );
+        let u1 = crate::auto_id::Uuid7Gen::next_at(1_740_000_000_001);
+        let u2 = crate::auto_id::Uuid7Gen::next_at(1_740_000_000_002);
+        let l1 = crate::auto_id::UlidGen::next_at(1_740_000_000_001);
+        let l2 = crate::auto_id::UlidGen::next_at(1_740_000_000_002);
         let row = vec![
             Value::Int64(42),
             Value::Text("alice".into()),
             Value::Float64(9.5),
+            Value::Uuid(u1),
+            Value::Ulid(l1),
         ];
         let mut buf = Vec::new();
         encode_tuple_into(&schema, &row, &mut buf).unwrap();
         assert_eq!(decode_tuple(&schema, &buf).unwrap(), row);
+        assert_eq!(Value::Uuid(u1).col_type(), Some(ColType::Uuid));
+        assert_eq!(Value::Ulid(l1).col_type(), Some(ColType::Ulid));
+        assert_eq!(format!("{}", Value::Uuid(u1)).len(), 36);
+        assert_eq!(format!("{}", Value::Ulid(l1)).len(), 26);
 
         let mut k1 = Vec::new();
         let mut k2 = Vec::new();
         encode_key_into(&[Value::Int64(-10)], &mut k1);
         encode_key_into(&[Value::Int64(5)], &mut k2);
+        assert!(k1 < k2);
+
+        k1.clear();
+        k2.clear();
+        encode_key_into(&[Value::Uuid(u1)], &mut k1);
+        encode_key_into(&[Value::Uuid(u2)], &mut k2);
+        assert_eq!(k1.len(), 17);
+        assert!(k1 < k2);
+
+        k1.clear();
+        k2.clear();
+        encode_key_into(&[Value::Ulid(l1)], &mut k1);
+        encode_key_into(&[Value::Ulid(l2)], &mut k2);
+        assert_eq!(k1.len(), 17);
         assert!(k1 < k2);
     }
 }

@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod auto_id;
 pub mod clock;
 pub mod crc32c;
 pub mod error;
@@ -13,6 +14,11 @@ pub mod stats;
 pub mod storage_env;
 
 pub use arena::{AlignedBuf, ScratchArena};
+pub use auto_id::{
+    AutoIdKind, SnowflakeGen, UlidGen, Uuid4Gen, Uuid7Gen, ZENON_EPOCH_MS, decode_ulid_26_asm,
+    encode_ulid_26_asm, format_ulid_string, format_uuid_36_asm, format_uuid_string, global_node_id,
+    next_global_snowflake, next_snowflake_asm, parse_ulid_str, parse_uuid_str, set_global_node_id,
+};
 pub use clock::{CoreClock, core_clock_coarse_ns_asm, core_clock_rdtscp_asm};
 pub use crc32c::{crc32c, crc32c_append};
 pub use error::{Result, ZenonError};

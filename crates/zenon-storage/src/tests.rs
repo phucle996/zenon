@@ -12,34 +12,10 @@ use super::*;
 
 fn test_schema(bucket_count: u16, pure_range: bool) -> TableSchema {
     let cols = vec![
-        ColDef {
-            name: "id".into(),
-            col_type: ColType::Int64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "amount".into(),
-            col_type: ColType::Int64,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "score".into(),
-            col_type: ColType::Float64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "tag".into(),
-            col_type: ColType::Text,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
+        ColDef::new("id", ColType::Int64, false),
+        ColDef::new("amount", ColType::Int64, true),
+        ColDef::new("score", ColType::Float64, false),
+        ColDef::new("tag", ColType::Text, true),
     ];
     TableSchema::new(
         TableId(1),
@@ -509,41 +485,11 @@ impl Drop for TempDirGuard {
 
 fn all_types_schema(table_id: TableId) -> TableSchema {
     let cols = vec![
-        ColDef {
-            name: "id".into(),
-            col_type: ColType::Int64,
-            nullable: false,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "qty".into(),
-            col_type: ColType::Int32,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "price".into(),
-            col_type: ColType::Float64,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "active".into(),
-            col_type: ColType::Bool,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
-        ColDef {
-            name: "payload".into(),
-            col_type: ColType::Bytes,
-            nullable: true,
-            fixed_offset: 0,
-            var_slot: 0,
-        },
+        ColDef::new("id", ColType::Int64, false),
+        ColDef::new("qty", ColType::Int32, true),
+        ColDef::new("price", ColType::Float64, true),
+        ColDef::new("active", ColType::Bool, true),
+        ColDef::new("payload", ColType::Bytes, true),
     ];
     TableSchema::new(
         table_id,
@@ -1273,5 +1219,94 @@ fn namespace_snapshot_rollback_clone_and_drop() {
             .pax_store
             .load_all_tablets()
             .is_ok()
+    );
+}
+
+#[test]
+fn pax_fixed16_uuid_ulid_roundtrip() {
+    let cols = vec![
+        ColDef::new("uid", ColType::Uuid, false),
+        ColDef::new("ulid", ColType::Ulid, true),
+    ];
+    let schema = TableSchema::new(
+        TableId(99),
+        TenantId(1),
+        DbId(1),
+        "ids".into(),
+        cols,
+        vec![0],
+        vec![0],
+        1,
+        true,
+    );
+    let u1 = zenon_core::Uuid7Gen::next_at(1_740_000_001_000);
+    let u2 = zenon_core::Uuid7Gen::next_at(1_740_000_002_000);
+    let l1 = zenon_core::UlidGen::next_at(1_740_000_001_000);
+    let l2 = zenon_core::UlidGen::next_at(1_740_000_002_000);
+
+    let mut owned = Vec::new();
+    for (u, l) in [(u1, Some(l1)), (u2, None)] {
+        let mut pk = Vec::new();
+        encode_key_into(&[Value::Uuid(u)], &mut pk);
+        let mut payload = Vec::new();
+        encode_tuple_into(
+            &schema,
+            &[Value::Uuid(u), l.map_or(Value::Null, Value::Ulid)],
+            &mut payload,
+        )
+        .unwrap();
+        owned.push((
+            pk,
+            RowVersionMeta {
+                tx_id: TxId(1),
+                undo_ptr: 0,
+                deleted: false,
+                intent_tx: TxId(0),
+            },
+            payload,
+        ));
+    }
+    let refs: Vec<HotSealRow<'_>> = owned
+        .iter()
+        .map(|(k, m, p)| HotSealRow {
+            key: k,
+            meta: *m,
+            payload: p,
+        })
+        .collect();
+    let cold = ColdPaxTablet::seal_from_hot(
+        TabletId(1),
+        &schema,
+        &refs,
+        TxId(100),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        cold.pages[0].columns[0],
+        PaxColumn::Fixed16 { .. }
+    ));
+    assert!(matches!(
+        cold.pages[0].columns[1],
+        PaxColumn::Fixed16 { .. }
+    ));
+    assert!(cold.tablet_zone_maps[0].may_match_eq_bytes16(u1));
+    assert!(cold.tablet_zone_maps[0].may_match_eq_bytes16(u2));
+    assert!(cold.pages[0].bloom_filters[0].may_contain_bytes16(&u1));
+    assert!(cold.pages[0].bloom_filters[1].may_contain_bytes16(&l1));
+    assert!(!cold.tablet_zone_maps[1].may_match_eq_bytes16(l2));
+
+    let encoded = encode_cold_pax_tablet(&cold, TableId(99)).unwrap();
+    let (tid, decoded) = decode_cold_pax_tablet(&encoded).unwrap();
+    assert_eq!(tid, TableId(99));
+    assert_eq!(decoded, *cold);
+    assert_eq!(
+        decoded.decode_row(&schema, 0, 0),
+        vec![Value::Uuid(u1), Value::Ulid(l1)]
+    );
+    assert_eq!(
+        decoded.decode_row(&schema, 0, 1),
+        vec![Value::Uuid(u2), Value::Null]
     );
 }

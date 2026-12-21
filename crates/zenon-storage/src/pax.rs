@@ -56,6 +56,10 @@ pub enum PaxColumn {
         values: Vec<f64>,
         nulls: Vec<u64>,
     },
+    Fixed16 {
+        values: Vec<[u8; 16]>,
+        nulls: Vec<u64>,
+    },
     Bytes {
         offsets: Vec<u32>,
         data: Vec<u8>,
@@ -83,7 +87,11 @@ impl PaxColumn {
                 values: Vec::with_capacity(row_cap),
                 nulls: vec![0u64; null_words],
             },
-            ColType::Text | ColType::Bytes | ColType::Uuid | ColType::Jsonb => {
+            ColType::Uuid | ColType::Ulid => Self::Fixed16 {
+                values: Vec::with_capacity(row_cap),
+                nulls: vec![0u64; null_words],
+            },
+            ColType::Text | ColType::Bytes | ColType::Jsonb => {
                 let mut offsets = Vec::with_capacity(row_cap + 1);
                 offsets.push(0);
                 Self::Bytes {
@@ -102,6 +110,7 @@ impl PaxColumn {
             Self::I32 { values, .. } => values.len(),
             Self::I64 { values, .. } => values.len(),
             Self::F64 { values, .. } => values.len(),
+            Self::Fixed16 { values, .. } => values.len(),
             Self::Bytes { offsets, .. } => offsets.len().saturating_sub(1),
         }
     }
@@ -118,6 +127,7 @@ impl PaxColumn {
             | Self::I32 { nulls, .. }
             | Self::I64 { nulls, .. }
             | Self::F64 { nulls, .. }
+            | Self::Fixed16 { nulls, .. }
             | Self::Bytes { nulls, .. } => nulls,
         };
         (nulls[row_idx >> 6] & (1u64 << (row_idx & 63))) != 0
@@ -145,6 +155,11 @@ impl PaxColumn {
                 values.push(0.0);
             }
             (Self::F64 { values, .. }, Value::Float64(f)) => values.push(*f),
+            (Self::Fixed16 { values, nulls }, Value::Null) => {
+                set_null_bit(nulls, row_idx);
+                values.push([0u8; 16]);
+            }
+            (Self::Fixed16 { values, .. }, Value::Uuid(u) | Value::Ulid(u)) => values.push(*u),
             (
                 Self::Bytes {
                     offsets,
@@ -162,10 +177,6 @@ impl PaxColumn {
             }
             (Self::Bytes { offsets, data, .. }, Value::Bytes(b) | Value::Jsonb(b)) => {
                 data.extend_from_slice(b);
-                offsets.push(data.len() as u32);
-            }
-            (Self::Bytes { offsets, data, .. }, Value::Uuid(u)) => {
-                data.extend_from_slice(u);
                 offsets.push(data.len() as u32);
             }
             _ => {
@@ -187,6 +198,8 @@ impl PaxColumn {
             (Self::I64 { values, .. }, ColType::Int64) => Value::Int64(values[row_idx]),
             (Self::I64 { values, .. }, ColType::Timestamp) => Value::Timestamp(values[row_idx]),
             (Self::F64 { values, .. }, ColType::Float64) => Value::Float64(values[row_idx]),
+            (Self::Fixed16 { values, .. }, ColType::Uuid) => Value::Uuid(values[row_idx]),
+            (Self::Fixed16 { values, .. }, ColType::Ulid) => Value::Ulid(values[row_idx]),
             (Self::Bytes { offsets, data, .. }, ColType::Text) => {
                 let s = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
                 Value::Text(String::from_utf8_lossy(s).into_owned())
@@ -198,14 +211,6 @@ impl PaxColumn {
             (Self::Bytes { offsets, data, .. }, ColType::Jsonb) => {
                 let s = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
                 Value::Jsonb(s.to_vec())
-            }
-            (Self::Bytes { offsets, data, .. }, ColType::Uuid) => {
-                let s = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
-                let mut u = [0u8; 16];
-                if s.len() == 16 {
-                    u.copy_from_slice(s);
-                }
-                Value::Uuid(u)
             }
             _ => Value::Null,
         }
@@ -255,6 +260,14 @@ impl PaxColumn {
                 }
                 write_u32(out, data.len() as u32);
                 out.extend_from_slice(data);
+                write_u64_slice(out, nulls);
+            }
+            Self::Fixed16 { values, nulls } => {
+                out.push(6);
+                write_u32(out, values.len() as u32);
+                for v in values {
+                    out.extend_from_slice(v);
+                }
                 write_u64_slice(out, nulls);
             }
         }
@@ -314,6 +327,19 @@ impl PaxColumn {
                     data,
                     nulls,
                 })
+            }
+            6 => {
+                let len = read_u32(src, pos)? as usize;
+                let byte_len = len
+                    .checked_mul(16)
+                    .ok_or_else(|| ZenonError::Corruption("pax fixed16 length overflow".into()))?;
+                let raw = read_bytes(src, pos, byte_len)?;
+                let mut values = Vec::with_capacity(len);
+                for &chunk in raw.as_chunks::<16>().0 {
+                    values.push(chunk);
+                }
+                let nulls = read_u64_vec(src, pos)?;
+                Ok(Self::Fixed16 { values, nulls })
             }
             _ => Err(ZenonError::Corruption("invalid pax column tag".into())),
         }
@@ -935,12 +961,10 @@ fn record_column_stats(
                 bf.insert_u64(hash_bytes_u64(b));
             }
         }
-        Value::Uuid(u) => {
-            zm.row_count += 1;
+        Value::Uuid(u) | Value::Ulid(u) => {
+            zm.record_bytes16(*u);
             agg.row_count += 1;
-            if is_pk {
-                bf.insert_u64(hash_bytes_u64(u));
-            }
+            bf.insert_bytes16(u);
         }
     }
 }
@@ -957,6 +981,15 @@ fn merge_zone_map(dst: &mut ZoneMap, src: &ZoneMap) {
         dst.has_f64 = true;
         dst.min_f64 = dst.min_f64.min(src.min_f64);
         dst.max_f64 = dst.max_f64.max(src.max_f64);
+    }
+    if src.has_bytes16 {
+        dst.has_bytes16 = true;
+        if src.min_bytes16 < dst.min_bytes16 {
+            dst.min_bytes16 = src.min_bytes16;
+        }
+        if src.max_bytes16 > dst.max_bytes16 {
+            dst.max_bytes16 = src.max_bytes16;
+        }
     }
 }
 
@@ -997,6 +1030,9 @@ pub(crate) fn write_zone_map(out: &mut Vec<u8>, zm: &ZoneMap) {
     out.extend_from_slice(&zm.max_f64.to_le_bytes());
     out.push(u8::from(zm.has_i64));
     out.push(u8::from(zm.has_f64));
+    out.extend_from_slice(&zm.min_bytes16);
+    out.extend_from_slice(&zm.max_bytes16);
+    out.push(u8::from(zm.has_bytes16));
 }
 
 pub(crate) fn write_pre_agg(out: &mut Vec<u8>, agg: &PreAggregates) {
@@ -1075,6 +1111,9 @@ pub(crate) fn read_zone_map(src: &[u8], pos: &mut usize) -> Result<ZoneMap> {
     let max_f64 = f64::from_le_bytes(read_bytes(src, pos, 8)?.try_into().unwrap());
     let has_i64 = read_u8(src, pos)? != 0;
     let has_f64 = read_u8(src, pos)? != 0;
+    let min_bytes16: [u8; 16] = read_bytes(src, pos, 16)?.try_into().unwrap();
+    let max_bytes16: [u8; 16] = read_bytes(src, pos, 16)?.try_into().unwrap();
+    let has_bytes16 = read_u8(src, pos)? != 0;
     Ok(ZoneMap {
         row_count,
         null_count,
@@ -1084,6 +1123,9 @@ pub(crate) fn read_zone_map(src: &[u8], pos: &mut usize) -> Result<ZoneMap> {
         max_f64,
         has_i64,
         has_f64,
+        min_bytes16,
+        max_bytes16,
+        has_bytes16,
     })
 }
 

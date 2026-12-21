@@ -1,4 +1,4 @@
-use zenon_core::{ColType, Result, TableSchema, Value, ZenonError};
+use zenon_core::{ColType, Result, TableSchema, Value, ZenonError, parse_ulid_str, parse_uuid_str};
 
 use crate::ast::{BinOpAst, Expr, LiteralAst, SelectItem};
 use crate::ir::{AggSpec, BoundExpr, OutputCol, ParamIdx, ScalarFuncKind, ZoneOp, ZonePredicate};
@@ -105,6 +105,29 @@ impl Scope {
     }
 }
 
+pub(super) fn coerce_bound_for_type(expr: &mut BoundExpr, target: ColType) -> Result<()> {
+    match expr {
+        BoundExpr::Param { expected_type, .. } => {
+            *expected_type = Some(target);
+        }
+        BoundExpr::Literal(Value::Text(s)) => match target {
+            ColType::Uuid => {
+                let bytes = parse_uuid_str(s)
+                    .ok_or_else(|| ZenonError::InvalidArg(format!("invalid UUID literal '{s}'")))?;
+                *expr = BoundExpr::Literal(Value::Uuid(bytes));
+            }
+            ColType::Ulid => {
+                let bytes = parse_ulid_str(s)
+                    .ok_or_else(|| ZenonError::InvalidArg(format!("invalid ULID literal '{s}'")))?;
+                *expr = BoundExpr::Literal(Value::Ulid(bytes));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
     match expr {
         Expr::Literal(lit) => Ok(BoundExpr::Literal(match lit {
@@ -125,16 +148,30 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
         Expr::Binary { op, left, right } => {
             let mut l = bind_expr(left, scope)?;
             let mut r = bind_expr(right, scope)?;
-            if let (BoundExpr::Col { col_type, .. }, BoundExpr::Param { expected_type, .. }) =
-                (&l, &mut r)
-            {
-                *expected_type = Some(*col_type);
-            } else if let (
-                BoundExpr::Param { expected_type, .. },
-                BoundExpr::Col { col_type, .. },
-            ) = (&mut l, &r)
-            {
-                *expected_type = Some(*col_type);
+            if matches!(
+                op,
+                BinOpAst::Eq
+                    | BinOpAst::Neq
+                    | BinOpAst::Lt
+                    | BinOpAst::Le
+                    | BinOpAst::Gt
+                    | BinOpAst::Ge
+            ) {
+                if matches!(l, BoundExpr::Col { .. }) {
+                    let lt = l.inferred_type();
+                    coerce_bound_for_type(&mut r, lt)?;
+                } else if matches!(r, BoundExpr::Col { .. }) {
+                    let rt = r.inferred_type();
+                    coerce_bound_for_type(&mut l, rt)?;
+                } else {
+                    let lt = l.inferred_type();
+                    let rt = r.inferred_type();
+                    if matches!(lt, ColType::Uuid | ColType::Ulid) {
+                        coerce_bound_for_type(&mut r, lt)?;
+                    } else if matches!(rt, ColType::Uuid | ColType::Ulid) {
+                        coerce_bound_for_type(&mut l, rt)?;
+                    }
+                }
             }
             Ok(BoundExpr::Binary {
                 op: *op,
@@ -156,9 +193,14 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             negated,
         } => {
             let bound = bind_expr(expr, scope)?;
+            let lhs_ty = bound.inferred_type();
             let mut items = Vec::with_capacity(list.len());
             for item in list {
-                items.push(bind_expr(item, scope)?);
+                let mut bi = bind_expr(item, scope)?;
+                if matches!(lhs_ty, ColType::Uuid | ColType::Ulid) {
+                    coerce_bound_for_type(&mut bi, lhs_ty)?;
+                }
+                items.push(bi);
             }
             Ok(BoundExpr::InList {
                 expr: Box::new(bound),
@@ -171,12 +213,22 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             lo,
             hi,
             negated,
-        } => Ok(BoundExpr::Between {
-            expr: Box::new(bind_expr(expr, scope)?),
-            lo: Box::new(bind_expr(lo, scope)?),
-            hi: Box::new(bind_expr(hi, scope)?),
-            negated: *negated,
-        }),
+        } => {
+            let bound = bind_expr(expr, scope)?;
+            let lhs_ty = bound.inferred_type();
+            let mut blo = bind_expr(lo, scope)?;
+            let mut bhi = bind_expr(hi, scope)?;
+            if matches!(lhs_ty, ColType::Uuid | ColType::Ulid) {
+                coerce_bound_for_type(&mut blo, lhs_ty)?;
+                coerce_bound_for_type(&mut bhi, lhs_ty)?;
+            }
+            Ok(BoundExpr::Between {
+                expr: Box::new(bound),
+                lo: Box::new(blo),
+                hi: Box::new(bhi),
+                negated: *negated,
+            })
+        }
         Expr::Like {
             expr,
             pattern,
@@ -235,6 +287,32 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
                 "lower" => ScalarFuncKind::Lower,
                 "upper" => ScalarFuncKind::Upper,
                 "length" | "char_length" => ScalarFuncKind::Length,
+                "snowflake" => {
+                    if !args.is_empty() {
+                        return Err(ZenonError::InvalidSql(
+                            "SNOWFLAKE() takes 0 arguments".into(),
+                        ));
+                    }
+                    ScalarFuncKind::Snowflake
+                }
+                "uuid7" => {
+                    if !args.is_empty() {
+                        return Err(ZenonError::InvalidSql("UUID7() takes 0 arguments".into()));
+                    }
+                    ScalarFuncKind::Uuid7
+                }
+                "uuid4" => {
+                    if !args.is_empty() {
+                        return Err(ZenonError::InvalidSql("UUID4() takes 0 arguments".into()));
+                    }
+                    ScalarFuncKind::Uuid4
+                }
+                "ulid" => {
+                    if !args.is_empty() {
+                        return Err(ZenonError::InvalidSql("ULID() takes 0 arguments".into()));
+                    }
+                    ScalarFuncKind::Ulid
+                }
                 _ => {
                     return Err(ZenonError::InvalidSql(format!(
                         "unsupported function '{name}'"
@@ -253,7 +331,7 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
 pub(super) fn contains_col(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::Col { .. } => true,
-        BoundExpr::Literal(_) | BoundExpr::Param { .. } => false,
+        BoundExpr::Literal(_) | BoundExpr::Param { .. } | BoundExpr::AutoId(_) => false,
         BoundExpr::Binary { left, right, .. } => contains_col(left) || contains_col(right),
         BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. }
@@ -390,7 +468,12 @@ pub(super) fn extract_zone_predicate(expr: &BoundExpr) -> Option<ZonePredicate> 
             };
             if !matches!(
                 col_type,
-                ColType::Int32 | ColType::Int64 | ColType::Float64 | ColType::Timestamp
+                ColType::Int32
+                    | ColType::Int64
+                    | ColType::Float64
+                    | ColType::Timestamp
+                    | ColType::Uuid
+                    | ColType::Ulid
             ) {
                 return None;
             }
@@ -412,7 +495,12 @@ pub(super) fn extract_zone_predicate(expr: &BoundExpr) -> Option<ZonePredicate> 
             };
             if !matches!(
                 col_type,
-                ColType::Int32 | ColType::Int64 | ColType::Float64 | ColType::Timestamp
+                ColType::Int32
+                    | ColType::Int64
+                    | ColType::Float64
+                    | ColType::Timestamp
+                    | ColType::Uuid
+                    | ColType::Ulid
             ) {
                 return None;
             }
@@ -513,7 +601,7 @@ pub(super) fn default_col_name(expr: &Expr, idx: usize) -> String {
 pub(super) fn col_indices_used(expr: &BoundExpr, out: &mut Vec<u16>) {
     match expr {
         BoundExpr::Col { idx, .. } => out.push(*idx),
-        BoundExpr::Literal(_) | BoundExpr::Param { .. } => {}
+        BoundExpr::Literal(_) | BoundExpr::Param { .. } | BoundExpr::AutoId(_) => {}
         BoundExpr::Binary { left, right, .. } => {
             col_indices_used(left, out);
             col_indices_used(right, out);
@@ -647,6 +735,7 @@ pub(super) fn shift_cols(expr: &BoundExpr, delta: u16) -> BoundExpr {
             kind: *kind,
             args: args.iter().map(|e| shift_cols(e, delta)).collect(),
         },
+        BoundExpr::AutoId(kind) => BoundExpr::AutoId(*kind),
     }
 }
 
@@ -809,6 +898,7 @@ pub(super) fn rewrite_agg_expr(
                 args: out,
             })
         }
+        BoundExpr::AutoId(kind) => Ok(BoundExpr::AutoId(*kind)),
         BoundExpr::Col { idx, .. } => Err(ZenonError::InvalidSql(format!(
             "column index {idx} must appear in GROUP BY or aggregate function"
         ))),

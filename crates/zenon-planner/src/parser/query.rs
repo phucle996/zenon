@@ -448,7 +448,7 @@ impl Parser {
         Ok(items)
     }
 
-    fn parse_expr(&mut self) -> Result<Expr> {
+    pub(super) fn parse_expr(&mut self) -> Result<Expr> {
         self.parse_or()
     }
 

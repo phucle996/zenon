@@ -1,4 +1,4 @@
-use zenon_core::{Result, TableId, VECTOR_BATCH_SIZE, Value, ZenonError};
+use zenon_core::{AutoIdKind, Result, TableId, VECTOR_BATCH_SIZE, Value, ZenonError};
 use zenon_planner::{BoundExpr, BoundOnConflict, OutputCol};
 
 use super::scan::{BatchCursor, apply_vectorized_filter};
@@ -26,7 +26,12 @@ pub(super) fn exec_insert<B: QueryBackend>(
     for row_exprs in rows {
         let mut full_row = vec![Value::Null; schema.cols.len()];
         for (&col_idx, expr) in col_indices.iter().zip(row_exprs.iter()) {
-            let v = eval_expr(expr, &[], params)?;
+            let v = match expr {
+                BoundExpr::AutoId(AutoIdKind::BigSerial) => {
+                    Value::Int64(backend.next_bigserial(table_id, col_idx)?)
+                }
+                other => eval_expr(other, &[], params)?,
+            };
             full_row[col_idx as usize] = coerce_value(v, schema.cols[col_idx as usize].col_type)?;
         }
         for (col, val) in schema.cols.iter().zip(full_row.iter()) {

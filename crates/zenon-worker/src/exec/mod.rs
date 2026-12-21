@@ -3,9 +3,13 @@ mod dml;
 mod scan;
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::time::Instant;
 
-use zenon_core::{BucketId, ColType, IndexId, PreAggregates, Result, TableId, Value, ZenonError};
+use zenon_core::{
+    AutoIdKind, BucketId, ColType, IndexId, PreAggregates, Result, TableId, UlidGen, Uuid4Gen,
+    Uuid7Gen, Value, ZenonError, next_global_snowflake, parse_ulid_str, parse_uuid_str,
+};
 use zenon_planner::{
     BinOpAst, BoundExpr, CatalogProvider, CompiledProgram, DdlPlan, OutputCol, PhysicalPlan,
     ScalarFuncKind, TxControlPlan, UnaryOpAst, format_explain,
@@ -57,6 +61,11 @@ pub trait QueryBackend: CatalogProvider {
     ) -> Result<Self::ScanCursor<'a>>;
 
     fn cooperative_yield(&self) {}
+
+    fn next_bigserial(&mut self, _table_id: TableId, _col_idx: u16) -> Result<i64> {
+        static FALLBACK_BIGSERIAL: AtomicI64 = AtomicI64::new(1);
+        Ok(FALLBACK_BIGSERIAL.fetch_add(1, AtomicOrdering::Relaxed))
+    }
 
     fn insert_row(&mut self, table_id: TableId, row: Vec<Value>) -> Result<InsertOutcome>;
 
@@ -602,10 +611,25 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => Ok(Value::Int64(s.chars().count() as i64)),
                 Value::Bytes(b) => Ok(Value::Int64(b.len() as i64)),
+                Value::Uuid(_) | Value::Ulid(_) => Ok(Value::Int64(16)),
                 _ => Err(ZenonError::InvalidArg(
                     "LENGTH requires text or bytes arg".into(),
                 )),
             },
+            ScalarFuncKind::Snowflake => Ok(Value::Int64(next_global_snowflake())),
+            ScalarFuncKind::Uuid7 => Ok(Value::Uuid(Uuid7Gen::next_id())),
+            ScalarFuncKind::Uuid4 => Ok(Value::Uuid(Uuid4Gen::next_id())),
+            ScalarFuncKind::Ulid => Ok(Value::Ulid(UlidGen::next_id())),
+        },
+        BoundExpr::AutoId(kind) => match kind {
+            AutoIdKind::None => Ok(Value::Null),
+            AutoIdKind::Snowflake => Ok(Value::Int64(next_global_snowflake())),
+            AutoIdKind::Uuid7 => Ok(Value::Uuid(Uuid7Gen::next_id())),
+            AutoIdKind::Uuid4 => Ok(Value::Uuid(Uuid4Gen::next_id())),
+            AutoIdKind::Ulid => Ok(Value::Ulid(UlidGen::next_id())),
+            AutoIdKind::BigSerial => Err(ZenonError::InvalidArg(
+                "BIGSERIAL auto-ID requires table insert context".into(),
+            )),
         },
         BoundExpr::Aggregate { .. } => Err(ZenonError::InvalidArg(
             "unbound aggregate encountered in scalar evaluator".into(),
@@ -613,14 +637,40 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
     }
 }
 
+fn cmp_sql_coerced(lv: &Value, rv: &Value) -> Result<Ordering> {
+    match (lv, rv) {
+        (Value::Uuid(a), Value::Text(s)) => {
+            let b = parse_uuid_str(s)
+                .ok_or_else(|| ZenonError::InvalidArg(format!("invalid UUID literal '{s}'")))?;
+            Ok(a.cmp(&b))
+        }
+        (Value::Text(s), Value::Uuid(b)) => {
+            let a = parse_uuid_str(s)
+                .ok_or_else(|| ZenonError::InvalidArg(format!("invalid UUID literal '{s}'")))?;
+            Ok(a.cmp(b))
+        }
+        (Value::Ulid(a), Value::Text(s)) => {
+            let b = parse_ulid_str(s)
+                .ok_or_else(|| ZenonError::InvalidArg(format!("invalid ULID literal '{s}'")))?;
+            Ok(a.cmp(&b))
+        }
+        (Value::Text(s), Value::Ulid(b)) => {
+            let a = parse_ulid_str(s)
+                .ok_or_else(|| ZenonError::InvalidArg(format!("invalid ULID literal '{s}'")))?;
+            Ok(a.cmp(b))
+        }
+        _ => Ok(lv.cmp_sql(rv)),
+    }
+}
+
 fn eval_binary_non_null(op: BinOpAst, lv: &Value, rv: &Value) -> Result<Value> {
     match op {
-        BinOpAst::Eq => Ok(Value::Bool(lv.cmp_sql(rv) == Ordering::Equal)),
-        BinOpAst::Neq => Ok(Value::Bool(lv.cmp_sql(rv) != Ordering::Equal)),
-        BinOpAst::Lt => Ok(Value::Bool(lv.cmp_sql(rv) == Ordering::Less)),
-        BinOpAst::Le => Ok(Value::Bool(lv.cmp_sql(rv) != Ordering::Greater)),
-        BinOpAst::Gt => Ok(Value::Bool(lv.cmp_sql(rv) == Ordering::Greater)),
-        BinOpAst::Ge => Ok(Value::Bool(lv.cmp_sql(rv) != Ordering::Less)),
+        BinOpAst::Eq => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? == Ordering::Equal)),
+        BinOpAst::Neq => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? != Ordering::Equal)),
+        BinOpAst::Lt => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? == Ordering::Less)),
+        BinOpAst::Le => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? != Ordering::Greater)),
+        BinOpAst::Gt => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? == Ordering::Greater)),
+        BinOpAst::Ge => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? != Ordering::Less)),
         BinOpAst::Concat => {
             let ls = lv.to_pg_text().unwrap_or_default();
             let rs = rv.to_pg_text().unwrap_or_default();
@@ -740,6 +790,15 @@ pub(super) fn coerce_value(val: Value, target: ColType) -> Result<Value> {
         (ColType::Bytes, Value::Bytes(b)) => Ok(Value::Bytes(b)),
         (ColType::Timestamp, Value::Timestamp(v) | Value::Int64(v)) => Ok(Value::Timestamp(v)),
         (ColType::Uuid, Value::Uuid(u)) => Ok(Value::Uuid(u)),
+        (ColType::Uuid, Value::Text(s)) => parse_uuid_str(&s)
+            .map(Value::Uuid)
+            .ok_or_else(|| ZenonError::InvalidArg(format!("invalid UUID literal '{s}'"))),
+        (ColType::Uuid, Value::Bytes(b)) if b.len() == 16 => Ok(Value::Uuid(b.try_into().unwrap())),
+        (ColType::Ulid, Value::Ulid(u)) => Ok(Value::Ulid(u)),
+        (ColType::Ulid, Value::Text(s)) => parse_ulid_str(&s)
+            .map(Value::Ulid)
+            .ok_or_else(|| ZenonError::InvalidArg(format!("invalid ULID literal '{s}'"))),
+        (ColType::Ulid, Value::Bytes(b)) if b.len() == 16 => Ok(Value::Ulid(b.try_into().unwrap())),
         (ColType::Jsonb, Value::Jsonb(b)) => Ok(Value::Jsonb(b)),
         (ColType::Jsonb, Value::Text(s)) => Ok(Value::Jsonb(s.into_bytes())),
         (ty, other) => Err(ZenonError::InvalidArg(format!(
@@ -804,6 +863,7 @@ fn cast_value(val: Value, target: ColType) -> Result<Value> {
         ColType::Bytes => match val {
             Value::Bytes(b) | Value::Jsonb(b) => Ok(Value::Bytes(b)),
             Value::Text(s) => Ok(Value::Bytes(s.into_bytes())),
+            Value::Uuid(u) | Value::Ulid(u) => Ok(Value::Bytes(u.to_vec())),
             _ => Err(ZenonError::InvalidArg("cannot cast value to bytes".into())),
         },
         ColType::Timestamp => match val {
@@ -819,7 +879,19 @@ fn cast_value(val: Value, target: ColType) -> Result<Value> {
         },
         ColType::Uuid => match val {
             Value::Uuid(u) => Ok(Value::Uuid(u)),
+            Value::Text(s) => parse_uuid_str(&s)
+                .map(Value::Uuid)
+                .ok_or_else(|| ZenonError::InvalidArg(format!("cannot cast '{s}' to uuid"))),
+            Value::Bytes(b) if b.len() == 16 => Ok(Value::Uuid(b.try_into().unwrap())),
             _ => Err(ZenonError::InvalidArg("cannot cast value to uuid".into())),
+        },
+        ColType::Ulid => match val {
+            Value::Ulid(u) => Ok(Value::Ulid(u)),
+            Value::Text(s) => parse_ulid_str(&s)
+                .map(Value::Ulid)
+                .ok_or_else(|| ZenonError::InvalidArg(format!("cannot cast '{s}' to ulid"))),
+            Value::Bytes(b) if b.len() == 16 => Ok(Value::Ulid(b.try_into().unwrap())),
+            _ => Err(ZenonError::InvalidArg("cannot cast value to ulid".into())),
         },
         ColType::Jsonb => match val {
             Value::Jsonb(b) => Ok(Value::Jsonb(b)),

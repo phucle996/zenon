@@ -485,6 +485,18 @@ fn phase12_row_vs_columnar_equivalence_200_seeds() {
                         WireValue::Bytes(b)
                     }
                     WireColType::Timestamp => WireValue::Timestamp(rng.next_u64() as i64),
+                    WireColType::Uuid => {
+                        let mut b = [0u8; 16];
+                        b[..8].copy_from_slice(&rng.next_u64().to_le_bytes());
+                        b[8..].copy_from_slice(&rng.next_u64().to_le_bytes());
+                        WireValue::Uuid(b)
+                    }
+                    WireColType::Ulid => {
+                        let mut b = [0u8; 16];
+                        b[..8].copy_from_slice(&rng.next_u64().to_le_bytes());
+                        b[8..].copy_from_slice(&rng.next_u64().to_le_bytes());
+                        WireValue::Ulid(b)
+                    }
                 };
                 row.push(val);
             }

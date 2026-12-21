@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_min_bytes16() -> [u8; 16] {
+    [0xFF; 16]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ZoneMap {
     pub row_count: u32,
@@ -10,6 +14,12 @@ pub struct ZoneMap {
     pub max_f64: f64,
     pub has_i64: bool,
     pub has_f64: bool,
+    #[serde(default = "default_min_bytes16")]
+    pub min_bytes16: [u8; 16],
+    #[serde(default)]
+    pub max_bytes16: [u8; 16],
+    #[serde(default)]
+    pub has_bytes16: bool,
 }
 
 impl Default for ZoneMap {
@@ -23,6 +33,9 @@ impl Default for ZoneMap {
             max_f64: f64::NEG_INFINITY,
             has_i64: false,
             has_f64: false,
+            min_bytes16: [0xFF; 16],
+            max_bytes16: [0x00; 16],
+            has_bytes16: false,
         }
     }
 }
@@ -49,6 +62,18 @@ impl ZoneMap {
         }
         if v > self.max_f64 {
             self.max_f64 = v;
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_bytes16(&mut self, v: [u8; 16]) {
+        self.row_count += 1;
+        self.has_bytes16 = true;
+        if v < self.min_bytes16 {
+            self.min_bytes16 = v;
+        }
+        if v > self.max_bytes16 {
+            self.max_bytes16 = v;
         }
     }
 
@@ -81,6 +106,31 @@ impl ZoneMap {
     #[inline(always)]
     pub fn may_match_le_i64(&self, v: i64) -> bool {
         self.has_i64 && self.min_i64 <= v
+    }
+
+    #[inline(always)]
+    pub fn may_match_eq_bytes16(&self, v: [u8; 16]) -> bool {
+        self.has_bytes16 && v >= self.min_bytes16 && v <= self.max_bytes16
+    }
+
+    #[inline(always)]
+    pub fn may_match_gt_bytes16(&self, v: [u8; 16]) -> bool {
+        self.has_bytes16 && self.max_bytes16 > v
+    }
+
+    #[inline(always)]
+    pub fn may_match_ge_bytes16(&self, v: [u8; 16]) -> bool {
+        self.has_bytes16 && self.max_bytes16 >= v
+    }
+
+    #[inline(always)]
+    pub fn may_match_lt_bytes16(&self, v: [u8; 16]) -> bool {
+        self.has_bytes16 && self.min_bytes16 < v
+    }
+
+    #[inline(always)]
+    pub fn may_match_le_bytes16(&self, v: [u8; 16]) -> bool {
+        self.has_bytes16 && self.min_bytes16 <= v
     }
 }
 
@@ -196,6 +246,27 @@ impl BloomFilter64 {
         }
         true
     }
+
+    #[inline(always)]
+    pub fn insert_bytes16(&mut self, key: &[u8; 16]) {
+        self.insert_u64(hash_bytes16_u64(key));
+    }
+
+    #[inline(always)]
+    pub fn may_contain_bytes16(&self, key: &[u8; 16]) -> bool {
+        self.may_contain_u64(hash_bytes16_u64(key))
+    }
+}
+
+#[inline(always)]
+fn hash_bytes16_u64(key: &[u8; 16]) -> u64 {
+    let lo = u64::from_le_bytes([
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+    ]);
+    splitmix64(lo) ^ splitmix64(hi.wrapping_add(0x517c_c1b7_2722_0a95))
 }
 
 #[inline(always)]
@@ -221,5 +292,15 @@ mod tests {
         let mut bf = BloomFilter64::default();
         bf.insert_u64(42);
         assert!(bf.may_contain_u64(42));
+
+        let a = [0x01; 16];
+        let b = [0x02; 16];
+        let c = [0x03; 16];
+        zm.record_bytes16(a);
+        zm.record_bytes16(c);
+        assert!(zm.may_match_eq_bytes16(b));
+        assert!(!zm.may_match_eq_bytes16([0x04; 16]));
+        bf.insert_bytes16(&a);
+        assert!(bf.may_contain_bytes16(&a));
     }
 }

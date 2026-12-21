@@ -1,4 +1,6 @@
-use zenon_core::{Result, ZenonError};
+use std::borrow::Cow;
+
+use zenon_core::{Result, ZenonError, format_ulid_string, format_uuid_string};
 use zenon_transport::{WireColDesc, WireValue, decode_columnar_chunk, decode_row_chunk};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,12 +91,14 @@ impl QueryResult {
         }
     }
 
-    pub fn get_str(&self, row: usize, col: usize) -> Result<Option<&str>> {
+    pub fn get_str(&self, row: usize, col: usize) -> Result<Option<Cow<'_, str>>> {
         match self.cell(row, col)? {
             WireValue::Null => Ok(None),
-            WireValue::Text(s) => Ok(Some(s.as_str())),
+            WireValue::Text(s) => Ok(Some(Cow::Borrowed(s.as_str()))),
+            WireValue::Uuid(b) => Ok(Some(Cow::Owned(format_uuid_string(b)))),
+            WireValue::Ulid(b) => Ok(Some(Cow::Owned(format_ulid_string(b)))),
             other => Err(ZenonError::InvalidArg(format!(
-                "column {col} is not text: {other:?}"
+                "column {col} is not text/uuid/ulid: {other:?}"
             ))),
         }
     }
@@ -104,8 +108,29 @@ impl QueryResult {
             WireValue::Null => Ok(None),
             WireValue::Bytes(b) => Ok(Some(b.as_slice())),
             WireValue::Text(s) => Ok(Some(s.as_bytes())),
+            WireValue::Uuid(b) | WireValue::Ulid(b) => Ok(Some(b.as_slice())),
             other => Err(ZenonError::InvalidArg(format!(
-                "column {col} is not bytes/text: {other:?}"
+                "column {col} is not bytes/text/uuid/ulid: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn get_uuid(&self, row: usize, col: usize) -> Result<Option<[u8; 16]>> {
+        match self.cell(row, col)? {
+            WireValue::Null => Ok(None),
+            WireValue::Uuid(b) => Ok(Some(*b)),
+            other => Err(ZenonError::InvalidArg(format!(
+                "column {col} is not uuid: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn get_ulid(&self, row: usize, col: usize) -> Result<Option<[u8; 16]>> {
+        match self.cell(row, col)? {
+            WireValue::Null => Ok(None),
+            WireValue::Ulid(b) => Ok(Some(*b)),
+            other => Err(ZenonError::InvalidArg(format!(
+                "column {col} is not ulid: {other:?}"
             ))),
         }
     }

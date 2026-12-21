@@ -1,11 +1,12 @@
-use zenon_core::{Result, TableSchema, ZenonError};
+use zenon_core::{AutoIdKind, Result, TableSchema, ZenonError};
 
 use crate::ast::{DeleteStmt, InsertStmt, OnConflictAction, SelectItem, UpdateStmt};
 use crate::ir::{BoundExpr, BoundOnConflict, OutputCol, PhysicalPlan};
 
 use super::CatalogProvider;
 use super::expr::{
-    Scope, bind_expr, default_col_name, expand_select_items, match_key_columns, split_conjuncts,
+    Scope, bind_expr, coerce_bound_for_type, default_col_name, expand_select_items,
+    match_key_columns, split_conjuncts,
 };
 
 pub(super) fn plan_insert<C: CatalogProvider>(
@@ -15,7 +16,7 @@ pub(super) fn plan_insert<C: CatalogProvider>(
     let schema = catalog
         .table_by_name(&ins.table)
         .ok_or_else(|| ZenonError::NotFound(format!("table '{}' not found", ins.table)))?;
-    let col_indices: Vec<u16> = if ins.columns.is_empty() {
+    let mut col_indices: Vec<u16> = if ins.columns.is_empty() {
         (0..schema.cols.len() as u16).collect()
     } else {
         let mut idxs = Vec::with_capacity(ins.columns.len());
@@ -27,24 +28,35 @@ pub(super) fn plan_insert<C: CatalogProvider>(
         }
         idxs
     };
+    let explicit_len = col_indices.len();
+    let mut auto_cols: Vec<(u16, AutoIdKind)> = Vec::new();
+    for (idx, col) in schema.cols.iter().enumerate() {
+        let idx_u16 = idx as u16;
+        if col.auto_id != AutoIdKind::None && !col_indices.contains(&idx_u16) {
+            auto_cols.push((idx_u16, col.auto_id));
+            col_indices.push(idx_u16);
+        }
+    }
 
     let empty_scope = Scope::default();
     let mut rows = Vec::with_capacity(ins.values.len());
     for raw_row in &ins.values {
-        if raw_row.len() != col_indices.len() {
+        if raw_row.len() != explicit_len {
             return Err(ZenonError::InvalidSql(format!(
                 "INSERT value count {} does not match column count {}",
                 raw_row.len(),
-                col_indices.len()
+                explicit_len
             )));
         }
-        let mut b_row = Vec::with_capacity(raw_row.len());
+        let mut b_row = Vec::with_capacity(col_indices.len());
         for (i, expr) in raw_row.iter().enumerate() {
             let mut b = bind_expr(expr, &empty_scope)?;
-            if let BoundExpr::Param { expected_type, .. } = &mut b {
-                *expected_type = Some(schema.cols[col_indices[i] as usize].col_type);
-            }
+            let target_ty = schema.cols[col_indices[i] as usize].col_type;
+            coerce_bound_for_type(&mut b, target_ty)?;
             b_row.push(b);
+        }
+        for &(_, kind) in &auto_cols {
+            b_row.push(BoundExpr::AutoId(kind));
         }
         rows.push(b_row);
     }
@@ -63,7 +75,8 @@ pub(super) fn plan_insert<C: CatalogProvider>(
                     let col_idx = schema.col_index(col_name).ok_or_else(|| {
                         ZenonError::InvalidSql(format!("unknown column '{col_name}'"))
                     })?;
-                    let b = bind_expr(val_expr, &upsert_scope)?;
+                    let mut b = bind_expr(val_expr, &upsert_scope)?;
+                    coerce_bound_for_type(&mut b, schema.cols[col_idx].col_type)?;
                     bound_assigns.push((col_idx as u16, b));
                 }
                 Some(BoundOnConflict::DoUpdate {
@@ -99,9 +112,7 @@ pub(super) fn plan_update<C: CatalogProvider>(
             .col_index(col_name)
             .ok_or_else(|| ZenonError::InvalidSql(format!("unknown column '{col_name}'")))?;
         let mut b = bind_expr(expr, &scope)?;
-        if let BoundExpr::Param { expected_type, .. } = &mut b {
-            *expected_type = Some(schema.cols[idx].col_type);
-        }
+        coerce_bound_for_type(&mut b, schema.cols[idx].col_type)?;
         assignments.push((idx as u16, b));
     }
     let filter = match &upd.filter {

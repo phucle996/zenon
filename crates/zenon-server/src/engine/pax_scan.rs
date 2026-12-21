@@ -302,10 +302,10 @@ pub(super) fn try_exec_pax_hash_aggregate(
                 if page.row_count == 0 {
                     continue;
                 }
-                if eval_zps
-                    .iter()
-                    .any(|zp| !zp.may_match(&page.zone_maps[zp.col_idx as usize]))
-                {
+                if eval_zps.iter().any(|zp| {
+                    !zp.may_match(&page.zone_maps[zp.col_idx as usize])
+                        || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
+                }) {
                     pruned_pages += 1;
                     continue;
                 }
@@ -879,6 +879,7 @@ pub(super) fn pax_col_has_nulls(col: &PaxColumn) -> bool {
         | PaxColumn::I32 { nulls, .. }
         | PaxColumn::I64 { nulls, .. }
         | PaxColumn::F64 { nulls, .. }
+        | PaxColumn::Fixed16 { nulls, .. }
         | PaxColumn::Bytes { nulls, .. } => nulls,
     };
     nulls.iter().any(|&w| w != 0)
@@ -975,18 +976,14 @@ pub(super) fn pax_page_to_batch_direct(
                 };
                 ColumnVector::Jsonb { data: out, nulls }
             }
-            (PaxColumn::Bytes { offsets, data, .. }, ColType::Uuid) => {
-                let mut out = Vec::with_capacity(page.row_count);
-                for r in 0..page.row_count {
-                    let s = &data[offsets[r] as usize..offsets[r + 1] as usize];
-                    let mut arr = [0u8; 16];
-                    if s.len() == 16 {
-                        arr.copy_from_slice(s);
-                    }
-                    out.push(arr);
-                }
-                ColumnVector::Uuid { data: out, nulls }
-            }
+            (PaxColumn::Fixed16 { values, .. }, ColType::Uuid) => ColumnVector::Uuid {
+                data: values.clone(),
+                nulls,
+            },
+            (PaxColumn::Fixed16 { values, .. }, ColType::Ulid) => ColumnVector::Ulid {
+                data: values.clone(),
+                nulls,
+            },
             _ => {
                 let mut cv = ColumnVector::with_capacity(ct, page.row_count);
                 for r in 0..page.row_count {

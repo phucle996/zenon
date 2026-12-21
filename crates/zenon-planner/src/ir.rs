@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use zenon_core::{ColType, IndexId, TableId, Value};
+use zenon_core::{AutoIdKind, ColType, IndexId, TableId, Value};
 
 use crate::ast::{
     AggFuncAst, BinOpAst, CopyStmt, CreateIndexStmt, CreateRollupStmt, CreateSnapshotStmt,
@@ -18,6 +18,10 @@ pub enum ScalarFuncKind {
     Lower,
     Upper,
     Length,
+    Snowflake,
+    Uuid7,
+    Uuid4,
+    Ulid,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +82,7 @@ pub enum BoundExpr {
         kind: ScalarFuncKind,
         args: Vec<BoundExpr>,
     },
+    AutoId(AutoIdKind),
 }
 
 impl BoundExpr {
@@ -146,7 +151,14 @@ impl BoundExpr {
                     .map(Self::inferred_type)
                     .unwrap_or(ColType::Int64),
                 ScalarFuncKind::Lower | ScalarFuncKind::Upper => ColType::Text,
-                ScalarFuncKind::Length => ColType::Int64,
+                ScalarFuncKind::Length | ScalarFuncKind::Snowflake => ColType::Int64,
+                ScalarFuncKind::Uuid7 | ScalarFuncKind::Uuid4 => ColType::Uuid,
+                ScalarFuncKind::Ulid => ColType::Ulid,
+            },
+            Self::AutoId(kind) => match kind {
+                AutoIdKind::None | AutoIdKind::BigSerial | AutoIdKind::Snowflake => ColType::Int64,
+                AutoIdKind::Uuid7 | AutoIdKind::Uuid4 => ColType::Uuid,
+                AutoIdKind::Ulid => ColType::Ulid,
             },
         }
     }
@@ -164,6 +176,7 @@ pub fn value_col_type(v: &Value) -> ColType {
         Value::Timestamp(_) => ColType::Timestamp,
         Value::Uuid(_) => ColType::Uuid,
         Value::Jsonb(_) => ColType::Jsonb,
+        Value::Ulid(_) => ColType::Ulid,
     }
 }
 

@@ -11,6 +11,8 @@ pub enum WireColType {
     Text = 4,
     Bytes = 5,
     Timestamp = 6,
+    Uuid = 7,
+    Ulid = 8,
 }
 
 impl WireColType {
@@ -24,6 +26,8 @@ impl WireColType {
             4 => Some(Self::Text),
             5 => Some(Self::Bytes),
             6 => Some(Self::Timestamp),
+            7 => Some(Self::Uuid),
+            8 => Some(Self::Ulid),
             _ => None,
         }
     }
@@ -44,6 +48,8 @@ pub enum WireValue {
     Text(String),
     Bytes(Vec<u8>),
     Timestamp(i64),
+    Uuid([u8; 16]),
+    Ulid([u8; 16]),
 }
 
 pub(crate) fn encode_col_descs(cols: &[WireColDesc], out: &mut Vec<u8>) -> Result<()> {
@@ -101,6 +107,9 @@ fn encode_typed_value(col_type: WireColType, val: &WireValue, out: &mut Vec<u8>)
         }
         (WireColType::Timestamp, WireValue::Timestamp(v)) => {
             out.extend_from_slice(&v.to_le_bytes());
+        }
+        (WireColType::Uuid, WireValue::Uuid(u)) | (WireColType::Ulid, WireValue::Ulid(u)) => {
+            out.extend_from_slice(u);
         }
         (WireColType::Text, WireValue::Text(s)) => {
             let len = u32::try_from(s.len())
@@ -161,6 +170,22 @@ fn decode_typed_value(col_type: WireColType, buf: &[u8], cursor: &mut usize) -> 
             let v = i64::from_le_bytes(buf[*cursor..*cursor + 8].try_into().unwrap());
             *cursor += 8;
             Ok(WireValue::Timestamp(v))
+        }
+        WireColType::Uuid => {
+            if *cursor + 16 > buf.len() {
+                return Err(ZenonError::Corruption("truncated uuid value".into()));
+            }
+            let u: [u8; 16] = buf[*cursor..*cursor + 16].try_into().unwrap();
+            *cursor += 16;
+            Ok(WireValue::Uuid(u))
+        }
+        WireColType::Ulid => {
+            if *cursor + 16 > buf.len() {
+                return Err(ZenonError::Corruption("truncated ulid value".into()));
+            }
+            let u: [u8; 16] = buf[*cursor..*cursor + 16].try_into().unwrap();
+            *cursor += 16;
+            Ok(WireValue::Ulid(u))
         }
         WireColType::Text => {
             if *cursor + 4 > buf.len() {
@@ -408,6 +433,34 @@ pub fn encode_columnar_chunk(
                     }
                 }
             }
+            WireColType::Uuid => {
+                out.reserve(rows.len() * 16);
+                for row in rows {
+                    match row[c] {
+                        WireValue::Null => out.extend_from_slice(&[0u8; 16]),
+                        WireValue::Uuid(u) => out.extend_from_slice(&u),
+                        _ => {
+                            return Err(ZenonError::InvalidArg(
+                                "wire value mismatch for Uuid column".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            WireColType::Ulid => {
+                out.reserve(rows.len() * 16);
+                for row in rows {
+                    match row[c] {
+                        WireValue::Null => out.extend_from_slice(&[0u8; 16]),
+                        WireValue::Ulid(u) => out.extend_from_slice(&u),
+                        _ => {
+                            return Err(ZenonError::InvalidArg(
+                                "wire value mismatch for Ulid column".into(),
+                            ));
+                        }
+                    }
+                }
+            }
             WireColType::Text => {
                 for row in rows {
                     match &row[c] {
@@ -596,6 +649,48 @@ pub fn decode_columnar_chunk(
                         let off = r * 8;
                         let v = i64::from_le_bytes(data[off..off + 8].try_into().unwrap());
                         row.push(WireValue::Timestamp(v));
+                    }
+                }
+            }
+            WireColType::Uuid => {
+                let byte_len = row_count.checked_mul(16).ok_or_else(|| {
+                    ZenonError::Corruption("columnar uuid length overflow".into())
+                })?;
+                if cursor + byte_len > payload.len() {
+                    return Err(ZenonError::Corruption(
+                        "truncated columnar uuid values".into(),
+                    ));
+                }
+                let data = &payload[cursor..cursor + byte_len];
+                cursor += byte_len;
+                for (r, row) in rows.iter_mut().enumerate() {
+                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
+                        row.push(WireValue::Null);
+                    } else {
+                        let off = r * 16;
+                        let u: [u8; 16] = data[off..off + 16].try_into().unwrap();
+                        row.push(WireValue::Uuid(u));
+                    }
+                }
+            }
+            WireColType::Ulid => {
+                let byte_len = row_count.checked_mul(16).ok_or_else(|| {
+                    ZenonError::Corruption("columnar ulid length overflow".into())
+                })?;
+                if cursor + byte_len > payload.len() {
+                    return Err(ZenonError::Corruption(
+                        "truncated columnar ulid values".into(),
+                    ));
+                }
+                let data = &payload[cursor..cursor + byte_len];
+                cursor += byte_len;
+                for (r, row) in rows.iter_mut().enumerate() {
+                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
+                        row.push(WireValue::Null);
+                    } else {
+                        let off = r * 16;
+                        let u: [u8; 16] = data[off..off + 16].try_into().unwrap();
+                        row.push(WireValue::Ulid(u));
                     }
                 }
             }
@@ -846,6 +941,14 @@ pub fn encode_params(params: &[WireValue], out: &mut Vec<u8>) -> Result<()> {
                 out.push(WireColType::Timestamp as u8);
                 out.extend_from_slice(&v.to_le_bytes());
             }
+            WireValue::Uuid(u) => {
+                out.push(WireColType::Uuid as u8);
+                out.extend_from_slice(u);
+            }
+            WireValue::Ulid(u) => {
+                out.push(WireColType::Ulid as u8);
+                out.extend_from_slice(u);
+            }
         }
     }
     Ok(())
@@ -878,4 +981,47 @@ pub fn decode_params(buf: &[u8]) -> Result<Vec<WireValue>> {
         )));
     }
     Ok(params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_ulid_row_columnar_and_params() {
+        let u1 = zenon_core::Uuid7Gen::next_at(1_740_000_001_000);
+        let u2 = zenon_core::Uuid4Gen::next_id();
+        let l1 = zenon_core::UlidGen::next_at(1_740_000_001_000);
+        let cols = vec![
+            WireColDesc {
+                name: "uid".into(),
+                col_type: WireColType::Uuid,
+            },
+            WireColDesc {
+                name: "ulid".into(),
+                col_type: WireColType::Ulid,
+            },
+        ];
+        let rows = vec![
+            vec![WireValue::Uuid(u1), WireValue::Ulid(l1)],
+            vec![WireValue::Uuid(u2), WireValue::Null],
+        ];
+
+        let mut row_buf = Vec::new();
+        encode_row_chunk(&cols, &rows, true, &mut row_buf).unwrap();
+        let (d_cols, d_rows) = decode_row_chunk(&row_buf, None).unwrap();
+        assert_eq!(d_cols, cols);
+        assert_eq!(d_rows, rows);
+
+        let mut col_buf = Vec::new();
+        encode_columnar_chunk(&cols, &rows, true, &mut col_buf).unwrap();
+        let (c_cols, c_rows) = decode_columnar_chunk(&col_buf, None).unwrap();
+        assert_eq!(c_cols, cols);
+        assert_eq!(c_rows, rows);
+
+        let params = vec![WireValue::Uuid(u1), WireValue::Ulid(l1), WireValue::Null];
+        let mut p_buf = Vec::new();
+        encode_params(&params, &mut p_buf).unwrap();
+        assert_eq!(decode_params(&p_buf).unwrap(), params);
+    }
 }

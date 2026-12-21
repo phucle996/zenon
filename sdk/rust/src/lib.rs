@@ -355,14 +355,14 @@ mod tests {
 
         let r1 = pool.query("SELECT ROW").unwrap();
         assert_eq!(r1.get_i64(0, 0).unwrap(), Some(1));
-        assert_eq!(r1.get_str(0, 1).unwrap(), Some("a"));
+        assert_eq!(r1.get_str(0, 1).unwrap().as_deref(), Some("a"));
         assert_eq!(r1.raw_chunks.len(), 1);
         assert!(!r1.raw_chunks[0].is_columnar);
 
         let r2 = pool.query("SELECT COL").unwrap();
         assert_eq!(r2.get_i64(0, 0).unwrap(), Some(2));
         assert!(r2.is_null(1, 0).unwrap());
-        assert_eq!(r2.get_str(1, 1).unwrap(), Some("c"));
+        assert_eq!(r2.get_str(1, 1).unwrap().as_deref(), Some("c"));
         assert!(r2.raw_chunks[0].is_columnar);
 
         let stmt = pool
@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(stmt.stmt_id, 99);
         let r3 = pool.exec_prepared(&stmt, &[WireValue::Int64(42)]).unwrap();
         assert_eq!(r3.get_i64(0, 0).unwrap(), Some(42));
-        assert_eq!(r3.get_str(0, 1).unwrap(), Some("hit"));
+        assert_eq!(r3.get_str(0, 1).unwrap().as_deref(), Some("hit"));
 
         {
             let mut tx = pool.begin_tx().unwrap();
@@ -393,5 +393,58 @@ mod tests {
         pool.close();
         h1.join().unwrap();
         h2.join().unwrap();
+    }
+
+    #[test]
+    fn uuid_ulid_result_accessors() {
+        let u = zenon_core::Uuid7Gen::next_id();
+        let l = zenon_core::UlidGen::next_id();
+        let cols = vec![
+            WireColDesc {
+                name: "u".into(),
+                col_type: WireColType::Uuid,
+            },
+            WireColDesc {
+                name: "l".into(),
+                col_type: WireColType::Ulid,
+            },
+        ];
+        let rows = vec![
+            vec![WireValue::Uuid(u), WireValue::Ulid(l)],
+            vec![WireValue::Null, WireValue::Null],
+        ];
+        let mut raw = Vec::new();
+        encode_columnar_chunk(&cols, &rows, true, &mut raw).unwrap();
+        let (dec_cols, dec_rows) = decode_raw_chunk(
+            &RawChunk {
+                bytes: raw,
+                is_columnar: true,
+            },
+            None,
+        )
+        .unwrap();
+        let res = QueryResult {
+            columns: dec_cols,
+            rows: dec_rows,
+            rows_affected: 2,
+            tag: "SELECT 2".into(),
+            raw_chunks: Vec::new(),
+        };
+        assert_eq!(res.get_uuid(0, 0).unwrap(), Some(u));
+        assert_eq!(res.get_ulid(0, 1).unwrap(), Some(l));
+        assert_eq!(res.get_bytes(0, 0).unwrap(), Some(&u[..]));
+        assert_eq!(res.get_bytes(0, 1).unwrap(), Some(&l[..]));
+        assert_eq!(
+            res.get_str(0, 0).unwrap().as_deref(),
+            Some(zenon_core::format_uuid_string(&u).as_str())
+        );
+        assert_eq!(
+            res.get_str(0, 1).unwrap().as_deref(),
+            Some(zenon_core::format_ulid_string(&l).as_str())
+        );
+        assert_eq!(res.get_uuid(1, 0).unwrap(), None);
+        assert_eq!(res.get_ulid(1, 1).unwrap(), None);
+        assert!(res.get_uuid(0, 1).is_err());
+        assert!(res.get_ulid(0, 0).is_err());
     }
 }
