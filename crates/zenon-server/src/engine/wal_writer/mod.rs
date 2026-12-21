@@ -1,0 +1,257 @@
+mod apply;
+mod cluster;
+mod loop_core;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::mpsc;
+use std::thread;
+
+use zenon_core::{Lsn, NamespaceId, RaftTerm, Result, SpscRing, TableId, TabletId, TxId, Value};
+use zenon_identity::ActorContext;
+use zenon_planner::Statement;
+use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
+use zenon_topology::NodeId;
+use zenon_wal::TxDurabilityBits;
+use zenon_worker::ExecResult;
+
+use crate::engine::{NamespaceSnapshotEntry, PreparedBackupView};
+use crate::ingress::ConnHandle;
+use crate::server::{AdminStats, EventFd};
+
+pub(crate) use loop_core::run_writer_core;
+
+pub(crate) struct WriterWake {
+    sleeping: AtomicBool,
+    efd: EventFd,
+}
+
+impl WriterWake {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {
+            sleeping: AtomicBool::new(false),
+            efd: EventFd::new()?,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn notify(&self) {
+        fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) {
+            self.efd.signal();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn notify_always(&self) {
+        self.efd.signal();
+    }
+}
+
+pub(crate) enum EngineCmd {
+    GetStats(mpsc::SyncSender<AdminStats>),
+    SealAll(mpsc::SyncSender<Result<usize>>),
+    CaptureSnapshot {
+        name: String,
+        reply: mpsc::SyncSender<Result<CowSnapshotManifest>>,
+    },
+    TransferLeader {
+        target: Option<NodeId>,
+        reply: mpsc::SyncSender<Result<NodeId>>,
+    },
+    ShadowTick {
+        seal_threshold: usize,
+    },
+    SealTabletToColdPax {
+        table_id: TableId,
+        tablet_id: TabletId,
+    },
+    RepackColdPax {
+        table_id: TableId,
+        tablet_id: TabletId,
+    },
+    ReclaimWalSlots {
+        checkpoint_lsn: Lsn,
+    },
+    HibernateNamespace {
+        ns_id: NamespaceId,
+        reply: Option<mpsc::SyncSender<Result<u64>>>,
+    },
+    ListNamespaces(mpsc::SyncSender<Vec<NamespaceSnapshotEntry>>),
+    SetNamespaceQuota {
+        ns_id: NamespaceId,
+        quota: NamespaceQuota,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    SnapshotNamespaceHardlink {
+        ns_id: NamespaceId,
+        name: String,
+        reply: mpsc::SyncSender<Result<PathBuf>>,
+    },
+    ListNamespaceSnapshots {
+        ns_id: NamespaceId,
+        reply: mpsc::SyncSender<Result<Vec<LocalSnapshotInfo>>>,
+    },
+    RollbackNamespaceSnapshot {
+        ns_id: NamespaceId,
+        name: String,
+        reply: mpsc::SyncSender<Result<u64>>,
+    },
+    CloneNamespaceSnapshot {
+        src_ns_id: NamespaceId,
+        snap_name: String,
+        dst_ns_name: String,
+        reply: mpsc::SyncSender<Result<NamespaceId>>,
+    },
+    DropNamespaceSnapshot {
+        ns_id: NamespaceId,
+        name: String,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    PrepareBackupSnapshot {
+        backup_id: u64,
+        namespace_filter: Option<NamespaceId>,
+        reply: mpsc::SyncSender<Result<PreparedBackupView>>,
+    },
+    CleanupBackupSnapshots {
+        snap_name: String,
+        ns_ids: Vec<u32>,
+    },
+    MountRestoredNamespace {
+        ns_name: String,
+        archived_ns_id: u32,
+        quota: NamespaceQuota,
+        staged_ns_dir: PathBuf,
+        reply: mpsc::SyncSender<Result<NamespaceId>>,
+    },
+    Shutdown,
+}
+
+pub(crate) struct ReplyMeta {
+    pub(crate) stream_id: u32,
+    pub(crate) ns_id: u32,
+    pub(crate) req_tx_id: u64,
+    pub(crate) op: u8,
+    pub(crate) req_flags: u8,
+    pub(crate) use_crc: bool,
+}
+
+pub(crate) enum WriteReq {
+    Exec {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        conn_tx: Option<TxId>,
+        sql: String,
+        params: Vec<Value>,
+        meta: ReplyMeta,
+    },
+    RbacDdl {
+        worker_id: usize,
+        handle: ConnHandle,
+        actor: ActorContext,
+        stmt: Box<Statement>,
+        meta: ReplyMeta,
+    },
+    NamespaceDdl {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        actor: ActorContext,
+        stmt: Box<Statement>,
+        meta: ReplyMeta,
+    },
+    AbortTx {
+        tx_id: TxId,
+    },
+}
+
+pub(crate) struct WriteReply {
+    pub(crate) handle: ConnHandle,
+    pub(crate) meta: ReplyMeta,
+    pub(crate) conn_tx: Option<TxId>,
+    pub(crate) tx_still_pending: bool,
+    pub(crate) result: Result<ExecResult>,
+}
+
+struct PendingReply {
+    worker_id: usize,
+    durability: TxDurabilityBits,
+    reply: WriteReply,
+}
+
+struct ShadowCounters {
+    repacked_tablets: u64,
+    coalesced_pairs: u64,
+    wal_reclaimed_segments: u64,
+    undo_gc_records: u64,
+    sealed_tablets: u64,
+}
+
+enum PendingProposalKind {
+    Autocommit,
+    CommitTx(TxId),
+}
+
+struct PendingProposal {
+    lsn: Lsn,
+    term: RaftTerm,
+    kind: PendingProposalKind,
+    worker_id: usize,
+    handle: ConnHandle,
+    meta: ReplyMeta,
+}
+
+struct PendingRead {
+    req_id: u64,
+    worker_id: usize,
+    handle: ConnHandle,
+    ns_id: NamespaceId,
+    sql: String,
+    params: Vec<Value>,
+    meta: ReplyMeta,
+    deadline_ns: u64,
+}
+
+struct PendingMetaProposal {
+    lsn: Option<(RaftTerm, Lsn)>,
+    op_bytes: Vec<u8>,
+    worker_id: usize,
+    handle: ConnHandle,
+    meta: ReplyMeta,
+    command_tag: &'static str,
+    deadline_ns: u64,
+    last_send_ns: u64,
+}
+
+fn push_reply_to_worker(
+    worker_id: usize,
+    mut reply: WriteReply,
+    out_rings: &[Arc<SpscRing<WriteReply>>],
+    out_efds: &[Arc<EventFd>],
+    notify_workers: &mut [bool],
+) {
+    loop {
+        match out_rings[worker_id].try_push(reply) {
+            Ok(()) => {
+                notify_workers[worker_id] = true;
+                return;
+            }
+            Err(returned) => {
+                reply = returned;
+                out_efds[worker_id].signal();
+                thread::yield_now();
+            }
+        }
+    }
+}
+
+fn flush_worker_signals(out_efds: &[Arc<EventFd>], notify_workers: &mut [bool]) {
+    for (w, needs_sig) in notify_workers.iter_mut().enumerate() {
+        if *needs_sig {
+            out_efds[w].signal();
+            *needs_sig = false;
+        }
+    }
+}

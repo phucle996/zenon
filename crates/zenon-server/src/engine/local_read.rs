@@ -1,0 +1,228 @@
+use std::sync::atomic::Ordering;
+
+use hashbrown::HashMap;
+use zenon_core::{ColType, CoreClock, NamespaceId, Value, ZenonError};
+use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached};
+use zenon_topology::RaftRole;
+use zenon_worker::{ExecResult, execute_plan};
+
+use super::pax_agg::try_exec_pax_hash_aggregate;
+use super::pax_scan::try_select_rollup_snapshot;
+use super::read_snapshot::{NsSnapshotView, ReadSnapshot, SnapshotBackend};
+use super::{
+    LocalTryResult, ReadGate, WorkerReadMetrics, default_session_var, strip_trailing_semis,
+    try_lenient_set_map, try_probe_query_common,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_execute_local(
+    snap: &ReadSnapshot,
+    ns_id: NamespaceId,
+    plan_cache: &mut PlanCache,
+    session_vars: &mut HashMap<String, String>,
+    metrics: &WorkerReadMetrics,
+    gate: ReadGate<'_>,
+    sql: &str,
+    params: &[Value],
+) -> LocalTryResult {
+    let trimmed = strip_trailing_semis(sql);
+    if trimmed.is_empty() {
+        return LocalTryResult::Handled(Ok(ExecResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            rows_affected: 0,
+            command_tag: String::new(),
+            batches_yielded: 0,
+        }));
+    }
+
+    if let Some(probe_res) = try_probe_query_common(trimmed, None, snap.last_tx_id) {
+        metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+        return LocalTryResult::Handled(Ok(probe_res));
+    }
+
+    if !ns_id.is_system() && !snap.active_namespaces.contains(&ns_id.0) {
+        return LocalTryResult::NeedsWriter;
+    }
+
+    if let Some(rollup_res) = try_select_rollup_snapshot(snap, ns_id, trimmed) {
+        if let Some(early) = check_read_gate(gate) {
+            return early;
+        }
+        metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+        return LocalTryResult::Handled(Ok(rollup_res));
+    }
+
+    let view = NsSnapshotView { ns_id, snap };
+    let compiled = match plan_sql_cached(&view, plan_cache, trimmed) {
+        Ok(c) => {
+            sync_plan_cache_metrics(plan_cache, metrics);
+            c
+        }
+        Err(e) => {
+            sync_plan_cache_metrics(plan_cache, metrics);
+            if let Some(set_res) = try_lenient_set_map(session_vars, trimmed) {
+                metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+                return LocalTryResult::Handled(Ok(set_res));
+            }
+            if let ReadGate::Cluster { view, .. } = gate
+                && view.role() != RaftRole::Leader
+                && looks_like_write_sql(trimmed)
+            {
+                return LocalTryResult::NeedsWriter;
+            }
+            return LocalTryResult::Handled(Err(e));
+        }
+    };
+
+    match &compiled.plan {
+        PhysicalPlan::TxControl(TxControlPlan::Set { key, value }) => {
+            metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+            session_vars.insert(key.to_ascii_lowercase(), value.clone());
+            return LocalTryResult::Handled(Ok(ExecResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                command_tag: "SET".into(),
+                batches_yielded: 0,
+            }));
+        }
+        PhysicalPlan::TxControl(TxControlPlan::Show { key }) => {
+            metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+            let lower = key.to_ascii_lowercase();
+            let val = session_vars
+                .get(&lower)
+                .cloned()
+                .or_else(|| default_session_var(&lower).map(str::to_owned))
+                .unwrap_or_else(|| "off".into());
+            return LocalTryResult::Handled(Ok(ExecResult {
+                columns: vec![OutputCol {
+                    name: lower,
+                    col_type: ColType::Text,
+                }],
+                rows: vec![vec![Value::Text(val)]],
+                rows_affected: 1,
+                command_tag: "SHOW".into(),
+                batches_yielded: 0,
+            }));
+        }
+        _ => {}
+    }
+
+    if !is_read_only_plan(&compiled.plan) {
+        return LocalTryResult::NeedsWriter;
+    }
+
+    if let Some(early) = check_read_gate(gate) {
+        return early;
+    }
+
+    metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+
+    if let Some(fast_res) = try_exec_pax_hash_aggregate(snap, &compiled.plan, params, metrics) {
+        return LocalTryResult::Handled(fast_res);
+    }
+
+    let mut backend = SnapshotBackend {
+        ns_id,
+        snap,
+        metrics,
+    };
+    LocalTryResult::Handled(execute_plan(&mut backend, &compiled.plan, params))
+}
+
+#[inline]
+pub(super) fn check_read_gate(gate: ReadGate<'_>) -> Option<LocalTryResult> {
+    let ReadGate::Cluster {
+        view,
+        max_staleness_ns,
+    } = gate
+    else {
+        return None;
+    };
+    let now_ns = CoreClock::now_ns();
+    if view.role() == RaftRole::Leader {
+        if !view.is_lease_valid(now_ns) {
+            return Some(LocalTryResult::NeedsWriter);
+        }
+    } else if !view.is_within_staleness(now_ns, max_staleness_ns) {
+        return Some(LocalTryResult::Handled(Err(ZenonError::Timeout(
+            "replica exceeds max_staleness_ms".into(),
+        ))));
+    }
+    None
+}
+
+pub(super) fn looks_like_write_sql(sql: &str) -> bool {
+    let first = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(';');
+    if first.eq_ignore_ascii_case("with") {
+        let lower = sql.to_ascii_lowercase();
+        return lower.contains("insert ") || lower.contains("update ") || lower.contains("delete ");
+    }
+    first.eq_ignore_ascii_case("insert")
+        || first.eq_ignore_ascii_case("update")
+        || first.eq_ignore_ascii_case("delete")
+        || first.eq_ignore_ascii_case("create")
+        || first.eq_ignore_ascii_case("drop")
+        || first.eq_ignore_ascii_case("alter")
+        || first.eq_ignore_ascii_case("grant")
+        || first.eq_ignore_ascii_case("revoke")
+}
+
+#[inline]
+fn sync_plan_cache_metrics(plan_cache: &PlanCache, metrics: &WorkerReadMetrics) {
+    let micro = plan_cache.micro_cache_stats();
+    metrics
+        .plan_cache_hits
+        .store(plan_cache.hits(), Ordering::Relaxed);
+    metrics
+        .plan_cache_misses
+        .store(plan_cache.misses(), Ordering::Relaxed);
+    metrics
+        .plan_cache_entries
+        .store(plan_cache.len(), Ordering::Relaxed);
+    metrics
+        .micro_plan_cache_hits
+        .store(micro.hits, Ordering::Relaxed);
+    metrics
+        .micro_plan_cache_misses
+        .store(micro.misses, Ordering::Relaxed);
+    metrics
+        .micro_plan_cache_entries
+        .store(micro.entries, Ordering::Relaxed);
+}
+
+pub(super) fn is_read_only_plan(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Values { .. }
+        | PhysicalPlan::PreAggregateShortcut { .. }
+        | PhysicalPlan::PkPointLookup { .. }
+        | PhysicalPlan::IndexLookup { .. }
+        | PhysicalPlan::ParallelTableScan { .. }
+        | PhysicalPlan::CteScan { .. } => true,
+        PhysicalPlan::WithCte { ctes, main, .. } => {
+            ctes.iter().all(|c| is_read_only_plan(&c.plan)) && is_read_only_plan(main)
+        }
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::CoLocatedJoin { left, right, .. } => {
+            is_read_only_plan(left) && is_read_only_plan(right)
+        }
+        PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Distinct { input }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. } => is_read_only_plan(input),
+        PhysicalPlan::Explain { analyze, inner, .. } => !*analyze || is_read_only_plan(inner),
+        PhysicalPlan::DmlInsert { .. }
+        | PhysicalPlan::DmlUpdate { .. }
+        | PhysicalPlan::DmlDelete { .. }
+        | PhysicalPlan::WriteCtePipeline(_)
+        | PhysicalPlan::Ddl(_)
+        | PhysicalPlan::TxControl(_) => false,
+    }
+}

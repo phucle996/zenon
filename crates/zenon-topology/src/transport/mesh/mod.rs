@@ -1,0 +1,338 @@
+mod auth;
+mod io;
+
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+
+use hashbrown::HashMap;
+use zenon_core::{Result, ZenonError};
+use zenon_tls::{TlsEngine, TlsHandshakeLimiter};
+
+use crate::mode::NodeId;
+
+use super::wire::{MAX_PEER_FRAME_PAYLOAD, PeerMsgType, encode_peer_frame, try_decode_peer_frame};
+use super::{PeerAuthenticator, TopologyNet};
+
+use auth::{
+    InboundTlsStep, InboundTransport, OutboundTransport, accept_inbound_tls, drive_inbound_tls,
+    drive_outbound_tls, init_outbound_tls,
+};
+use io::{
+    PeerIoRing, PeerListener, connect_nonblocking, read_plain_nonblocking,
+    read_tls_stream_nonblocking, tune_accepted_socket,
+};
+
+struct InboundConn {
+    transport: InboundTransport,
+    authenticated_node: Option<NodeId>,
+    read_buf: Vec<u8>,
+}
+
+pub struct LinuxPeerMesh<A: PeerAuthenticator> {
+    local_node: NodeId,
+    listener: PeerListener,
+    auth: A,
+    peer_tls: Option<Arc<TlsEngine>>,
+    tls_limiter: TlsHandshakeLimiter,
+    ring: PeerIoRing,
+    peer_addrs: HashMap<NodeId, SocketAddr>,
+    outbound: HashMap<NodeId, OutboundTransport>,
+    inbound: Vec<InboundConn>,
+    scratch_frame: Vec<u8>,
+    recv_chunk: Vec<u8>,
+}
+
+impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
+    pub fn new(local_node: NodeId, listen_addr: SocketAddr, auth: A, seed: u64) -> Result<Self> {
+        Self::new_with_tls(local_node, listen_addr, auth, seed, None)
+    }
+
+    pub fn new_with_tls(
+        local_node: NodeId,
+        listen_addr: SocketAddr,
+        auth: A,
+        _seed: u64,
+        peer_tls: Option<Arc<TlsEngine>>,
+    ) -> Result<Self> {
+        let listener = PeerListener::bind(listen_addr, 128)?;
+        let ring = PeerIoRing::new();
+        Ok(Self {
+            local_node,
+            listener,
+            auth,
+            peer_tls,
+            tls_limiter: TlsHandshakeLimiter::new(),
+            ring,
+            peer_addrs: HashMap::new(),
+            outbound: HashMap::new(),
+            inbound: Vec::new(),
+            scratch_frame: Vec::with_capacity(256),
+            recv_chunk: vec![0u8; 64 * 1024],
+        })
+    }
+
+    #[inline]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listener.local_addr()
+    }
+
+    #[inline]
+    pub fn register_peer(&mut self, node_id: NodeId, addr: SocketAddr) {
+        self.peer_addrs.insert(node_id, addr);
+        self.outbound.remove(&node_id);
+    }
+
+    fn ensure_outbound_plain(&mut self, to: NodeId) -> Result<RawFd> {
+        if let Some(OutboundTransport::Plain(fd)) = self.outbound.get(&to) {
+            return Ok(fd.as_raw_fd());
+        }
+        let &addr = self
+            .peer_addrs
+            .get(&to)
+            .ok_or_else(|| ZenonError::NotFound(format!("unknown peer {:?}", to)))?;
+        let fd = connect_nonblocking(addr)?;
+        let raw_fd = fd.as_raw_fd();
+        encode_peer_frame(
+            PeerMsgType::AuthHello,
+            self.local_node,
+            self.auth.local_token(),
+            &mut self.scratch_frame,
+        )?;
+        let hello = std::mem::take(&mut self.scratch_frame);
+        let send_res = self.ring.write_all_fd(raw_fd, &hello);
+        self.scratch_frame = hello;
+        send_res?;
+        self.outbound.insert(to, OutboundTransport::Plain(fd));
+        Ok(raw_fd)
+    }
+
+    fn drive_all_outbound_tls(&mut self) {
+        let Some(engine) = self.peer_tls.clone() else {
+            return;
+        };
+        if self.outbound.is_empty() {
+            return;
+        }
+        let peers: Vec<NodeId> = self.outbound.keys().copied().collect();
+        for to in peers {
+            if drive_outbound_tls(&mut self.outbound, &engine, to).is_err() {
+                self.outbound.remove(&to);
+            }
+        }
+    }
+
+    fn accept_pending(&mut self) -> Result<()> {
+        let listen_fd = self.listener.as_raw_fd();
+        loop {
+            // SAFETY: sockaddr_storage is a plain C struct safe to zero-initialize.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let mut addr_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            // SAFETY: listen_fd is a valid non-blocking listening socket; storage/addr_len are valid out-params.
+            let raw = unsafe {
+                libc::accept4(
+                    listen_fd,
+                    (&raw mut storage).cast::<libc::sockaddr>(),
+                    &raw mut addr_len,
+                    libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(ZenonError::Io(err));
+            }
+            tune_accepted_socket(raw);
+            if let Some(engine) = &self.peer_tls {
+                if let Some(conn) = accept_inbound_tls(raw, &storage, engine, &mut self.tls_limiter)
+                {
+                    self.inbound.push(conn);
+                }
+            } else {
+                // SAFETY: raw is a newly accepted valid file descriptor owned exclusively here.
+                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                self.inbound.push(InboundConn {
+                    transport: InboundTransport::Plain(fd),
+                    authenticated_node: None,
+                    read_buf: Vec::with_capacity(4096),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
+    fn send_to(&mut self, to: NodeId, frame: &[u8]) -> Result<()> {
+        let Some(engine) = self.peer_tls.clone() else {
+            let fd = self.ensure_outbound_plain(to)?;
+            if let Err(e) = self.ring.write_all_fd(fd, frame) {
+                self.outbound.remove(&to);
+                return Err(e);
+            }
+            return Ok(());
+        };
+
+        if !self.outbound.contains_key(&to) {
+            let &addr = self
+                .peer_addrs
+                .get(&to)
+                .ok_or_else(|| ZenonError::NotFound(format!("unknown peer {:?}", to)))?;
+            let transport = init_outbound_tls(
+                &engine,
+                self.local_node,
+                self.auth.local_token(),
+                to,
+                addr,
+                frame.len(),
+            )?;
+            self.outbound.insert(to, transport);
+        }
+
+        if let Some(entry) = self.outbound.get_mut(&to) {
+            match entry {
+                OutboundTransport::Plain(_) => {}
+                OutboundTransport::TlsHandshaking { pending_write, .. }
+                | OutboundTransport::TlsActive { pending_write, .. } => {
+                    if pending_write.len().saturating_add(frame.len()) > MAX_PEER_FRAME_PAYLOAD * 2
+                    {
+                        self.outbound.remove(&to);
+                        return Err(ZenonError::Io(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "peer TLS outbound buffer overflow",
+                        )));
+                    }
+                    pending_write.extend_from_slice(frame);
+                }
+            }
+        }
+
+        if let Err(e) = drive_outbound_tls(&mut self.outbound, &engine, to) {
+            self.outbound.remove(&to);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn poll_incoming(&mut self, out: &mut Vec<(NodeId, Vec<u8>)>) -> Result<usize> {
+        self.accept_pending()?;
+        self.drive_all_outbound_tls();
+        let peer_tls = self.peer_tls.clone();
+        let mut delivered = 0usize;
+        let mut idx = 0usize;
+        while idx < self.inbound.len() {
+            if matches!(
+                self.inbound[idx].transport,
+                InboundTransport::TlsHandshaking { .. }
+            ) {
+                match drive_inbound_tls(
+                    &mut self.inbound,
+                    idx,
+                    peer_tls.as_deref(),
+                    self.local_node,
+                    &self.peer_addrs,
+                    &mut self.tls_limiter,
+                ) {
+                    InboundTlsStep::Dropped => continue,
+                    InboundTlsStep::StillHandshaking => {
+                        idx += 1;
+                        continue;
+                    }
+                    InboundTlsStep::Ready => {}
+                }
+            }
+
+            let mut drop_conn = false;
+            let inbound_conn = &mut self.inbound[idx];
+            match &mut inbound_conn.transport {
+                InboundTransport::Plain(fd) => {
+                    drop_conn = read_plain_nonblocking(
+                        fd.as_raw_fd(),
+                        &mut self.recv_chunk,
+                        &mut inbound_conn.read_buf,
+                    );
+                }
+                InboundTransport::TlsActive { stream, meta } => {
+                    if let Some(engine) = peer_tls.as_ref()
+                        && engine.check_tls_session(meta).is_err()
+                    {
+                        drop_conn = true;
+                    } else if read_tls_stream_nonblocking(
+                        stream,
+                        &mut self.recv_chunk,
+                        &mut inbound_conn.read_buf,
+                    ) {
+                        drop_conn = true;
+                    }
+                }
+                InboundTransport::TlsHandshaking { .. } => {}
+            }
+
+            let mut consumed_total = 0usize;
+            if !drop_conn {
+                let inbound_conn = &mut self.inbound[idx];
+                loop {
+                    let slice = &inbound_conn.read_buf[consumed_total..];
+                    match try_decode_peer_frame(slice) {
+                        Ok(None) => break,
+                        Err(_) => {
+                            drop_conn = true;
+                            break;
+                        }
+                        Ok(Some((hdr, payload, frame_len))) => {
+                            if let (Some(engine), InboundTransport::TlsActive { meta, .. }) =
+                                (peer_tls.as_ref(), &mut inbound_conn.transport)
+                                && engine.check_tls_session(meta).is_err()
+                            {
+                                drop_conn = true;
+                                break;
+                            }
+                            if let Some(auth_node) = inbound_conn.authenticated_node {
+                                if hdr.from_node != auth_node {
+                                    drop_conn = true;
+                                    break;
+                                }
+                                if hdr.msg_type == PeerMsgType::AuthHello {
+                                    if self.auth.authenticate_peer(auth_node, payload).is_err() {
+                                        drop_conn = true;
+                                        break;
+                                    }
+                                } else {
+                                    out.push((auth_node, slice[..frame_len].to_vec()));
+                                    delivered += 1;
+                                }
+                            } else {
+                                if hdr.msg_type != PeerMsgType::AuthHello {
+                                    drop_conn = true;
+                                    break;
+                                }
+                                if self.auth.authenticate_peer(hdr.from_node, payload).is_err() {
+                                    drop_conn = true;
+                                    break;
+                                }
+                                inbound_conn.authenticated_node = Some(hdr.from_node);
+                            }
+                            consumed_total += frame_len;
+                        }
+                    }
+                }
+            }
+
+            if drop_conn {
+                self.inbound.swap_remove(idx);
+            } else {
+                if consumed_total > 0 {
+                    self.inbound[idx].read_buf.drain(..consumed_total);
+                }
+                idx += 1;
+            }
+        }
+        Ok(delivered)
+    }
+}

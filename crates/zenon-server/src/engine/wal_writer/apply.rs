@@ -1,0 +1,653 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
+use zenon_core::{
+    CoreClock, FrontlineLaneHandle, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId,
+    ZenonError,
+};
+use zenon_identity::{IdentityEngine, RoleId, UserId};
+use zenon_pool::ZenonPoolManager;
+use zenon_topology::{EntryPayload, LogEntry};
+use zenon_wal::TX_FLAG_DURABLE;
+
+use crate::config::ServerConfig;
+use crate::engine::{ReadSnapshot, WorkerReadMetrics, ZenonEngine};
+use crate::server::{AdminStats, EventFd, PoolStatsSnapshot};
+use crate::sql::ddl_namespace::exec_namespace_ddl_standalone;
+use crate::sql::ddl_rbac::exec_rbac_ddl_standalone;
+use crate::topology_runtime::{ClusterRuntime, LocalRaftView, NativeForwardConn, ReplicatedSqlOp};
+
+use super::{
+    EngineCmd, PendingProposal, PendingProposalKind, PendingReply, ShadowCounters, WriteReply,
+    WriteReq,
+};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_engine_cmd<E: StorageEnv>(
+    cmd: EngineCmd,
+    engine: &mut ZenonEngine<E>,
+    cluster: Option<&mut ClusterRuntime<E>>,
+    cfg: &ServerConfig,
+    identity: &IdentityEngine,
+    forward_pool: &ZenonPoolManager<NativeForwardConn>,
+    worker_metrics: &[Arc<WorkerReadMetrics>],
+    logistics_tx: &FrontlineLaneHandle,
+    logistics_wake: &Arc<EventFd>,
+    wal_preconverted_slots: &AtomicU64,
+    pitr_archived_segments: &AtomicU64,
+    pitr_archive_gaps: &AtomicU64,
+    shadow_stats: &mut ShadowCounters,
+    current_snap: &mut Arc<ReadSnapshot>,
+    read_snapshot: &Arc<ArcSwap<ReadSnapshot>>,
+) -> bool {
+    match cmd {
+        EngineCmd::GetStats(reply) => {
+            let mut es = engine.stats();
+            let mut active_conns = 0usize;
+            let mut all_guard_pages = !worker_metrics.is_empty();
+            for wm in worker_metrics {
+                active_conns += wm.active_connections.load(Ordering::Relaxed);
+                es.queries_executed += wm.queries_executed.load(Ordering::Relaxed);
+                es.plan_cache_hits += wm.plan_cache_hits.load(Ordering::Relaxed);
+                es.plan_cache_misses += wm.plan_cache_misses.load(Ordering::Relaxed);
+                es.plan_cache_entries += wm.plan_cache_entries.load(Ordering::Relaxed);
+                es.micro_plan_cache_hits += wm.micro_plan_cache_hits.load(Ordering::Relaxed);
+                es.micro_plan_cache_misses += wm.micro_plan_cache_misses.load(Ordering::Relaxed);
+                es.micro_plan_cache_entries += wm.micro_plan_cache_entries.load(Ordering::Relaxed);
+                es.pre_agg_hits += wm.pre_agg_hits.load(Ordering::Relaxed);
+                es.pages_pruned += wm.pages_pruned.load(Ordering::Relaxed);
+                es.batches_yielded += wm.batches_yielded.load(Ordering::Relaxed);
+                all_guard_pages &= wm.guard_pages_active.load(Ordering::Acquire);
+            }
+            let st = AdminStats {
+                active_connections: active_conns,
+                engine: es,
+                repacked_tablets: shadow_stats.repacked_tablets,
+                coalesced_pairs: shadow_stats.coalesced_pairs,
+                wal_reclaimed_segments: shadow_stats.wal_reclaimed_segments,
+                undo_gc_records: shadow_stats.undo_gc_records,
+                sealed_tablets: shadow_stats.sealed_tablets,
+                pool_stats: PoolStatsSnapshot::from(forward_pool.stats()),
+                worker_guard_pages: all_guard_pages,
+                pax_manifest_gen: engine.pax_manifest_gen(),
+                pax_checkpoint_lsn: engine.pax_checkpoint_lsn().0,
+                boot_recovery_ms: engine.boot_recovery_ms(),
+                wal_preconverted_slots: wal_preconverted_slots.load(Ordering::Acquire),
+                pitr_archived_segments: pitr_archived_segments.load(Ordering::Acquire),
+                pitr_archive_gaps: pitr_archive_gaps.load(Ordering::Acquire),
+            };
+            let _ = reply.send(st);
+        }
+        EngineCmd::SealAll(reply) => {
+            let res = engine.seal_and_checkpoint_pax(None).map(|outcome| {
+                shadow_stats.sealed_tablets += outcome.sealed_count as u64;
+                if let Some(ckpt_lsn) = outcome.checkpoint_lsn
+                    && let Ok(reclaimed) = engine.reclaim_wal_for_active_manifest(ckpt_lsn)
+                {
+                    shadow_stats.wal_reclaimed_segments += reclaimed as u64;
+                }
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+                outcome.sealed_count
+            });
+            let _ = reply.send(res);
+        }
+        EngineCmd::CaptureSnapshot { name, reply } => {
+            let _ = reply.send(engine.capture_snapshot(&name));
+        }
+        EngineCmd::TransferLeader { target, reply } => {
+            let res = match cluster {
+                Some(cl) => cl.initiate_transfer_leader(target, CoreClock::now_ns()),
+                None => Err(ZenonError::InvalidArg(
+                    "leader transfer requires quorum mode".into(),
+                )),
+            };
+            let _ = reply.send(res);
+        }
+        EngineCmd::ShadowTick { seal_threshold } => {
+            let mut changed = false;
+            let mut committed_ckpt: Option<Lsn> = None;
+            if let Ok(outcome) = engine.seal_and_checkpoint_pax(Some(seal_threshold)) {
+                if outcome.sealed_count > 0 {
+                    shadow_stats.sealed_tablets += outcome.sealed_count as u64;
+                    changed = true;
+                }
+                if outcome.checkpoint_lsn.is_some() {
+                    committed_ckpt = outcome.checkpoint_lsn;
+                }
+            }
+            if let Ok(rep) = engine.run_maintenance_without_wal_gc() {
+                shadow_stats.repacked_tablets += rep.repacked_tablets as u64;
+                shadow_stats.coalesced_pairs += rep.coalesced_pairs as u64;
+                shadow_stats.undo_gc_records += rep.undo_gc_records as u64;
+                if rep.repacked_tablets > 0 || rep.coalesced_pairs > 0 {
+                    changed = true;
+                    if let Ok(Some(ckpt_lsn)) = engine.commit_pax_checkpoint() {
+                        committed_ckpt = Some(ckpt_lsn);
+                    }
+                }
+            }
+            if let Some(ckpt_lsn) = committed_ckpt
+                && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots {
+                    checkpoint_lsn: ckpt_lsn,
+                })
+            {
+                logistics_wake.signal();
+            }
+            let hib_candidates =
+                engine.collect_hibernation_candidates(CoreClock::wall_ms(), cfg.ns_idle_evict_ms);
+            for ns_id in hib_candidates {
+                if logistics_tx.dispatch(LogisticsTask::HibernateNamespace {
+                    ns_id: NamespaceId(ns_id),
+                }) {
+                    logistics_wake.signal();
+                }
+            }
+            if changed {
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+            }
+        }
+        EngineCmd::SealTabletToColdPax {
+            table_id,
+            tablet_id,
+        } => {
+            if let Ok((sealed, ckpt)) =
+                engine.seal_single_tablet_and_checkpoint(table_id, tablet_id)
+            {
+                if sealed {
+                    shadow_stats.sealed_tablets += 1;
+                    *current_snap = Arc::new(engine.build_read_snapshot());
+                    read_snapshot.store(Arc::clone(current_snap));
+                }
+                if let Some(checkpoint_lsn) = ckpt
+                    && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
+                {
+                    logistics_wake.signal();
+                }
+            }
+        }
+        EngineCmd::RepackColdPax {
+            table_id,
+            tablet_id,
+        } => {
+            if let Ok((repacked, ckpt)) =
+                engine.repack_single_tablet_and_checkpoint(table_id, tablet_id)
+            {
+                if repacked {
+                    shadow_stats.repacked_tablets += 1;
+                    *current_snap = Arc::new(engine.build_read_snapshot());
+                    read_snapshot.store(Arc::clone(current_snap));
+                }
+                if let Some(checkpoint_lsn) = ckpt
+                    && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
+                {
+                    logistics_wake.signal();
+                }
+            }
+        }
+        EngineCmd::ReclaimWalSlots { checkpoint_lsn } => {
+            if let Ok(reclaimed) = engine.reclaim_wal_for_active_manifest(checkpoint_lsn) {
+                shadow_stats.wal_reclaimed_segments += reclaimed as u64;
+            }
+        }
+        EngineCmd::HibernateNamespace { ns_id, reply } => {
+            let res = engine.hibernate_namespace(ns_id);
+            if res.is_ok() {
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+            }
+            if let Some(tx) = reply {
+                let _ = tx.send(res);
+            }
+        }
+        EngineCmd::ListNamespaces(reply) => {
+            let _ = reply.send(engine.list_namespaces());
+        }
+        EngineCmd::SetNamespaceQuota {
+            ns_id,
+            quota,
+            reply,
+        } => {
+            let _ = reply.send(engine.set_namespace_quota(ns_id, quota));
+        }
+        EngineCmd::SnapshotNamespaceHardlink { ns_id, name, reply } => {
+            let res = engine.snapshot_namespace(ns_id, &name);
+            if res.is_ok() {
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+            }
+            let _ = reply.send(res);
+        }
+        EngineCmd::ListNamespaceSnapshots { ns_id, reply } => {
+            let _ = reply.send(engine.list_namespace_snapshots(ns_id));
+        }
+        EngineCmd::RollbackNamespaceSnapshot { ns_id, name, reply } => {
+            let res = engine.rollback_namespace_snapshot(ns_id, &name);
+            if res.is_ok() {
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+            }
+            let _ = reply.send(res);
+        }
+        EngineCmd::CloneNamespaceSnapshot {
+            src_ns_id,
+            snap_name,
+            dst_ns_name,
+            reply,
+        } => {
+            let res = engine.clone_namespace_snapshot(src_ns_id, &snap_name, &dst_ns_name);
+            if let Ok(dst_ns) = res {
+                if cfg.auth.is_identity()
+                    && let Ok(ep) = identity.bind_namespace_creator(
+                        UserId::ROOT_USER_ID,
+                        dst_ns.0,
+                        RoleId::ROOT,
+                    )
+                {
+                    forward_pool.on_identity_epoch_change(ep, Some(dst_ns.0));
+                }
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+            }
+            let _ = reply.send(res);
+        }
+        EngineCmd::DropNamespaceSnapshot { ns_id, name, reply } => {
+            let _ = reply.send(engine.drop_namespace_snapshot(ns_id, &name));
+        }
+        EngineCmd::PrepareBackupSnapshot {
+            backup_id,
+            namespace_filter,
+            reply,
+        } => {
+            let res = engine.prepare_backup_snapshot_view(backup_id, namespace_filter);
+            if res.is_ok() {
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+            }
+            let _ = reply.send(res);
+        }
+        EngineCmd::CleanupBackupSnapshots { snap_name, ns_ids } => {
+            engine.cleanup_backup_snapshots(&snap_name, &ns_ids);
+        }
+        EngineCmd::MountRestoredNamespace {
+            ns_name,
+            archived_ns_id,
+            quota,
+            staged_ns_dir,
+            reply,
+        } => {
+            let res =
+                engine.mount_restored_namespace(&ns_name, archived_ns_id, quota, &staged_ns_dir);
+            if let Ok(mounted_ns) = res {
+                if cfg.auth.is_identity()
+                    && let Ok(ep) = identity.bind_namespace_creator(
+                        UserId::ROOT_USER_ID,
+                        mounted_ns.0,
+                        RoleId::ROOT,
+                    )
+                {
+                    forward_pool.on_identity_epoch_change(ep, Some(mounted_ns.0));
+                }
+                *current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.store(Arc::clone(current_snap));
+            }
+            let _ = reply.send(res);
+        }
+        EngineCmd::Shutdown => return true,
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_standalone_batch<E: StorageEnv>(
+    engine: &mut ZenonEngine<E>,
+    cfg: &ServerConfig,
+    identity: &IdentityEngine,
+    forward_pool: &ZenonPoolManager<NativeForwardConn>,
+    backup_profiles: &Mutex<BackupProfileRegistry>,
+    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
+    batch: &mut Vec<WriteReq>,
+    pending_replies: &mut Vec<PendingReply>,
+    batch_dirty_keys: &mut Vec<(TableId, Vec<u8>)>,
+) -> (bool, bool) {
+    pending_replies.clear();
+    batch_dirty_keys.clear();
+    let mut wal_dirty = false;
+    let mut full_snapshot_rebuild = false;
+
+    for req in batch.drain(..) {
+        match req {
+            WriteReq::AbortTx { tx_id } => {
+                engine.abort_tx(tx_id);
+            }
+            WriteReq::RbacDdl {
+                worker_id,
+                handle,
+                actor,
+                stmt,
+                meta,
+            } => {
+                let res = exec_rbac_ddl_standalone(identity, engine, forward_pool, &actor, &stmt);
+                pending_replies.push(PendingReply {
+                    worker_id,
+                    durability: TX_FLAG_DURABLE,
+                    reply: WriteReply {
+                        handle,
+                        meta,
+                        conn_tx: None,
+                        tx_still_pending: false,
+                        result: res,
+                    },
+                });
+            }
+            WriteReq::NamespaceDdl {
+                worker_id,
+                handle,
+                ns_id,
+                actor,
+                stmt,
+                meta,
+            } => {
+                let res = exec_namespace_ddl_standalone(
+                    identity,
+                    engine,
+                    forward_pool,
+                    backup_profiles,
+                    backup_profiles_redacted,
+                    cfg.auth.is_identity(),
+                    ns_id,
+                    &actor,
+                    &stmt,
+                );
+                let reply_res = match res {
+                    Ok((exec_res, rebuild)) => {
+                        full_snapshot_rebuild |= rebuild;
+                        Ok(exec_res)
+                    }
+                    Err(e) => Err(e),
+                };
+                pending_replies.push(PendingReply {
+                    worker_id,
+                    durability: TX_FLAG_DURABLE,
+                    reply: WriteReply {
+                        handle,
+                        meta,
+                        conn_tx: None,
+                        tx_still_pending: false,
+                        result: reply_res,
+                    },
+                });
+            }
+            WriteReq::Exec {
+                worker_id,
+                handle,
+                ns_id,
+                mut conn_tx,
+                sql,
+                params,
+                meta,
+            } => match engine.execute_sql_statement_deferred(ns_id, &mut conn_tx, &sql, &params) {
+                Ok(outcome) => {
+                    let durability = if outcome.wal_dirty {
+                        0
+                    } else {
+                        TX_FLAG_DURABLE
+                    };
+                    wal_dirty |= outcome.wal_dirty;
+                    full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                    batch_dirty_keys.extend(outcome.dirty_keys);
+                    pending_replies.push(PendingReply {
+                        worker_id,
+                        durability,
+                        reply: WriteReply {
+                            handle,
+                            meta,
+                            conn_tx,
+                            tx_still_pending: false,
+                            result: Ok(outcome.result),
+                        },
+                    });
+                }
+                Err(e) => {
+                    let tx_still_pending = conn_tx.is_some_and(|t| engine.is_tx_pending(t));
+                    pending_replies.push(PendingReply {
+                        worker_id,
+                        durability: TX_FLAG_DURABLE,
+                        reply: WriteReply {
+                            handle,
+                            meta,
+                            conn_tx,
+                            tx_still_pending,
+                            result: Err(e),
+                        },
+                    });
+                }
+            },
+        }
+    }
+
+    (wal_dirty, full_snapshot_rebuild)
+}
+
+pub(super) fn apply_committed_cluster_entries<E: StorageEnv>(
+    committed: Vec<LogEntry>,
+    engine: &mut ZenonEngine<E>,
+    local_raft_view: &LocalRaftView,
+    pending_proposals: &mut VecDeque<PendingProposal>,
+    pending_replies: &mut Vec<PendingReply>,
+    batch_dirty_keys: &mut Vec<(TableId, Vec<u8>)>,
+) -> (bool, bool) {
+    pending_replies.clear();
+    batch_dirty_keys.clear();
+    let mut wal_dirty = false;
+    let mut full_snapshot_rebuild = false;
+
+    for entry in committed {
+        while let Some(front) = pending_proposals.front() {
+            if front.lsn < entry.index || (front.lsn == entry.index && front.term != entry.term) {
+                let stale = pending_proposals.pop_front().unwrap();
+                if let PendingProposalKind::CommitTx(tid) = stale.kind {
+                    engine.abort_tx(tid);
+                }
+                pending_replies.push(PendingReply {
+                    worker_id: stale.worker_id,
+                    durability: TX_FLAG_DURABLE,
+                    reply: WriteReply {
+                        handle: stale.handle,
+                        meta: stale.meta,
+                        conn_tx: None,
+                        tx_still_pending: false,
+                        result: Err(ZenonError::TxConflict(
+                            "leadership lost before commit".into(),
+                        )),
+                    },
+                });
+            } else {
+                break;
+            }
+        }
+
+        let matched_prop = if pending_proposals
+            .front()
+            .is_some_and(|p| p.lsn == entry.index && p.term == entry.term)
+        {
+            pending_proposals.pop_front()
+        } else {
+            None
+        };
+
+        if let EntryPayload::Data(bytes) = entry.payload
+            && let Ok(op) = serde_json::from_slice::<ReplicatedSqlOp>(&bytes)
+        {
+            engine
+                .tx_manager()
+                .hlc()
+                .observe_remote(op.commit_ts, CoreClock::wall_ms());
+
+            match matched_prop {
+                Some(PendingProposal {
+                    kind: PendingProposalKind::CommitTx(tid),
+                    worker_id,
+                    handle,
+                    meta,
+                    ..
+                }) => {
+                    let mut local_tx = Some(tid);
+                    match engine.execute_sql_statement_deferred(
+                        NamespaceId::DEFAULT,
+                        &mut local_tx,
+                        "COMMIT",
+                        &[],
+                    ) {
+                        Ok(outcome) => {
+                            let durability = if outcome.wal_dirty {
+                                0
+                            } else {
+                                TX_FLAG_DURABLE
+                            };
+                            wal_dirty |= outcome.wal_dirty;
+                            full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                            batch_dirty_keys.extend(outcome.dirty_keys);
+                            pending_replies.push(PendingReply {
+                                worker_id,
+                                durability,
+                                reply: WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx: local_tx,
+                                    tx_still_pending: false,
+                                    result: Ok(outcome.result),
+                                },
+                            });
+                        }
+                        Err(e) => {
+                            pending_replies.push(PendingReply {
+                                worker_id,
+                                durability: TX_FLAG_DURABLE,
+                                reply: WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx: None,
+                                    tx_still_pending: false,
+                                    result: Err(e),
+                                },
+                            });
+                        }
+                    }
+                }
+                Some(PendingProposal {
+                    kind: PendingProposalKind::Autocommit,
+                    worker_id,
+                    handle,
+                    meta,
+                    ..
+                }) => {
+                    if let Some(stmt) = op.stmts.first() {
+                        let mut local_tx = None;
+                        match engine.execute_sql_statement_deferred(
+                            NamespaceId::DEFAULT,
+                            &mut local_tx,
+                            &stmt.sql,
+                            &stmt.params,
+                        ) {
+                            Ok(outcome) => {
+                                let durability = if outcome.wal_dirty {
+                                    0
+                                } else {
+                                    TX_FLAG_DURABLE
+                                };
+                                wal_dirty |= outcome.wal_dirty;
+                                full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                batch_dirty_keys.extend(outcome.dirty_keys);
+                                pending_replies.push(PendingReply {
+                                    worker_id,
+                                    durability,
+                                    reply: WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: local_tx,
+                                        tx_still_pending: false,
+                                        result: Ok(outcome.result),
+                                    },
+                                });
+                            }
+                            Err(e) => {
+                                pending_replies.push(PendingReply {
+                                    worker_id,
+                                    durability: TX_FLAG_DURABLE,
+                                    reply: WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: None,
+                                        tx_still_pending: false,
+                                        result: Err(e),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if op.stmts.len() == 1 {
+                        let mut local_tx = None;
+                        if let Ok(outcome) = engine.execute_sql_statement_deferred(
+                            NamespaceId::DEFAULT,
+                            &mut local_tx,
+                            &op.stmts[0].sql,
+                            &op.stmts[0].params,
+                        ) {
+                            wal_dirty |= outcome.wal_dirty;
+                            full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                            batch_dirty_keys.extend(outcome.dirty_keys);
+                        }
+                    } else if op.stmts.len() > 1 {
+                        let mut local_tx = None;
+                        let _ = engine.execute_sql_statement_deferred(
+                            NamespaceId::DEFAULT,
+                            &mut local_tx,
+                            "BEGIN",
+                            &[],
+                        );
+                        let mut ok = true;
+                        for stmt in &op.stmts {
+                            if engine
+                                .execute_sql_statement_deferred(
+                                    NamespaceId::DEFAULT,
+                                    &mut local_tx,
+                                    &stmt.sql,
+                                    &stmt.params,
+                                )
+                                .is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            if let Ok(outcome) = engine.execute_sql_statement_deferred(
+                                NamespaceId::DEFAULT,
+                                &mut local_tx,
+                                "COMMIT",
+                                &[],
+                            ) {
+                                wal_dirty |= outcome.wal_dirty;
+                                full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                batch_dirty_keys.extend(outcome.dirty_keys);
+                            }
+                        } else if let Some(tid) = local_tx {
+                            engine.abort_tx(tid);
+                        }
+                    }
+                }
+            }
+        }
+
+        local_raft_view.set_applied_index(entry.index);
+    }
+
+    (wal_dirty, full_snapshot_rebuild)
+}
