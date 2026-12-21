@@ -1,5 +1,4 @@
 pub(crate) mod dml;
-pub(crate) mod l4_fast;
 pub(crate) mod namespace_ops;
 pub(crate) mod pax_lifecycle;
 pub(crate) mod pax_scan;
@@ -11,7 +10,6 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use hashbrown::{HashMap, HashSet};
@@ -28,17 +26,12 @@ use zenon_storage::{
     namespace_dir,
 };
 use zenon_wal::WalConfig;
-use zenon_wire::{FormatCode, PrebakedRowDesc, resolve_format};
 use zenon_worker::{BatchCursor, ExecResult, RollupDef, TxManager, TxState, VectorBatch};
 
 use crate::topology_runtime::LocalRaftView;
 
-pub(crate) use dml::{prebaked_row_desc_cached, prepare_statement_on_snapshot, try_execute_local};
-pub(crate) use l4_fast::{
-    encode_l4_exec_result, l4_agg_filtered_gt_i64, l4_agg_full, l4_point_lookup_i64,
-};
+pub(crate) use dml::{prepare_statement_on_snapshot, try_execute_local};
 pub(crate) use read_snapshot::ReadSnapshot;
-use read_snapshot::TableSnapshot;
 
 use dml::prepare_statement_with_catalog;
 use pax_scan::format_rollup_result;
@@ -279,7 +272,6 @@ pub struct ZenonEngine<E: StorageEnv> {
     data_dir: PathBuf,
     catalog: Catalog,
     plan_cache: PlanCache,
-    row_desc_cache: HashMap<u64, PrebakedRowDesc>,
     active_tx: Option<TxId>,
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
     tx_dirty_keys: HashMap<TxId, Vec<(TableId, Vec<u8>)>>,
@@ -494,7 +486,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
             data_dir,
             catalog,
             plan_cache: PlanCache::new(DEFAULT_PLAN_CACHE_CAP),
-            row_desc_cache: HashMap::new(),
             active_tx: None,
             tx_dirty_tables: HashMap::new(),
             tx_dirty_keys: HashMap::new(),
@@ -555,19 +546,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
     pub fn is_tx_pending(&self, tx_id: TxId) -> bool {
         matches!(self.tx_mgr.tx_table().status(tx_id), Some(TxState::Pending))
-    }
-
-    pub fn prebaked_row_desc(
-        &mut self,
-        cols: &[OutputCol],
-        result_formats: &[FormatCode],
-    ) -> &PrebakedRowDesc {
-        prebaked_row_desc_cached(
-            &mut self.row_desc_cache,
-            self.catalog.epoch,
-            cols,
-            result_formats,
-        )
     }
 
     pub fn prepare_statement(
@@ -842,34 +820,6 @@ fn collapse_ws_lower(sql: &str) -> String {
         out.pop();
     }
     out
-}
-
-fn hash_row_desc_key(epoch: u64, cols: &[OutputCol], formats: &[FormatCode]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ epoch;
-    for (i, c) in cols.iter().enumerate() {
-        for &b in c.name.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h ^= (c.col_type as u64) << 8;
-        h ^= resolve_format(formats, i) as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-pub fn col_type_from_pg_oid(oid: u32) -> ColType {
-    match oid {
-        16 => ColType::Bool,
-        21 | 23 => ColType::Int32,
-        20 => ColType::Int64,
-        700 | 701 => ColType::Float64,
-        17 => ColType::Bytes,
-        1114 | 1184 => ColType::Timestamp,
-        2950 => ColType::Uuid,
-        114 | 3802 => ColType::Jsonb,
-        _ => ColType::Text,
-    }
 }
 
 fn resolve_param_oids(plan: &PhysicalPlan, client_oids: &[u32]) -> Vec<u32> {
@@ -1222,56 +1172,4 @@ fn lookup_catalog_table_id(
         name.to_owned()
     };
     by_name.get(&(ns_id, lower)).copied()
-}
-
-#[inline]
-fn lookup_snapshot_table<'a>(
-    snap: &'a ReadSnapshot,
-    ns_id: NamespaceId,
-    name: &str,
-) -> Option<&'a TableSnapshot> {
-    let tid = lookup_catalog_table_id(&snap.by_name, ns_id, name)?;
-    snap.tables.get(&tid).map(Arc::as_ref)
-}
-
-fn resolve_update_i64_col(schema: &TableSchema, col_idx: Option<u16>) -> Result<usize> {
-    if let Some(ci) = col_idx {
-        let idx = ci as usize;
-        let col = schema
-            .cols
-            .get(idx)
-            .ok_or_else(|| ZenonError::InvalidArg(format!("column index {ci} out of range")))?;
-        if !matches!(
-            col.col_type,
-            ColType::Int64 | ColType::Int32 | ColType::Timestamp
-        ) {
-            return Err(ZenonError::InvalidArg(format!(
-                "column '{}' is not integer",
-                col.name
-            )));
-        }
-        return Ok(idx);
-    }
-    for (idx, col) in schema.cols.iter().enumerate() {
-        if !schema.layout.pk_cols.contains(&(idx as u16))
-            && col.name.eq_ignore_ascii_case("val")
-            && matches!(col.col_type, ColType::Int64 | ColType::Int32)
-        {
-            return Ok(idx);
-        }
-    }
-    for (idx, col) in schema.cols.iter().enumerate() {
-        if !schema.layout.pk_cols.contains(&(idx as u16)) && col.col_type == ColType::Int64 {
-            return Ok(idx);
-        }
-    }
-    for (idx, col) in schema.cols.iter().enumerate() {
-        if !schema.layout.pk_cols.contains(&(idx as u16)) && col.col_type == ColType::Int32 {
-            return Ok(idx);
-        }
-    }
-    Err(ZenonError::InvalidArg(format!(
-        "table '{}' has no mutable integer column",
-        schema.name
-    )))
 }

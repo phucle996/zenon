@@ -1,11 +1,10 @@
 use std::sync::atomic::Ordering;
 
 use zenon_core::{ColType, NamespaceId, Result, Value, ZenonError};
-use zenon_identity::{ActorContext, PermMask};
+use zenon_identity::{ActorContext, PermMask, UserId};
 use zenon_planner::{Expr, OutputCol, QueryStmt, SelectItem, Statement};
 use zenon_storage::SYSTEM_NS_ID;
 use zenon_topology::TopologyMode;
-use zenon_wire::ConnSlot;
 use zenon_worker::ExecResult;
 
 use crate::ingress::WorkerCtx;
@@ -107,16 +106,16 @@ fn project_virtual_rows(
     })
 }
 
-pub(crate) fn exec_system_view(
+pub(crate) fn exec_system_view_for_user(
     view_name: &str,
     query: &QueryStmt,
-    slot: &ConnSlot,
+    user_id: UserId,
     ctx: &WorkerCtx<'_>,
 ) -> Result<ExecResult> {
     let sys_actor = if ctx.cfg.auth.is_identity() {
         let id_snap = ctx.identity.snapshot_guard();
         let sys_cache = id_snap
-            .resolve_session_for_namespace(slot.identity.user_id, SYSTEM_NS_ID)
+            .resolve_session_for_namespace(user_id, SYSTEM_NS_ID)
             .map_err(|_| {
                 ZenonError::NotFound(format!("relation 'system.{view_name}' does not exist"))
             })?;

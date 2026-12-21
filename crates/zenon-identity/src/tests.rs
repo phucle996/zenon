@@ -748,3 +748,29 @@ fn zid1_roundtrip_with_bindings() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn scram_client_server_roundtrip() {
+    let creds = ScramCredentials::from_password_random_salt("s3cr3t!", 4096).unwrap();
+    let mut server = ScramServer::new(creds);
+    let (mut client, initial_payload) = ScramClient::start("s3cr3t!").unwrap();
+    let server_first = server.handle_client_first(&initial_payload).unwrap();
+    let client_final = client.handle_server_first(&server_first).unwrap();
+    let server_final = server.handle_client_final(&client_final).unwrap();
+    client.verify_server_final(&server_final).unwrap();
+
+    let id_rec = derive_scram_record("id-s3cr3t!", DEFAULT_SCRAM_ITERATIONS).unwrap();
+    let mut id_server = ScramServer::new(ScramCredentials::from_identity_record(&id_rec));
+    let (mut id_client, id_init) = ScramClient::start("id-s3cr3t!").unwrap();
+    let id_srv_first = id_server.handle_client_first(&id_init).unwrap();
+    let id_final = id_client.handle_server_first(&id_srv_first).unwrap();
+    let id_srv_final = id_server.handle_client_final(&id_final).unwrap();
+    id_client.verify_server_final(&id_srv_final).unwrap();
+
+    let bad_creds = ScramCredentials::from_password_random_salt("good-pass", 4096).unwrap();
+    let mut bad_server = ScramServer::new(bad_creds);
+    let (mut bad_client, bad_init) = ScramClient::start("bad-pass").unwrap();
+    let bad_first = bad_server.handle_client_first(&bad_init).unwrap();
+    let bad_final = bad_client.handle_server_first(&bad_first).unwrap();
+    assert!(bad_server.handle_client_final(&bad_final).is_err());
+}

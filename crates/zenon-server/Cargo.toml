@@ -25,7 +25,6 @@ zenon-backup = { workspace = true }
 zenon-pool = { workspace = true }
 zenon-planner = { workspace = true }
 zenon-worker = { workspace = true }
-zenon-wire = { workspace = true }
 hashbrown = { workspace = true }
 arc-swap = { workspace = true }
 serde = { workspace = true }

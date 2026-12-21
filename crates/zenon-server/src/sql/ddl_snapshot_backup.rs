@@ -14,7 +14,7 @@ use zenon_worker::ExecResult;
 
 use crate::engine::ZenonEngine;
 use crate::sql::ddl_rbac::rbac_ok_result;
-use crate::topology_runtime::PgForwardConn;
+use crate::topology_runtime::NativeForwardConn;
 
 fn parse_hex_32(hex: &str) -> Result<[u8; 32]> {
     let trimmed = hex.trim();
@@ -180,7 +180,7 @@ fn check_backup_profile_admin(
 pub(crate) fn exec_snapshot_backup_ddl(
     identity: &IdentityEngine,
     engine: &mut ZenonEngine<LinuxKernelEnv>,
-    pool: &ZenonPoolManager<PgForwardConn>,
+    pool: &ZenonPoolManager<NativeForwardConn>,
     backup_profiles: &Mutex<BackupProfileRegistry>,
     backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
     auth_is_identity: bool,

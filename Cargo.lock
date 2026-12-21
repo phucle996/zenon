@@ -633,7 +633,6 @@ dependencies = [
  "zenon-topology",
  "zenon-transport",
  "zenon-wal",
- "zenon-wire",
  "zenon-worker",
 ]
 
@@ -655,7 +654,6 @@ dependencies = [
  "zenon-topology",
  "zenon-transport",
  "zenon-wal",
- "zenon-wire",
  "zenon-worker",
 ]
 
@@ -725,20 +723,6 @@ dependencies = [
  "libc",
  "zenon-core",
  "zenon-sim",
-]
-
-[[package]]
-name = "zenon-wire"
-version = "0.1.0"
-dependencies = [
- "base64",
- "hashbrown",
- "ring",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "zenon-core",
- "zenon-identity",
 ]
 
 [[package]]

@@ -1,122 +1,30 @@
+mod common;
+
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::Value as JsonValue;
 use zenon_config::{ZenonConfig, load_with_lkg_fallback};
-use zenon_core::{SECTOR_SIZE, bootstrap_probe};
+use zenon_core::bootstrap_probe;
 use zenon_server::{AdminStats, AuthMode, ServerConfig, ZenonServer};
 use zenon_tls::{
-    ALPN_ZENON_L4, AcceptedTlsStream, ClientAuthMode, TlsEngine, TlsFilePaths, TlsPemBundle,
-    TlsStream, pki_gen,
+    ALPN_ZENON_NATIVE, ClientAuthMode, TlsEngine, TlsFilePaths, TlsPemBundle, pki_gen,
 };
-use zenon_transport::{CtlOp, CtlStatus, L4ReqOp, UdsClient, encode_l4_req};
-use zenon_wal::WalConfig;
-use zenon_worker::{
-    CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_OK, CHUNK_HEADER_SIZE, CHUNK_SLOT_BYTES, ChunkHeader,
-    decode_chunk_frame,
-};
+use zenon_transport::{CtlOp, CtlStatus, UdsClient, WireValue};
 
-static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "zenon_p9_{tag}_{}_{}_{}",
-        std::process::id(),
-        seq,
-        nanos
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use common::{Znw1Client, temp_data_dir, test_wal_config};
 
 fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
 }
 
-fn test_wal_config() -> WalConfig {
-    WalConfig {
-        segment_size: (SECTOR_SIZE as u64) * 32,
-        batch_buf_size: SECTOR_SIZE * 4,
-        gc_live_ratio_threshold: 0.5,
-    }
-}
-
-fn connect_l4_tls(
-    addr: SocketAddr,
-    cli_engine: &TlsEngine,
-    sni: &str,
-) -> std::result::Result<AcceptedTlsStream, zenon_core::ZenonError> {
-    let tcp = TcpStream::connect(addr)?;
-    let _ = tcp.set_nodelay(true);
-    tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(3)))?;
-    cli_engine.connect_blocking(tcp, sni)
-}
-
-fn l4_tls_roundtrip(
-    stream: &mut TlsStream,
-    req_id: u32,
-    op: L4ReqOp,
-    payload: &[u8],
-) -> std::io::Result<(ChunkHeader, Vec<u8>)> {
-    let mut req_buf = vec![0u8; CHUNK_SLOT_BYTES];
-    let n = encode_l4_req(req_id, 0, 1, op, payload, &mut req_buf)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    stream.write_all(&req_buf[..n])?;
-    stream.flush()?;
-
-    let mut hdr_bytes = [0u8; CHUNK_HEADER_SIZE];
-    stream.read_exact(&mut hdr_bytes)?;
-    let payload_len = u16::from_le_bytes([hdr_bytes[14], hdr_bytes[15]]) as usize;
-    let total = CHUNK_HEADER_SIZE + payload_len;
-    let mut frame = vec![0u8; total];
-    frame[..CHUNK_HEADER_SIZE].copy_from_slice(&hdr_bytes);
-    if payload_len > 0 {
-        stream.read_exact(&mut frame[CHUNK_HEADER_SIZE..])?;
-    }
-    let (hdr, body) =
-        decode_chunk_frame(&frame).map_err(|e| std::io::Error::other(e.to_string()))?;
-    Ok((hdr, body.to_vec()))
-}
-
-fn encode_point_lookup(table: &str, pk: i64) -> Vec<u8> {
-    let mut req = Vec::with_capacity(10 + table.len());
-    req.extend_from_slice(&(table.len() as u16).to_le_bytes());
-    req.extend_from_slice(table.as_bytes());
-    req.extend_from_slice(&pk.to_le_bytes());
-    req
-}
-
-fn decode_two_i64_row(payload: &[u8]) -> Option<(i64, i64)> {
-    assert!(payload.len() >= 3);
-    if payload[0] == 0 {
-        return None;
-    }
-    assert_eq!(payload[0], 1);
-    assert_eq!(u16::from_le_bytes([payload[1], payload[2]]), 2);
-    assert_eq!(payload[3], 3);
-    let id = i64::from_le_bytes(payload[4..12].try_into().unwrap());
-    assert_eq!(payload[12], 3);
-    let val = i64::from_le_bytes(payload[13..21].try_into().unwrap());
-    Some((id, val))
-}
-
 #[test]
 fn e2e_toml_config_sot_and_lkg_fallback() {
-    let root = temp_dir("toml_lkg");
+    let root = temp_data_dir("p9_toml_lkg");
     let data_dir = root.join("data");
     let cert_dir = root.join("certs");
     fs::create_dir_all(&data_dir).unwrap();
@@ -132,8 +40,7 @@ fn e2e_toml_config_sot_and_lkg_fallback() {
     fs::write(&key_path, &srv_cert.key_pem).unwrap();
     fs::write(&ca_path, &ca.cert_pem).unwrap();
 
-    let pg_port = free_port();
-    let l4_port = free_port();
+    let listen_port = free_port();
     let uds_path = root.join("zenond.sock");
     let toml_path = root.join("zenon.toml");
     let lkg_path = data_dir.join("config.lkg.bin");
@@ -146,8 +53,7 @@ data_dir = "{}"
 uds_socket = "{}"
 
 [transport]
-pg_listen = "127.0.0.1:{pg_port}"
-l4_listen = "127.0.0.1:{l4_port}"
+listen = "127.0.0.1:{listen_port}"
 max_conns = 128
 
 [wal]
@@ -186,8 +92,7 @@ ktls_mode = "off"
     assert_eq!(zcfg.effective_uds_socket(), uds_path);
 
     let srv_cfg = ServerConfig::from_zenon_config(&zcfg, hw).unwrap();
-    assert!(srv_cfg.l4_tls.is_some());
-    assert!(srv_cfg.pg_tls.is_some());
+    assert!(srv_cfg.client_tls.is_some());
     assert_eq!(srv_cfg.uds_socket.as_deref(), Some(uds_path.as_path()));
 
     let server = ZenonServer::start(srv_cfg).unwrap();
@@ -208,7 +113,6 @@ ktls_mode = "off"
 
     let mut recovered_srv_cfg = ServerConfig::from_zenon_config(&recovered, hw).unwrap();
     recovered_srv_cfg.listen_addr = "127.0.0.1:0".parse().unwrap();
-    recovered_srv_cfg.l4_listen_addr = Some("127.0.0.1:0".parse().unwrap());
     recovered_srv_cfg.uds_socket = None;
     let standalone_srv = ZenonServer::start(recovered_srv_cfg).unwrap();
     assert!(standalone_srv.uds_socket_path().is_none());
@@ -220,7 +124,7 @@ ktls_mode = "off"
 
 #[test]
 fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
-    let root = temp_dir("uds_all_ops");
+    let root = temp_data_dir("p9_uds_all_ops");
     let data_dir = root.join("data");
     let cert_dir = root.join("certs");
     let uds_path = root.join("zenond.sock");
@@ -256,7 +160,7 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
     fs::write(&key_path, &srv1.key_pem).unwrap();
     fs::write(&ca_path, &ca.cert_pem).unwrap();
 
-    let l4_tls = Arc::new(
+    let client_tls = Arc::new(
         TlsEngine::from_files(
             TlsFilePaths {
                 cert_path: cert_path.clone(),
@@ -265,7 +169,7 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
                 peer_ca_path: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_L4.to_vec()],
+            vec![ALPN_ZENON_NATIVE.to_vec()],
             false,
         )
         .unwrap(),
@@ -273,13 +177,12 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
 
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
-        l4_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
         data_dir: data_dir.clone(),
         cores: 1,
         auth: AuthMode::Identity {
             root_password: "root-pw".into(),
         },
-        l4_tls: Some(Arc::clone(&l4_tls)),
+        client_tls: Some(Arc::clone(&client_tls)),
         uds_socket: Some(uds_path.clone()),
         wal_config: test_wal_config(),
         seal_threshold: 10_000,
@@ -288,7 +191,7 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
     };
 
     let server = ZenonServer::start(cfg).unwrap();
-    let l4_addr = server.l4_listen_addr().unwrap();
+    let addr = server.listen_addr();
 
     let mode = fs::metadata(&uds_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -302,52 +205,35 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_L4.to_vec()],
+            vec![ALPN_ZENON_NATIVE.to_vec()],
             false,
         )
         .unwrap()
     };
 
-    let root_cli = mk_client_engine(&root_cert);
-    let alice_cli = mk_client_engine(&alice_cert);
+    let root_cli_tls = mk_client_engine(&root_cert);
+    let alice_cli_tls = mk_client_engine(&alice_cert);
 
-    let mut root_conn = connect_l4_tls(l4_addr, &root_cli, "localhost").unwrap();
-    for (req_id, sql) in [
-        (1, "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT"),
-        (2, "CREATE USER alice PASSWORD 'unused' ROLE GLOBAL reader"),
-        (
-            3,
-            "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
-        ),
-        (4, "INSERT INTO items (id, val) VALUES (1, 777)"),
+    let mut root_conn =
+        Znw1Client::connect_tls(addr, &root_cli_tls, "localhost", "root", "", "").unwrap();
+    for sql in [
+        "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT",
+        "CREATE USER alice PASSWORD 'unused' ROLE GLOBAL reader",
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
+        "INSERT INTO items (id, val) VALUES (1, 777)",
     ] {
-        let (hdr, body) = l4_tls_roundtrip(
-            &mut root_conn.stream,
-            req_id,
-            L4ReqOp::SqlQuery,
-            sql.as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            hdr.flags & CHUNK_FLAG_EOS_OK,
-            CHUNK_FLAG_EOS_OK,
-            "sql failed: {} -> {}",
-            sql,
-            String::from_utf8_lossy(&body)
-        );
+        let r = root_conn.query(sql);
+        assert!(r.is_ok(), "sql failed: {sql} -> {:?}", r.error_msg);
     }
 
-    let mut alice_conn = connect_l4_tls(l4_addr, &alice_cli, "localhost").unwrap();
-    let lookup_payload = encode_point_lookup("items", 1);
-    let (hdr, body) = l4_tls_roundtrip(
-        &mut alice_conn.stream,
-        10,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
-    )
-    .unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_OK, CHUNK_FLAG_EOS_OK);
-    assert_eq!(decode_two_i64_row(&body), Some((1, 777)));
+    let mut alice_conn =
+        Znw1Client::connect_tls(addr, &alice_cli_tls, "localhost", "alice", "", "").unwrap();
+    let sel = alice_conn.query("SELECT id, val FROM items WHERE id = 1");
+    assert!(sel.is_ok(), "{:?}", sel.error_msg);
+    assert_eq!(
+        sel.rows,
+        vec![vec![WireValue::Int64(1), WireValue::Int64(777)]]
+    );
 
     let mut ctl = UdsClient::connect(&uds_path).unwrap();
 
@@ -406,14 +292,14 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
     assert!(snap_json["snapshot_id"].as_u64().unwrap() >= 1);
     assert!(!snap_json["tables"].as_array().unwrap().is_empty());
 
-    let epoch_before_reload = l4_tls.epoch();
+    let epoch_before_reload = client_tls.epoch();
     fs::write(&cert_path, &srv2.cert_pem).unwrap();
     fs::write(&key_path, &srv2.key_pem).unwrap();
     let (st, body) = ctl.request(CtlOp::TlsReload, b"").unwrap();
     assert_eq!(st, CtlStatus::Ok);
     let reload_json: JsonValue = serde_json::from_slice(&body).unwrap();
     assert_eq!(reload_json["reloaded"], true);
-    let epoch_after_reload = reload_json["l4_tls_epoch"].as_u64().unwrap();
+    let epoch_after_reload = reload_json["client_tls_epoch"].as_u64().unwrap();
     assert!(epoch_after_reload > epoch_before_reload);
 
     let alice_hex = alice_cert.serial.to_hex();
@@ -423,31 +309,22 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
     assert_eq!(revoke_json["revoked"], alice_hex);
     assert!(revoke_json["tls_epoch"].as_u64().unwrap() > epoch_after_reload);
 
-    if let Ok((hdr, err_body)) = l4_tls_roundtrip(
-        &mut alice_conn.stream,
-        11,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
-    ) {
-        assert_eq!(hdr.flags & CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_ABORT);
+    let rev = alice_conn.query("SELECT id, val FROM items WHERE id = 1");
+    assert!(!rev.is_ok());
+    if let Some(ref msg) = rev.error_msg {
         assert!(
-            String::from_utf8_lossy(&err_body).contains("certificate revoked"),
-            "expected certificate revoked, got {}",
-            String::from_utf8_lossy(&err_body)
+            msg.contains("certificate revoked"),
+            "expected certificate revoked, got {msg}"
         );
     }
-    let followup = l4_tls_roundtrip(
-        &mut alice_conn.stream,
-        12,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
+    let followup = alice_conn.query("SELECT id, val FROM items WHERE id = 1");
+    assert!(
+        followup.closed,
+        "revoked ZNW1 connection must be closed, got {followup:?}"
     );
-    assert!(followup.is_err(), "revoked L4 connection must be closed");
 
-    if let Ok(mut reconn) = connect_l4_tls(l4_addr, &alice_cli, "localhost") {
-        let res = l4_tls_roundtrip(&mut reconn.stream, 1, L4ReqOp::Ping, &[]);
-        assert!(res.is_err(), "revoked client cert reconnect must fail");
-    }
+    let reconn = Znw1Client::connect_tls(addr, &alice_cli_tls, "localhost", "alice", "", "");
+    assert!(reconn.is_err(), "revoked client cert reconnect must fail");
 
     server.shutdown();
     let _ = fs::remove_dir_all(&root);
@@ -455,7 +332,7 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
 
 #[test]
 fn e2e_uds_ctl_error_paths_and_shutdown() {
-    let root = temp_dir("uds_err_shutdown");
+    let root = temp_data_dir("p9_uds_err_shutdown");
     let data_dir = root.join("data");
     let uds_path = root.join("zenond.sock");
     fs::create_dir_all(&data_dir).unwrap();

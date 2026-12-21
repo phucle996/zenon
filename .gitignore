@@ -7,3 +7,5 @@ zenon_data/
 *.profdata
 perf.data*
 .DS_Store
+sdk/c/test_zenon_c
+**/__pycache__/

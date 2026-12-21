@@ -22,7 +22,7 @@ use crate::engine::ReadSnapshot;
 use crate::engine::wal_writer::{EngineCmd, WriterWake};
 use crate::logistics::max_tls_epoch;
 use crate::server::AdminStats;
-use crate::topology_runtime::{LocalRaftView, PgForwardConn, format_topology_json};
+use crate::topology_runtime::{LocalRaftView, NativeForwardConn, format_topology_json};
 
 pub(crate) struct UdsCtlServer {
     pub(crate) listener: UdsListener,
@@ -41,9 +41,8 @@ pub(crate) struct UdsCtlServer {
     pub(crate) backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
     pub(crate) pitr_archived_segments: Arc<AtomicU64>,
     pub(crate) pitr_archive_gaps: Arc<AtomicU64>,
-    pub(crate) l4_tls: Option<Arc<TlsEngine>>,
+    pub(crate) client_tls: Option<Arc<TlsEngine>>,
     pub(crate) peer_tls: Option<Arc<TlsEngine>>,
-    pub(crate) pg_tls: Option<Arc<TlsEngine>>,
 }
 
 #[derive(Deserialize)]
@@ -153,7 +152,7 @@ pub(crate) fn handle_uds_ctl_op(
     ctl: &UdsCtlServer,
     cmd_tx: &mpsc::Sender<EngineCmd>,
     writer_wake: &WriterWake,
-    forward_pool: &ZenonPoolManager<PgForwardConn>,
+    forward_pool: &ZenonPoolManager<NativeForwardConn>,
     shutdown: &AtomicBool,
 ) -> (CtlStatus, Vec<u8>, bool) {
     match op {
@@ -171,11 +170,7 @@ pub(crate) fn handle_uds_ctl_op(
                 TopologyMode::Quorum => "quorum",
                 TopologyMode::LocalAsync => "local_async",
             };
-            let tls_epoch = max_tls_epoch(
-                ctl.l4_tls.as_deref(),
-                ctl.peer_tls.as_deref(),
-                ctl.pg_tls.as_deref(),
-            );
+            let tls_epoch = max_tls_epoch(ctl.client_tls.as_deref(), ctl.peer_tls.as_deref());
             let identity_epoch = ctl.identity.snapshot_guard().epoch;
             let body = serde_json::json!({
                 "status": "ok",
@@ -402,14 +397,10 @@ pub(crate) fn handle_uds_ctl_op(
             }
         }
         CtlOp::TlsReload => {
-            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(3);
-            for eng in [
-                ctl.l4_tls.as_ref(),
-                ctl.peer_tls.as_ref(),
-                ctl.pg_tls.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
+            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(2);
+            for eng in [ctl.client_tls.as_ref(), ctl.peer_tls.as_ref()]
+                .into_iter()
+                .flatten()
             {
                 if !engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
                     engines.push(eng);
@@ -433,9 +424,8 @@ pub(crate) fn handle_uds_ctl_op(
             }
             let body = serde_json::json!({
                 "reloaded": true,
-                "l4_tls_epoch": ctl.l4_tls.as_deref().map_or(0, TlsEngine::epoch),
+                "client_tls_epoch": ctl.client_tls.as_deref().map_or(0, TlsEngine::epoch),
                 "peer_tls_epoch": ctl.peer_tls.as_deref().map_or(0, TlsEngine::epoch),
-                "pg_tls_epoch": ctl.pg_tls.as_deref().map_or(0, TlsEngine::epoch),
             })
             .to_string()
             .into_bytes();
@@ -455,14 +445,10 @@ pub(crate) fn handle_uds_ctl_op(
                     return (CtlStatus::InvalidArg, ctl_error_json(&e.to_string()), false);
                 }
             };
-            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(3);
-            for eng in [
-                ctl.l4_tls.as_ref(),
-                ctl.peer_tls.as_ref(),
-                ctl.pg_tls.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
+            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(2);
+            for eng in [ctl.client_tls.as_ref(), ctl.peer_tls.as_ref()]
+                .into_iter()
+                .flatten()
             {
                 if !engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
                     engines.push(eng);
@@ -479,11 +465,7 @@ pub(crate) fn handle_uds_ctl_op(
                 eng.revoke_serial(serial);
             }
             let _ = forward_pool.core().poison_matching(|_| true);
-            let tls_epoch = max_tls_epoch(
-                ctl.l4_tls.as_deref(),
-                ctl.peer_tls.as_deref(),
-                ctl.pg_tls.as_deref(),
-            );
+            let tls_epoch = max_tls_epoch(ctl.client_tls.as_deref(), ctl.peer_tls.as_deref());
             let body = serde_json::json!({
                 "revoked": serial.to_hex(),
                 "tls_epoch": tls_epoch,

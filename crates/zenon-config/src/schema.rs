@@ -74,16 +74,14 @@ impl Default for TopologyConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportConfig {
-    pub pg_listen: String,
-    pub l4_listen: Option<String>,
+    pub listen: String,
     pub max_conns: usize,
 }
 
 impl Default for TransportConfig {
     fn default() -> Self {
         Self {
-            pg_listen: String::from("127.0.0.1:5432"),
-            l4_listen: Some(String::from("127.0.0.1:5433")),
+            listen: String::from("127.0.0.1:5432"),
             max_conns: 1024,
         }
     }
@@ -315,8 +313,7 @@ impl ZenonConfig {
                 "transport" => {
                     for entry in &table.entries {
                         match entry.key.as_str() {
-                            "pg_listen" => cfg.transport.pg_listen = expect_str(entry)?,
-                            "l4_listen" => cfg.transport.l4_listen = expect_opt_str(entry)?,
+                            "listen" => cfg.transport.listen = expect_str(entry)?,
                             "max_conns" => cfg.transport.max_conns = expect_usize(entry)?,
                             unknown => {
                                 return Err(ZenonError::InvalidArg(format!(
@@ -454,10 +451,7 @@ impl ZenonConfig {
             validate_socket_addr("node.admin_http", addr)?;
         }
 
-        validate_socket_addr("transport.pg_listen", &self.transport.pg_listen)?;
-        if let Some(ref addr) = self.transport.l4_listen {
-            validate_socket_addr("transport.l4_listen", addr)?;
-        }
+        validate_socket_addr("transport.listen", &self.transport.listen)?;
         if self.transport.max_conns < 1 {
             return Err(ZenonError::InvalidArg(
                 "transport.max_conns must be >= 1".into(),

@@ -76,7 +76,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.quota_overrides.remove(&meta.ns_id);
         self.ns_mgr.drop_namespace(&lower)?;
         self.catalog.epoch += 1;
-        self.row_desc_cache.clear();
         self.persist_catalog()?;
         Ok(Some(target_ns))
     }

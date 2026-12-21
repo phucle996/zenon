@@ -5,7 +5,7 @@ use zenon_pool::ZenonPoolManager;
 use zenon_worker::ExecResult;
 
 use crate::engine::ZenonEngine;
-use crate::topology_runtime::PgForwardConn;
+use crate::topology_runtime::NativeForwardConn;
 
 pub(crate) fn rbac_ok_result(tag: &'static str) -> ExecResult {
     ExecResult {
@@ -154,7 +154,7 @@ pub(crate) fn identity_op_affected_tenant(
 pub(crate) fn exec_rbac_ddl_standalone(
     identity: &IdentityEngine,
     engine: &ZenonEngine<LinuxKernelEnv>,
-    pool: &ZenonPoolManager<PgForwardConn>,
+    pool: &ZenonPoolManager<NativeForwardConn>,
     actor: &ActorContext,
     stmt: &Statement,
 ) -> Result<ExecResult> {

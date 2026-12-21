@@ -1,0 +1,16 @@
+[package]
+name = "zenon-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "zenon"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+zenon-client = { path = "../rust" }
+zenon-core = { path = "../../crates/zenon-core" }
+zenon-transport = { path = "../../crates/zenon-transport" }
+libc = "0.2"

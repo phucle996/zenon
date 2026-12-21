@@ -1,9 +1,11 @@
+pub mod native;
 pub mod proto;
 pub mod rdma;
 pub mod sock;
 pub mod uds;
 pub mod xdp;
 
+pub use native::*;
 pub use proto::{
     ChunkTransport, L4_REQ_HEADER_SIZE, L4_REQ_MAGIC, L4_REQ_MAX_PAYLOAD, L4ReqHeader, L4ReqOp,
     decode_l4_auth_payload, decode_l4_req, encode_l4_auth_payload, encode_l4_req,
@@ -393,5 +395,263 @@ mod tests {
         server.join().unwrap();
         assert!(!sock_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn znw1_header_roundtrip_crc_and_ktls_skip() {
+        assert_eq!(std::mem::size_of::<NativeFrameHeader>(), ZNW1_HEADER_SIZE);
+        for op_id in 1..=18u8 {
+            assert!(NativeOp::from_u8(op_id).is_some());
+        }
+        assert_eq!(NativeOp::from_u8(0), None);
+        assert_eq!(NativeOp::from_u8(19), None);
+
+        let payload = b"SELECT id, amount FROM ledger WHERE id = $1";
+        let hdr_crc = NativeFrameHeader {
+            magic: ZNW1_MAGIC,
+            stream_id: 7,
+            ns_id: 12_345,
+            op: NativeOp::Query as u8,
+            flags: NativeFlags::EOS | NativeFlags::CRC32C | NativeFlags::READ_ONLY,
+            bucket_id: 19,
+            tx_id: 0x0102_0304_0506_0708,
+            payload_len: payload.len() as u32,
+            crc32c: 0,
+        };
+
+        let mut frame = vec![0u8; ZNW1_MAX_FRAME_BYTES];
+        let n = encode_znw1_frame(&hdr_crc, payload, &mut frame).unwrap();
+        assert_eq!(n, ZNW1_HEADER_SIZE + payload.len());
+        let (dec_hdr, dec_body) = decode_znw1_frame(&frame[..n]).unwrap();
+        assert_eq!(dec_hdr.magic, ZNW1_MAGIC);
+        assert_eq!(dec_hdr.stream_id, 7);
+        assert_eq!(dec_hdr.ns_id, 12_345);
+        assert_eq!(dec_hdr.op, NativeOp::Query as u8);
+        assert_eq!(dec_hdr.flags, hdr_crc.flags);
+        assert_eq!(dec_hdr.bucket_id, 19);
+        assert_eq!(dec_hdr.tx_id, 0x0102_0304_0506_0708);
+        assert_eq!(dec_hdr.payload_len, payload.len() as u32);
+        assert_ne!(dec_hdr.crc32c, 0);
+        assert_eq!(dec_body, payload);
+
+        frame[ZNW1_HEADER_SIZE + 3] ^= 0x01;
+        assert!(matches!(
+            decode_znw1_frame(&frame[..n]),
+            Err(ZenonError::Corruption(_))
+        ));
+
+        let hdr_ktls = NativeFrameHeader {
+            flags: NativeFlags::EOS | NativeFlags::COLUMNAR,
+            ..hdr_crc
+        };
+        let n2 = encode_znw1_frame(&hdr_ktls, payload, &mut frame).unwrap();
+        let (dec_ktls, dec_body2) = decode_znw1_frame(&frame[..n2]).unwrap();
+        assert_eq!(dec_ktls.crc32c, 0);
+        assert_eq!(dec_body2, payload);
+
+        let mut bad_hdr = [0u8; ZNW1_HEADER_SIZE];
+        encode_znw1_header_asm(&hdr_ktls, payload, &mut bad_hdr);
+        assert!(decode_znw1_header_asm(&bad_hdr).is_some());
+        bad_hdr[24..28].copy_from_slice(&((ZNW1_MAX_PAYLOAD as u32) + 1).to_le_bytes());
+        assert!(decode_znw1_header_asm(&bad_hdr).is_none());
+
+        let oversized = vec![0u8; ZNW1_MAX_PAYLOAD + 1];
+        assert!(matches!(
+            encode_znw1_frame(&hdr_ktls, &oversized, &mut frame),
+            Err(ZenonError::InvalidArg(_))
+        ));
+    }
+
+    #[test]
+    fn znw1_row_and_columnar_chunk_equivalence() {
+        let cols = vec![
+            WireColDesc {
+                name: "id".into(),
+                col_type: WireColType::Int64,
+            },
+            WireColDesc {
+                name: "score".into(),
+                col_type: WireColType::Float64,
+            },
+            WireColDesc {
+                name: "active".into(),
+                col_type: WireColType::Bool,
+            },
+            WireColDesc {
+                name: "label".into(),
+                col_type: WireColType::Text,
+            },
+            WireColDesc {
+                name: "raw".into(),
+                col_type: WireColType::Bytes,
+            },
+            WireColDesc {
+                name: "ts".into(),
+                col_type: WireColType::Timestamp,
+            },
+            WireColDesc {
+                name: "empty".into(),
+                col_type: WireColType::Null,
+            },
+        ];
+        let rows = vec![
+            vec![
+                WireValue::Int64(10),
+                WireValue::Float64(1.25),
+                WireValue::Bool(true),
+                WireValue::Text("alpha".into()),
+                WireValue::Bytes(vec![1, 2, 3]),
+                WireValue::Timestamp(1_700_000_000_000),
+                WireValue::Null,
+            ],
+            vec![
+                WireValue::Null,
+                WireValue::Null,
+                WireValue::Bool(false),
+                WireValue::Null,
+                WireValue::Null,
+                WireValue::Null,
+                WireValue::Null,
+            ],
+            vec![
+                WireValue::Int64(-42),
+                WireValue::Float64(-99.5),
+                WireValue::Null,
+                WireValue::Text("omega".into()),
+                WireValue::Bytes(vec![0xDE, 0xAD]),
+                WireValue::Timestamp(1_700_000_009_999),
+                WireValue::Null,
+            ],
+        ];
+
+        let mut row_buf = Vec::new();
+        encode_row_chunk(&cols, &rows, true, &mut row_buf).unwrap();
+        assert_eq!(decode_znw1_chunk_meta_asm(&row_buf), Some((7, 3, true)));
+        let (r_cols, r_rows) = decode_row_chunk(&row_buf, None).unwrap();
+        assert_eq!(r_cols, cols);
+        assert_eq!(r_rows, rows);
+
+        let mut col_buf = Vec::new();
+        encode_columnar_chunk(&cols, &rows, true, &mut col_buf).unwrap();
+        assert_eq!(decode_znw1_chunk_meta_asm(&col_buf), Some((7, 3, true)));
+        assert_eq!(decode_znw1_i64_col_sum_asm(&col_buf), Some(-32));
+        let (c_cols, c_rows) = decode_columnar_chunk(&col_buf, None).unwrap();
+        assert_eq!(c_cols, cols);
+        assert_eq!(c_rows, rows);
+        assert_eq!(r_rows, c_rows);
+
+        let mut no_schema_row = Vec::new();
+        encode_row_chunk(&cols, &rows, false, &mut no_schema_row).unwrap();
+        let (_, ns_r_rows) = decode_row_chunk(&no_schema_row, Some(&cols)).unwrap();
+        assert_eq!(ns_r_rows, rows);
+
+        let mut no_schema_col = Vec::new();
+        encode_columnar_chunk(&cols, &rows, false, &mut no_schema_col).unwrap();
+        let (_, ns_c_rows) = decode_columnar_chunk(&no_schema_col, Some(&cols)).unwrap();
+        assert_eq!(ns_c_rows, rows);
+
+        let vals = [100i64, 200, -50, 75];
+        let mut fast_col = Vec::new();
+        encode_columnar_i64_slice("v", &vals, None, true, &mut fast_col).unwrap();
+        assert_eq!(decode_znw1_i64_col_sum_asm(&fast_col), Some(325));
+        let (fc_cols, fc_rows) = decode_columnar_chunk(&fast_col, None).unwrap();
+        assert_eq!(fc_cols.len(), 1);
+        assert_eq!(fc_rows[0], vec![WireValue::Int64(100)]);
+        assert_eq!(fc_rows[3], vec![WireValue::Int64(75)]);
+    }
+
+    #[test]
+    fn znw1_control_payload_roundtrips() {
+        let hello_req = HelloReq {
+            client_version: 1,
+            capabilities: 0x0000_0007,
+            user: "alice".into(),
+            ns_name: "prod_billing".into(),
+        };
+        let mut buf = Vec::new();
+        hello_req.encode(&mut buf).unwrap();
+        assert_eq!(HelloReq::decode(&buf).unwrap(), hello_req);
+
+        let hello_ack = HelloAck {
+            server_version: 1,
+            session_id: 999_001,
+            ns_id: 42,
+            max_streams: 64,
+            topology_epoch: 12,
+            identity_epoch: 7,
+            auth_required: AUTH_REQUIRED_SCRAM,
+        };
+        buf.clear();
+        hello_ack.encode(&mut buf).unwrap();
+        assert_eq!(HelloAck::decode(&buf).unwrap(), hello_ack);
+
+        let prep_req = PrepareReq {
+            sql: "SELECT id, name FROM users WHERE id = $1".into(),
+        };
+        buf.clear();
+        prep_req.encode(&mut buf).unwrap();
+        assert_eq!(PrepareReq::decode(&buf).unwrap(), prep_req);
+
+        let prep_ack = PrepareAck {
+            stmt_id: 17,
+            param_count: 1,
+            columns: vec![
+                WireColDesc {
+                    name: "id".into(),
+                    col_type: WireColType::Int64,
+                },
+                WireColDesc {
+                    name: "name".into(),
+                    col_type: WireColType::Text,
+                },
+            ],
+        };
+        buf.clear();
+        prep_ack.encode(&mut buf).unwrap();
+        assert_eq!(PrepareAck::decode(&buf).unwrap(), prep_ack);
+
+        let exec_req = ExecPreparedReq {
+            stmt_id: 17,
+            params: vec![
+                WireValue::Int64(42),
+                WireValue::Text("alice".into()),
+                WireValue::Bool(true),
+                WireValue::Float64(3.5),
+                WireValue::Bytes(vec![9, 8]),
+                WireValue::Timestamp(1_700_000_000),
+                WireValue::Null,
+            ],
+        };
+        buf.clear();
+        exec_req.encode(&mut buf).unwrap();
+        assert_eq!(ExecPreparedReq::decode(&buf).unwrap(), exec_req);
+
+        let topo = TopologyHintPayload {
+            topology_epoch: 21,
+            identity_epoch: 9,
+            leader_node_id: 3,
+            leader_native_addr: "10.0.0.3:5434".into(),
+        };
+        buf.clear();
+        topo.encode(&mut buf).unwrap();
+        assert_eq!(TopologyHintPayload::decode(&buf).unwrap(), topo);
+
+        let err = ErrorRespPayload {
+            sqlstate: *b"28P01",
+            code: 401,
+            message: "namespace access denied".into(),
+        };
+        buf.clear();
+        err.encode(&mut buf).unwrap();
+        assert_eq!(ErrorRespPayload::decode(&buf).unwrap(), err);
+
+        let ok = OkAckPayload {
+            rows_affected: 3,
+            tx_id: 888,
+            tag: "UPDATE 3".into(),
+        };
+        buf.clear();
+        ok.encode(&mut buf).unwrap();
+        assert_eq!(OkAckPayload::decode(&buf).unwrap(), ok);
     }
 }

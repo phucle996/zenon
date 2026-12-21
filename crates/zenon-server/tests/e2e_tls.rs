@@ -1,63 +1,27 @@
+mod common;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::Value as JsonValue;
-use zenon_core::{SECTOR_SIZE, bootstrap_probe};
 use zenon_server::{
     AuthMode, FailureDomain, NodeId, PeerSpec, ReplicaRole, ServerConfig, TopologyMode, ZenonServer,
 };
 use zenon_tls::{
-    ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_PEER, AcceptedTlsStream, ClientAuthMode, TlsEngine,
-    TlsPemBundle, TlsStream, pki_gen,
+    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, AcceptedTlsStream, ClientAuthMode, TlsEngine, TlsPemBundle,
+    pki_gen,
 };
-use zenon_transport::{L4ReqOp, encode_l4_auth_payload, encode_l4_req};
-use zenon_wal::WalConfig;
-use zenon_wire::{PROTOCOL_V3_0, SSL_REQUEST_CODE, TenantLimits};
-use zenon_worker::{
-    CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_OK, CHUNK_HEADER_SIZE, CHUNK_SLOT_BYTES, ChunkHeader,
-    decode_chunk_frame,
+use zenon_transport::{AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_SCRAM, WireValue};
+
+use common::{
+    Znw1Client, fetch_topology, host_ktls_enabled, reserve_ports, temp_data_dir, test_wal_config,
+    wait_for_rows, wait_until,
 };
 
-fn temp_data_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("zenon_{tag}_{}_{}", std::process::id(), nanos));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn host_ktls_enabled() -> bool {
-    bootstrap_probe()
-        .map(|p| p.kernel.ktls_available)
-        .unwrap_or(false)
-}
-
-fn reserve_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<TcpListener> = (0..count)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().port())
-        .collect()
-}
-
-fn test_wal_config() -> WalConfig {
-    WalConfig {
-        segment_size: (SECTOR_SIZE as u64) * 32,
-        batch_buf_size: SECTOR_SIZE * 4,
-        gc_live_ratio_threshold: 0.5,
-    }
-}
-
-fn connect_l4_tls(
+fn connect_peer_tls(
     addr: SocketAddr,
     cli_engine: &TlsEngine,
     sni: &str,
@@ -69,309 +33,12 @@ fn connect_l4_tls(
     cli_engine.connect_blocking(tcp, sni)
 }
 
-fn l4_tls_roundtrip(
-    stream: &mut TlsStream,
-    req_id: u32,
-    op: L4ReqOp,
-    payload: &[u8],
-) -> std::io::Result<(ChunkHeader, Vec<u8>)> {
-    let mut req_buf = vec![0u8; CHUNK_SLOT_BYTES];
-    let n = encode_l4_req(req_id, 0, 1, op, payload, &mut req_buf)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    stream.write_all(&req_buf[..n])?;
-    stream.flush()?;
-
-    let mut hdr_bytes = [0u8; CHUNK_HEADER_SIZE];
-    stream.read_exact(&mut hdr_bytes)?;
-    let payload_len = u16::from_le_bytes([hdr_bytes[14], hdr_bytes[15]]) as usize;
-    let total = CHUNK_HEADER_SIZE + payload_len;
-    let mut frame = vec![0u8; total];
-    frame[..CHUNK_HEADER_SIZE].copy_from_slice(&hdr_bytes);
-    if payload_len > 0 {
-        stream.read_exact(&mut frame[CHUNK_HEADER_SIZE..])?;
-    }
-    let (hdr, body) =
-        decode_chunk_frame(&frame).map_err(|e| std::io::Error::other(e.to_string()))?;
-    Ok((hdr, body.to_vec()))
-}
-
-fn encode_point_lookup(table: &str, pk: i64) -> Vec<u8> {
-    let mut req = Vec::with_capacity(10 + table.len());
-    req.extend_from_slice(&(table.len() as u16).to_le_bytes());
-    req.extend_from_slice(table.as_bytes());
-    req.extend_from_slice(&pk.to_le_bytes());
-    req
-}
-
-fn encode_update_i64(table: &str, pk: i64, delta: i64) -> Vec<u8> {
-    let mut req = Vec::with_capacity(18 + table.len());
-    req.extend_from_slice(&(table.len() as u16).to_le_bytes());
-    req.extend_from_slice(table.as_bytes());
-    req.extend_from_slice(&pk.to_le_bytes());
-    req.extend_from_slice(&delta.to_le_bytes());
-    req
-}
-
-fn decode_two_i64_row(payload: &[u8]) -> Option<(i64, i64)> {
-    assert!(payload.len() >= 3);
-    if payload[0] == 0 {
-        return None;
-    }
-    assert_eq!(payload[0], 1);
-    assert_eq!(u16::from_le_bytes([payload[1], payload[2]]), 2);
-    assert_eq!(payload[3], 3);
-    let id = i64::from_le_bytes(payload[4..12].try_into().unwrap());
-    assert_eq!(payload[12], 3);
-    let val = i64::from_le_bytes(payload[13..21].try_into().unwrap());
-    Some((id, val))
-}
-
-fn extract_err_field(body: &[u8], code: u8) -> String {
-    let mut pos = 0;
-    while pos < body.len() && body[pos] != 0 {
-        let ftype = body[pos];
-        pos += 1;
-        let start = pos;
-        while pos < body.len() && body[pos] != 0 {
-            pos += 1;
-        }
-        if ftype == code {
-            return String::from_utf8_lossy(&body[start..pos]).into_owned();
-        }
-        pos += 1;
-    }
-    String::new()
-}
-
-struct PgReply {
-    rows: Vec<Vec<Option<String>>>,
-    error_severity: Option<String>,
-    error_sqlstate: Option<String>,
-    error_msg: Option<String>,
-    closed: bool,
-}
-
-fn pg_write_startup<W: Write>(w: &mut W, user: &str) -> std::io::Result<()> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&PROTOCOL_V3_0.to_be_bytes());
-    body.extend_from_slice(b"user\0");
-    body.extend_from_slice(user.as_bytes());
-    body.push(0);
-    body.extend_from_slice(b"database\0zenon\0\0");
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
-    frame.extend_from_slice(&body);
-    w.write_all(&frame)?;
-    w.flush()
-}
-
-fn pg_try_read_msg<R: Read>(r: &mut R) -> Option<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 5];
-    if r.read_exact(&mut hdr).is_err() {
-        return None;
-    }
-    let tag = hdr[0];
-    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    let mut body = vec![0u8; len - 4];
-    if !body.is_empty() && r.read_exact(&mut body).is_err() {
-        return None;
-    }
-    Some((tag, body))
-}
-
-fn pg_query_stream<S: Read + Write>(s: &mut S, sql: &str) -> PgReply {
-    let mut out = Vec::with_capacity(6 + sql.len());
-    out.push(b'Q');
-    out.extend_from_slice(&((5 + sql.len()) as i32).to_be_bytes());
-    out.extend_from_slice(sql.as_bytes());
-    out.push(0);
-    if s.write_all(&out).is_err() || s.flush().is_err() {
-        return PgReply {
-            rows: Vec::new(),
-            error_severity: None,
-            error_sqlstate: None,
-            error_msg: None,
-            closed: true,
-        };
-    }
-
-    let mut reply = PgReply {
-        rows: Vec::new(),
-        error_severity: None,
-        error_sqlstate: None,
-        error_msg: None,
-        closed: false,
-    };
-    loop {
-        let Some((tag, body)) = pg_try_read_msg(s) else {
-            reply.closed = true;
-            return reply;
-        };
-        match tag {
-            b'D' => {
-                let count = i16::from_be_bytes([body[0], body[1]]) as usize;
-                let mut pos = 2usize;
-                let mut cols = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
-                    pos += 4;
-                    if len < 0 {
-                        cols.push(None);
-                    } else {
-                        let end = pos + len as usize;
-                        cols.push(Some(String::from_utf8_lossy(&body[pos..end]).into_owned()));
-                        pos = end;
-                    }
-                }
-                reply.rows.push(cols);
-            }
-            b'E' => {
-                reply.error_severity = Some(extract_err_field(&body, b'S'));
-                reply.error_sqlstate = Some(extract_err_field(&body, b'C'));
-                reply.error_msg = Some(extract_err_field(&body, b'M'));
-                if reply.error_severity.as_deref() == Some("FATAL") {
-                    reply.closed = true;
-                    return reply;
-                }
-            }
-            b'Z' => return reply,
-            _ => {}
-        }
-    }
-}
-
-fn pg_connect_trust(addr: SocketAddr) -> TcpStream {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    let _ = stream.set_nodelay(true);
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    pg_write_startup(&mut stream, "zenon").unwrap();
-    loop {
-        let (tag, body) = pg_try_read_msg(&mut stream).unwrap();
-        if tag == b'E' {
-            panic!("startup error: {}", extract_err_field(&body, b'M'));
-        }
-        if tag == b'Z' {
-            return stream;
-        }
-    }
-}
-
-fn pg_connect_starttls_cert_identity(
-    addr: SocketAddr,
-    cli_engine: &TlsEngine,
-    user: &str,
-) -> std::result::Result<TlsStream, (String, String)> {
-    let mut tcp = TcpStream::connect(addr).unwrap();
-    let _ = tcp.set_nodelay(true);
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-
-    let mut ssl = Vec::with_capacity(8);
-    ssl.extend_from_slice(&8i32.to_be_bytes());
-    ssl.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
-    tcp.write_all(&ssl).unwrap();
-    let mut ack = [0u8; 1];
-    tcp.read_exact(&mut ack).unwrap();
-    assert_eq!(ack[0], b'S');
-
-    let mut tls = cli_engine
-        .connect_blocking(tcp, "localhost")
-        .map_err(|e| ("08006".to_owned(), e.to_string()))?;
-    pg_write_startup(&mut tls.stream, user).map_err(|e| ("08006".to_owned(), e.to_string()))?;
-
-    loop {
-        let Some((tag, body)) = pg_try_read_msg(&mut tls.stream) else {
-            return Err(("08006".into(), "closed during startup".into()));
-        };
-        match tag {
-            b'R' => {
-                let code = u32::from_be_bytes(body[0..4].try_into().unwrap());
-                assert_eq!(
-                    code, 0,
-                    "expected passwordless AuthenticationOk, got {code}"
-                );
-            }
-            b'E' => {
-                return Err((
-                    extract_err_field(&body, b'C'),
-                    extract_err_field(&body, b'M'),
-                ));
-            }
-            b'Z' => return Ok(tls.stream),
-            _ => {}
-        }
-    }
-}
-
-fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    s.write_all(req.as_bytes()).unwrap();
-    let mut raw = String::new();
-    s.read_to_string(&mut raw).unwrap();
-    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    (status, body.to_owned())
-}
-
-fn fetch_topology(admin_addr: SocketAddr) -> JsonValue {
-    let (status, body) = http_get(admin_addr, "/topology");
-    assert_eq!(status, 200, "GET /topology failed: {body}");
-    serde_json::from_str(&body).unwrap()
-}
-
-fn wait_until<F>(timeout: Duration, mut pred: F) -> bool
-where
-    F: FnMut() -> bool,
-{
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if pred() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    pred()
-}
-
-fn wait_for_rows(addr: SocketAddr, sql: &str, expected: &[Vec<Option<String>>], timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    let mut last = Vec::new();
-    while Instant::now() < deadline {
-        let mut s = pg_connect_trust(addr);
-        let reply = pg_query_stream(&mut s, sql);
-        let _ = s.write_all(&[b'X', 0, 0, 0, 4]);
-        if reply.error_sqlstate.is_none() {
-            if reply.rows == expected {
-                return;
-            }
-            last = reply.rows;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    panic!("rows did not converge on {addr}: got {last:?}, expected {expected:?}");
-}
-
 #[test]
-fn e2e_l4_tls13_mtls_cert_identity_reload_and_revocation() {
-    let data_dir = temp_data_dir("tls_l4_cert_id");
+fn e2e_znw1_tls13_mtls_cert_identity_reload_and_revocation() {
+    let data_dir = temp_data_dir("tls_znw1_cert_id");
     let enable_ktls = host_ktls_enabled();
 
-    let ca = pki_gen::generate_ca("zenon-l4-ca").unwrap();
+    let ca = pki_gen::generate_ca("zenon-native-ca").unwrap();
     let rogue_ca = pki_gen::generate_ca("zenon-rogue-ca").unwrap();
     let srv1 = pki_gen::issue_leaf(&ca, 10, "zenon-srv-1", &["localhost"], &[], false).unwrap();
     let srv2 = pki_gen::issue_leaf(&ca, 11, "zenon-srv-2", &["localhost"], &[], false).unwrap();
@@ -403,7 +70,7 @@ fn e2e_l4_tls13_mtls_cert_identity_reload_and_revocation() {
     )
     .unwrap();
 
-    let l4_tls = Arc::new(
+    let client_tls = Arc::new(
         TlsEngine::from_pem(
             &TlsPemBundle {
                 cert_pem: srv1.cert_pem,
@@ -412,7 +79,7 @@ fn e2e_l4_tls13_mtls_cert_identity_reload_and_revocation() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_L4.to_vec()],
+            vec![ALPN_ZENON_NATIVE.to_vec()],
             enable_ktls,
         )
         .unwrap(),
@@ -420,18 +87,18 @@ fn e2e_l4_tls13_mtls_cert_identity_reload_and_revocation() {
 
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
-        l4_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
         data_dir: data_dir.clone(),
         cores: 2,
         auth: AuthMode::Identity {
             root_password: "root-secret".into(),
         },
-        l4_tls: Some(Arc::clone(&l4_tls)),
+        client_tls: Some(Arc::clone(&client_tls)),
+        wal_config: test_wal_config(),
         ..ServerConfig::default()
     };
 
     let server = ZenonServer::start(cfg).unwrap();
-    let l4_addr = server.l4_listen_addr().unwrap();
+    let addr = server.listen_addr();
 
     let mk_client_engine = |leaf: &pki_gen::GeneratedLeaf| {
         TlsEngine::from_pem(
@@ -442,7 +109,7 @@ fn e2e_l4_tls13_mtls_cert_identity_reload_and_revocation() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_L4.to_vec()],
+            vec![ALPN_ZENON_NATIVE.to_vec()],
             enable_ktls,
         )
         .unwrap()
@@ -452,68 +119,49 @@ fn e2e_l4_tls13_mtls_cert_identity_reload_and_revocation() {
     let alice_cli = mk_client_engine(&alice_cert);
     let rogue_cli = mk_client_engine(&rogue_cert);
 
-    let mut root_conn = connect_l4_tls(l4_addr, &root_cli, "localhost").unwrap();
-    assert_eq!(root_conn.alpn.as_deref(), Some(ALPN_ZENON_L4));
-    for (req_id, sql) in [
-        (1, "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT"),
-        (
-            2,
-            "CREATE USER alice PASSWORD 'unused-pw' ROLE GLOBAL reader",
-        ),
-        (
-            3,
-            "CREATE TABLE docs (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
-        ),
-        (4, "INSERT INTO docs (id, val) VALUES (1, 100)"),
+    let mut root_conn = Znw1Client::connect_tls_raw(addr, &root_cli, "localhost").unwrap();
+    assert_eq!(root_conn.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+    let root_ack = root_conn.hello("root", "").unwrap();
+    assert_eq!(root_ack.auth_required, AUTH_REQUIRED_CERT_IDENTITY);
+
+    for sql in [
+        "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT",
+        "CREATE USER alice PASSWORD 'unused-pw' ROLE GLOBAL reader",
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
+        "INSERT INTO docs (id, val) VALUES (1, 100)",
     ] {
-        let (hdr, body) = l4_tls_roundtrip(
-            &mut root_conn.stream,
-            req_id,
-            L4ReqOp::SqlQuery,
-            sql.as_bytes(),
-        )
-        .unwrap();
-        assert_eq!(
-            hdr.flags & CHUNK_FLAG_EOS_OK,
-            CHUNK_FLAG_EOS_OK,
-            "sql failed: {} -> {}",
-            sql,
-            String::from_utf8_lossy(&body)
-        );
+        let r = root_conn.query(sql);
+        assert!(r.is_ok(), "sql failed: {sql} -> {:?}", r.error_msg);
     }
 
-    if let Ok(mut rogue_conn) = connect_l4_tls(l4_addr, &rogue_cli, "localhost") {
-        let res = l4_tls_roundtrip(&mut rogue_conn.stream, 1, L4ReqOp::Ping, &[]);
-        assert!(res.is_err(), "untrusted CA client must be rejected");
-    }
-
-    let mut alice_conn = connect_l4_tls(l4_addr, &alice_cli, "localhost").unwrap();
-    assert_eq!(alice_conn.alpn.as_deref(), Some(ALPN_ZENON_L4));
-
-    let lookup_payload = encode_point_lookup("docs", 1);
-    let (hdr, body) = l4_tls_roundtrip(
-        &mut alice_conn.stream,
-        10,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
-    )
-    .unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_OK, CHUNK_FLAG_EOS_OK);
-    assert_eq!(decode_two_i64_row(&body), Some((1, 100)));
-
-    let upd_payload = encode_update_i64("docs", 1, 50);
-    let (hdr, err_body) =
-        l4_tls_roundtrip(&mut alice_conn.stream, 11, L4ReqOp::UpdateI64, &upd_payload).unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_ABORT);
     assert!(
-        String::from_utf8_lossy(&err_body).contains("permission denied"),
-        "expected permission denied, got {}",
-        String::from_utf8_lossy(&err_body)
+        Znw1Client::connect_tls(addr, &rogue_cli, "localhost", "alice", "", "").is_err(),
+        "untrusted CA client must be rejected"
     );
 
-    let ep_before = server.l4_tls().unwrap().epoch();
+    let mut alice_conn =
+        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "").unwrap();
+    assert_eq!(alice_conn.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+
+    let sel = alice_conn.query("SELECT id, val FROM docs WHERE id = 1");
+    assert!(sel.is_ok(), "{:?}", sel.error_msg);
+    assert_eq!(
+        sel.rows,
+        vec![vec![WireValue::Int64(1), WireValue::Int64(100)]]
+    );
+
+    let upd = alice_conn.query("UPDATE docs SET val = 150 WHERE id = 1");
+    assert_eq!(upd.error_sqlstate.as_deref(), Some("42501"));
+    assert!(
+        upd.error_msg
+            .as_deref()
+            .unwrap_or("")
+            .contains("permission denied")
+    );
+
+    let ep_before = server.client_tls().unwrap().epoch();
     let ep_after = server
-        .l4_tls()
+        .client_tls()
         .unwrap()
         .reload_from_pem(&TlsPemBundle {
             cert_pem: srv2.cert_pem,
@@ -524,68 +172,56 @@ fn e2e_l4_tls13_mtls_cert_identity_reload_and_revocation() {
         .unwrap();
     assert!(ep_after > ep_before);
 
-    let (hdr, body) = l4_tls_roundtrip(
-        &mut alice_conn.stream,
-        12,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
-    )
-    .unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_OK, CHUNK_FLAG_EOS_OK);
-    assert_eq!(decode_two_i64_row(&body), Some((1, 100)));
-
-    let mut fresh_alice = connect_l4_tls(l4_addr, &alice_cli, "localhost").unwrap();
+    let sel2 = alice_conn.query("SELECT id, val FROM docs WHERE id = 1");
+    assert!(sel2.is_ok());
     assert_eq!(
-        fresh_alice.peer_cert.as_ref().map(|c| c.serial),
-        Some(srv2.serial)
+        sel2.rows,
+        vec![vec![WireValue::Int64(1), WireValue::Int64(100)]]
     );
-    let (hdr, body) = l4_tls_roundtrip(
-        &mut fresh_alice.stream,
-        13,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
-    )
-    .unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_OK, CHUNK_FLAG_EOS_OK);
-    assert_eq!(decode_two_i64_row(&body), Some((1, 100)));
 
-    let ep_revoked = server.l4_tls().unwrap().revoke_serial(alice_cert.serial);
+    let mut fresh_alice =
+        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "").unwrap();
+    assert_eq!(fresh_alice.peer_cert_serial, Some(srv2.serial));
+    let sel3 = fresh_alice.query("SELECT id, val FROM docs WHERE id = 1");
+    assert!(sel3.is_ok());
+    assert_eq!(
+        sel3.rows,
+        vec![vec![WireValue::Int64(1), WireValue::Int64(100)]]
+    );
+
+    let ep_revoked = server
+        .client_tls()
+        .unwrap()
+        .revoke_serial(alice_cert.serial);
     assert!(ep_revoked > ep_after);
 
-    if let Ok((hdr, body)) = l4_tls_roundtrip(
-        &mut alice_conn.stream,
-        14,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
-    ) {
-        assert_eq!(hdr.flags & CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_ABORT);
+    let rev = alice_conn.query("SELECT id, val FROM docs WHERE id = 1");
+    assert!(!rev.is_ok());
+    if let Some(ref msg) = rev.error_msg {
         assert!(
-            String::from_utf8_lossy(&body).contains("certificate revoked"),
-            "expected certificate revoked, got {}",
-            String::from_utf8_lossy(&body)
+            msg.contains("certificate revoked"),
+            "expected certificate revoked, got {msg}"
         );
     }
 
-    let followup = l4_tls_roundtrip(
-        &mut alice_conn.stream,
-        15,
-        L4ReqOp::PointLookupI64,
-        &lookup_payload,
+    let followup = alice_conn.query("SELECT id, val FROM docs WHERE id = 1");
+    assert!(
+        followup.closed,
+        "revoked ZNW1 connection must be closed, got {followup:?}"
     );
-    assert!(followup.is_err(), "revoked L4 connection must be closed");
 
-    if let Ok(mut reconn) = connect_l4_tls(l4_addr, &alice_cli, "localhost") {
-        let res = l4_tls_roundtrip(&mut reconn.stream, 1, L4ReqOp::Ping, &[]);
-        assert!(res.is_err(), "revoked client cert reconnect must fail");
-    }
+    assert!(
+        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "").is_err(),
+        "revoked client cert reconnect must fail"
+    );
 
     server.shutdown();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[test]
-fn e2e_l4_mtls_2factor_and_pgv3_starttls_mtls() {
-    let data_dir = temp_data_dir("tls_2fa_pgv3");
+fn e2e_znw1_mtls_2factor_scram_and_revocation() {
+    let data_dir = temp_data_dir("tls_2fa_znw1");
     let enable_ktls = host_ktls_enabled();
 
     let ca = pki_gen::generate_ca("zenon-2fa-ca").unwrap();
@@ -609,22 +245,7 @@ fn e2e_l4_mtls_2factor_and_pgv3_starttls_mtls() {
     )
     .unwrap();
 
-    let l4_tls = Arc::new(
-        TlsEngine::from_pem(
-            &TlsPemBundle {
-                cert_pem: srv.cert_pem.clone(),
-                key_pem: srv.key_pem.clone(),
-                client_ca_pem: Some(ca.cert_pem.clone()),
-                peer_ca_pem: None,
-            },
-            ClientAuthMode::MtlsWithScram,
-            vec![ALPN_ZENON_L4.to_vec()],
-            enable_ktls,
-        )
-        .unwrap(),
-    );
-
-    let pg_tls = Arc::new(
+    let client_tls = Arc::new(
         TlsEngine::from_pem(
             &TlsPemBundle {
                 cert_pem: srv.cert_pem,
@@ -632,143 +253,111 @@ fn e2e_l4_mtls_2factor_and_pgv3_starttls_mtls() {
                 client_ca_pem: Some(ca.cert_pem.clone()),
                 peer_ca_pem: None,
             },
-            ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_POSTGRESQL.to_vec()],
-            false,
+            ClientAuthMode::MtlsWithScram,
+            vec![ALPN_ZENON_NATIVE.to_vec()],
+            enable_ktls,
         )
         .unwrap(),
     );
 
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
-        l4_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
         data_dir: data_dir.clone(),
         cores: 2,
         auth: AuthMode::Identity {
             root_password: "root-2fa-pw".into(),
         },
-        l4_tls: Some(Arc::clone(&l4_tls)),
-        pg_tls: Some(Arc::clone(&pg_tls)),
+        client_tls: Some(Arc::clone(&client_tls)),
+        wal_config: test_wal_config(),
         ..ServerConfig::default()
     };
 
     let server = ZenonServer::start(cfg).unwrap();
-    let pg_addr = server.listen_addr();
-    let l4_addr = server.l4_listen_addr().unwrap();
+    let addr = server.listen_addr();
 
-    let root_pg_cli = TlsEngine::from_pem(
-        &TlsPemBundle {
-            cert_pem: root_cert.cert_pem.clone(),
-            key_pem: root_cert.key_pem.clone(),
-            client_ca_pem: None,
-            peer_ca_pem: Some(ca.cert_pem.clone()),
-        },
-        ClientAuthMode::None,
-        vec![ALPN_POSTGRESQL.to_vec()],
-        false,
-    )
-    .unwrap();
+    let mk_client_engine = |leaf: &pki_gen::GeneratedLeaf| {
+        TlsEngine::from_pem(
+            &TlsPemBundle {
+                cert_pem: leaf.cert_pem.clone(),
+                key_pem: leaf.key_pem.clone(),
+                client_ca_pem: None,
+                peer_ca_pem: Some(ca.cert_pem.clone()),
+            },
+            ClientAuthMode::None,
+            vec![ALPN_ZENON_NATIVE.to_vec()],
+            enable_ktls,
+        )
+        .unwrap()
+    };
 
-    let alice_pg_cli = TlsEngine::from_pem(
-        &TlsPemBundle {
-            cert_pem: alice_cert.cert_pem.clone(),
-            key_pem: alice_cert.key_pem.clone(),
-            client_ca_pem: None,
-            peer_ca_pem: Some(ca.cert_pem.clone()),
-        },
-        ClientAuthMode::None,
-        vec![ALPN_POSTGRESQL.to_vec()],
-        false,
-    )
-    .unwrap();
+    let root_cli = mk_client_engine(&root_cert);
+    let alice_cli = mk_client_engine(&alice_cert);
 
-    let alice_l4_cli = TlsEngine::from_pem(
-        &TlsPemBundle {
-            cert_pem: alice_cert.cert_pem,
-            key_pem: alice_cert.key_pem,
-            client_ca_pem: None,
-            peer_ca_pem: Some(ca.cert_pem),
-        },
-        ClientAuthMode::None,
-        vec![ALPN_ZENON_L4.to_vec()],
-        enable_ktls,
-    )
-    .unwrap();
-
-    let mut root_pg = pg_connect_starttls_cert_identity(pg_addr, &root_pg_cli, "root").unwrap();
+    let mut root_conn =
+        Znw1Client::connect_tls(addr, &root_cli, "localhost", "root", "root-2fa-pw", "").unwrap();
     for sql in [
         "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT",
         "CREATE USER alice PASSWORD 'alice-2fa-pw' ROLE GLOBAL reader",
         "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
         "INSERT INTO items (id, val) VALUES (7, 777)",
     ] {
-        let r = pg_query_stream(&mut root_pg, sql);
-        assert!(
-            r.error_sqlstate.is_none(),
-            "setup sql failed: {sql} -> {:?}",
-            r.error_msg
-        );
+        let r = root_conn.query(sql);
+        assert!(r.is_ok(), "setup sql failed: {sql} -> {:?}", r.error_msg);
     }
 
-    let mut plain_tcp = TcpStream::connect(pg_addr).unwrap();
-    plain_tcp
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    pg_write_startup(&mut plain_tcp, "alice").unwrap();
-    let (tag, body) = pg_try_read_msg(&mut plain_tcp).unwrap();
-    assert_eq!(tag, b'E');
     assert!(
-        extract_err_field(&body, b'M').contains("mTLS client certificate required"),
-        "expected mTLS required error, got {}",
-        extract_err_field(&body, b'M')
+        Znw1Client::connect_plain(addr, "alice", "alice-2fa-pw", "").is_err(),
+        "plaintext TCP must fail against TLS-enabled listener"
     );
 
-    let mut alice_pg = pg_connect_starttls_cert_identity(pg_addr, &alice_pg_cli, "alice").unwrap();
-    let sel = pg_query_stream(&mut alice_pg, "SELECT id, val FROM items WHERE id = 7");
-    assert!(sel.error_sqlstate.is_none());
-    assert_eq!(sel.rows, vec![vec![Some("7".into()), Some("777".into())]]);
-
-    let denied = pg_query_stream(&mut alice_pg, "INSERT INTO items (id, val) VALUES (8, 888)");
-    assert_eq!(denied.error_sqlstate.as_deref(), Some("42501"));
-
-    let mut alice_l4 = connect_l4_tls(l4_addr, &alice_l4_cli, "localhost").unwrap();
-    let pt = encode_point_lookup("items", 7);
-    let (hdr, body) =
-        l4_tls_roundtrip(&mut alice_l4.stream, 1, L4ReqOp::PointLookupI64, &pt).unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_ABORT);
+    let mut mismatch = Znw1Client::connect_tls_raw(addr, &alice_cli, "localhost").unwrap();
+    let mismatch_err = mismatch
+        .hello("root", "")
+        .expect_err("cert identity mismatch must be rejected in 2-factor mTLS");
     assert!(
-        String::from_utf8_lossy(&body).contains("authentication required"),
-        "2-factor L4 must reject unauthenticated query, got {}",
-        String::from_utf8_lossy(&body)
+        mismatch_err.1.contains("certificate identity mismatch"),
+        "unexpected error: {mismatch_err:?}"
     );
 
-    let mut auth_payload = Vec::new();
-    encode_l4_auth_payload("alice", "alice-2fa-pw", &mut auth_payload);
-    let (hdr, body) = l4_tls_roundtrip(
-        &mut alice_l4.stream,
-        2,
-        L4ReqOp::AuthPassword,
-        &auth_payload,
-    )
-    .unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_OK, CHUNK_FLAG_EOS_OK);
-    assert_eq!(body, b"OK");
+    let mut alice_2fa = Znw1Client::connect_tls_raw(addr, &alice_cli, "localhost").unwrap();
+    let ack = alice_2fa.hello("alice", "").unwrap();
+    assert_eq!(ack.auth_required, AUTH_REQUIRED_SCRAM);
 
-    let (hdr, body) =
-        l4_tls_roundtrip(&mut alice_l4.stream, 3, L4ReqOp::PointLookupI64, &pt).unwrap();
-    assert_eq!(hdr.flags & CHUNK_FLAG_EOS_OK, CHUNK_FLAG_EOS_OK);
-    assert_eq!(decode_two_i64_row(&body), Some((7, 777)));
-
-    server.pg_tls().unwrap().revoke_serial(alice_cert.serial);
-    let revoked = pg_query_stream(&mut alice_pg, "SELECT id, val FROM items WHERE id = 7");
-    assert!(revoked.closed);
+    let unauth = alice_2fa.query("SELECT id, val FROM items WHERE id = 7");
+    assert!(!unauth.is_ok());
     assert!(
-        revoked
+        unauth
             .error_msg
             .as_deref()
-            .is_some_and(|m| m.contains("certificate revoked"))
-            || revoked.error_msg.is_none()
+            .unwrap_or("")
+            .contains("authentication required"),
+        "2-factor ZNW1 must reject unauthenticated query, got {:?}",
+        unauth.error_msg
     );
+
+    alice_2fa.auth_scram("alice-2fa-pw").unwrap();
+
+    let sel = alice_2fa.query("SELECT id, val FROM items WHERE id = 7");
+    assert!(sel.is_ok(), "{:?}", sel.error_msg);
+    assert_eq!(
+        sel.rows,
+        vec![vec![WireValue::Int64(7), WireValue::Int64(777)]]
+    );
+
+    let denied = alice_2fa.query("INSERT INTO items (id, val) VALUES (8, 888)");
+    assert_eq!(denied.error_sqlstate.as_deref(), Some("42501"));
+
+    server
+        .client_tls()
+        .unwrap()
+        .revoke_serial(alice_cert.serial);
+    let revoked = alice_2fa.query("SELECT id, val FROM items WHERE id = 7");
+    assert!(!revoked.is_ok());
+    if let Some(ref msg) = revoked.error_msg {
+        assert!(msg.contains("certificate revoked"), "got {msg}");
+    }
+    let after_rev = alice_2fa.query("SELECT id, val FROM items WHERE id = 7");
+    assert!(after_rev.closed);
 
     server.shutdown();
     let _ = std::fs::remove_dir_all(&data_dir);
@@ -854,7 +443,6 @@ fn e2e_cluster_3node_mtls_peer_mesh_and_revocation() {
             auth: AuthMode::Trust,
             admin_addr: Some(SocketAddr::from(([127, 0, 0, 1], ports[i * 3 + 2]))),
             wal_config: test_wal_config(),
-            tenant_limits: TenantLimits::default(),
             max_slab_conns: 64,
             seal_threshold: 100_000,
             shadow_interval: Duration::from_secs(60),
@@ -894,17 +482,11 @@ fn e2e_cluster_3node_mtls_peer_mesh_and_revocation() {
         .position(|&a| fetch_topology(a)["raft_role"] == "Leader")
         .unwrap();
 
-    let mut leader_cli = pg_connect_trust(client_addrs[leader_idx]);
-    let ddl = pg_query_stream(
-        &mut leader_cli,
-        "CREATE TABLE kv (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
-    );
-    assert!(ddl.error_sqlstate.is_none(), "ddl err: {:?}", ddl.error_msg);
-    let ins = pg_query_stream(
-        &mut leader_cli,
-        "INSERT INTO kv (id, val) VALUES (1, 10), (2, 20)",
-    );
-    assert!(ins.error_sqlstate.is_none(), "ins err: {:?}", ins.error_msg);
+    let mut leader_cli = Znw1Client::connect_trust(client_addrs[leader_idx]);
+    let ddl = leader_cli.query("CREATE TABLE kv (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)");
+    assert!(ddl.is_ok(), "ddl err: {:?}", ddl.error_msg);
+    let ins = leader_cli.query("INSERT INTO kv (id, val) VALUES (1, 10), (2, 20)");
+    assert!(ins.is_ok(), "ins err: {:?}", ins.error_msg);
 
     let expected = vec![
         vec![Some("1".into()), Some("10".into())],
@@ -932,7 +514,7 @@ fn e2e_cluster_3node_mtls_peer_mesh_and_revocation() {
     )
     .unwrap();
     if let Ok(mut rogue_conn) =
-        connect_l4_tls(peer_addrs[0], &rogue_engine, "node-1.zenon.internal")
+        connect_peer_tls(peer_addrs[0], &rogue_engine, "node-1.zenon.internal")
     {
         let mut buf = [0u8; 16];
         let _ = rogue_conn.stream.write_all(b"rogue-probe");
@@ -966,7 +548,7 @@ fn e2e_cluster_3node_mtls_peer_mesh_and_revocation() {
     .unwrap();
     let leader_sni = format!("node-{}.zenon.internal", leader_idx + 1);
     if let Ok(mut revoked_conn) =
-        connect_l4_tls(peer_addrs[leader_idx], &victim_cli_engine, &leader_sni)
+        connect_peer_tls(peer_addrs[leader_idx], &victim_cli_engine, &leader_sni)
     {
         let mut buf = [0u8; 16];
         let _ = revoked_conn.stream.write_all(b"probe");
@@ -978,9 +560,9 @@ fn e2e_cluster_3node_mtls_peer_mesh_and_revocation() {
         );
     }
 
-    let ins2 = pg_query_stream(&mut leader_cli, "INSERT INTO kv (id, val) VALUES (3, 30)");
+    let ins2 = leader_cli.query("INSERT INTO kv (id, val) VALUES (3, 30)");
     assert!(
-        ins2.error_sqlstate.is_none(),
+        ins2.is_ok(),
         "2/3 remaining quorum should commit: {:?}",
         ins2.error_msg
     );
@@ -1000,15 +582,16 @@ fn e2e_cluster_3node_mtls_peer_mesh_and_revocation() {
         }
     }
     thread::sleep(Duration::from_millis(120));
-    let mut victim_pg = pg_connect_trust(client_addrs[victim_idx]);
-    let victim_rows = pg_query_stream(&mut victim_pg, "SELECT id, val FROM kv ORDER BY id");
+    let mut victim_cli = Znw1Client::connect_trust(client_addrs[victim_idx]);
+    let victim_rows = victim_cli.query("SELECT id, val FROM kv ORDER BY id");
     assert_ne!(
-        victim_rows.rows, expected3,
+        victim_rows.text_rows(),
+        expected3,
         "revoked peer node must not receive new replicated writes"
     );
 
-    let _ = leader_cli.write_all(&[b'X', 0, 0, 0, 4]);
-    let _ = victim_pg.write_all(&[b'X', 0, 0, 0, 4]);
+    leader_cli.close();
+    victim_cli.close();
     for s in servers {
         s.shutdown();
     }

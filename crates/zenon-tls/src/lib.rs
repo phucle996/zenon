@@ -5,9 +5,9 @@ pub mod stream;
 pub mod x509;
 
 pub use engine::{
-    ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_PEER, ClientAuthMode, TlsBundle, TlsEngine,
-    TlsFilePaths, TlsPemBundle, build_client_config, check_tls_epoch_asm, check_tls_epoch_fast,
-    install_sighup_flag,
+    ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, TlsBundle,
+    TlsEngine, TlsFilePaths, TlsPemBundle, build_client_config, check_tls_epoch_asm,
+    check_tls_epoch_fast, install_sighup_flag,
 };
 pub use ktls::{
     KtlsUpgrade, SOL_TLS, TCP_ULP, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128, TLS_CIPHER_AES_GCM_256,

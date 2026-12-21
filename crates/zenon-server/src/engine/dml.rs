@@ -12,7 +12,6 @@ use zenon_planner::{
 };
 use zenon_storage::{PAX_PAGE_ROWS, Tablet};
 use zenon_topology::RaftRole;
-use zenon_wire::{FormatCode, PrebakedRowDesc, RowDescField, resolve_format};
 use zenon_worker::{
     EvaluatedZonePred, ExecResult, InsertOutcome, QueryBackend, RollupDef, TxExecResult,
     VectorBatch, execute_plan,
@@ -27,8 +26,7 @@ use super::{
     CREATE_TABLE_RAM_OVERHEAD, DEFAULT_HASH_BUCKETS, DeferredExecOutcome, LocalTryResult,
     NsCatalogView, PreparedPlanInfo, ReadGate, SqlClusterKind, WorkerReadMetrics, ZenonEngine,
     ZenonScanCursor, default_session_var, estimate_row_ram, estimate_table_store_ram,
-    hash_row_desc_key, lookup_catalog_table_id, resolve_param_oids, resolve_update_i64_col,
-    strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
+    resolve_param_oids, strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
 };
 
 impl<E: StorageEnv> ZenonEngine<E> {
@@ -56,130 +54,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
     pub(crate) fn flush_wal_group_commit(&mut self) -> Result<()> {
         self.tx_mgr.wal_mut().flush_group_commit(true)?;
         Ok(())
-    }
-
-    pub(crate) fn update_i64_deferred(
-        &mut self,
-        ns_id: NamespaceId,
-        table_name: &str,
-        pk: i64,
-        delta: i64,
-        col_idx: Option<u16>,
-    ) -> Result<DeferredExecOutcome> {
-        let reactivated = self.ensure_namespace_active(ns_id)?;
-        self.check_ns_write_quota(ns_id, 64)?;
-        let tid = lookup_catalog_table_id(&self.catalog.by_name, ns_id, table_name)
-            .ok_or_else(|| ZenonError::NotFound(format!("table '{table_name}' not found")))?;
-        let schema = self
-            .catalog
-            .by_id
-            .get(&tid)
-            .ok_or_else(|| ZenonError::NotFound(format!("table '{table_name}' not found")))?;
-        let target_col = resolve_update_i64_col(schema, col_idx)?;
-        let pk_col = *schema
-            .layout
-            .pk_cols
-            .first()
-            .ok_or_else(|| ZenonError::InvalidArg("table has no primary key".into()))?;
-        let pk_val = match schema.cols[pk_col as usize].col_type {
-            ColType::Int32 => Value::Int32(pk as i32),
-            ColType::Timestamp => Value::Timestamp(pk),
-            _ => Value::Int64(pk),
-        };
-
-        self.queries_executed += 1;
-        let tx_id = self.tx_mgr.begin_tx();
-        let existing = match self
-            .tx_mgr
-            .tx_get(tx_id, tid, std::slice::from_ref(&pk_val))
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = self.tx_mgr.abort_tx(tx_id);
-                return Err(e);
-            }
-        };
-        let Some(mut row) = existing else {
-            let _ = self.tx_mgr.abort_tx(tx_id);
-            return Ok(DeferredExecOutcome {
-                result: ExecResult {
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    rows_affected: 0,
-                    command_tag: "UPDATE 0".into(),
-                    batches_yielded: 0,
-                },
-                wal_dirty: false,
-                full_snapshot_rebuild: reactivated,
-                dirty_keys: Vec::new(),
-            });
-        };
-
-        match &mut row[target_col] {
-            Value::Int64(v) => *v = v.wrapping_add(delta),
-            Value::Int32(v) => *v = (*v as i64).wrapping_add(delta) as i32,
-            Value::Timestamp(v) => *v = v.wrapping_add(delta),
-            _ => {
-                let _ = self.tx_mgr.abort_tx(tx_id);
-                return Err(ZenonError::InvalidArg(
-                    "target column is not an integer".into(),
-                ));
-            }
-        }
-
-        if let Err(e) = self.tx_mgr.tx_put(tx_id, tid, row) {
-            let _ = self.tx_mgr.abort_tx(tx_id);
-            return Err(e);
-        }
-        if let Err(e) = self.tx_mgr.commit_tx_deferred(tx_id) {
-            let _ = self.tx_mgr.abort_tx(tx_id);
-            return Err(e);
-        }
-
-        let mut pk_bytes = Vec::with_capacity(16);
-        encode_key_into(&[pk_val], &mut pk_bytes);
-        Ok(DeferredExecOutcome {
-            result: ExecResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                rows_affected: 1,
-                command_tag: "UPDATE 1".into(),
-                batches_yielded: 0,
-            },
-            wal_dirty: true,
-            full_snapshot_rebuild: reactivated,
-            dirty_keys: vec![(tid, pk_bytes)],
-        })
-    }
-
-    pub(crate) fn update_i64_to_sql(
-        &self,
-        ns_id: NamespaceId,
-        table_name: &str,
-        pk: i64,
-        delta: i64,
-        col_idx: Option<u16>,
-    ) -> Result<(String, Vec<Value>)> {
-        let tid = lookup_catalog_table_id(&self.catalog.by_name, ns_id, table_name)
-            .ok_or_else(|| ZenonError::NotFound(format!("table '{table_name}' not found")))?;
-        let schema = self
-            .catalog
-            .by_id
-            .get(&tid)
-            .ok_or_else(|| ZenonError::NotFound(format!("table '{table_name}' not found")))?;
-        let target_col = resolve_update_i64_col(schema, col_idx)?;
-        let pk_col = *schema
-            .layout
-            .pk_cols
-            .first()
-            .ok_or_else(|| ZenonError::InvalidArg("table has no primary key".into()))?;
-        let col_name = &schema.cols[target_col].name;
-        let pk_name = &schema.cols[pk_col as usize].name;
-        let sql = format!(
-            "UPDATE {} SET {col_name} = {col_name} + $2 WHERE {pk_name} = $1",
-            schema.name
-        );
-        Ok((sql, vec![Value::Int64(pk), Value::Int64(delta)]))
     }
 
     pub(crate) fn table_id_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<u32> {
@@ -907,7 +781,6 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 self.add_ns_ram_usage(ns_id, CREATE_TABLE_RAM_OVERHEAD);
                 let final_schema = self.tx_mgr.table(table_id).unwrap().schema.clone();
                 self.catalog.insert_table(final_schema);
-                self.row_desc_cache.clear();
                 self.persist_catalog()?;
                 Ok("CREATE TABLE".into())
             }
@@ -938,7 +811,6 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 }
                 self.catalog.rollups.retain(|r| r.table_id != table_id);
                 self.catalog.epoch += 1;
-                self.row_desc_cache.clear();
                 self.persist_catalog()?;
                 Ok("DROP TABLE".into())
             }
@@ -997,7 +869,6 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                     .index_by_name
                     .insert((ns_id, lower_idx), (schema.id, index_id));
                 self.catalog.epoch += 1;
-                self.row_desc_cache.clear();
                 self.persist_catalog()?;
                 Ok("CREATE INDEX".into())
             }
@@ -1020,7 +891,6 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                     cat_schema.indexes.retain(|i| i.id != index_id);
                 }
                 self.catalog.epoch += 1;
-                self.row_desc_cache.clear();
                 self.persist_catalog()?;
                 Ok("DROP INDEX".into())
             }
@@ -1130,33 +1000,10 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 })
             }
             TxControlPlan::Copy(_) => Err(ZenonError::InvalidSql(
-                "COPY is handled at the PGv3 stream protocol layer".into(),
+                "COPY is not supported over ZNW1".into(),
             )),
         }
     }
-}
-
-pub(crate) fn prebaked_row_desc_cached<'a>(
-    cache: &'a mut HashMap<u64, PrebakedRowDesc>,
-    epoch: u64,
-    cols: &[OutputCol],
-    result_formats: &[FormatCode],
-) -> &'a PrebakedRowDesc {
-    let key = hash_row_desc_key(epoch, cols, result_formats);
-    cache.entry(key).or_insert_with(|| {
-        let fields: Vec<RowDescField> = cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                RowDescField::new(
-                    c.name.clone(),
-                    c.col_type,
-                    resolve_format(result_formats, i),
-                )
-            })
-            .collect();
-        PrebakedRowDesc::bake(&fields)
-    })
 }
 
 pub(crate) fn prepare_statement_on_snapshot(

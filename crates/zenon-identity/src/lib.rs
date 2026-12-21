@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod codec;
+pub mod scram;
 pub mod store;
 pub mod types;
 
@@ -11,6 +12,7 @@ pub use codec::{
     IDENTITY_FORMAT_VERSION, IDENTITY_MAGIC, IdentityOp, decode_identity_op, decode_snapshot_bin,
     encode_identity_op, encode_snapshot_bin, load_identity_file, save_identity_file,
 };
+pub use scram::{SCRAM_MECHANISM, ScramClient, ScramCredentials, ScramServer};
 pub use store::{
     IdentityEngine, IdentitySnapshot, RoleSlot, TablePermEntry, UserSlot, VisibleRoleSummary,
     VisibleUserSummary, check_base_perm_asm, check_base_perm_fast, check_perm_asm, check_perm_fast,

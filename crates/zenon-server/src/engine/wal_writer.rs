@@ -17,9 +17,7 @@ use zenon_planner::Statement;
 use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_topology::{EntryPayload, NodeId, TopologyMode, TopologyWatch};
-use zenon_transport::L4ReqOp;
 use zenon_wal::{TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits};
-use zenon_wire::{ConnHandle, FormatCode};
 use zenon_worker::ExecResult;
 
 use crate::config::ServerConfig;
@@ -27,6 +25,7 @@ use crate::engine::{
     NamespaceSnapshotEntry, PreparedBackupView, ReadSnapshot, SqlClusterKind, WorkerReadMetrics,
     ZenonEngine,
 };
+use crate::ingress::ConnHandle;
 use crate::server::{
     AdminStats, CLUSTER_POLL_TIMEOUT_MS, EventFd, MAX_GROUP_COMMIT_BATCH, POLL_TIMEOUT_MS,
     PoolStatsSnapshot,
@@ -36,7 +35,7 @@ use crate::sql::ddl_rbac::{
     exec_rbac_ddl_standalone, identity_op_affected_tenant, prepare_rbac_ddl_op, rbac_ok_result,
 };
 use crate::topology_runtime::{
-    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, PgForwardConn, ReplicatedSqlOp,
+    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn, ReplicatedSqlOp,
     ReplicatedStmt,
 };
 
@@ -146,17 +145,13 @@ pub(crate) enum EngineCmd {
     Shutdown,
 }
 
-pub(crate) enum ReplyMeta {
-    Simple,
-    Extended {
-        portal_name: String,
-        result_formats: Vec<FormatCode>,
-        max_rows: u32,
-    },
-    L4 {
-        req_id: u32,
-        op: L4ReqOp,
-    },
+pub(crate) struct ReplyMeta {
+    pub(crate) stream_id: u32,
+    pub(crate) ns_id: u32,
+    pub(crate) req_tx_id: u64,
+    pub(crate) op: u8,
+    pub(crate) req_flags: u8,
+    pub(crate) use_crc: bool,
 }
 
 pub(crate) enum WriteReq {
@@ -183,16 +178,6 @@ pub(crate) enum WriteReq {
         actor: ActorContext,
         stmt: Box<Statement>,
         meta: ReplyMeta,
-    },
-    UpdateI64 {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        req_id: u32,
-        table_name: String,
-        pk: i64,
-        delta: i64,
-        col_idx: Option<u16>,
     },
     AbortTx {
         tx_id: TxId,
@@ -298,7 +283,7 @@ pub(crate) fn run_writer_core(
     read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
     topology_watch: TopologyWatch,
     local_raft_view: Arc<LocalRaftView>,
-    forward_pool: Arc<ZenonPoolManager<PgForwardConn>>,
+    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
     identity: Arc<IdentityEngine>,
     forward_tx: Option<mpsc::Sender<ForwardReq>>,
     forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
@@ -896,103 +881,6 @@ pub(crate) fn run_writer_core(
                                 &out_efds,
                                 &mut notify_workers,
                             );
-                        }
-                        WriteReq::UpdateI64 {
-                            worker_id,
-                            handle,
-                            ns_id,
-                            req_id,
-                            table_name,
-                            pk,
-                            delta,
-                            col_idx,
-                        } => {
-                            let meta = ReplyMeta::L4 {
-                                req_id,
-                                op: L4ReqOp::UpdateI64,
-                            };
-                            match engine.update_i64_to_sql(ns_id, &table_name, pk, delta, col_idx) {
-                                Ok((sql, params)) => {
-                                    if !cl.is_data_leader() {
-                                        if let Some(ftx) = forward_tx.as_ref() {
-                                            let preferred_leader = cl.leader_client_addr();
-                                            let _ = ftx.send(ForwardReq {
-                                                worker_id,
-                                                handle,
-                                                sql,
-                                                params,
-                                                meta,
-                                                preferred_leader,
-                                            });
-                                        } else {
-                                            push_reply_to_worker(
-                                                worker_id,
-                                                WriteReply {
-                                                    handle,
-                                                    meta,
-                                                    conn_tx: None,
-                                                    tx_still_pending: false,
-                                                    result: Err(ZenonError::TxConflict(
-                                                        "not raft leader".into(),
-                                                    )),
-                                                },
-                                                &out_rings,
-                                                &out_efds,
-                                                &mut notify_workers,
-                                            );
-                                        }
-                                    } else {
-                                        let commit_ts =
-                                            engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
-                                        let op = ReplicatedSqlOp {
-                                            commit_ts,
-                                            stmts: vec![ReplicatedStmt { sql, params }],
-                                        };
-                                        match cl.propose_sql(&op, now_ns) {
-                                            Ok((term, lsn)) => {
-                                                pending_proposals.push_back(PendingProposal {
-                                                    lsn,
-                                                    term,
-                                                    kind: PendingProposalKind::Autocommit,
-                                                    worker_id,
-                                                    handle,
-                                                    meta,
-                                                });
-                                            }
-                                            Err(e) => {
-                                                push_reply_to_worker(
-                                                    worker_id,
-                                                    WriteReply {
-                                                        handle,
-                                                        meta,
-                                                        conn_tx: None,
-                                                        tx_still_pending: false,
-                                                        result: Err(e),
-                                                    },
-                                                    &out_rings,
-                                                    &out_efds,
-                                                    &mut notify_workers,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    push_reply_to_worker(
-                                        worker_id,
-                                        WriteReply {
-                                            handle,
-                                            meta,
-                                            conn_tx: None,
-                                            tx_still_pending: false,
-                                            result: Err(e),
-                                        },
-                                        &out_rings,
-                                        &out_efds,
-                                        &mut notify_workers,
-                                    );
-                                }
-                            }
                         }
                         WriteReq::Exec {
                             worker_id,
@@ -1873,57 +1761,6 @@ pub(crate) fn run_writer_core(
                                 result: reply_res,
                             },
                         });
-                    }
-                    WriteReq::UpdateI64 {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        req_id,
-                        table_name,
-                        pk,
-                        delta,
-                        col_idx,
-                    } => {
-                        let meta = ReplyMeta::L4 {
-                            req_id,
-                            op: L4ReqOp::UpdateI64,
-                        };
-                        match engine.update_i64_deferred(ns_id, &table_name, pk, delta, col_idx) {
-                            Ok(outcome) => {
-                                let durability = if outcome.wal_dirty {
-                                    0
-                                } else {
-                                    TX_FLAG_DURABLE
-                                };
-                                wal_dirty |= outcome.wal_dirty;
-                                full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                                batch_dirty_keys.extend(outcome.dirty_keys);
-                                pending_replies.push(PendingReply {
-                                    worker_id,
-                                    durability,
-                                    reply: WriteReply {
-                                        handle,
-                                        meta,
-                                        conn_tx: None,
-                                        tx_still_pending: false,
-                                        result: Ok(outcome.result),
-                                    },
-                                });
-                            }
-                            Err(e) => {
-                                pending_replies.push(PendingReply {
-                                    worker_id,
-                                    durability: TX_FLAG_DURABLE,
-                                    reply: WriteReply {
-                                        handle,
-                                        meta,
-                                        conn_tx: None,
-                                        tx_still_pending: false,
-                                        result: Err(e),
-                                    },
-                                });
-                            }
-                        }
                     }
                     WriteReq::Exec {
                         worker_id,

@@ -1,7 +1,7 @@
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use zenon_backup::BackupProfileRegistry;
 use zenon_core::{
     BootstrapHardwareProfile, CoreClock, CoreId, DEFAULT_LOGISTICS_RING_CAP, KernelCapabilities,
-    NamespaceId, Result, SpscRing, TenantId, ZenonError, build_lane_bindings, create_lane_pair,
+    NamespaceId, Result, SpscRing, ZenonError, build_lane_bindings, create_lane_pair,
     probe::bootstrap_probe,
 };
 use zenon_identity::{AuthRateLimiter, IdentityEngine};
@@ -20,7 +20,6 @@ use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_tls::{TlsEngine, TlsHandshakeLimiter, install_sighup_flag};
 use zenon_topology::{NodeId, TopologyMode, TopologySnapshot, TopologyWatch};
 use zenon_transport::{SockListener, UdsListener};
-use zenon_wire::{AdmissionController, AdmissionError, ConnSlot, TenantLimits};
 use zenon_worker::IsolatedWorkerArena;
 
 use crate::config::{AuthMode, ServerConfig};
@@ -30,14 +29,11 @@ use crate::engine::{EngineStats, NamespaceSnapshotEntry, ReadSnapshot, WorkerRea
 use crate::ingress::run_frontline_worker;
 use crate::logistics::run_logistics_lane;
 use crate::topology_runtime::{
-    ForwardReq, ForwardedReply, LocalRaftView, PgForwardConn, run_forwarder_thread,
+    ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn, run_forwarder_thread,
 };
 
-pub(crate) const READ_BUF_CAP: usize = 8192;
-pub(crate) const WRITE_BUF_CAP: usize = 16384;
 pub(crate) const POLL_TIMEOUT_MS: i32 = 20;
 pub(crate) const CLUSTER_POLL_TIMEOUT_MS: i32 = 1;
-pub(crate) const ESTIMATED_QUERY_MEM: u64 = 4096;
 pub(crate) const MAX_GROUP_COMMIT_BATCH: usize = 128;
 pub(crate) const WORKER_PLAN_CACHE_CAP: usize = 512;
 pub(crate) const DEFAULT_TENANT_ID: u32 = 1;
@@ -140,161 +136,13 @@ impl EventFd {
     }
 }
 
-pub(crate) struct SharedAdmission {
-    default_limits: TenantLimits,
-    default_conns: AtomicU32,
-    default_inflight: AtomicU32,
-    default_mem: AtomicU64,
-    other: Mutex<AdmissionController>,
-}
-
-impl SharedAdmission {
-    pub(crate) fn new(default_limits: TenantLimits) -> Self {
-        Self {
-            default_limits,
-            default_conns: AtomicU32::new(0),
-            default_inflight: AtomicU32::new(0),
-            default_mem: AtomicU64::new(0),
-            other: Mutex::new(AdmissionController::new(default_limits)),
-        }
-    }
-
-    pub(crate) fn admit_connection(
-        &self,
-        tenant_id: TenantId,
-    ) -> std::result::Result<(), AdmissionError> {
-        if tenant_id.0 != DEFAULT_TENANT_ID {
-            return self.other.lock().unwrap().admit_connection(tenant_id);
-        }
-        let limit = self.default_limits.max_connections;
-        self.default_conns
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur >= limit { None } else { Some(cur + 1) }
-            })
-            .map(|_| ())
-            .map_err(|active| AdmissionError::TooManyConnections {
-                tenant_id,
-                active,
-                limit,
-            })
-    }
-
-    pub(crate) fn release_connection(&self, tenant_id: TenantId) {
-        if tenant_id.0 != DEFAULT_TENANT_ID {
-            self.other.lock().unwrap().release_connection(tenant_id);
-            return;
-        }
-        let _ = self
-            .default_conns
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(1))
-            });
-    }
-
-    pub(crate) fn admit_query(
-        &self,
-        tenant_id: TenantId,
-        estimated_mem_bytes: u64,
-    ) -> std::result::Result<(), AdmissionError> {
-        if tenant_id.0 != DEFAULT_TENANT_ID {
-            return self
-                .other
-                .lock()
-                .unwrap()
-                .admit_query(tenant_id, estimated_mem_bytes);
-        }
-        let max_q = self.default_limits.max_inflight_queries;
-        self.default_inflight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if cur >= max_q { None } else { Some(cur + 1) }
-            })
-            .map_err(|active| AdmissionError::TooManyInflightQueries {
-                tenant_id,
-                active,
-                limit: max_q,
-            })?;
-
-        let max_mem = self.default_limits.max_memory_bytes;
-        if let Err(used) =
-            self.default_mem
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    let next = cur.saturating_add(estimated_mem_bytes);
-                    if next > max_mem { None } else { Some(next) }
-                })
-        {
-            let _ =
-                self.default_inflight
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        Some(cur.saturating_sub(1))
-                    });
-            return Err(AdmissionError::MemoryLimitExceeded {
-                tenant_id,
-                used,
-                requested: estimated_mem_bytes,
-                limit: max_mem,
-            });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn release_query(&self, tenant_id: TenantId, reserved_mem_bytes: u64) {
-        if tenant_id.0 != DEFAULT_TENANT_ID {
-            self.other
-                .lock()
-                .unwrap()
-                .release_query(tenant_id, reserved_mem_bytes);
-            return;
-        }
-        let _ = self
-            .default_inflight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(1))
-            });
-        let _ = self
-            .default_mem
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(reserved_mem_bytes))
-            });
-    }
-
-    pub(crate) fn release_conn_slot(&self, slot: &mut ConnSlot) {
-        let tid = slot.tenant_id;
-        if slot.inflight_query {
-            self.release_query(tid, slot.reserved_mem_bytes);
-            slot.inflight_query = false;
-            slot.reserved_mem_bytes = 0;
-        } else if slot.reserved_mem_bytes > 0 {
-            if tid.0 == DEFAULT_TENANT_ID {
-                let bytes = slot.reserved_mem_bytes;
-                let _ = self
-                    .default_mem
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        Some(cur.saturating_sub(bytes))
-                    });
-            } else {
-                self.other
-                    .lock()
-                    .unwrap()
-                    .release_memory(tid, slot.reserved_mem_bytes);
-            }
-            slot.reserved_mem_bytes = 0;
-        }
-        if slot.admitted {
-            self.release_connection(tid);
-            slot.admitted = false;
-        }
-    }
-}
-
 pub struct ZenonServer {
     listen_addr: SocketAddr,
-    l4_listen_addr: Option<SocketAddr>,
     peer_listen_addr: Option<SocketAddr>,
     uds_socket_path: Option<PathBuf>,
     admin_addr: Option<SocketAddr>,
-    l4_tls: Option<Arc<TlsEngine>>,
+    client_tls: Option<Arc<TlsEngine>>,
     peer_tls: Option<Arc<TlsEngine>>,
-    pg_tls: Option<Arc<TlsEngine>>,
     hardware: &'static BootstrapHardwareProfile,
     topology_watch: TopologyWatch,
     shutdown_flag: Arc<AtomicBool>,
@@ -322,26 +170,6 @@ impl ZenonServer {
         for _ in 1..worker_count {
             listeners.push(SockListener::bind_reuseport(listen_addr, 1024)?);
         }
-
-        let (mut l4_listeners, l4_listen_addr) = match cfg.l4_listen_addr {
-            Some(req_l4) => {
-                let first_l4 = SockListener::bind_reuseport(req_l4, 1024)?;
-                let bound_l4 = first_l4.local_addr();
-                let mut vec = Vec::with_capacity(worker_count);
-                vec.push(Some(first_l4));
-                for _ in 1..worker_count {
-                    vec.push(Some(SockListener::bind_reuseport(bound_l4, 1024)?));
-                }
-                (vec, Some(bound_l4))
-            }
-            None => {
-                let mut vec = Vec::with_capacity(worker_count);
-                for _ in 0..worker_count {
-                    vec.push(None);
-                }
-                (vec, None)
-            }
-        };
 
         let (admin_listener, admin_addr) = match cfg.admin_addr {
             Some(addr) => {
@@ -414,8 +242,7 @@ impl ZenonServer {
 
         let writer_wake = Arc::new(WriterWake::new()?);
         let read_snapshot = Arc::new(ArcSwap::from_pointee(ReadSnapshot::empty()));
-        let admission = Arc::new(SharedAdmission::new(cfg.tenant_limits));
-        let forward_pool = Arc::new(ZenonPoolManager::<PgForwardConn>::new(
+        let forward_pool = Arc::new(ZenonPoolManager::<NativeForwardConn>::new(
             worker_count.max(1),
             PoolConfig::default(),
         ));
@@ -433,17 +260,12 @@ impl ZenonServer {
         };
         let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
         let tls_limiter = Arc::new(Mutex::new(TlsHandshakeLimiter::new()));
-        let l4_tls_ref = cfg.l4_tls.clone();
+        let client_tls_ref = cfg.client_tls.clone();
         let peer_tls_ref = cfg.peer_tls.clone();
-        let pg_tls_ref = cfg.pg_tls.clone();
-        let mut shadow_tls_engines: Vec<Arc<TlsEngine>> = Vec::with_capacity(3);
-        for eng in [
-            l4_tls_ref.as_ref(),
-            peer_tls_ref.as_ref(),
-            pg_tls_ref.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        let mut shadow_tls_engines: Vec<Arc<TlsEngine>> = Vec::with_capacity(2);
+        for eng in [client_tls_ref.as_ref(), peer_tls_ref.as_ref()]
+            .into_iter()
+            .flatten()
         {
             if !shadow_tls_engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
                 shadow_tls_engines.push(Arc::clone(eng));
@@ -459,9 +281,10 @@ impl ZenonServer {
             .peer_listen_addr
             .map(|a| a.to_string())
             .unwrap_or_default();
+        let init_client_str = listen_addr.to_string();
         let topology_watch = TopologyWatch::new(TopologySnapshot::standalone(
             cfg.node_id,
-            listen_addr.to_string(),
+            init_client_str,
             init_peer_str,
         ));
         let local_raft_view = if cfg.topology_mode == TopologyMode::Standalone {
@@ -600,11 +423,9 @@ impl ZenonServer {
             .zip(frontline_logistics_txs)
             .enumerate()
         {
-            let l4_listener = l4_listeners[worker_id].take();
             let core = lane_bindings[worker_id].frontline_core;
             let w_cfg = cfg.clone();
             let w_shutdown = Arc::clone(&shutdown_flag);
-            let w_adm = Arc::clone(&admission);
             let w_snap = Arc::clone(&read_snapshot);
             let w_view = Arc::clone(&local_raft_view);
             let w_identity = Arc::clone(&identity);
@@ -631,7 +452,7 @@ impl ZenonServer {
                         worker_id,
                         core,
                         listener,
-                        l4_listener,
+                        listen_addr,
                         worker_arena,
                         w_cfg,
                         hardware,
@@ -641,7 +462,6 @@ impl ZenonServer {
                         w_pitr_gaps,
                         w_backup_redacted,
                         w_shutdown,
-                        w_adm,
                         w_snap,
                         w_view,
                         w_identity,
@@ -701,9 +521,8 @@ impl ZenonServer {
                     backup_profiles: Arc::clone(&backup_profiles),
                     pitr_archived_segments: Arc::clone(&pitr_archived_segments),
                     pitr_archive_gaps: Arc::clone(&pitr_archive_gaps),
-                    l4_tls: l4_tls_ref.clone(),
+                    client_tls: client_tls_ref.clone(),
                     peer_tls: peer_tls_ref.clone(),
-                    pg_tls: pg_tls_ref.clone(),
                 })
             } else {
                 None
@@ -770,13 +589,11 @@ impl ZenonServer {
 
         Ok(Self {
             listen_addr,
-            l4_listen_addr,
             peer_listen_addr,
             uds_socket_path,
             admin_addr,
-            l4_tls: l4_tls_ref,
+            client_tls: client_tls_ref,
             peer_tls: peer_tls_ref,
-            pg_tls: pg_tls_ref,
             hardware,
             topology_watch,
             shutdown_flag,
@@ -796,11 +613,6 @@ impl ZenonServer {
     #[inline(always)]
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
-    }
-
-    #[inline(always)]
-    pub fn l4_listen_addr(&self) -> Option<SocketAddr> {
-        self.l4_listen_addr
     }
 
     #[inline(always)]
@@ -824,18 +636,13 @@ impl ZenonServer {
     }
 
     #[inline]
-    pub fn l4_tls(&self) -> Option<&Arc<TlsEngine>> {
-        self.l4_tls.as_ref()
+    pub fn client_tls(&self) -> Option<&Arc<TlsEngine>> {
+        self.client_tls.as_ref()
     }
 
     #[inline]
     pub fn peer_tls(&self) -> Option<&Arc<TlsEngine>> {
         self.peer_tls.as_ref()
-    }
-
-    #[inline]
-    pub fn pg_tls(&self) -> Option<&Arc<TlsEngine>> {
-        self.pg_tls.as_ref()
     }
 
     #[inline(always)]

@@ -113,7 +113,7 @@ fn zenonctl_config_validate() {
 
     fs::write(
         &valid_path,
-        "[node]\nnode_id = 4\n[transport]\npg_listen = \"127.0.0.1:5432\"\n",
+        "[node]\nnode_id = 4\n[transport]\nlisten = \"127.0.0.1:5432\"\n",
     )
     .unwrap();
     let ok_out = Command::new(zenonctl_bin())
@@ -128,6 +128,7 @@ fn zenonctl_config_validate() {
     let stdout = String::from_utf8_lossy(&ok_out.stdout);
     assert!(stdout.starts_with("OK "));
     assert!(stdout.contains("node_id=4"));
+    assert!(stdout.contains("listen=127.0.0.1:5432"));
 
     fs::write(&invalid_path, "[node]\nunknown_key = 123\n").unwrap();
     let err_out = Command::new(zenonctl_bin())

@@ -124,8 +124,7 @@ zone = "us-east-1c"
 rack = "r3"
 
 [transport]
-pg_listen = "0.0.0.0:5432"
-l4_listen = ""
+listen = "0.0.0.0:5432"
 max_conns = 2_048
 
 [wal]
@@ -164,7 +163,7 @@ peer_ca_path = "/etc/zenon/cluster-ca.crt"
             cfg.effective_uds_socket(),
             PathBuf::from("/run/zenon/n2.sock")
         );
-        assert_eq!(cfg.transport.l4_listen, None);
+        assert_eq!(cfg.transport.listen, "0.0.0.0:5432");
         assert_eq!(cfg.topology.peers.len(), 3);
         assert_eq!(cfg.topology.peers[2].role, "learner");
         assert_eq!(cfg.storage.max_namespaces, 50_000);
@@ -287,5 +286,34 @@ peer_ca_path = "/etc/zenon/cluster-ca.crt"
         assert!(load_with_lkg_fallback(&toml_path, &lkg_path, hw).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_transport_listen() {
+        let hw = bootstrap_probe().unwrap();
+        let cfg = ZenonConfig::from_toml_str(
+            r#"
+[transport]
+listen = "127.0.0.1:5434"
+"#,
+        )
+        .unwrap();
+        cfg.validate_against_sot(hw).unwrap();
+        assert_eq!(cfg.transport.listen, "127.0.0.1:5434");
+
+        let mut bad_listen = ZenonConfig::default();
+        bad_listen.transport.listen = "not-a-socket".into();
+        assert!(matches!(
+            bad_listen.validate_against_sot(hw),
+            Err(ZenonError::InvalidArg(_))
+        ));
+
+        for legacy in ["pg_listen", "l4_listen", "native_listen"] {
+            let err = ZenonConfig::from_toml_str(&format!(
+                "[transport]\n{legacy} = \"127.0.0.1:5432\"\n"
+            ))
+            .unwrap_err();
+            assert!(matches!(err, ZenonError::InvalidArg(_)));
+        }
     }
 }

@@ -1,273 +1,24 @@
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::Value as JsonValue;
 use zenon_backup::{LocalFsTarget, RestoreRequest, run_parallel_restore};
-use zenon_core::SECTOR_SIZE;
 use zenon_server::{AuthMode, ServerConfig, ZenonServer};
 use zenon_transport::{CtlOp, CtlStatus, UdsClient};
-use zenon_wal::WalConfig;
-use zenon_wire::{PROTOCOL_V3_0, SSL_REQUEST_CODE, ScramClient, TenantLimits};
 
-static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+use common::{Znw1Client, Znw1Reply, temp_data_dir, test_wal_config};
 
-struct PgReply {
-    columns: Vec<String>,
-    rows: Vec<Vec<Option<String>>>,
-    error_severity: Option<String>,
-    error_sqlstate: Option<String>,
-    error_msg: Option<String>,
-    closed: bool,
-}
-
-struct PgClient {
-    stream: TcpStream,
-}
-
-impl PgClient {
-    fn connect(
-        addr: SocketAddr,
-        user: &str,
-        password: &str,
-        database: &str,
-    ) -> std::result::Result<Self, (String, String)> {
-        let stream = TcpStream::connect(addr).unwrap();
-        let _ = stream.set_nodelay(true);
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut client = Self { stream };
-
-        let mut ssl = Vec::with_capacity(8);
-        ssl.extend_from_slice(&8i32.to_be_bytes());
-        ssl.extend_from_slice(&SSL_REQUEST_CODE.to_be_bytes());
-        client.stream.write_all(&ssl).unwrap();
-        let mut byte = [0u8; 1];
-        client.stream.read_exact(&mut byte).unwrap();
-        assert_eq!(byte[0], b'N');
-
-        let mut body = Vec::new();
-        body.extend_from_slice(&PROTOCOL_V3_0.to_be_bytes());
-        body.extend_from_slice(b"user\0");
-        body.extend_from_slice(user.as_bytes());
-        body.push(0);
-        body.extend_from_slice(b"database\0");
-        body.extend_from_slice(database.as_bytes());
-        body.push(0);
-        body.push(0);
-
-        let mut frame = Vec::with_capacity(4 + body.len());
-        frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
-        frame.extend_from_slice(&body);
-        client.stream.write_all(&frame).unwrap();
-
-        let mut scram: Option<ScramClient> = None;
-        loop {
-            let Some((tag, payload)) = client.try_read_msg() else {
-                return Err(("08006".into(), "connection closed during auth".into()));
-            };
-            match tag {
-                b'R' => {
-                    let code = u32::from_be_bytes(payload[0..4].try_into().unwrap());
-                    match code {
-                        0 => {}
-                        10 => {
-                            let (c, init_payload) = ScramClient::start(password).unwrap();
-                            scram = Some(c);
-                            client.write_msg(b'p', &init_payload);
-                        }
-                        11 => {
-                            let srv_first = std::str::from_utf8(&payload[4..]).unwrap();
-                            let final_payload = scram
-                                .as_mut()
-                                .unwrap()
-                                .handle_server_first(srv_first)
-                                .unwrap();
-                            client.write_msg(b'p', &final_payload);
-                        }
-                        12 => {
-                            let srv_final = std::str::from_utf8(&payload[4..]).unwrap();
-                            scram
-                                .as_ref()
-                                .unwrap()
-                                .verify_server_final(srv_final)
-                                .unwrap();
-                        }
-                        other => panic!("unexpected auth code {other}"),
-                    }
-                }
-                b'E' => {
-                    let code = extract_err_field(&payload, b'C');
-                    let msg = extract_err_field(&payload, b'M');
-                    return Err((code, msg));
-                }
-                b'Z' => return Ok(client),
-                _ => {}
-            }
-        }
-    }
-
-    fn write_msg(&mut self, tag: u8, payload: &[u8]) {
-        let mut out = Vec::with_capacity(5 + payload.len());
-        out.push(tag);
-        out.extend_from_slice(&((4 + payload.len()) as i32).to_be_bytes());
-        out.extend_from_slice(payload);
-        self.stream.write_all(&out).unwrap();
-    }
-
-    fn try_read_msg(&mut self) -> Option<(u8, Vec<u8>)> {
-        let mut hdr = [0u8; 5];
-        if self.stream.read_exact(&mut hdr).is_err() {
-            return None;
-        }
-        let tag = hdr[0];
-        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-        let mut body = vec![0u8; len - 4];
-        if !body.is_empty() && self.stream.read_exact(&mut body).is_err() {
-            return None;
-        }
-        Some((tag, body))
-    }
-
-    fn query(&mut self, sql: &str) -> PgReply {
-        let mut payload = Vec::with_capacity(sql.len() + 1);
-        payload.extend_from_slice(sql.as_bytes());
-        payload.push(0);
-        let mut out = Vec::with_capacity(5 + payload.len());
-        out.push(b'Q');
-        out.extend_from_slice(&((4 + payload.len()) as i32).to_be_bytes());
-        out.extend_from_slice(&payload);
-        if self.stream.write_all(&out).is_err() {
-            return PgReply {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                error_severity: None,
-                error_sqlstate: None,
-                error_msg: None,
-                closed: true,
-            };
-        }
-
-        let mut reply = PgReply {
-            columns: Vec::new(),
-            rows: Vec::new(),
-            error_severity: None,
-            error_sqlstate: None,
-            error_msg: None,
-            closed: false,
-        };
-        loop {
-            let Some((tag, body)) = self.try_read_msg() else {
-                reply.closed = true;
-                return reply;
-            };
-            match tag {
-                b'T' => {
-                    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
-                    let mut pos = 2usize;
-                    for _ in 0..count {
-                        let start = pos;
-                        while pos < body.len() && body[pos] != 0 {
-                            pos += 1;
-                        }
-                        reply
-                            .columns
-                            .push(String::from_utf8_lossy(&body[start..pos]).into_owned());
-                        pos += 1 + 18;
-                    }
-                }
-                b'D' => {
-                    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
-                    let mut pos = 2usize;
-                    let mut cols = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
-                        pos += 4;
-                        if len < 0 {
-                            cols.push(None);
-                        } else {
-                            let end = pos + len as usize;
-                            cols.push(Some(String::from_utf8_lossy(&body[pos..end]).into_owned()));
-                            pos = end;
-                        }
-                    }
-                    reply.rows.push(cols);
-                }
-                b'E' => {
-                    reply.error_severity = Some(extract_err_field(&body, b'S'));
-                    reply.error_sqlstate = Some(extract_err_field(&body, b'C'));
-                    reply.error_msg = Some(extract_err_field(&body, b'M'));
-                    if reply.error_severity.as_deref() == Some("FATAL") {
-                        reply.closed = true;
-                        return reply;
-                    }
-                }
-                b'Z' => return reply,
-                _ => {}
-            }
-        }
-    }
-
-    fn terminate(mut self) {
-        let _ = self.stream.write_all(&[b'X', 0, 0, 0, 4]);
-    }
-}
-
-fn extract_err_field(body: &[u8], code: u8) -> String {
-    let mut pos = 0;
-    while pos < body.len() && body[pos] != 0 {
-        let ftype = body[pos];
-        pos += 1;
-        let start = pos;
-        while pos < body.len() && body[pos] != 0 {
-            pos += 1;
-        }
-        if ftype == code {
-            return String::from_utf8_lossy(&body[start..pos]).into_owned();
-        }
-        pos += 1;
-    }
-    String::new()
-}
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "zenon_p11_{tag}_{}_{}_{}",
-        std::process::id(),
-        seq,
-        nanos
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn test_wal_config() -> WalConfig {
-    WalConfig {
-        segment_size: (SECTOR_SIZE as u64) * 32,
-        batch_buf_size: SECTOR_SIZE * 4,
-        gc_live_ratio_threshold: 0.5,
-    }
-}
-
-fn assert_ok(reply: &PgReply, sql: &str) {
+fn assert_ok(reply: &Znw1Reply, sql: &str) {
     assert!(
-        reply.error_sqlstate.is_none() && !reply.closed,
+        reply.is_ok(),
         "{sql} failed: sqlstate={:?} msg={:?}",
         reply.error_sqlstate,
         reply.error_msg
@@ -276,7 +27,7 @@ fn assert_ok(reply: &PgReply, sql: &str) {
 
 #[test]
 fn e2e_local_cow_snapshot_rollback_and_clone() {
-    let data_dir = temp_dir("cow_snap");
+    let data_dir = temp_data_dir("p11_cow_snap");
     let uds_path = data_dir.join("zenond.sock");
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -285,7 +36,6 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
         cores: 2,
         auth: AuthMode::Trust,
         wal_config: test_wal_config(),
-        tenant_limits: TenantLimits::default(),
         max_slab_conns: 64,
         seal_threshold: 100_000,
         shadow_interval: Duration::from_secs(30),
@@ -294,7 +44,7 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
 
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
-    let mut cli = PgClient::connect(addr, "zenon", "", "zenon").unwrap();
+    let mut cli = Znw1Client::connect_trust(addr);
 
     for sql in [
         "CREATE NAMESPACE ns_alpha",
@@ -326,9 +76,10 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
 
     let show = cli.query("SHOW SNAPSHOTS ON ns_alpha");
     assert_ok(&show, "SHOW SNAPSHOTS ON ns_alpha");
-    assert_eq!(show.rows.len(), 1);
-    assert_eq!(show.rows[0][0].as_deref(), Some("ns_alpha"));
-    assert_eq!(show.rows[0][1].as_deref(), Some("pre_mig"));
+    let show_rows = show.text_rows();
+    assert_eq!(show_rows.len(), 1);
+    assert_eq!(show_rows[0][0].as_deref(), Some("ns_alpha"));
+    assert_eq!(show_rows[0][1].as_deref(), Some("pre_mig"));
 
     assert_ok(
         &cli.query("ROLLBACK NAMESPACE ns_alpha TO pre_mig"),
@@ -337,7 +88,7 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
     let after_rb = cli.query("SELECT id, label FROM items ORDER BY id");
     assert_ok(&after_rb, "SELECT after rollback");
     assert_eq!(
-        after_rb.rows,
+        after_rb.text_rows(),
         vec![
             vec![Some("1".into()), Some("v1-one".into())],
             vec![Some("2".into()), Some("v1-two".into())],
@@ -348,7 +99,7 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
     let beta_rows = cli.query("SELECT id, amount FROM ledger ORDER BY id");
     assert_ok(&beta_rows, "SELECT ns_beta");
     assert_eq!(
-        beta_rows.rows,
+        beta_rows.text_rows(),
         vec![
             vec![Some("10".into()), Some("500".into())],
             vec![Some("20".into()), Some("900".into())],
@@ -366,7 +117,7 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
     let stage_initial = cli.query("SELECT id, label FROM items ORDER BY id");
     assert_ok(&stage_initial, "SELECT ns_staging initial");
     assert_eq!(
-        stage_initial.rows,
+        stage_initial.text_rows(),
         vec![
             vec![Some("1".into()), Some("v1-one".into())],
             vec![Some("2".into()), Some("v1-two".into())],
@@ -391,7 +142,7 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
     let alpha_still_clean = cli.query("SELECT id, label FROM items ORDER BY id");
     assert_ok(&alpha_still_clean, "SELECT ns_alpha after clone mutation");
     assert_eq!(
-        alpha_still_clean.rows,
+        alpha_still_clean.text_rows(),
         vec![
             vec![Some("1".into()), Some("v1-one".into())],
             vec![Some("2".into()), Some("v1-two".into())],
@@ -442,16 +193,16 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
     assert_eq!(list_json["snapshots"].as_array().unwrap().len(), 1);
     assert_eq!(list_json["snapshots"][0]["name"], "uds_snap");
 
-    cli.terminate();
+    cli.close();
     server.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }
 
 #[test]
 fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
-    let orig_dir = temp_dir("dr_orig");
-    let backup_dir = temp_dir("dr_bk");
-    let restored_dir = temp_dir("dr_restored");
+    let orig_dir = temp_data_dir("p11_dr_orig");
+    let backup_dir = temp_data_dir("p11_dr_bk");
+    let restored_dir = temp_data_dir("p11_dr_restored");
     let uds_path = orig_dir.join("zenond.sock");
     let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let key_bytes: [u8; 32] = [
@@ -469,7 +220,6 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
             root_password: "root_secret".into(),
         },
         wal_config: test_wal_config(),
-        tenant_limits: TenantLimits::default(),
         max_slab_conns: 64,
         seal_threshold: 100_000,
         shadow_interval: Duration::from_secs(30),
@@ -479,7 +229,7 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut root = PgClient::connect(addr, "root", "root_secret", "zenon").unwrap();
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
     for sql in [
         "CREATE NAMESPACE ns_alpha",
         "CREATE NAMESPACE ns_beta",
@@ -508,7 +258,7 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
         assert_ok(&root.query(&sql), &sql);
     }
 
-    let mut bob = PgClient::connect(addr, "bob", "bob_pw", "ns_alpha").unwrap();
+    let mut bob = Znw1Client::connect_plain(addr, "bob", "bob_pw", "ns_alpha").unwrap();
     let bob_create = bob.query(&format!(
         "CREATE BACKUP PROFILE rogue TARGET '{}' KEY '{key_hex}'",
         backup_dir.display()
@@ -516,9 +266,9 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
     assert_eq!(bob_create.error_sqlstate.as_deref(), Some("42501"));
     let bob_view = bob.query("SELECT * FROM system.backup_profiles");
     assert_eq!(bob_view.error_sqlstate.as_deref(), Some("42P01"));
-    bob.terminate();
+    bob.close();
 
-    let mut ops = PgClient::connect(addr, "ops", "ops_pw", "system").unwrap();
+    let mut ops = Znw1Client::connect_plain(addr, "ops", "ops_pw", "system").unwrap();
     let create_sql = format!(
         "CREATE BACKUP PROFILE nightly TARGET '{}' KEY '{key_hex}' PITR ON TIMEOUT 5000",
         backup_dir.display()
@@ -527,16 +277,17 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
 
     let view = ops.query("SELECT * FROM system.backup_profiles");
     assert_ok(&view, "SELECT * FROM system.backup_profiles");
-    assert_eq!(view.rows.len(), 1);
-    assert_eq!(view.rows[0][0].as_deref(), Some("nightly"));
-    assert_eq!(view.rows[0][1].as_deref(), Some("local_fs"));
-    assert_eq!(view.rows[0][3].as_deref(), Some("t"));
-    assert_eq!(view.rows[0][4].as_deref(), Some("t"));
-    assert_eq!(view.rows[0][5].as_deref(), Some("5000"));
-    for cell in view.rows[0].iter().flatten() {
+    let view_rows = view.text_rows();
+    assert_eq!(view_rows.len(), 1);
+    assert_eq!(view_rows[0][0].as_deref(), Some("nightly"));
+    assert_eq!(view_rows[0][1].as_deref(), Some("local_fs"));
+    assert_eq!(view_rows[0][3].as_deref(), Some("true"));
+    assert_eq!(view_rows[0][4].as_deref(), Some("true"));
+    assert_eq!(view_rows[0][5].as_deref(), Some("5000"));
+    for cell in view_rows[0].iter().flatten() {
         assert!(!cell.contains(key_hex));
     }
-    ops.terminate();
+    ops.close();
 
     let mut ctl = UdsClient::connect(&uds_path).unwrap();
     let (st, bk_body) = ctl
@@ -579,7 +330,7 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
     assert!(status_json.get("pitr_archived_segments").is_some());
     assert!(status_json.get("pitr_archive_gaps").is_some());
 
-    root.terminate();
+    root.close();
     server.shutdown();
     fs::remove_dir_all(&orig_dir).unwrap();
     assert!(!orig_dir.exists());
@@ -609,7 +360,6 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
             root_password: "root_secret".into(),
         },
         wal_config: test_wal_config(),
-        tenant_limits: TenantLimits::default(),
         max_slab_conns: 64,
         seal_threshold: 100_000,
         shadow_interval: Duration::from_secs(30),
@@ -618,38 +368,39 @@ fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
     let restored_srv = ZenonServer::start(restored_cfg).unwrap();
     let r_addr = restored_srv.listen_addr();
 
-    let mut bob_restored = PgClient::connect(r_addr, "bob", "bob_pw", "ns_alpha").unwrap();
+    let mut bob_restored = Znw1Client::connect_plain(r_addr, "bob", "bob_pw", "ns_alpha").unwrap();
     let alpha_res = bob_restored.query("SELECT id, customer, total FROM orders ORDER BY id");
     assert_ok(&alpha_res, "bob SELECT ns_alpha after DR");
     assert_eq!(
-        alpha_res.rows,
+        alpha_res.text_rows(),
         vec![
             vec![Some("1".into()), Some("acme".into()), Some("1000".into())],
             vec![Some("2".into()), Some("globex".into()), Some("2500".into())],
         ]
     );
-    bob_restored.terminate();
+    bob_restored.close();
 
-    let mut root_restored = PgClient::connect(r_addr, "root", "root_secret", "ns_beta").unwrap();
+    let mut root_restored =
+        Znw1Client::connect_plain(r_addr, "root", "root_secret", "ns_beta").unwrap();
     let beta_res = root_restored.query("SELECT id, kind FROM events ORDER BY id");
     assert_ok(&beta_res, "root SELECT ns_beta after DR");
     assert_eq!(
-        beta_res.rows,
+        beta_res.text_rows(),
         vec![
             vec![Some("100".into()), Some("login".into())],
             vec![Some("200".into()), Some("checkout".into())],
         ]
     );
-    root_restored.terminate();
+    root_restored.close();
 
-    let mut ops_restored = PgClient::connect(r_addr, "ops", "ops_pw", "system").unwrap();
+    let mut ops_restored = Znw1Client::connect_plain(r_addr, "ops", "ops_pw", "system").unwrap();
     let bp_restored = ops_restored.query("SELECT name, encrypted FROM system.backup_profiles");
     assert_ok(&bp_restored, "ops SELECT backup_profiles after DR");
     assert_eq!(
-        bp_restored.rows,
-        vec![vec![Some("nightly".into()), Some("t".into())]]
+        bp_restored.text_rows(),
+        vec![vec![Some("nightly".into()), Some("true".into())]]
     );
-    ops_restored.terminate();
+    ops_restored.close();
 
     restored_srv.shutdown();
     let _ = fs::remove_dir_all(&backup_dir);
@@ -853,7 +604,7 @@ fn handle_mock_s3_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockS3State>>) 
 
 #[test]
 fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
-    let data_dir = temp_dir("s3_online");
+    let data_dir = temp_data_dir("p11_s3_online");
     let uds_path = data_dir.join("zenond.sock");
     let (s3_addr, s3_state, s3_stop, s3_handle) = spawn_mock_s3();
     let key_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -867,7 +618,6 @@ fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
             root_password: "root_secret".into(),
         },
         wal_config: test_wal_config(),
-        tenant_limits: TenantLimits::default(),
         max_slab_conns: 64,
         seal_threshold: 100_000,
         shadow_interval: Duration::from_secs(30),
@@ -877,7 +627,7 @@ fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut root = PgClient::connect(addr, "root", "root_secret", "zenon").unwrap();
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
     for sql in [
         "CREATE NAMESPACE ns_alpha",
         "CREATE NAMESPACE ns_beta",
@@ -900,9 +650,10 @@ fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
     let bp_view =
         root.query("SELECT name, target_kind, target_summary FROM system.backup_profiles");
     assert_ok(&bp_view, "SELECT s3_prod profile");
-    assert_eq!(bp_view.rows[0][0].as_deref(), Some("s3_prod"));
-    assert_eq!(bp_view.rows[0][1].as_deref(), Some("s3"));
-    assert!(!bp_view.rows[0][2].as_deref().unwrap().contains("sk"));
+    let bp_rows = bp_view.text_rows();
+    assert_eq!(bp_rows[0][0].as_deref(), Some("s3_prod"));
+    assert_eq!(bp_rows[0][1].as_deref(), Some("s3"));
+    assert!(!bp_rows[0][2].as_deref().unwrap().contains("sk"));
 
     let mut ctl = UdsClient::connect(&uds_path).unwrap();
     let (st, bk_body) = ctl
@@ -921,7 +672,7 @@ fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
         assert_eq!(st_guard.objects.len(), 1);
     }
 
-    let mut beta_cli = PgClient::connect(addr, "root", "root_secret", "ns_beta").unwrap();
+    let mut beta_cli = Znw1Client::connect_plain(addr, "root", "root_secret", "ns_beta").unwrap();
     assert_ok(
         &root.query("DROP NAMESPACE ns_alpha"),
         "DROP NAMESPACE ns_alpha",
@@ -965,7 +716,7 @@ fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
     let restored_alpha = root.query("SELECT id, name, balance FROM accounts ORDER BY id");
     assert_ok(&restored_alpha, "SELECT restored ns_alpha");
     assert_eq!(
-        restored_alpha.rows,
+        restored_alpha.text_rows(),
         vec![
             vec![Some("1".into()), Some("alice".into()), Some("4200".into())],
             vec![
@@ -983,7 +734,7 @@ fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
     let beta_final = beta_cli.query("SELECT id, val FROM metrics ORDER BY id");
     assert_ok(&beta_final, "SELECT ns_beta final");
     assert_eq!(
-        beta_final.rows,
+        beta_final.text_rows(),
         vec![
             vec![Some("1".into()), Some("10".into())],
             vec![Some("2".into()), Some("20".into())],
@@ -998,8 +749,8 @@ fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
         assert!(st_guard.range_get_calls >= 4);
     }
 
-    beta_cli.terminate();
-    root.terminate();
+    beta_cli.close();
+    root.close();
     server.shutdown();
     s3_stop.store(true, Ordering::Relaxed);
     s3_handle.join().unwrap();

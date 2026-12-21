@@ -23,8 +23,7 @@ max_staleness_ms = 5_000
 # rack = "rack-1"
 
 [transport]
-pg_listen = "127.0.0.1:5432"
-l4_listen = "127.0.0.1:5433"
+listen = "127.0.0.1:5432"
 max_conns = 1_024
 
 [wal]

@@ -7,20 +7,19 @@ use zenon_identity::{ActorContext, IdentityEngine, RoleId, UserId};
 use zenon_planner::{OutputCol, Statement};
 use zenon_pool::ZenonPoolManager;
 use zenon_storage::{NamespaceQuota, SYSTEM_NS_ID};
-use zenon_wire::ConnSlot;
 use zenon_worker::ExecResult;
 
 use crate::engine::{NamespaceSnapshotEntry, ZenonEngine};
-use crate::ingress::{ConnAux, WorkerCtx};
+use crate::ingress::WorkerCtx;
 use crate::sql::ddl_rbac::rbac_ok_result;
 use crate::sql::ddl_snapshot_backup::exec_snapshot_backup_ddl;
-use crate::topology_runtime::PgForwardConn;
+use crate::topology_runtime::NativeForwardConn;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_namespace_ddl_standalone(
     identity: &IdentityEngine,
     engine: &mut ZenonEngine<LinuxKernelEnv>,
-    pool: &ZenonPoolManager<PgForwardConn>,
+    pool: &ZenonPoolManager<NativeForwardConn>,
     backup_profiles: &Mutex<BackupProfileRegistry>,
     backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
     auth_is_identity: bool,
@@ -88,17 +87,20 @@ pub(crate) fn exec_namespace_ddl_standalone(
     }
 }
 
-pub(crate) fn exec_show_namespaces(slot: &ConnSlot, ctx: &WorkerCtx<'_>) -> Result<ExecResult> {
+pub(crate) fn exec_show_namespaces_for_user(
+    user_id: UserId,
+    ctx: &WorkerCtx<'_>,
+) -> Result<ExecResult> {
     let rsnap = ctx.read_snapshot.load();
     let visible: Vec<&NamespaceSnapshotEntry> = if ctx.cfg.auth.is_identity() {
         let id_snap = ctx.identity.snapshot_guard();
         let has_sys_global = id_snap
-            .resolve_session_for_namespace(slot.identity.user_id, SYSTEM_NS_ID)
+            .resolve_session_for_namespace(user_id, SYSTEM_NS_ID)
             .is_ok_and(|c| c.role_id.is_global());
         if has_sys_global {
             rsnap.namespaces.iter().collect()
         } else {
-            let bound = id_snap.list_user_namespaces(slot.identity.user_id);
+            let bound = id_snap.list_user_namespaces(user_id);
             rsnap
                 .namespaces
                 .iter()
@@ -150,50 +152,4 @@ pub(crate) fn exec_show_namespaces(slot: &ConnSlot, ctx: &WorkerCtx<'_>) -> Resu
         command_tag: "SHOW NAMESPACES".into(),
         batches_yielded: 0,
     })
-}
-
-pub(crate) fn exec_use_namespace(
-    slot: &mut ConnSlot,
-    aux: &mut ConnAux,
-    ctx: &WorkerCtx<'_>,
-    name: &str,
-) -> Result<ExecResult> {
-    if slot.tx_id.0 != 0 {
-        return Err(ZenonError::InvalidSql(
-            "cannot switch namespace inside a transaction".into(),
-        ));
-    }
-    let rsnap = ctx.read_snapshot.load();
-    let target_ns_id = rsnap
-        .ns_id_by_name(name)
-        .ok_or_else(|| ZenonError::NotFound("namespace not found".into()))?;
-    let new_ns = NamespaceId(target_ns_id);
-
-    if ctx.cfg.auth.is_identity() {
-        let id_snap = ctx.identity.snapshot_guard();
-        let new_cache = id_snap
-            .resolve_session_for_namespace(slot.identity.user_id, target_ns_id)
-            .map_err(|_| ZenonError::NotFound("namespace not found".into()))?;
-        if slot.admitted && slot.tenant_id != new_ns {
-            ctx.admission
-                .admit_connection(new_ns)
-                .map_err(|e| ZenonError::QuotaExceeded(e.to_string()))?;
-            ctx.admission.release_connection(slot.tenant_id);
-        }
-        slot.tenant_id = new_ns;
-        slot.identity = new_cache;
-    } else {
-        if slot.admitted && slot.tenant_id != new_ns {
-            ctx.admission
-                .admit_connection(new_ns)
-                .map_err(|e| ZenonError::QuotaExceeded(e.to_string()))?;
-            ctx.admission.release_connection(slot.tenant_id);
-        }
-        slot.tenant_id = new_ns;
-    }
-
-    slot.stmts.clear();
-    slot.portals.clear();
-    aux.stmt_output_cols.clear();
-    Ok(rbac_ok_result("USE NAMESPACE"))
 }

@@ -307,3 +307,21 @@ Directly verified on KVM (`velda-gw`, `Linux 6.8.0`, 4 auto-probed vCPUs, `auth_
 | **Tamper Detection (`zenonctl backup verify`)** | 1-bit flip rejected: `corruption: chunk frame crc32c mismatch` | Verified live on KVM + 260 randomized fuzz cases (`0` panics) |
 | **Total Wipe + Offline Bare-Metal DR (`zenonctl restore`)** | **`40 ms`** (`worker_threads = 4`, `24` chunks / `24` files restored) | Fresh `zenond` recovered `ns_alpha`, `ns_beta`, `ns_staging`, `ops` RBAC & `system.backup_profiles` 100% bit-identically |
 | **In-RAM PITR & Selective `Range` Restore (DST)** | `150` seeds: `450` WAL archives, `0` disk spill; selective NS read `4,468 / 8,394 B` (`0` full reads) | Bounded RAM queue (`PitrArchiveGap` on timeout/cap), zero NVMe write amplification |
+
+---
+
+## 16. Phase 12 — Unified `ZNW1` Native Binary Wire v1 vs PGv3 & PostgreSQL 17.12 (Dual-VM KVM)
+
+Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-gw`, `Linux 6.8.0`, 4 pinned vCPUs, `host-passthrough`, `virtio-blk cache=none`, 20,000 rows, strict durability, **0 errors across >3.4M ops**, PGv3 completely retired):
+
+| Workload (8s) | PostgreSQL 17.12 | Zenon Old PGv3 / P8 | **Zenon Phase 12 Pure `ZNW1`** | Speedup vs PG17 | Delta vs Old Wire |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`setup` (20k rows bulk INSERT)** | — | `437.3 ms` (P7) | **`342.83 ms`** | — | **`1.28×` faster** |
+| **`point_select` (16c)** | `26,908 QPS` | `76,994 QPS` (`P99 468 µs`) | **`100,749 QPS`** (`P50 145 µs`, **`P99 350 µs`**) | **`3.74×`** | **`+30.9%`** |
+| **`point_select` (64c)** | `52,953 QPS` | — | **`131,663 QPS`** (`P50 420 µs`, `P99 1.84 ms`) | **`2.49×`** | — |
+| **`agg_full` (`COUNT/SUM/MIN/MAX`, 16c)** | `1,893 QPS` | `105,234 QPS` (`P50 142 µs`) | **`111,014 QPS`** (**`P50 120 µs`**) | **`58.6×`** | **`+5.5%`** |
+| **`agg_filtered` (`WHERE val > 500 GROUP BY`, 16c)** | `1,231 QPS` | — | **`20,492 QPS`** (`P50 633 µs`) | **`16.6×`** | — |
+| **`oltp_update` (16c, strict durability)** | `8,000 TPS` | `10,371 TPS` (`P99 2.82 ms`) | **`14,964 TPS`** (**`P50 1.04 ms`, `P99 1.45 ms`**) | **`1.87×`** | **`+44.3%`** (**`1.95×` lower P99**) |
+| **`oltp_update` (64c, strict durability)** | — | `19,675 TPS` (P8 L4) | **`25,439 TPS`** (`P50 2.38 ms`, `P99 4.14 ms`) | — | **`+29.3%`** |
+| **`mixed` (16c: 75% pt / 15% upd / 10% agg)** | `8,417 QPS` (`OLTP P99 25.41 ms`) | `26,474 QPS` (`OLTP P99 4.19 ms`) | **`29,527 QPS`** (**`OLTP P99 3.38 ms`**) | **`3.51×`** (**`7.52×` lower OLTP P99**) | **`+11.5%`** |
+| **Memory Footprint (`VmRSS`)** | — | `99.5 MiB` (P8) | **`77.9 MiB`** (`79,752 kB`) | — | **`-21.6 MiB`** |

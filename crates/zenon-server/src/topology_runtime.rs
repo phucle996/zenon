@@ -11,6 +11,7 @@ use zenon_core::{
     BucketId, ColType, CoreClock, CoreId, LinuxKernelEnv, Lsn, RaftTerm, Result, TableId, TabletId,
     TxId, Value, ZenonError,
 };
+use zenon_identity::ScramClient;
 use zenon_planner::OutputCol;
 use zenon_pool::{
     PoolMode, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager, set_current_thread_lane,
@@ -23,13 +24,19 @@ use zenon_topology::{
     TabletRaftGroup, TabletTopology, TopologyEpoch, TopologyMode, TopologyNet, TopologySnapshot,
     TopologyWatch, decode_peer_frame, encode_peer_frame,
 };
+use zenon_transport::{
+    AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
+    ErrorRespPayload, HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload,
+    PrepareAck, PrepareReq, WireColDesc, WireColType, WireValue, ZNW1_HEADER_SIZE, ZNW1_MAGIC,
+    ZNW1_MAX_FRAME_BYTES, decode_columnar_chunk, decode_row_chunk, decode_znw1_frame,
+    decode_znw1_header_asm, encode_params, encode_znw1_frame,
+};
 use zenon_wal::{CoreWal, WalConfig};
-use zenon_wire::{FormatCode, PROTOCOL_V3_0, ScramClient, decode_param_value};
 use zenon_worker::ExecResult;
 
 use crate::config::{AuthMode, ServerConfig};
-use crate::engine::col_type_from_pg_oid;
 use crate::engine::wal_writer::{ReplyMeta, WriteReply, WriterWake};
+use crate::ingress::ConnHandle;
 
 pub const DATA_TABLET_ID: TabletId = TabletId(1);
 
@@ -995,7 +1002,7 @@ fn open_or_recover_raft_wal(
 
 pub(crate) struct ForwardReq {
     pub(crate) worker_id: usize,
-    pub(crate) handle: zenon_wire::ConnHandle,
+    pub(crate) handle: ConnHandle,
     pub(crate) sql: String,
     pub(crate) params: Vec<Value>,
     pub(crate) meta: ReplyMeta,
@@ -1008,16 +1015,17 @@ pub(crate) struct ForwardedReply {
 }
 
 #[derive(Debug)]
-pub(crate) struct PgForwardConn {
+pub(crate) struct NativeForwardConn {
     addr: SocketAddr,
     stream: TcpStream,
+    next_stream_id: u32,
     healthy: bool,
     tx_clean: bool,
     created_ms: u64,
     last_used_ms: u64,
 }
 
-impl PoolableResource for PgForwardConn {
+impl PoolableResource for NativeForwardConn {
     #[inline]
     fn is_healthy(&self) -> bool {
         self.healthy
@@ -1063,7 +1071,7 @@ struct LeaderKeyTracker {
 impl LeaderKeyTracker {
     fn key_for(
         &mut self,
-        pool: &ZenonPoolManager<PgForwardConn>,
+        pool: &ZenonPoolManager<NativeForwardConn>,
         leader: NodeId,
         snap_epoch: u64,
     ) -> ZenonPoolKey {
@@ -1096,7 +1104,7 @@ pub(crate) fn run_forwarder_thread(
     shutdown: Arc<AtomicBool>,
     watch: TopologyWatch,
     view: Arc<LocalRaftView>,
-    pool: Arc<ZenonPoolManager<PgForwardConn>>,
+    pool: Arc<ZenonPoolManager<NativeForwardConn>>,
     req_rx: mpsc::Receiver<ForwardReq>,
     reply_tx: mpsc::Sender<ForwardedReply>,
     writer_wake: Arc<WriterWake>,
@@ -1161,7 +1169,7 @@ fn forward_with_retries(
     auth: &AuthMode,
     watch: &TopologyWatch,
     view: &LocalRaftView,
-    pool: &ZenonPoolManager<PgForwardConn>,
+    pool: &ZenonPoolManager<NativeForwardConn>,
     key_tracker: &mut LeaderKeyTracker,
     preferred_leader: Option<(NodeId, SocketAddr)>,
     sql: &str,
@@ -1205,11 +1213,12 @@ fn forward_with_retries(
 
         let mut lease = match acquired {
             Some(l) => l,
-            None => match connect_pg_leader(addr, auth) {
+            None => match connect_native_leader(addr, auth) {
                 Ok(stream) => {
-                    let conn = PgForwardConn {
+                    let conn = NativeForwardConn {
                         addr,
                         stream,
+                        next_stream_id: 1,
                         healthy: true,
                         tx_clean: true,
                         created_ms: now_ms,
@@ -1229,7 +1238,9 @@ fn forward_with_retries(
         };
 
         lease.mark_in_tx();
-        match execute_forwarded_pg(&mut lease.stream, sql, params) {
+        let sid = lease.next_stream_id;
+        lease.next_stream_id = if sid == u32::MAX { 1 } else { sid + 1 };
+        match execute_forwarded_native(&mut lease.stream, sid, sql, params) {
             Ok(exec) => {
                 lease.mark_tx_clean();
                 lease.set_release_time_ms(CoreClock::wall_ms());
@@ -1274,7 +1285,66 @@ fn resolve_leader_target(
     Some((leader, addr))
 }
 
-fn connect_pg_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
+fn write_znw1_fwd(
+    stream: &mut TcpStream,
+    stream_id: u32,
+    op: NativeOp,
+    payload: &[u8],
+) -> Result<()> {
+    let hdr = NativeFrameHeader {
+        magic: ZNW1_MAGIC,
+        stream_id,
+        ns_id: FORWARD_POOL_TENANT_ID,
+        op: op as u8,
+        flags: NativeFlags::EOS | NativeFlags::CRC32C,
+        bucket_id: 0,
+        tx_id: 0,
+        payload_len: payload.len() as u32,
+        crc32c: 0,
+    };
+    let mut frame = vec![0u8; ZNW1_HEADER_SIZE + payload.len()];
+    let n = encode_znw1_frame(&hdr, payload, &mut frame)?;
+    stream.write_all(&frame[..n])?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn read_znw1_fwd(stream: &mut TcpStream) -> Result<(NativeFrameHeader, Vec<u8>)> {
+    loop {
+        let mut hdr_buf = [0u8; ZNW1_HEADER_SIZE];
+        stream.read_exact(&mut hdr_buf)?;
+        let hdr = decode_znw1_header_asm(&hdr_buf)
+            .ok_or_else(|| ZenonError::WireProtocol("invalid ZNW1 forward header".into()))?;
+        let frame_len = ZNW1_HEADER_SIZE + (hdr.payload_len as usize);
+        if frame_len > ZNW1_MAX_FRAME_BYTES {
+            return Err(ZenonError::WireProtocol(
+                "ZNW1 forward frame exceeds limit".into(),
+            ));
+        }
+        let mut frame = vec![0u8; frame_len];
+        frame[..ZNW1_HEADER_SIZE].copy_from_slice(&hdr_buf);
+        if hdr.payload_len > 0 {
+            stream.read_exact(&mut frame[ZNW1_HEADER_SIZE..])?;
+        }
+        let (validated, payload) = decode_znw1_frame(&frame)?;
+        if validated.op == NativeOp::TopologyHint as u8 && validated.stream_id == 0 {
+            continue;
+        }
+        return Ok((validated, payload.to_vec()));
+    }
+}
+
+fn map_fwd_error(payload: &[u8]) -> ZenonError {
+    match ErrorRespPayload::decode(payload) {
+        Ok(err) => {
+            let code = std::str::from_utf8(&err.sqlstate).unwrap_or("XX000");
+            error_from_sqlstate(code, err.message)
+        }
+        Err(e) => e,
+    }
+}
+
+fn connect_native_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
     let mut stream = TcpStream::connect_timeout(&addr, FORWARD_CONNECT_TIMEOUT)?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(FORWARD_IO_TIMEOUT))?;
@@ -1287,157 +1357,191 @@ fn connect_pg_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
         AuthMode::Identity { root_password } => ("root", None, Some(root_password.as_str())),
     };
 
-    let mut body = Vec::with_capacity(64);
-    body.extend_from_slice(&PROTOCOL_V3_0.to_be_bytes());
-    body.extend_from_slice(b"user\0");
-    body.extend_from_slice(user.as_bytes());
-    body.push(0);
-    body.extend_from_slice(b"database\0zenon\0\0");
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
-    frame.extend_from_slice(&body);
-    stream.write_all(&frame)?;
+    let hello = HelloReq {
+        client_version: 1,
+        capabilities: 0x0000_0007,
+        user: user.to_owned(),
+        ns_name: String::new(),
+    };
+    let mut hello_buf = Vec::with_capacity(64);
+    hello.encode(&mut hello_buf)?;
+    write_znw1_fwd(&mut stream, 0, NativeOp::Hello, &hello_buf)?;
 
-    let mut scram_client: Option<ScramClient> = None;
+    let (hdr, payload) = read_znw1_fwd(&mut stream)?;
+    if hdr.op == NativeOp::ErrorResp as u8 {
+        return Err(map_fwd_error(&payload));
+    }
+    let ack = HelloAck::decode(&payload)?;
 
-    loop {
-        let (tag, payload) = read_pg_msg(&mut stream)?;
-        match tag {
-            b'R' => {
-                if payload.len() < 4 {
-                    return Err(ZenonError::WireProtocol("truncated auth response".into()));
-                }
-                let code = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                match code {
-                    0 => {}
-                    3 => {
-                        let pw = cleartext_pw.unwrap_or("");
-                        let mut pw_buf = Vec::with_capacity(pw.len() + 1);
-                        pw_buf.extend_from_slice(pw.as_bytes());
-                        pw_buf.push(0);
-                        write_pg_frame(&mut stream, b'p', &pw_buf)?;
-                    }
-                    10 => {
-                        let pw = scram_pw.ok_or_else(|| {
-                            ZenonError::AuthFailed(
-                                "missing SCRAM password for internal leader forwarding".into(),
-                            )
-                        })?;
-                        let (client, init_payload) = ScramClient::start(pw)?;
-                        scram_client = Some(client);
-                        write_pg_frame(&mut stream, b'p', &init_payload)?;
-                    }
-                    11 => {
-                        let srv_first = std::str::from_utf8(&payload[4..]).map_err(|_| {
-                            ZenonError::AuthFailed("invalid UTF-8 in SCRAM server-first".into())
-                        })?;
-                        let client = scram_client.as_mut().ok_or_else(|| {
-                            ZenonError::AuthFailed("unexpected SCRAM continue".into())
-                        })?;
-                        let final_payload = client.handle_server_first(srv_first)?;
-                        write_pg_frame(&mut stream, b'p', &final_payload)?;
-                    }
-                    12 => {
-                        let srv_final = std::str::from_utf8(&payload[4..]).map_err(|_| {
-                            ZenonError::AuthFailed("invalid UTF-8 in SCRAM server-final".into())
-                        })?;
-                        if let Some(client) = scram_client.as_ref() {
-                            client.verify_server_final(srv_final)?;
-                        }
-                    }
-                    _ => {
-                        return Err(ZenonError::AuthFailed(
-                            "unsupported auth mode for internal leader forwarding".into(),
-                        ));
-                    }
-                }
+    match ack.auth_required {
+        AUTH_REQUIRED_NONE | AUTH_REQUIRED_CERT_IDENTITY => Ok(stream),
+        AUTH_REQUIRED_PASSWORD => {
+            let pw = cleartext_pw.unwrap_or("");
+            write_znw1_fwd(&mut stream, 0, NativeOp::AuthPassword, pw.as_bytes())?;
+            let (ahdr, apayload) = read_znw1_fwd(&mut stream)?;
+            if ahdr.op == NativeOp::ErrorResp as u8 {
+                return Err(map_fwd_error(&apayload));
             }
-            b'E' => {
-                let msg = extract_pg_error_field(&payload, b'M');
-                return Err(ZenonError::AuthFailed(msg));
-            }
-            b'Z' => return Ok(stream),
-            _ => {}
+            Ok(stream)
         }
+        AUTH_REQUIRED_SCRAM => {
+            let pw = scram_pw.ok_or_else(|| {
+                ZenonError::AuthFailed(
+                    "missing SCRAM password for internal leader forwarding".into(),
+                )
+            })?;
+            let (mut scram, init_payload) = ScramClient::start(pw)?;
+            write_znw1_fwd(&mut stream, 0, NativeOp::AuthScramStart, &init_payload)?;
+
+            let (h1, p1) = read_znw1_fwd(&mut stream)?;
+            if h1.op == NativeOp::ErrorResp as u8 {
+                return Err(map_fwd_error(&p1));
+            }
+            let srv_first = std::str::from_utf8(&p1).map_err(|_| {
+                ZenonError::AuthFailed("invalid UTF-8 in SCRAM server-first".into())
+            })?;
+            let client_final = scram.handle_server_first(srv_first)?;
+            write_znw1_fwd(&mut stream, 0, NativeOp::AuthScramContinue, &client_final)?;
+
+            let (h2, p2) = read_znw1_fwd(&mut stream)?;
+            if h2.op == NativeOp::ErrorResp as u8 {
+                return Err(map_fwd_error(&p2));
+            }
+            if h2.op == NativeOp::OkAck as u8
+                && let Ok(ok_ack) = OkAckPayload::decode(&p2)
+                && ok_ack.tag.starts_with("v=")
+            {
+                scram.verify_server_final(&ok_ack.tag)?;
+            }
+            Ok(stream)
+        }
+        _ => Err(ZenonError::AuthFailed(
+            "unsupported auth mode for internal leader forwarding".into(),
+        )),
     }
 }
 
-fn execute_forwarded_pg(stream: &mut TcpStream, sql: &str, params: &[Value]) -> Result<ExecResult> {
-    if params.is_empty() {
-        let mut payload = Vec::with_capacity(sql.len() + 1);
-        payload.extend_from_slice(sql.as_bytes());
-        payload.push(0);
-        write_pg_frame(stream, b'Q', &payload)?;
-    } else {
-        let mut buf = Vec::with_capacity(sql.len() + 128);
-        let mut parse = Vec::with_capacity(sql.len() + 4);
-        parse.push(0);
-        parse.extend_from_slice(sql.as_bytes());
-        parse.push(0);
-        parse.extend_from_slice(&0u16.to_be_bytes());
-        push_pg_frame(&mut buf, b'P', &parse);
+fn value_to_wire(val: &Value) -> WireValue {
+    match val {
+        Value::Null => WireValue::Null,
+        Value::Bool(b) => WireValue::Bool(*b),
+        Value::Int32(v) => WireValue::Int64(i64::from(*v)),
+        Value::Int64(v) => WireValue::Int64(*v),
+        Value::Float64(v) => WireValue::Float64(*v),
+        Value::Text(s) => WireValue::Text(s.clone()),
+        Value::Bytes(b) => WireValue::Bytes(b.clone()),
+        Value::Timestamp(t) => WireValue::Timestamp(*t),
+        Value::Uuid(u) => WireValue::Bytes(u.to_vec()),
+        Value::Jsonb(j) => WireValue::Bytes(j.clone()),
+    }
+}
 
-        let mut bind = Vec::with_capacity(64);
-        bind.push(0);
-        bind.push(0);
-        bind.extend_from_slice(&0u16.to_be_bytes());
-        bind.extend_from_slice(&(params.len() as u16).to_be_bytes());
-        for p in params {
-            match p.to_pg_text() {
-                None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
-                Some(txt) => {
-                    bind.extend_from_slice(&(txt.len() as i32).to_be_bytes());
-                    bind.extend_from_slice(txt.as_bytes());
-                }
-            }
+fn wire_to_value(val: WireValue) -> Value {
+    match val {
+        WireValue::Null => Value::Null,
+        WireValue::Bool(b) => Value::Bool(b),
+        WireValue::Int64(v) => Value::Int64(v),
+        WireValue::Float64(v) => Value::Float64(v),
+        WireValue::Text(s) => Value::Text(s),
+        WireValue::Bytes(b) => Value::Bytes(b),
+        WireValue::Timestamp(t) => Value::Timestamp(t),
+    }
+}
+
+fn wire_col_type_to_core(t: WireColType) -> ColType {
+    match t {
+        WireColType::Bool => ColType::Bool,
+        WireColType::Int64 => ColType::Int64,
+        WireColType::Float64 => ColType::Float64,
+        WireColType::Text | WireColType::Null => ColType::Text,
+        WireColType::Bytes => ColType::Bytes,
+        WireColType::Timestamp => ColType::Timestamp,
+    }
+}
+
+fn execute_forwarded_native(
+    stream: &mut TcpStream,
+    stream_id: u32,
+    sql: &str,
+    params: &[Value],
+) -> Result<ExecResult> {
+    if params.is_empty() {
+        write_znw1_fwd(stream, stream_id, NativeOp::Query, sql.as_bytes())?;
+    } else {
+        let req = PrepareReq {
+            sql: sql.to_owned(),
+        };
+        let mut pbuf = Vec::with_capacity(sql.len() + 8);
+        req.encode(&mut pbuf)?;
+        write_znw1_fwd(stream, stream_id, NativeOp::Prepare, &pbuf)?;
+        let (phdr, ppayload) = read_znw1_fwd(stream)?;
+        if phdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_fwd_error(&ppayload));
         }
-        bind.extend_from_slice(&0u16.to_be_bytes());
-        push_pg_frame(&mut buf, b'B', &bind);
-        push_pg_frame(&mut buf, b'D', &[b'P', 0]);
-        push_pg_frame(&mut buf, b'E', &[0, 0, 0, 0, 0]);
-        push_pg_frame(&mut buf, b'S', &[]);
-        stream.write_all(&buf)?;
+        let prep_ack = PrepareAck::decode(&ppayload)?;
+
+        let wire_params: Vec<WireValue> = params.iter().map(value_to_wire).collect();
+        let mut ebuf = Vec::with_capacity(64);
+        ebuf.extend_from_slice(&prep_ack.stmt_id.to_le_bytes());
+        encode_params(&wire_params, &mut ebuf)?;
+        write_znw1_fwd(stream, stream_id, NativeOp::ExecPrepared, &ebuf)?;
     }
 
-    let mut columns: Vec<OutputCol> = Vec::new();
+    let mut wire_cols: Vec<WireColDesc> = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut rows_affected = 0u64;
     let mut command_tag = String::new();
-    let mut error: Option<(String, String)> = None;
 
     loop {
-        let (tag, body) = read_pg_msg(stream)?;
-        match tag {
-            b'T' => {
-                columns = parse_row_description(&body)?;
-            }
-            b'D' => {
-                rows.push(parse_data_row(&body, &columns)?);
-            }
-            b'C' => {
-                let s = std::str::from_utf8(body.strip_suffix(&[0]).unwrap_or(&body))
-                    .unwrap_or("")
-                    .to_owned();
-                command_tag = s;
-            }
-            b'E' => {
-                let code = extract_pg_error_field(&body, b'C');
-                let msg = extract_pg_error_field(&body, b'M');
-                error = Some((code, msg));
-            }
-            b'Z' => break,
-            _ => {}
+        let (hdr, payload) = read_znw1_fwd(stream)?;
+        if hdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_fwd_error(&payload));
         }
+        if hdr.op == NativeOp::OkAck as u8 {
+            if !payload.is_empty() {
+                let ack = OkAckPayload::decode(&payload)?;
+                rows_affected = ack.rows_affected;
+                command_tag = ack.tag;
+            }
+            break;
+        }
+        if hdr.op == NativeOp::ChunkData as u8 {
+            let hint = if wire_cols.is_empty() {
+                None
+            } else {
+                Some(wire_cols.as_slice())
+            };
+            let (cols, chunk_rows) = if (hdr.flags & NativeFlags::COLUMNAR) != 0 {
+                decode_columnar_chunk(&payload, hint)?
+            } else {
+                decode_row_chunk(&payload, hint)?
+            };
+            if wire_cols.is_empty() && !cols.is_empty() {
+                wire_cols = cols;
+            }
+            for r in chunk_rows {
+                rows.push(r.into_iter().map(wire_to_value).collect());
+            }
+            if (hdr.flags & NativeFlags::EOS) != 0 {
+                rows_affected = rows.len() as u64;
+                command_tag = format!("SELECT {rows_affected}");
+                break;
+            }
+            continue;
+        }
+        return Err(ZenonError::WireProtocol(format!(
+            "unexpected op {} in forwarded ZNW1 reply",
+            hdr.op
+        )));
     }
 
-    if let Some((code, msg)) = error {
-        return Err(error_from_sqlstate(&code, msg));
-    }
-
-    let rows_affected = command_tag
-        .split_whitespace()
-        .last()
-        .and_then(|t| t.parse::<u64>().ok())
-        .unwrap_or(rows.len() as u64);
+    let columns: Vec<OutputCol> = wire_cols
+        .into_iter()
+        .map(|c| OutputCol {
+            name: c.name,
+            col_type: wire_col_type_to_core(c.col_type),
+        })
+        .collect();
 
     Ok(ExecResult {
         columns,
@@ -1446,107 +1550,6 @@ fn execute_forwarded_pg(stream: &mut TcpStream, sql: &str, params: &[Value]) -> 
         command_tag,
         batches_yielded: 0,
     })
-}
-
-fn push_pg_frame(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&((4 + payload.len()) as i32).to_be_bytes());
-    out.extend_from_slice(payload);
-}
-
-fn write_pg_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> Result<()> {
-    let mut out = Vec::with_capacity(5 + payload.len());
-    push_pg_frame(&mut out, tag, payload);
-    stream.write_all(&out)?;
-    Ok(())
-}
-
-fn read_pg_msg(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 5];
-    stream.read_exact(&mut hdr)?;
-    let tag = hdr[0];
-    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
-    if len < 4 {
-        return Err(ZenonError::WireProtocol("invalid pg frame length".into()));
-    }
-    let mut body = vec![0u8; (len - 4) as usize];
-    if !body.is_empty() {
-        stream.read_exact(&mut body)?;
-    }
-    Ok((tag, body))
-}
-
-fn parse_row_description(body: &[u8]) -> Result<Vec<OutputCol>> {
-    if body.len() < 2 {
-        return Ok(Vec::new());
-    }
-    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
-    let mut pos = 2usize;
-    let mut cols = Vec::with_capacity(count);
-    for _ in 0..count {
-        let start = pos;
-        while pos < body.len() && body[pos] != 0 {
-            pos += 1;
-        }
-        let name = String::from_utf8_lossy(&body[start..pos]).into_owned();
-        pos += 1;
-        if pos + 18 > body.len() {
-            return Err(ZenonError::WireProtocol("truncated RowDescription".into()));
-        }
-        let oid = u32::from_be_bytes([body[pos + 6], body[pos + 7], body[pos + 8], body[pos + 9]]);
-        pos += 18;
-        cols.push(OutputCol {
-            name,
-            col_type: col_type_from_pg_oid(oid),
-        });
-    }
-    Ok(cols)
-}
-
-fn parse_data_row(body: &[u8], cols: &[OutputCol]) -> Result<Vec<Value>> {
-    if body.len() < 2 {
-        return Ok(Vec::new());
-    }
-    let count = i16::from_be_bytes([body[0], body[1]]) as usize;
-    let mut pos = 2usize;
-    let mut row = Vec::with_capacity(count);
-    for i in 0..count {
-        if pos + 4 > body.len() {
-            return Err(ZenonError::WireProtocol("truncated DataRow".into()));
-        }
-        let len = i32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
-        pos += 4;
-        let col_type = cols.get(i).map_or(ColType::Text, |c| c.col_type);
-        if len < 0 {
-            row.push(Value::Null);
-        } else {
-            let end = pos + len as usize;
-            if end > body.len() {
-                return Err(ZenonError::WireProtocol("truncated DataRow field".into()));
-            }
-            let val = decode_param_value(Some(&body[pos..end]), col_type, FormatCode::Text)?;
-            row.push(val);
-            pos = end;
-        }
-    }
-    Ok(row)
-}
-
-fn extract_pg_error_field(body: &[u8], code: u8) -> String {
-    let mut pos = 0usize;
-    while pos < body.len() && body[pos] != 0 {
-        let ftype = body[pos];
-        pos += 1;
-        let start = pos;
-        while pos < body.len() && body[pos] != 0 {
-            pos += 1;
-        }
-        if ftype == code {
-            return String::from_utf8_lossy(&body[start..pos]).into_owned();
-        }
-        pos += 1;
-    }
-    String::new()
 }
 
 fn error_from_sqlstate(code: &str, msg: String) -> ZenonError {

@@ -202,3 +202,16 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-server` E2E (`e2e_backup_snapshot`)** | `+3` | Local CoW snapshot/rollback/clone isolation; `ns_0` `BACKUP_ADMIN` profile + redacted `system.backup_profiles` + 4-core `ZBK1` backup/verify/tamper-reject + total-wipe bare-metal offline DR restore; zero-SDK S3 Multipart backup + online selective single-NS `Range` restore with zero disruption to sibling namespace | **3/3 PASS** |
 | **`zenon-sim` Theorem 18 (`phase11_backup_snapshot_dst`)** | `+2` | **260 tamper/swap/wrong-key fuzz cases** (`200` `ZBK1` + `60` `ZBP1`, `0` panics, 100% rejection, live target dir untouched), incremental `13`-chunk reuse & selective `Range` (`4,468/8,394 B`, `0` full reads), **150-seed In-RAM PITR chaos + CoW snapshot DST** (`450` WAL archives, `672` timeout + `1,728` RAM-cap `PitrArchiveGap`s, `0` disk spill) | **2/2 PASS** (`0.16s`) |
 | **Workspace Total (16 Crates)** | **`158`** | **3,180+ DST/security/DER/manifest/TOML/namespace/backup fuzz cases** + **360 Hot-vs-Cold checks** + **18 Formal Theorems** | **158/158 PASS**, **0 warnings** |
+
+---
+
+## Phase 12 Verification Addendum (Unified `ZNW1` Native Binary Wire v1, PGv3 Retirement & Standalone `/sdk` Polyglot FFI)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-transport` (`native/`)** | `+3` | 32B zero-padding `NativeFrameHeader` (`encode_znw1_header_asm` 19 insns on kTLS fast path / inline `crc32q`, `decode_znw1_header_asm` 29 insns), Row Binary vs PAX-native `FLAG_COLUMNAR` (`decode_znw1_i64_col_sum_asm` dual-acc AVX2 `2x vpaddq`, 0 bounds), all 18 `NativeOp` control codecs | **10/10 PASS** |
+| **`zenon-identity` (`scram.rs`)** | `+1` | Protocol-agnostic RFC 5802 SCRAM-SHA-256 (`ScramServer` / `ScramClient`) moved out of retired `zenon-wire` | **12/12 PASS** |
+| **`zenon-server` Pure-`ZNW1` E2E (8 suites)** | `20` | Retired `crates/zenon-wire/`, `pgwire.rs`, `l4.rs`; unified `zenond` onto single `ZNW1` port (`listen`) & `ALPN = "zenon-native/1"`; migrated all 8 E2E suites (`e2e_native_wire`, `e2e_identity`, `e2e_tls`, `e2e_topology`, `e2e_logistics_pax`, `e2e_config_uds_ctl`, `e2e_namespaces`, `e2e_backup_snapshot`) | **20/20 PASS** |
+| **`zenon-sim` Theorem 19 (`phase12_native_wire_dst`)** | `+2` | **300 `ZNW1` header/frame/codec tamper & truncation fuzz cases** (`0` panics, 100% rejection) + **200-seed Row-vs-Columnar DST** (`6,297` rows, `23,831` cells bit-identical) | **2/2 PASS** (`0.02s`) |
+| **Standalone `/sdk` Workspace (`sdk/Cargo.toml`)** | `+2` + **3 live lang E2E** | `sdk/rust` (`zenon-client` w/ `zenon-pool` + `kTLS`), `sdk/ffi` (`libzenon.so` `4.5 MiB`, 26 `zenon_*` C-ABI symbols, zero-copy `32 KiB` batch pointer), plus **live E2E verified against `zenond`** in **C11 (`gcc -Werror`)**, **Python 3 (`ctypes`)**, and **Go (`cgo`)** | **100% PASS** |
+| **Combined Total (15 Server Crates + 2 SDK Crates)** | **`158`** | **3,680+ DST/security/fuzz cases** + **360 Hot-vs-Cold checks** + **19 Formal Theorems** + **PGv3 Retired** | **158/158 PASS**, **0 warnings** |

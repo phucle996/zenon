@@ -204,7 +204,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.ns_ram_bytes.insert(ns_id.0, restored_ram);
         self.ns_mgr.record_ram_usage(ns_id.0, restored_ram);
         self.catalog.epoch += 1;
-        self.row_desc_cache.clear();
         self.persist_namespace_catalog(ns_id.0)?;
         self.persist_catalog()?;
         Ok(restored_gen)
@@ -559,7 +558,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.ensure_namespace_active(mounted_ns)?;
         let _ = self.seal_namespace_pax(mounted_ns)?;
         self.catalog.epoch += 1;
-        self.row_desc_cache.clear();
         self.persist_catalog()?;
         Ok(mounted_ns)
     }

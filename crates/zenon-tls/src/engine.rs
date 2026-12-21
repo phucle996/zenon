@@ -21,6 +21,7 @@ use crate::x509::{CertSerial, parse_peer_cert_der};
 
 pub const ALPN_POSTGRESQL: &[u8] = b"postgresql";
 pub const ALPN_ZENON_L4: &[u8] = b"zenon-l4/1";
+pub const ALPN_ZENON_NATIVE: &[u8] = b"zenon-native/1";
 pub const ALPN_ZENON_PEER: &[u8] = b"zenon-peer/1";
 
 static SIGHUP_PENDING: AtomicBool = AtomicBool::new(false);

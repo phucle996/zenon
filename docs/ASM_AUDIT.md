@@ -1112,3 +1112,93 @@ _RNvNtCsjsf2lCmsSLH_12zenon_backup6format25nt_stage_backup_chunk_asm:
 
 ### Audit Note (`zenon-core/src/nt_copy.rs` Retired)
 - Removed centralized `nt_copy.rs` from `zenon-core`; each write-once workflow owner (`zenon-wal/src/ring_wal.rs` and `zenon-backup/src/format.rs`) owns its own inline AVX2 `vmovntdq` + `sfence`, eliminating the cross-crate GOT call cleanly.
+
+---
+
+## Phase 12 — Zenon Native Binary Wire v1 (`ZNW1`) & Zero-Copy Columnar Chunk x86-64-v3 ASM Audit
+
+### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-transport --release --lib -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_transport-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Stack Bytes | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :--- | :--- |
+| `zenon-transport` | `native::header::encode_znw1_header_asm` | 53 *(19 on kTLS fast path)* | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `testb $8, %r8b; je` (skips CRC32C on kTLS) + inline **4x `crc32q`** + **5x `crc32b`** | **PASS** (0B stack, 0 alloc, 0 `div`, 0 `lock`, kTLS CRC skip + inline `crc32q`) |
+| `zenon-transport` | `native::header::decode_znw1_header_asm` | 29 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | `cmpl $1515083569`, `cmpb $17` (`op 1..=18`), `cmpl $32736` (`payload <= 32,736`) | **PASS** (29-insn leaf fn, 0B stack, 0 alloc, 0 `div`, 0 `lock`, 0 bounds) |
+| `zenon-transport` | `native::rows::decode_znw1_chunk_meta_asm` | 16 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | Packed 64-bit register return (`%rax`) | **PASS** (16-insn leaf fn, 0B stack, 0 alloc, 0 `div`, 0 `lock`, 0 bounds) |
+| `zenon-transport` | `native::rows::decode_znw1_i64_col_sum_asm` *(post-fix)* | 160 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | **Memory-fused dual-acc AVX2 `2x vpaddq` (8× `i64`/iter = 64B/iter)**, `0` GOT calls, `0` panic stubs | **PASS** (AVX2 `vpaddq`, 0 alloc, 0 `div`, 0 `lock`, 0 spill, 0 bounds) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions across all 4 symbols.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `encode_znw1_header_asm` (53 insns total / 19 insns on kTLS `FLAG_CRC32C == 0` fast path, 0B stack)
+```asm
+	movl	%edx, 24(%rcx)             # payload_len
+	xorl	%eax, %eax                 # csum = 0
+	testb	$8, %r8b                   # NativeFlags::CRC32C (1 << 3)
+	je	.LBB83_8                       # kTLS fast path -> skip CRC32C completely!
+	...
+	movl	$4294967295, %eax
+	crc32q	(%rcx), %rax               # header [0..8]
+	crc32q	8(%rcx), %rax              # header [8..16]
+	crc32q	%rdi, %rax                 # header [16..24] (tx_id from reg)
+	crc32b	%dl, %eax                  # header [24..28] (payload_len from reg)
+	crc32b	%r10b, %eax
+	crc32b	%r9b, %eax
+	crc32b	%r8b, %eax
+	...
+.LBB83_3:
+	crc32q	(%rsi,%r8), %rax           # payload 8B/iter
+	addq	$8, %r8
+	cmpq	%r8, %rdi
+	jne	.LBB83_3
+	...
+.LBB83_8:
+	movl	%eax, 28(%rcx)
+	retq
+```
+
+#### `decode_znw1_header_asm` (29 insns, 0B stack) & `decode_znw1_chunk_meta_asm` (16 insns, 0B stack)
+```asm
+decode_znw1_header_asm:                # magic + op 1..=18 + payload_len <= 32,736
+	movq	%rdi, %rax
+	cmpl	$1515083569, (%rsi)        # ZNW1_MAGIC (0x5A4E_5731)
+	jne	.LBB82_4
+	movzbl	12(%rsi), %ecx
+	leal	-1(%rcx), %edx
+	cmpb	$17, %dl                   # op in 1..=18
+	ja	.LBB82_4
+	movl	24(%rsi), %edx
+	cmpl	$32736, %edx               # payload_len <= ZNW1_MAX_PAYLOAD (32,736)
+	jbe	.LBB82_6
+
+decode_znw1_chunk_meta_asm:            # 16 insns, packs Option<(u16, u32, bool)> into %rax
+	movabsq	$562949953421312, %rax     # None discriminant (2 << 48)
+	cmpq	$7, %rsi
+	jb	.LBB76_3
+	movzbl	6(%rdi), %ecx
+	cmpb	$1, %cl
+	ja	.LBB76_3
+	movl	2(%rdi), %edx              # row_count
+	movzwl	(%rdi), %esi               # col_count
+	shlq	$32, %rsi
+	xorl	%eax, %eax
+	cmpb	$1, %cl
+	sete	%al
+	shlq	$48, %rax
+	orq	%rdx, %rax
+	orq	%rsi, %rax
+.LBB76_3:
+	retq
+```
+
+### Phase 12 Post-Audit Optimization Resolved (`crates/zenon-transport/src/native/rows.rs`)
+- **P12-1 & P12-2 Fixed & Re-Verified (`audit_asm.py`):** Replaced scalar loop with explicit AVX2 dual-accumulator `sum_i64_le_avx2` + shared `#[inline(always)]` `parse_chunk_meta` + `.get()` bounds-safe indexing -> emitted **`vpaddq -32(%rax,%rsi), %ymm1, %ymm1` + `vpaddq (%rax,%rsi), %ymm0, %ymm0`** (8× `i64`/iter), **`0` GOT calls**, **`0` `panic_bounds_check` stubs**, **`0` spills**, **`0` allocs**!

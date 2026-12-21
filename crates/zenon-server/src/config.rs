@@ -5,12 +5,10 @@ use std::time::Duration;
 
 use zenon_config::ZenonConfig;
 use zenon_core::{BootstrapHardwareProfile, Result, ZenonError};
-use zenon_tls::{
-    ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths,
-};
+use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
+use zenon_tls::{ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths};
 use zenon_topology::{FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode};
 use zenon_wal::WalConfig;
-use zenon_wire::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials, TenantLimits};
 
 use crate::topology_runtime::PeerSpec;
 
@@ -42,18 +40,14 @@ impl AuthMode {
 #[derive(Clone)]
 pub struct ServerConfig {
     pub listen_addr: SocketAddr,
-    pub l4_listen_addr: Option<SocketAddr>,
     pub data_dir: PathBuf,
     pub cores: usize,
     pub auth: AuthMode,
-    pub tls_config: Option<Arc<rustls::ServerConfig>>,
-    pub l4_tls: Option<Arc<TlsEngine>>,
+    pub client_tls: Option<Arc<TlsEngine>>,
     pub peer_tls: Option<Arc<TlsEngine>>,
-    pub pg_tls: Option<Arc<TlsEngine>>,
     pub uds_socket: Option<PathBuf>,
     pub admin_addr: Option<SocketAddr>,
     pub wal_config: WalConfig,
-    pub tenant_limits: TenantLimits,
     pub max_slab_conns: usize,
     pub seal_threshold: usize,
     pub shadow_interval: Duration,
@@ -73,18 +67,14 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen_addr: "127.0.0.1:5432".parse().unwrap(),
-            l4_listen_addr: None,
             data_dir: PathBuf::from("./zenon_data"),
             cores: 1,
             auth: AuthMode::Trust,
-            tls_config: None,
-            l4_tls: None,
+            client_tls: None,
             peer_tls: None,
-            pg_tls: None,
             uds_socket: None,
             admin_addr: None,
             wal_config: WalConfig::default(),
-            tenant_limits: TenantLimits::default(),
             max_slab_conns: 1024,
             seal_threshold: 4096,
             shadow_interval: Duration::from_secs(2),
@@ -108,19 +98,9 @@ impl ServerConfig {
 
         let listen_addr = cfg
             .transport
-            .pg_listen
+            .listen
             .parse::<SocketAddr>()
-            .map_err(|e| ZenonError::InvalidArg(format!("invalid transport.pg_listen: {e}")))?;
-        let l4_listen_addr = cfg
-            .transport
-            .l4_listen
-            .as_deref()
-            .map(|s| {
-                s.parse::<SocketAddr>().map_err(|e| {
-                    ZenonError::InvalidArg(format!("invalid transport.l4_listen: {e}"))
-                })
-            })
-            .transpose()?;
+            .map_err(|e| ZenonError::InvalidArg(format!("invalid transport.listen: {e}")))?;
         let admin_addr = cfg
             .node
             .admin_http
@@ -225,7 +205,7 @@ impl ServerConfig {
             _ => ClientAuthMode::None,
         };
 
-        let (l4_tls, pg_tls) = match (&cfg.tls.cert_path, &cfg.tls.key_path) {
+        let client_tls = match (&cfg.tls.cert_path, &cfg.tls.key_path) {
             (Some(cert_path), Some(key_path)) => {
                 let paths = TlsFilePaths {
                     cert_path: cert_path.clone(),
@@ -233,21 +213,15 @@ impl ServerConfig {
                     client_ca_path: cfg.tls.client_ca_path.clone(),
                     peer_ca_path: None,
                 };
-                let l4_eng = TlsEngine::from_files(
-                    paths.clone(),
-                    client_auth,
-                    vec![ALPN_ZENON_L4.to_vec()],
-                    enable_ktls,
-                )?;
-                let pg_eng = TlsEngine::from_files(
+                let eng = TlsEngine::from_files(
                     paths,
                     client_auth,
-                    vec![ALPN_POSTGRESQL.to_vec()],
+                    vec![ALPN_ZENON_NATIVE.to_vec()],
                     enable_ktls,
                 )?;
-                (Some(Arc::new(l4_eng)), Some(Arc::new(pg_eng)))
+                Some(Arc::new(eng))
             }
-            _ => (None, None),
+            _ => None,
         };
 
         let peer_tls = match (
@@ -281,18 +255,14 @@ impl ServerConfig {
 
         Ok(Self {
             listen_addr,
-            l4_listen_addr,
             data_dir: cfg.node.data_dir.clone(),
             cores: hw.cpu.frontline_cores.len().max(1),
             auth,
-            tls_config: None,
-            l4_tls,
+            client_tls,
             peer_tls,
-            pg_tls,
             uds_socket: Some(cfg.effective_uds_socket()),
             admin_addr,
             wal_config,
-            tenant_limits: TenantLimits::default(),
             max_slab_conns: cfg.transport.max_conns,
             seal_threshold: cfg.storage.seal_threshold,
             shadow_interval: Duration::from_millis(cfg.storage.logistics_interval_ms),

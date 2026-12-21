@@ -8,24 +8,17 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use zenon_core::{Result, ZenonError};
 
-use crate::codec::{
-    encode_auth_cleartext, encode_auth_ok, encode_auth_sasl, encode_auth_sasl_continue,
-    encode_auth_sasl_final,
-};
+pub use crate::auth::DEFAULT_SCRAM_ITERATIONS;
+use crate::auth::{ScramCredentialRecord, ct_eq_32};
 
 pub const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
-pub const DEFAULT_SCRAM_ITERATIONS: u32 = 4096;
 
 #[inline]
-fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
-    if a.len() != 32 {
+fn ct_eq_slice_32(a: &[u8], b: &[u8; 32]) -> bool {
+    let Ok(arr): std::result::Result<&[u8; 32], _> = a.try_into() else {
         return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
+    };
+    ct_eq_32(arr, b)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +53,9 @@ impl ScramCredentials {
         let server_key_tag = hmac::sign(&sp_key, b"Server Key");
         let stored_key_digest = digest(&SHA256, client_key.as_ref());
 
+        salted_password.fill(0);
+        std::hint::black_box(&salted_password);
+
         let mut stored_key = [0u8; 32];
         stored_key.copy_from_slice(stored_key_digest.as_ref());
         let mut server_key = [0u8; 32];
@@ -81,7 +77,7 @@ impl ScramCredentials {
         Self::from_password(password, &salt, iterations)
     }
 
-    pub fn from_identity_record(rec: &zenon_identity::ScramCredentialRecord) -> Self {
+    pub fn from_identity_record(rec: &ScramCredentialRecord) -> Self {
         Self {
             salt: rec.salt.to_vec(),
             iterations: rec.iterations,
@@ -89,19 +85,6 @@ impl ScramCredentials {
             server_key: rec.server_key,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthCredential {
-    Trust,
-    Cleartext(String),
-    ScramSha256(ScramCredentials),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthOutcome {
-    Continue,
-    Authenticated,
 }
 
 #[derive(Debug, Clone)]
@@ -130,57 +113,43 @@ impl ScramServer {
         }
     }
 
-    pub fn write_initial_challenge(out: &mut Vec<u8>) {
-        encode_auth_sasl(&[SCRAM_MECHANISM], out);
-    }
-
-    pub fn handle_message(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<AuthOutcome> {
-        match &self.stage {
-            ScramStage::AwaitClientFirst => {
-                self.handle_client_first(payload, out)?;
-                Ok(AuthOutcome::Continue)
-            }
-            ScramStage::AwaitClientFinal { .. } => {
-                self.handle_client_final(payload, out)?;
-                Ok(AuthOutcome::Authenticated)
-            }
-            ScramStage::Done => Err(ZenonError::WireProtocol(
-                "unexpected SCRAM message after completion".into(),
-            )),
-        }
-    }
-
-    fn handle_client_first(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
-        let mech_end = payload
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or_else(|| ZenonError::AuthFailed("missing SASL mechanism terminator".into()))?;
-        let mech = std::str::from_utf8(&payload[..mech_end])
-            .map_err(|_| ZenonError::AuthFailed("invalid UTF-8 SASL mechanism".into()))?;
-        if mech != SCRAM_MECHANISM {
-            return Err(ZenonError::AuthFailed(format!(
-                "unsupported SASL mechanism: {mech}"
-            )));
-        }
-
-        let len_start = mech_end + 1;
-        if len_start + 4 > payload.len() {
-            return Err(ZenonError::AuthFailed(
-                "truncated SASLInitialResponse length".into(),
+    pub fn handle_client_first(&mut self, payload: &[u8]) -> Result<String> {
+        if !matches!(self.stage, ScramStage::AwaitClientFirst) {
+            return Err(ZenonError::WireProtocol(
+                "unexpected SCRAM client-first message".into(),
             ));
         }
-        let resp_len = i32::from_be_bytes([
-            payload[len_start],
-            payload[len_start + 1],
-            payload[len_start + 2],
-            payload[len_start + 3],
-        ]);
-        let body = &payload[len_start + 4..];
-        if resp_len < 0 || body.len() != resp_len as usize {
-            return Err(ZenonError::AuthFailed(
-                "invalid SASLInitialResponse payload length".into(),
-            ));
-        }
+
+        let body = if let Some(mech_end) = payload.iter().position(|&b| b == 0) {
+            let mech = std::str::from_utf8(&payload[..mech_end])
+                .map_err(|_| ZenonError::AuthFailed("invalid UTF-8 SASL mechanism".into()))?;
+            if mech != SCRAM_MECHANISM {
+                return Err(ZenonError::AuthFailed(format!(
+                    "unsupported SASL mechanism: {mech}"
+                )));
+            }
+            let len_start = mech_end + 1;
+            if len_start + 4 > payload.len() {
+                return Err(ZenonError::AuthFailed(
+                    "truncated SASLInitialResponse length".into(),
+                ));
+            }
+            let resp_len = i32::from_be_bytes([
+                payload[len_start],
+                payload[len_start + 1],
+                payload[len_start + 2],
+                payload[len_start + 3],
+            ]);
+            let inner = &payload[len_start + 4..];
+            if resp_len < 0 || inner.len() != resp_len as usize {
+                return Err(ZenonError::AuthFailed(
+                    "invalid SASLInitialResponse payload length".into(),
+                ));
+            }
+            inner
+        } else {
+            payload
+        };
 
         let client_first = std::str::from_utf8(body)
             .map_err(|_| ZenonError::AuthFailed("invalid UTF-8 client-first-message".into()))?;
@@ -228,18 +197,16 @@ impl ScramServer {
             self.creds.iterations
         );
 
-        encode_auth_sasl_continue(server_first.as_bytes(), out);
-
         self.stage = ScramStage::AwaitClientFinal {
             gs2_header: gs2_header.to_owned(),
             client_first_bare: client_first_bare.to_owned(),
             combined_nonce,
-            server_first,
+            server_first: server_first.clone(),
         };
-        Ok(())
+        Ok(server_first)
     }
 
-    fn handle_client_final(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    pub fn handle_client_final(&mut self, payload: &[u8]) -> Result<String> {
         let ScramStage::AwaitClientFinal {
             gs2_header,
             client_first_bare,
@@ -295,7 +262,7 @@ impl ScramServer {
             *dst = p ^ s;
         }
         let recovered_stored_key = digest(&SHA256, &client_key);
-        if !ct_eq_32(recovered_stored_key.as_ref(), &self.creds.stored_key) {
+        if !ct_eq_slice_32(recovered_stored_key.as_ref(), &self.creds.stored_key) {
             return Err(ZenonError::AuthFailed(
                 "SCRAM-SHA-256 authentication failed".into(),
             ));
@@ -305,69 +272,8 @@ impl ScramServer {
         let server_sig = hmac::sign(&srv_hmac, auth_message.as_bytes());
         let server_final = format!("v={}", B64.encode(server_sig.as_ref()));
 
-        encode_auth_sasl_final(server_final.as_bytes(), out);
-        encode_auth_ok(out);
         self.stage = ScramStage::Done;
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub enum AuthSession {
-    #[default]
-    Done,
-    AwaitCleartext {
-        expected: String,
-    },
-    Scram(ScramServer),
-}
-
-impl AuthSession {
-    pub fn start(cred: AuthCredential, out: &mut Vec<u8>) -> (Self, AuthOutcome) {
-        match cred {
-            AuthCredential::Trust => {
-                encode_auth_ok(out);
-                (Self::Done, AuthOutcome::Authenticated)
-            }
-            AuthCredential::Cleartext(expected) => {
-                encode_auth_cleartext(out);
-                (Self::AwaitCleartext { expected }, AuthOutcome::Continue)
-            }
-            AuthCredential::ScramSha256(creds) => {
-                ScramServer::write_initial_challenge(out);
-                (Self::Scram(ScramServer::new(creds)), AuthOutcome::Continue)
-            }
-        }
-    }
-
-    pub fn handle_password(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<AuthOutcome> {
-        match self {
-            Self::Done => Err(ZenonError::WireProtocol(
-                "unexpected password message when already authenticated".into(),
-            )),
-            Self::AwaitCleartext { expected } => {
-                let raw = payload.strip_suffix(&[0]).unwrap_or(payload);
-                let got_hash = digest(&SHA256, raw);
-                let exp_hash = digest(&SHA256, expected.as_bytes());
-                let mut exp_arr = [0u8; 32];
-                exp_arr.copy_from_slice(exp_hash.as_ref());
-                if !ct_eq_32(got_hash.as_ref(), &exp_arr) {
-                    return Err(ZenonError::AuthFailed(
-                        "password authentication failed".into(),
-                    ));
-                }
-                encode_auth_ok(out);
-                *self = Self::Done;
-                Ok(AuthOutcome::Authenticated)
-            }
-            Self::Scram(server) => {
-                let outcome = server.handle_message(payload, out)?;
-                if outcome == AuthOutcome::Authenticated {
-                    *self = Self::Done;
-                }
-                Ok(outcome)
-            }
-        }
+        Ok(server_final)
     }
 }
 
@@ -474,122 +380,11 @@ impl ScramClient {
         let actual = B64
             .decode(sig_b64)
             .map_err(|_| ZenonError::AuthFailed("invalid SCRAM server signature base64".into()))?;
-        if !ct_eq_32(&actual, &self.expected_server_sig) {
+        if !ct_eq_slice_32(&actual, &self.expected_server_sig) {
             return Err(ZenonError::AuthFailed(
                 "SCRAM server signature verification failed".into(),
             ));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn read_auth_frame(buf: &[u8]) -> (u32, &[u8], usize) {
-        assert_eq!(buf[0], b'R');
-        let len = i32::from_be_bytes(buf[1..5].try_into().unwrap()) as usize;
-        let code = u32::from_be_bytes(buf[5..9].try_into().unwrap());
-        (code, &buf[9..1 + len], 1 + len)
-    }
-
-    #[test]
-    fn scram_roundtrip() {
-        let creds = ScramCredentials::from_password_random_salt("s3cr3t!", 4096).unwrap();
-        let mut out = Vec::new();
-        let (mut session, outcome) =
-            AuthSession::start(AuthCredential::ScramSha256(creds), &mut out);
-        assert_eq!(outcome, AuthOutcome::Continue);
-        let (code, mechs, _) = read_auth_frame(&out);
-        assert_eq!(code, 10);
-        assert_eq!(mechs, b"SCRAM-SHA-256\0\0");
-
-        let (mut client, initial_payload) = ScramClient::start("s3cr3t!").unwrap();
-        out.clear();
-        assert_eq!(
-            session.handle_password(&initial_payload, &mut out).unwrap(),
-            AuthOutcome::Continue
-        );
-        let (code, srv_first, _) = read_auth_frame(&out);
-        assert_eq!(code, 11);
-
-        let final_payload = client
-            .handle_server_first(std::str::from_utf8(srv_first).unwrap())
-            .unwrap();
-        out.clear();
-        assert_eq!(
-            session.handle_password(&final_payload, &mut out).unwrap(),
-            AuthOutcome::Authenticated
-        );
-        let (code1, srv_final, n1) = read_auth_frame(&out);
-        assert_eq!(code1, 12);
-        client
-            .verify_server_final(std::str::from_utf8(srv_final).unwrap())
-            .unwrap();
-        let (code2, rest, n2) = read_auth_frame(&out[n1..]);
-        assert_eq!(code2, 0);
-        assert!(rest.is_empty());
-        assert_eq!(n1 + n2, out.len());
-
-        let id_rec = zenon_identity::derive_scram_record("id-s3cr3t!", 4096).unwrap();
-        let id_creds = ScramCredentials::from_identity_record(&id_rec);
-        out.clear();
-        let (mut id_session, id_outcome) =
-            AuthSession::start(AuthCredential::ScramSha256(id_creds), &mut out);
-        assert_eq!(id_outcome, AuthOutcome::Continue);
-        let (mut id_client, id_init) = ScramClient::start("id-s3cr3t!").unwrap();
-        out.clear();
-        assert_eq!(
-            id_session.handle_password(&id_init, &mut out).unwrap(),
-            AuthOutcome::Continue
-        );
-        let (_, id_srv_first, _) = read_auth_frame(&out);
-        let id_final = id_client
-            .handle_server_first(std::str::from_utf8(id_srv_first).unwrap())
-            .unwrap();
-        out.clear();
-        assert_eq!(
-            id_session.handle_password(&id_final, &mut out).unwrap(),
-            AuthOutcome::Authenticated
-        );
-        let (_, id_srv_final, _) = read_auth_frame(&out);
-        id_client
-            .verify_server_final(std::str::from_utf8(id_srv_final).unwrap())
-            .unwrap();
-    }
-
-    #[test]
-    fn auth_modes_and_rejection() {
-        let mut out = Vec::new();
-        let (_, outcome) = AuthSession::start(AuthCredential::Trust, &mut out);
-        assert_eq!(outcome, AuthOutcome::Authenticated);
-        assert_eq!(read_auth_frame(&out).0, 0);
-
-        out.clear();
-        let (mut session, outcome) =
-            AuthSession::start(AuthCredential::Cleartext("pw123".into()), &mut out);
-        assert_eq!(outcome, AuthOutcome::Continue);
-        assert_eq!(read_auth_frame(&out).0, 3);
-        assert!(session.handle_password(b"wrong\0", &mut out).is_err());
-        out.clear();
-        assert_eq!(
-            session.handle_password(b"pw123\0", &mut out).unwrap(),
-            AuthOutcome::Authenticated
-        );
-        assert_eq!(read_auth_frame(&out).0, 0);
-
-        let creds = ScramCredentials::from_password_random_salt("good-pass", 4096).unwrap();
-        out.clear();
-        let (mut session, _) = AuthSession::start(AuthCredential::ScramSha256(creds), &mut out);
-        let (mut bad_client, init) = ScramClient::start("bad-pass").unwrap();
-        out.clear();
-        session.handle_password(&init, &mut out).unwrap();
-        let (_, srv_first, _) = read_auth_frame(&out);
-        let final_msg = bad_client
-            .handle_server_first(std::str::from_utf8(srv_first).unwrap())
-            .unwrap();
-        out.clear();
-        assert!(session.handle_password(&final_msg, &mut out).is_err());
     }
 }

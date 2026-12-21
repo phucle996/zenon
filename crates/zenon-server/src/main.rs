@@ -9,14 +9,12 @@ use std::time::Duration;
 
 use zenon_config::{ZenonConfig, load_with_lkg_fallback, save_lkg};
 use zenon_core::probe::bootstrap_probe;
+use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 use zenon_server::{
     AuthMode, NodeId, PeerSpec, ServerConfig, TopologyMode, ZenonServer, parse_peer_specs,
     parse_topology_mode,
 };
-use zenon_tls::{
-    ALPN_POSTGRESQL, ALPN_ZENON_L4, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths,
-};
-use zenon_wire::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
+use zenon_tls::{ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths};
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
@@ -29,7 +27,6 @@ struct CliOverrides {
     config_path: Option<PathBuf>,
     lkg_fallback: bool,
     listen_addr: Option<SocketAddr>,
-    l4_listen_addr: Option<SocketAddr>,
     data_dir: Option<PathBuf>,
     uds_socket: Option<PathBuf>,
     admin_addr: Option<SocketAddr>,
@@ -66,8 +63,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --config <path>          Declarative zenon.toml configuration file\n\
                      \x20 --lkg-fallback           Recover from <data_dir>/config.lkg.bin if --config fails\n\
                      \x20 --uds-socket <path>      Local Unix Domain Socket debugger/control path (0600)\n\
-                     \x20 --listen <addr>          PGv3 listen address (default 127.0.0.1:5432)\n\
-                     \x20 --l4-listen <addr>       Optional L4 32 KiB binary chunk listen address\n\
+                     \x20 --listen <addr>          Native ZNW1 client listen address (default 127.0.0.1:5432)\n\
                      \x20 --data-dir <path>        Data directory (default ./zenon_data)\n\
                      \x20 --auth <mode>            Authentication mode: trust|cleartext|scram|identity (default trust)\n\
                      \x20 --user <name>            Username for auth (default zenon)\n\
@@ -81,7 +77,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --peers <specs>          Peers: id=peer_addr:client_addr:role,...\n\
                      \x20 --peer-psk <secret>      Optional pre-shared key for peer authentication\n\
                      \x20 --max-staleness-ms <ms>  Bounded staleness for follower/learner reads (default 5000)\n\
-                     \x20 --tls-cert <path>        Server TLS 1.3 certificate PEM path (L4 + PGv3)\n\
+                     \x20 --tls-cert <path>        Server TLS 1.3 certificate PEM path (ZNW1)\n\
                      \x20 --tls-key <path>         Server TLS 1.3 private key PEM path\n\
                      \x20 --tls-client-ca <path>   Client CA PEM path for mTLS\n\
                      \x20 --tls-client-auth <mode> Client auth: none|mtls-scram|mtls-cert (default none)\n\
@@ -109,13 +105,6 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                 cli.listen_addr = Some(
                     val.parse::<SocketAddr>()
                         .map_err(|e| format!("invalid --listen '{val}': {e}"))?,
-                );
-            }
-            "--l4-listen" => {
-                let val = args.next().ok_or("--l4-listen requires an address")?;
-                cli.l4_listen_addr = Some(
-                    val.parse::<SocketAddr>()
-                        .map_err(|e| format!("invalid --l4-listen '{val}': {e}"))?,
                 );
             }
             "--data-dir" => {
@@ -289,9 +278,6 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
     if let Some(addr) = cli.listen_addr {
         cfg.listen_addr = addr;
     }
-    if let Some(addr) = cli.l4_listen_addr {
-        cfg.l4_listen_addr = Some(addr);
-    }
     if let Some(dir) = cli.data_dir {
         cfg.data_dir = dir;
     }
@@ -340,22 +326,14 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
             client_ca_path: cli.tls_client_ca,
             peer_ca_path: None,
         };
-        let l4_engine = TlsEngine::from_files(
-            paths.clone(),
-            tls_client_auth,
-            vec![ALPN_ZENON_L4.to_vec()],
-            enable_ktls,
-        )
-        .map_err(|e| format!("failed to initialize L4 TLS engine: {e}"))?;
-        let pg_engine = TlsEngine::from_files(
+        let client_engine = TlsEngine::from_files(
             paths,
             tls_client_auth,
-            vec![ALPN_POSTGRESQL.to_vec()],
+            vec![ALPN_ZENON_NATIVE.to_vec()],
             enable_ktls,
         )
-        .map_err(|e| format!("failed to initialize PGv3 TLS engine: {e}"))?;
-        cfg.l4_tls = Some(Arc::new(l4_engine));
-        cfg.pg_tls = Some(Arc::new(pg_engine));
+        .map_err(|e| format!("failed to initialize client TLS engine: {e}"))?;
+        cfg.client_tls = Some(Arc::new(client_engine));
     }
 
     if cli.peer_tls_cert.is_some() || cli.peer_tls_key.is_some() || cli.peer_tls_ca.is_some() {
@@ -449,10 +427,7 @@ fn main() {
     };
 
     println!("zenond hardware: {}", server.hardware().summary_line());
-    println!("zenond listening on {}", server.listen_addr());
-    if let Some(l4) = server.l4_listen_addr() {
-        println!("zenond L4 binary chunk listening on {l4}");
-    }
+    println!("zenond listening on {} (ZNW1)", server.listen_addr());
     if let Some(peer) = server.peer_listen_addr() {
         println!("zenond peer mesh listening on {peer}");
     }

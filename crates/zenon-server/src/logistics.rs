@@ -22,7 +22,7 @@ use zenon_transport::{read_ctl_frame, write_ctl_frame};
 use crate::control::uds::{UdsCtlServer, handle_uds_ctl_op};
 use crate::engine::wal_writer::{EngineCmd, WriterWake};
 use crate::server::{EventFd, MAX_LOGISTICS_POLLFDS, MAX_UDS_CTL_CONNS, POLL_TIMEOUT_MS};
-use crate::topology_runtime::PgForwardConn;
+use crate::topology_runtime::NativeForwardConn;
 
 const PRECONVERT_CHUNK_BYTES: usize = 512 * 1024;
 
@@ -34,7 +34,7 @@ pub(crate) fn run_logistics_lane(
     shutdown: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<EngineCmd>,
     writer_wake: Arc<WriterWake>,
-    forward_pool: Arc<ZenonPoolManager<PgForwardConn>>,
+    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
     seal_threshold: usize,
     interval: Duration,
     tls_engines: Vec<Arc<TlsEngine>>,
@@ -282,15 +282,10 @@ pub(crate) fn run_logistics_lane(
     }
 }
 
-pub(crate) fn max_tls_epoch(
-    l4_tls: Option<&TlsEngine>,
-    peer_tls: Option<&TlsEngine>,
-    pg_tls: Option<&TlsEngine>,
-) -> u64 {
-    let e1 = l4_tls.map_or(0, TlsEngine::epoch);
+pub(crate) fn max_tls_epoch(client_tls: Option<&TlsEngine>, peer_tls: Option<&TlsEngine>) -> u64 {
+    let e1 = client_tls.map_or(0, TlsEngine::epoch);
     let e2 = peer_tls.map_or(0, TlsEngine::epoch);
-    let e3 = pg_tls.map_or(0, TlsEngine::epoch);
-    e1.max(e2).max(e3)
+    e1.max(e2)
 }
 
 #[allow(clippy::too_many_arguments)]
