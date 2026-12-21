@@ -1,8 +1,8 @@
 package zenon
 
 /*
-#cgo CFLAGS: -I../ffi/include
-#cgo LDFLAGS: -L../target/release -lzenon -Wl,-rpath,${SRCDIR}/../target/release
+#cgo CFLAGS: -I${SRCDIR}
+#cgo LDFLAGS: -L${SRCDIR}/../target/release -L/usr/local/lib -lzenon -Wl,-rpath,/usr/local/lib
 #include <stdlib.h>
 #include "zenon.h"
 */
