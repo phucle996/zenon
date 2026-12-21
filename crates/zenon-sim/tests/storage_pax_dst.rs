@@ -46,9 +46,11 @@ fn dst_schema(table_id: TableId) -> TableSchema {
             ColDef::new("note", ColType::Text, true),
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     )
 }
 
@@ -214,7 +216,7 @@ fn pax_file(dir: &Path, id: u64) -> PathBuf {
 }
 
 #[test]
-fn theorem15_dual_manifest_pax_and_wal_tail_crash_dst() {
+fn pax_checkpoint_dst() {
     let table_id = TableId(11);
     let schema = dst_schema(table_id);
     let root_tmp = TempDirGuard::new("theorem15");

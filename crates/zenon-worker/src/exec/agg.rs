@@ -285,17 +285,27 @@ impl AggState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct HashAggArgs<'a> {
+    pub(super) input: &'a PhysicalPlan,
+    pub(super) group_exprs: &'a [BoundExpr],
+    pub(super) aggs: &'a [AggSpec],
+    pub(super) having: Option<&'a BoundExpr>,
+    pub(super) post_proj: &'a [BoundExpr],
+}
+
 pub(super) fn exec_hash_aggregate<B: QueryBackend>(
     backend: &B,
-    input: &PhysicalPlan,
-    group_exprs: &[BoundExpr],
-    aggs: &[AggSpec],
-    having: Option<&BoundExpr>,
-    post_proj: &[BoundExpr],
+    args: HashAggArgs<'_>,
     params: &[Value],
     ctx: &mut ExecCtx,
 ) -> Result<Vec<Vec<Value>>> {
+    let HashAggArgs {
+        input,
+        group_exprs,
+        aggs,
+        having,
+        post_proj,
+    } = args;
     let rows = exec_read_plan(backend, input, params, ctx)?;
 
     if group_exprs.is_empty() {

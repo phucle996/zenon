@@ -30,7 +30,8 @@ use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
 use crate::topology_runtime::LocalRaftView;
 
-pub(crate) use local_read::try_execute_local;
+pub use bootstrap::EngineOpenOptions;
+pub(crate) use local_read::{LocalReadCtx, try_execute_local};
 pub(crate) use prepare::prepare_statement_on_snapshot;
 pub(crate) use read_snapshot::ReadSnapshot;
 

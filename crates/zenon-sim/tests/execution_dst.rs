@@ -46,7 +46,7 @@ fn verify_tagged_payload(req_id: u32, chunk_seq: u32, payload: &[u8]) {
 }
 
 #[test]
-fn theorem10_credit_backpressure_and_slot_conservation() {
+fn credit_slot_dst() {
     let mut arena = IsolatedWorkerArena::new(32, 64 * 1024).unwrap();
     assert!(arena.has_guard_pages());
     assert_eq!(CHUNK_SLOT_BYTES, 32 * 1024);
@@ -786,7 +786,7 @@ fn build_cluster_snapshot(epoch: u64, leader: u32, dead_node: Option<u32>) -> To
 }
 
 #[test]
-fn theorem10_dirty_tx_lease_non_leakage_and_failover_drain() {
+fn tx_lease_failover_dst() {
     let cfg = PoolConfig {
         max_idle_per_key: 8,
         idle_timeout_ms: 5_000,

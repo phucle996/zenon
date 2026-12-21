@@ -176,30 +176,34 @@ fn columnar_row_var_bytes(row: &[WireValue]) -> usize {
     bytes
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(super) struct WireHeader {
+    pub(super) stream_id: u32,
+    pub(super) ns_id: u32,
+    pub(super) tx_id: u64,
+    pub(super) crc_flag: u8,
+}
+
+pub(super) struct FrameBufs<'a> {
+    pub(super) frame_slot: &'a mut [u8],
+    pub(super) payload_scratch: &'a mut Vec<u8>,
+}
+
 pub(super) fn send_exec_result(
     conn: &mut NativeConn,
-    stream_id: u32,
-    ns_id: u32,
-    tx_id: u64,
+    target: WireHeader,
     req_flags: u8,
-    crc_flag: u8,
     exec: &ExecResult,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
 ) -> bool {
+    let WireHeader {
+        stream_id,
+        ns_id,
+        tx_id,
+        crc_flag,
+    } = target;
     if exec.columns.is_empty() {
-        return send_ok_ack(
-            conn,
-            stream_id,
-            ns_id,
-            tx_id,
-            exec.rows_affected,
-            &exec.command_tag,
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        );
+        return send_ok_ack(conn, target, exec.rows_affected, &exec.command_tag, bufs);
     }
 
     let wire_cols: Vec<WireColDesc> = exec
@@ -231,24 +235,20 @@ pub(super) fn send_exec_result(
     };
 
     if wire_rows.is_empty() {
-        payload_scratch.clear();
+        bufs.payload_scratch.clear();
         let enc_res = if use_columnar {
-            encode_columnar_chunk(&wire_cols, &[], true, payload_scratch)
+            encode_columnar_chunk(&wire_cols, &[], true, bufs.payload_scratch)
         } else {
-            encode_row_chunk(&wire_cols, &[], true, payload_scratch)
+            encode_row_chunk(&wire_cols, &[], true, bufs.payload_scratch)
         };
-        if enc_res.is_err() || payload_scratch.len() > ZNW1_MAX_PAYLOAD {
+        if enc_res.is_err() || bufs.payload_scratch.len() > ZNW1_MAX_PAYLOAD {
             return send_error_resp(
                 conn,
-                stream_id,
-                ns_id,
-                tx_id,
+                target,
                 *b"54000",
                 500,
                 "result schema exceeds ZNW1 max chunk size",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
         }
         let hdr = NativeFrameHeader {
@@ -259,11 +259,11 @@ pub(super) fn send_exec_result(
             flags: NativeFlags::EOS | col_flag | crc_flag,
             bucket_id: 0,
             tx_id,
-            payload_len: payload_scratch.len() as u32,
+            payload_len: bufs.payload_scratch.len() as u32,
             crc32c: 0,
         };
         conn.stream_credits = conn.stream_credits.saturating_sub(1);
-        return send_znw1_frame(conn, &hdr, payload_scratch, frame_slot);
+        return send_znw1_frame(conn, &hdr, bufs.payload_scratch, bufs.frame_slot);
     }
 
     let schema_bytes = schema_encoded_bytes(&wire_cols);
@@ -305,46 +305,38 @@ pub(super) fn send_exec_result(
         if end == start {
             return send_error_resp(
                 conn,
-                stream_id,
-                ns_id,
-                tx_id,
+                target,
                 *b"54000",
                 500,
                 "single row exceeds ZNW1 32 KiB max chunk payload",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
         }
 
-        payload_scratch.clear();
+        bufs.payload_scratch.clear();
         let enc_res = if use_columnar {
             encode_columnar_chunk(
                 &wire_cols,
                 &wire_rows[start..end],
                 include_schema,
-                payload_scratch,
+                bufs.payload_scratch,
             )
         } else {
             encode_row_chunk(
                 &wire_cols,
                 &wire_rows[start..end],
                 include_schema,
-                payload_scratch,
+                bufs.payload_scratch,
             )
         };
-        if enc_res.is_err() || payload_scratch.len() > ZNW1_MAX_PAYLOAD {
+        if enc_res.is_err() || bufs.payload_scratch.len() > ZNW1_MAX_PAYLOAD {
             return send_error_resp(
                 conn,
-                stream_id,
-                ns_id,
-                tx_id,
+                target,
                 *b"XX000",
                 500,
                 "failed to encode ZNW1 result chunk",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
         }
 
@@ -361,11 +353,11 @@ pub(super) fn send_exec_result(
             flags: eos_flag | col_flag | crc_flag,
             bucket_id: 0,
             tx_id,
-            payload_len: payload_scratch.len() as u32,
+            payload_len: bufs.payload_scratch.len() as u32,
             crc32c: 0,
         };
         conn.stream_credits = conn.stream_credits.saturating_sub(1);
-        if send_znw1_frame(conn, &hdr, payload_scratch, frame_slot) {
+        if send_znw1_frame(conn, &hdr, bufs.payload_scratch, bufs.frame_slot) {
             return true;
         }
         start = end;
@@ -400,25 +392,26 @@ pub(super) fn send_hello_ack(
     send_znw1_frame(conn, &hdr, payload_scratch, frame_slot)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn send_ok_ack(
     conn: &mut NativeConn,
-    stream_id: u32,
-    ns_id: u32,
-    tx_id: u64,
+    target: WireHeader,
     rows_affected: u64,
     tag: &str,
-    crc_flag: u8,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
 ) -> bool {
+    let WireHeader {
+        stream_id,
+        ns_id,
+        tx_id,
+        crc_flag,
+    } = target;
     let ok = OkAckPayload {
         rows_affected,
         tx_id,
         tag: tag.to_owned(),
     };
-    payload_scratch.clear();
-    if ok.encode(payload_scratch).is_err() {
+    bufs.payload_scratch.clear();
+    if ok.encode(bufs.payload_scratch).is_err() {
         return true;
     }
     let hdr = NativeFrameHeader {
@@ -429,10 +422,10 @@ pub(super) fn send_ok_ack(
         flags: NativeFlags::EOS | crc_flag,
         bucket_id: 0,
         tx_id,
-        payload_len: payload_scratch.len() as u32,
+        payload_len: bufs.payload_scratch.len() as u32,
         crc32c: 0,
     };
-    send_znw1_frame(conn, &hdr, payload_scratch, frame_slot)
+    send_znw1_frame(conn, &hdr, bufs.payload_scratch, bufs.frame_slot)
 }
 
 #[inline]
@@ -454,45 +447,30 @@ fn sqlstate_and_code_for_error(err: &ZenonError) -> ([u8; 5], u16) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn send_zenon_error(
     conn: &mut NativeConn,
-    stream_id: u32,
-    ns_id: u32,
-    tx_id: u64,
+    target: WireHeader,
     err: &ZenonError,
-    crc_flag: u8,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
 ) -> bool {
     let (sqlstate, code) = sqlstate_and_code_for_error(err);
-    send_error_resp(
-        conn,
-        stream_id,
-        ns_id,
-        tx_id,
-        sqlstate,
-        code,
-        &err.to_string(),
-        crc_flag,
-        frame_slot,
-        payload_scratch,
-    )
+    send_error_resp(conn, target, sqlstate, code, &err.to_string(), bufs)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn send_error_resp(
     conn: &mut NativeConn,
-    stream_id: u32,
-    ns_id: u32,
-    tx_id: u64,
+    target: WireHeader,
     sqlstate: [u8; 5],
     code: u16,
     message: &str,
-    crc_flag: u8,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
 ) -> bool {
+    let WireHeader {
+        stream_id,
+        ns_id,
+        tx_id,
+        crc_flag,
+    } = target;
     let max_msg = ZNW1_MAX_PAYLOAD.saturating_sub(16);
     let truncated = if message.len() > max_msg {
         &message[..message.floor_char_boundary(max_msg)]
@@ -504,8 +482,8 @@ pub(super) fn send_error_resp(
         code,
         message: truncated.to_owned(),
     };
-    payload_scratch.clear();
-    if err.encode(payload_scratch).is_err() {
+    bufs.payload_scratch.clear();
+    if err.encode(bufs.payload_scratch).is_err() {
         return true;
     }
     let hdr = NativeFrameHeader {
@@ -516,10 +494,10 @@ pub(super) fn send_error_resp(
         flags: NativeFlags::EOS | NativeFlags::ERROR | crc_flag,
         bucket_id: 0,
         tx_id,
-        payload_len: payload_scratch.len() as u32,
+        payload_len: bufs.payload_scratch.len() as u32,
         crc32c: 0,
     };
-    send_znw1_frame(conn, &hdr, payload_scratch, frame_slot)
+    send_znw1_frame(conn, &hdr, bufs.payload_scratch, bufs.frame_slot)
 }
 
 pub(super) fn send_znw1_frame(

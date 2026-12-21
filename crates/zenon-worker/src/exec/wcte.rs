@@ -28,18 +28,30 @@ fn gen_auto_id<B: QueryBackend>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct InsertRowArgs<'a> {
+    schema: &'a TableSchema,
+    table_id: TableId,
+    on_conflict: Option<&'a BoundOnConflict>,
+    returning: &'a [BoundExpr],
+    params: &'a [Value],
+    ctes: &'a [Vec<Vec<Value>>],
+}
+
 fn apply_insert_row<B: QueryBackend>(
     backend: &mut B,
-    schema: &TableSchema,
-    table_id: TableId,
+    args: InsertRowArgs<'_>,
     full_row: Vec<Value>,
-    on_conflict: Option<&BoundOnConflict>,
-    returning: &[BoundExpr],
-    params: &[Value],
-    ctes: &[Vec<Vec<Value>>],
     ret_rows: &mut Vec<Vec<Value>>,
 ) -> Result<u64> {
+    let InsertRowArgs {
+        schema,
+        table_id,
+        on_conflict,
+        returning,
+        params,
+        ctes,
+    } = args;
     for (col, val) in schema.cols.iter().zip(full_row.iter()) {
         if val.is_null() && !col.nullable {
             return Err(ZenonError::InvalidArg(format!(
@@ -139,13 +151,15 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                     }
                     apply_insert_row(
                         backend,
-                        &schema,
-                        *table_id,
+                        InsertRowArgs {
+                            schema: &schema,
+                            table_id: *table_id,
+                            on_conflict: on_conflict.as_ref(),
+                            returning,
+                            params,
+                            ctes: &ctx.ctes,
+                        },
                         full_row,
-                        on_conflict.as_ref(),
-                        returning,
-                        params,
-                        &ctx.ctes,
                         &mut ret_rows,
                     )?;
                 }
@@ -192,13 +206,15 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         }
                         apply_insert_row(
                             backend,
-                            &schema,
-                            *table_id,
+                            InsertRowArgs {
+                                schema: &schema,
+                                table_id: *table_id,
+                                on_conflict: on_conflict.as_ref(),
+                                returning,
+                                params,
+                                ctes: &ctx.ctes,
+                            },
                             full_row,
-                            on_conflict.as_ref(),
-                            returning,
-                            params,
-                            &ctx.ctes,
                             &mut ret_rows,
                         )?;
                     }
@@ -240,13 +256,15 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                     let mut ret_rows = Vec::with_capacity(1);
                     apply_insert_row(
                         backend,
-                        &schema,
-                        *table_id,
+                        InsertRowArgs {
+                            schema: &schema,
+                            table_id: *table_id,
+                            on_conflict: on_conflict.as_ref(),
+                            returning,
+                            params,
+                            ctes: &ctx.ctes,
+                        },
                         full_row,
-                        on_conflict.as_ref(),
-                        returning,
-                        params,
-                        &ctx.ctes,
                         &mut ret_rows,
                     )?;
                     ret_rows
@@ -284,13 +302,15 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         }
                         apply_insert_row(
                             backend,
-                            &schema,
-                            *table_id,
+                            InsertRowArgs {
+                                schema: &schema,
+                                table_id: *table_id,
+                                on_conflict: on_conflict.as_ref(),
+                                returning,
+                                params,
+                                ctes: &ctx.ctes,
+                            },
                             full_row,
-                            on_conflict.as_ref(),
-                            returning,
-                            params,
-                            &ctx.ctes,
                             &mut ret_rows,
                         )?;
                     }
@@ -308,12 +328,14 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                 None => {
                     let res = dml::exec_update(
                         backend,
-                        *table_id,
-                        assignments,
-                        filter.as_ref(),
-                        pk_lookup.as_deref(),
-                        returning,
-                        &step.output_cols,
+                        dml::UpdateArgs {
+                            table_id: *table_id,
+                            assignments,
+                            filter: filter.as_ref(),
+                            pk_lookup: pk_lookup.as_deref(),
+                            returning,
+                            output_cols: &step.output_cols,
+                        },
                         params,
                     )?;
                     ctx.batches_yielded += res.batches_yielded;

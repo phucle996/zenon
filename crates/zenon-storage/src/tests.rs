@@ -24,9 +24,11 @@ fn test_schema(bucket_count: u16, pure_range: bool) -> TableSchema {
         "orders".into(),
         cols,
         vec![0],
-        vec![0],
-        bucket_count,
-        pure_range,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count,
+            pure_range,
+        },
     )
 }
 
@@ -76,7 +78,7 @@ fn page_crc32c() {
 }
 
 #[test]
-fn buffer_pool_runway_and_eviction() {
+fn buffer_pool_eviction() {
     let mut pool = BufferPool::new(20).unwrap();
     assert_eq!(pool.free_ratio(), 1.0);
     assert!(!pool.needs_shadow_flush());
@@ -113,7 +115,7 @@ fn buffer_pool_runway_and_eviction() {
 }
 
 #[test]
-fn btree_mvcc_and_intents() {
+fn btree_mvcc_intents() {
     let mut tree = HotBTree::new();
     let mut undo = UndoLog::new();
     let k1 = key_i64(1);
@@ -192,7 +194,7 @@ fn btree_mvcc_and_intents() {
 }
 
 #[test]
-fn auto_split_disjoint_ranges() {
+fn auto_split_ranges() {
     let schema = test_schema(1, true);
     let mut store = TableStore::new(schema.clone(), 2);
     let big_tag = "x".repeat(400);
@@ -228,7 +230,7 @@ fn auto_split_disjoint_ranges() {
 }
 
 #[test]
-fn cold_pax_pre_aggregates_and_disk_codec() {
+fn pax_preagg_codec() {
     let schema = test_schema(4, false);
     let mut owned = Vec::new();
     for i in 1..=50i64 {
@@ -296,7 +298,7 @@ fn cold_pax_pre_aggregates_and_disk_codec() {
 }
 
 #[test]
-fn cold_delete_bitmap_and_local_repack() {
+fn pax_delete_repack() {
     let schema = test_schema(1, true);
     let mut store = TableStore::new(schema.clone(), 16);
     for i in 1..=20i64 {
@@ -355,7 +357,7 @@ fn cold_delete_bitmap_and_local_repack() {
 }
 
 #[test]
-fn adjacent_coalesce_under_15_pct() {
+fn coalesce_under_15pct() {
     let schema = test_schema(1, true);
     let mut store = TableStore::new(schema.clone(), 2);
     let big_tag = "z".repeat(400);
@@ -398,7 +400,7 @@ fn adjacent_coalesce_under_15_pct() {
 }
 
 #[test]
-fn cow_snapshot_and_wal_recovery() {
+fn cow_snap_wal_recovery() {
     let schema = test_schema(4, false);
     let env = SimulatedEnv::new(42);
     let dir = PathBuf::from("/sim/storage_wal");
@@ -498,9 +500,11 @@ fn all_types_schema(table_id: TableId) -> TableSchema {
         "items".into(),
         cols,
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     )
 }
 
@@ -571,7 +575,7 @@ fn seal_all_types_tablet(
 }
 
 #[test]
-fn pax_tablet_codec_roundtrip() {
+fn pax_codec_roundtrip() {
     let table_id = TableId(42);
     let schema = all_types_schema(table_id);
 
@@ -639,7 +643,7 @@ fn pax_tablet_codec_roundtrip() {
 }
 
 #[test]
-fn pax_store_multi_gen_and_gc() {
+fn pax_multi_gen_gc() {
     let dir = TempDirGuard::new("multi_gen");
     let table_id = TableId(7);
     let schema = all_types_schema(table_id);
@@ -701,7 +705,7 @@ fn pax_store_multi_gen_and_gc() {
 }
 
 #[test]
-fn pax_store_torn_manifest_fallback() {
+fn pax_torn_manifest() {
     let dir = TempDirGuard::new("torn");
     let table_id = TableId(3);
     let schema = all_types_schema(table_id);
@@ -759,7 +763,7 @@ fn pax_store_torn_manifest_fallback() {
 }
 
 #[test]
-fn pax_store_instant_boot_20k_rows() {
+fn pax_boot_20k_rows() {
     let dir = TempDirGuard::new("boot20k");
     let table_id = TableId(9);
     let schema = all_types_schema(table_id);
@@ -802,7 +806,7 @@ fn pax_store_instant_boot_20k_rows() {
 }
 
 #[test]
-fn namespace_hex_fanout_and_registry_codec() {
+fn ns_fanout_registry() {
     let dir = TempDirGuard::new("ns_codec");
     assert_eq!(namespace_fanout_bucket_asm(0x0001_AB34), (0xAB, 0x34));
     assert_eq!(namespace_fanout_bucket_asm(SYSTEM_NS_ID), (0x00, 0x00));
@@ -884,7 +888,7 @@ fn namespace_hex_fanout_and_registry_codec() {
 }
 
 #[test]
-fn namespace_lazy_mount_hibernate_and_hardlink_snapshot() {
+fn ns_mount_hibernate_snap() {
     use std::os::unix::fs::MetadataExt;
 
     let dir = TempDirGuard::new("ns_lifecycle");
@@ -979,7 +983,7 @@ fn namespace_lazy_mount_hibernate_and_hardlink_snapshot() {
 }
 
 #[test]
-fn namespace_quota_isolation_no_noisy_neighbor() {
+fn ns_quota_isolation() {
     let dir = TempDirGuard::new("ns_quota");
     let mut mgr = NamespaceLifecycleManager::open(&dir.0, 16, 4).unwrap();
 
@@ -1025,7 +1029,7 @@ fn namespace_quota_isolation_no_noisy_neighbor() {
 }
 
 #[test]
-fn namespace_scale_100k_registry_boot() {
+fn ns_scale_100k_boot() {
     let dir = TempDirGuard::new("ns_100k");
     let ns_root = dir.0.join("namespaces");
     std::fs::create_dir_all(&ns_root).unwrap();
@@ -1081,7 +1085,7 @@ fn namespace_scale_100k_registry_boot() {
 }
 
 #[test]
-fn namespace_snapshot_rollback_clone_and_drop() {
+fn ns_snap_rollback_clone() {
     use std::os::unix::fs::MetadataExt;
 
     let dir = TempDirGuard::new("ns_snap_ops");
@@ -1223,7 +1227,7 @@ fn namespace_snapshot_rollback_clone_and_drop() {
 }
 
 #[test]
-fn pax_fixed16_uuid_ulid_roundtrip() {
+fn pax_uuid_ulid() {
     let cols = vec![
         ColDef::new("uid", ColType::Uuid, false),
         ColDef::new("ulid", ColType::Ulid, true),
@@ -1235,9 +1239,11 @@ fn pax_fixed16_uuid_ulid_roundtrip() {
         "ids".into(),
         cols,
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
     let u1 = zenon_core::Uuid7Gen::next_at(1_740_000_001_000);
     let u2 = zenon_core::Uuid7Gen::next_at(1_740_000_002_000);

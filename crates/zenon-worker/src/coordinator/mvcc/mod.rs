@@ -576,9 +576,11 @@ pub(super) fn build_global_index_schema(base: &TableSchema, idx: &IndexDef) -> T
         format!("__gidx_{}_{}", base.name, idx.name),
         cols,
         vec![0],
-        vec![0],
-        base.bucket_count.max(4),
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: base.bucket_count.max(4),
+            pure_range: false,
+        },
     )
 }
 

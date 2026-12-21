@@ -152,6 +152,33 @@ pub struct IndexDef {
     pub kind: IndexKind,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpec {
+    pub cols: Vec<u16>,
+    pub bucket_count: u16,
+    pub pure_range: bool,
+}
+
+impl PartitionSpec {
+    #[inline]
+    pub fn hash(cols: Vec<u16>, bucket_count: u16) -> Self {
+        Self {
+            cols,
+            bucket_count,
+            pure_range: false,
+        }
+    }
+
+    #[inline]
+    pub fn pure_range() -> Self {
+        Self {
+            cols: Vec::new(),
+            bucket_count: 1,
+            pure_range: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {
     pub id: TableId,
@@ -166,7 +193,6 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: TableId,
         tenant_id: TenantId,
@@ -174,15 +200,13 @@ impl TableSchema {
         name: String,
         mut cols: Vec<ColDef>,
         pk_cols: Vec<u16>,
-        partition_cols: Vec<u16>,
-        bucket_count: u16,
-        pure_range: bool,
+        partition: PartitionSpec,
     ) -> Self {
-        let layout = TupleLayout::compile(&mut cols, pk_cols, partition_cols);
-        let bucket_count = if pure_range {
+        let layout = TupleLayout::compile(&mut cols, pk_cols, partition.cols);
+        let bucket_count = if partition.pure_range {
             1
         } else {
-            bucket_count.max(1).next_power_of_two()
+            partition.bucket_count.max(1).next_power_of_two()
         };
         Self {
             id,
@@ -193,7 +217,7 @@ impl TableSchema {
             layout,
             indexes: Vec::new(),
             bucket_count,
-            pure_range,
+            pure_range: partition.pure_range,
         }
     }
 
@@ -692,9 +716,11 @@ mod tests {
             "users".into(),
             cols,
             vec![0],
-            vec![0],
-            64,
-            false,
+            PartitionSpec {
+                cols: vec![0],
+                bucket_count: 64,
+                pure_range: false,
+            },
         );
         let u1 = crate::Uuid7Gen::next_at(1_740_000_000_001);
         let u2 = crate::Uuid7Gen::next_at(1_740_000_000_002);

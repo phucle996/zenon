@@ -1,7 +1,6 @@
 mod common;
 
 use std::fs;
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,15 +14,10 @@ use zenon_tls::{
 };
 use zenon_transport::{CtlOp, CtlStatus, UdsClient, WireValue};
 
-use common::{Znw1Client, temp_data_dir, test_wal_config};
-
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
+use common::{Znw1Client, reserve_ports, temp_data_dir, test_wal_config};
 
 #[test]
-fn e2e_toml_config_sot_and_lkg_fallback() {
+fn toml_lkg_fallback() {
     let root = temp_data_dir("p9_toml_lkg");
     let data_dir = root.join("data");
     let cert_dir = root.join("certs");
@@ -40,7 +34,7 @@ fn e2e_toml_config_sot_and_lkg_fallback() {
     fs::write(&key_path, &srv_cert.key_pem).unwrap();
     fs::write(&ca_path, &ca.cert_pem).unwrap();
 
-    let listen_port = free_port();
+    let listen_port = reserve_ports(1)[0];
     let uds_path = root.join("zenond.sock");
     let toml_path = root.join("zenon.toml");
     let lkg_path = data_dir.join("config.lkg.bin");
@@ -123,7 +117,7 @@ ktls_mode = "off"
 }
 
 #[test]
-fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
+fn uds_ctl_and_tls_revoke() {
     let root = temp_data_dir("p9_uds_all_ops");
     let data_dir = root.join("data");
     let cert_dir = root.join("certs");
@@ -331,7 +325,7 @@ fn e2e_uds_debugger_ctl_all_ops_and_tls_revoke() {
 }
 
 #[test]
-fn e2e_uds_ctl_error_paths_and_shutdown() {
+fn uds_ctl_errors_and_shutdown() {
     let root = temp_data_dir("p9_uds_err_shutdown");
     let data_dir = root.join("data");
     let uds_path = root.join("zenond.sock");

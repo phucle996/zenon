@@ -1,37 +1,35 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 
-use arc_swap::ArcSwap;
 use hashbrown::HashMap;
-use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
 use zenon_core::{CoreClock, SpscRing, StorageEnv, TxId, ZenonError};
 use zenon_identity::IdentityEngine;
 use zenon_pool::ZenonPoolManager;
 
-use crate::config::ServerConfig;
-use crate::engine::{ReadSnapshot, SqlClusterKind, ZenonEngine};
+use crate::engine::{SqlClusterKind, ZenonEngine};
 use crate::server::EventFd;
-use crate::sql::ddl_namespace::exec_namespace_ddl_standalone;
+use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::{identity_op_affected_tenant, prepare_rbac_ddl_op, rbac_ok_result};
 use crate::topology_runtime::{
     ClusterRuntime, ForwardReq, NativeForwardConn, ReplicatedSqlOp, ReplicatedStmt,
 };
 
 use super::{
-    PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, WriteReply, WriteReq,
-    flush_worker_signals, push_reply_to_worker,
+    PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, SnapshotSlot,
+    WorkerReplyBus, WriteReply, WriteReq, WriterServices, flush_worker_signals,
+    push_reply_to_worker,
 };
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
     cl: &mut ClusterRuntime<E>,
     identity: &IdentityEngine,
     forward_pool: &ZenonPoolManager<NativeForwardConn>,
     pending_meta_proposals: &mut Vec<PendingMetaProposal>,
-    out_rings: &[Arc<SpscRing<WriteReply>>],
-    out_efds: &[Arc<EventFd>],
-    notify_workers: &mut [bool],
+    reply_bus: &mut WorkerReplyBus<'_>,
 ) -> bool {
+    let out_rings = reply_bus.out_rings;
+    let out_efds = reply_bus.out_efds;
+    let notify_workers = &mut *reply_bus.notify_workers;
     let mut did_work = false;
     let now_ns = CoreClock::now_ns();
     if cl.poll_and_step(now_ns) {
@@ -115,28 +113,40 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
     did_work
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ClusterBatchState<'a> {
+    pub(super) forward_tx: Option<&'a mpsc::Sender<ForwardReq>>,
+    pub(super) max_staleness_ns: u64,
+    pub(super) tx_buffered_stmts: &'a mut HashMap<TxId, Vec<ReplicatedStmt>>,
+    pub(super) pending_proposals: &'a mut VecDeque<PendingProposal>,
+    pub(super) pending_meta_proposals: &'a mut Vec<PendingMetaProposal>,
+    pub(super) pending_reads: &'a mut Vec<PendingRead>,
+    pub(super) snap: &'a mut SnapshotSlot<'a>,
+    pub(super) reply_bus: &'a mut WorkerReplyBus<'a>,
+}
+
 pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
     cl: &mut ClusterRuntime<E>,
     engine: &mut ZenonEngine<E>,
-    cfg: &ServerConfig,
-    identity: &IdentityEngine,
-    forward_pool: &ZenonPoolManager<NativeForwardConn>,
-    backup_profiles: &Mutex<BackupProfileRegistry>,
-    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
-    forward_tx: Option<&mpsc::Sender<ForwardReq>>,
-    max_staleness_ns: u64,
+    svc: &WriterServices<'_>,
     batch: &mut Vec<WriteReq>,
-    tx_buffered_stmts: &mut HashMap<TxId, Vec<ReplicatedStmt>>,
-    pending_proposals: &mut VecDeque<PendingProposal>,
-    pending_meta_proposals: &mut Vec<PendingMetaProposal>,
-    pending_reads: &mut Vec<PendingRead>,
-    current_snap: &mut Arc<ReadSnapshot>,
-    read_snapshot: &Arc<ArcSwap<ReadSnapshot>>,
-    out_rings: &[Arc<SpscRing<WriteReply>>],
-    out_efds: &[Arc<EventFd>],
-    notify_workers: &mut [bool],
+    state: &mut ClusterBatchState<'_>,
 ) {
+    let cfg = svc.cfg;
+    let identity = svc.identity;
+    let forward_pool = svc.forward_pool;
+    let backup_profiles = svc.backup_profiles;
+    let backup_profiles_redacted = svc.backup_profiles_redacted;
+    let forward_tx = state.forward_tx;
+    let max_staleness_ns = state.max_staleness_ns;
+    let tx_buffered_stmts = &mut *state.tx_buffered_stmts;
+    let pending_proposals = &mut *state.pending_proposals;
+    let pending_meta_proposals = &mut *state.pending_meta_proposals;
+    let pending_reads = &mut *state.pending_reads;
+    let current_snap = &mut *state.snap.current;
+    let read_snapshot = state.snap.published;
+    let out_rings = state.reply_bus.out_rings;
+    let out_efds = state.reply_bus.out_efds;
+    let notify_workers = &mut *state.reply_bus.notify_workers;
     let now_ns = CoreClock::now_ns();
     for req in batch.drain(..) {
         match req {
@@ -222,17 +232,16 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                 stmt,
                 meta,
             } => {
-                let res = exec_namespace_ddl_standalone(
+                let ddl_ctx = NamespaceDdlCtx {
                     identity,
-                    engine,
-                    forward_pool,
+                    pool: forward_pool,
                     backup_profiles,
                     backup_profiles_redacted,
-                    cfg.auth.is_identity(),
-                    ns_id,
-                    &actor,
-                    &stmt,
-                );
+                    auth_is_identity: cfg.auth.is_identity(),
+                    session_ns: ns_id,
+                    actor: &actor,
+                };
+                let res = exec_namespace_ddl_standalone(engine, &ddl_ctx, &stmt);
                 let reply_res = match res {
                     Ok((exec_res, rebuild)) => {
                         if rebuild {

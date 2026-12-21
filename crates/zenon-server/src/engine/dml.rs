@@ -315,15 +315,15 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         returning,
                         output_cols,
                     } if rows.len() >= PARALLEL_WRITE_MIN_ROWS && self.wal_cores > 1 => self
-                        .exec_parallel_batch_insert(
+                        .exec_parallel_batch_insert(ParallelBatchInsert {
                             tx_id,
-                            *table_id,
+                            table_id: *table_id,
                             col_indices,
                             rows,
                             returning,
                             output_cols,
                             params,
-                        ),
+                        }),
                     _ => execute_plan(self, &compiled.plan, params),
                 };
                 self.active_tx = None;
@@ -399,17 +399,16 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn exec_parallel_batch_insert(
-        &mut self,
-        tx_id: TxId,
-        table_id: TableId,
-        col_indices: &[u16],
-        rows: &[Vec<BoundExpr>],
-        returning: &[BoundExpr],
-        output_cols: &[OutputCol],
-        params: &[Value],
-    ) -> Result<ExecResult> {
+    fn exec_parallel_batch_insert(&mut self, req: ParallelBatchInsert<'_>) -> Result<ExecResult> {
+        let ParallelBatchInsert {
+            tx_id,
+            table_id,
+            col_indices,
+            rows,
+            returning,
+            output_cols,
+            params,
+        } = req;
         let schema = self
             .catalog
             .table_by_id(table_id)
@@ -601,6 +600,16 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             }
         }
     }
+}
+
+struct ParallelBatchInsert<'a> {
+    tx_id: TxId,
+    table_id: TableId,
+    col_indices: &'a [u16],
+    rows: &'a [Vec<BoundExpr>],
+    returning: &'a [BoundExpr],
+    output_cols: &'a [OutputCol],
+    params: &'a [Value],
 }
 
 impl<E: StorageEnv> CatalogProvider for ZenonEngine<E> {

@@ -22,7 +22,7 @@ fn pem_to_der(cert_pem: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn theorem13_der_fuzz_mtls_identity_revocation_and_limiter() {
+fn tls_der_mtls_fuzz() {
     let mut rng = SimRng::new(0x5A06_7150);
 
     let ca = pki_gen::generate_ca("zenon-phase6-ca").unwrap();

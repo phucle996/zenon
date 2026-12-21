@@ -217,7 +217,7 @@ fn vocab_lut_fuzz_500() {
 }
 
 #[test]
-fn fast_hash_and_fastrange_10k() {
+fn fast_hash_range_10k() {
     let mut rng = SimRng::new(0x5A48_4153_0000_0014);
     let bucket_choices = [
         1u64,
@@ -285,7 +285,7 @@ fn fast_hash_and_fastrange_10k() {
 }
 
 #[test]
-fn wcte_micro_cache_alpha_alias_dst() {
+fn wcte_micro_cache_dst() {
     const SEEDS: u64 = 150;
 
     let orders = TableSchema::new(
@@ -299,9 +299,11 @@ fn wcte_micro_cache_alpha_alias_dst() {
             col_def("amt", ColType::Int64, false, AutoIdKind::None),
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
     let items = TableSchema::new(
         TableId(2),
@@ -314,9 +316,11 @@ fn wcte_micro_cache_alpha_alias_dst() {
             col_def("qty", ColType::Int64, false, AutoIdKind::None),
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
     let audit = TableSchema::new(
         TableId(3),
@@ -329,9 +333,11 @@ fn wcte_micro_cache_alpha_alias_dst() {
             col_def("qty", ColType::Int64, false, AutoIdKind::None),
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
 
     let cat_ns1 = MockCatalog::new(1, vec![orders.clone(), items.clone(), audit.clone()]);
@@ -455,7 +461,7 @@ fn wcte_micro_cache_alpha_alias_dst() {
 }
 
 #[test]
-fn wcte_atomicity_guard_and_single_commit_dst() {
+fn wcte_atomicity_dst() {
     const SEEDS: u64 = 150;
 
     let guard = TempDirGuard::new("wcte_dst");

@@ -88,9 +88,11 @@ fn test_schema(ns_id: u32, table_id: TableId) -> TableSchema {
             ColDef::new("tag", ColType::Text, true),
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     )
 }
 
@@ -162,7 +164,7 @@ fn load_snapshot_tablets(snap_dir: &Path) -> Vec<(TableId, ColdPaxTablet)> {
 }
 
 #[test]
-fn phase10_scale_100k_namespaces_boot_and_fanout() {
+fn namespace_100k_boot() {
     const TOTAL_NS: u32 = 100_000;
     const MAX_ACTIVE: usize = 64;
     const HOT_BATCH: u32 = 256;
@@ -270,7 +272,7 @@ fn phase10_scale_100k_namespaces_boot_and_fanout() {
 }
 
 #[test]
-fn phase10_namespace_dst_200_seeds() {
+fn namespace_dst_200() {
     const SEEDS: u64 = 200;
 
     let guard = TempDirGuard::new("dst_200");

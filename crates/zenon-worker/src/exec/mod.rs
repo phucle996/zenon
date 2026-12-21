@@ -180,12 +180,14 @@ pub fn execute_plan<B: QueryBackend>(
             output_cols,
         } => dml::exec_insert(
             backend,
-            *table_id,
-            col_indices,
-            rows,
-            on_conflict.as_ref(),
-            returning,
-            output_cols,
+            dml::InsertArgs {
+                table_id: *table_id,
+                col_indices,
+                rows,
+                on_conflict: on_conflict.as_ref(),
+                returning,
+                output_cols,
+            },
             params,
         ),
         PhysicalPlan::DmlUpdate {
@@ -197,12 +199,14 @@ pub fn execute_plan<B: QueryBackend>(
             output_cols,
         } => dml::exec_update(
             backend,
-            *table_id,
-            assignments,
-            filter.as_ref(),
-            pk_lookup.as_deref(),
-            returning,
-            output_cols,
+            dml::UpdateArgs {
+                table_id: *table_id,
+                assignments,
+                filter: filter.as_ref(),
+                pk_lookup: pk_lookup.as_deref(),
+                returning,
+                output_cols,
+            },
             params,
         ),
         PhysicalPlan::DmlDelete {
@@ -287,13 +291,15 @@ fn exec_read_plan<B: QueryBackend>(
             ..
         } => scan::exec_index_lookup(
             backend,
-            *table_id,
-            *index_id,
-            *is_local,
-            bucket_prune.as_deref(),
-            key_exprs,
-            residual_filter.as_ref(),
-            projection,
+            scan::IndexLookupArgs {
+                table_id: *table_id,
+                index_id: *index_id,
+                is_local: *is_local,
+                bucket_prune: bucket_prune.as_deref(),
+                key_exprs,
+                residual_filter: residual_filter.as_ref(),
+                projection,
+            },
             params,
         ),
         PhysicalPlan::ParallelTableScan {
@@ -305,11 +311,13 @@ fn exec_read_plan<B: QueryBackend>(
             ..
         } => scan::exec_parallel_table_scan(
             backend,
-            *table_id,
-            bucket_prune.as_deref(),
-            zone_predicates,
-            filter.as_ref(),
-            projection,
+            scan::TableScanArgs {
+                table_id: *table_id,
+                bucket_prune: bucket_prune.as_deref(),
+                zone_predicates,
+                filter: filter.as_ref(),
+                projection,
+            },
             params,
             ctx,
         ),
@@ -348,12 +356,14 @@ fn exec_read_plan<B: QueryBackend>(
             ..
         } => scan::exec_hash_join(
             backend,
-            left,
-            right,
-            *join_type,
-            left_keys,
-            right_keys,
-            on_filter.as_ref(),
+            scan::HashJoinArgs {
+                left,
+                right,
+                join_type: *join_type,
+                left_keys,
+                right_keys,
+                on_filter: on_filter.as_ref(),
+            },
             params,
             ctx,
         ),
@@ -366,11 +376,13 @@ fn exec_read_plan<B: QueryBackend>(
             ..
         } => agg::exec_hash_aggregate(
             backend,
-            input,
-            group_exprs,
-            aggs,
-            having.as_ref(),
-            post_proj,
+            agg::HashAggArgs {
+                input,
+                group_exprs,
+                aggs,
+                having: having.as_ref(),
+                post_proj,
+            },
             params,
             ctx,
         ),

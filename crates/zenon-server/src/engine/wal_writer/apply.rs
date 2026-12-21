@@ -1,48 +1,48 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use arc_swap::ArcSwap;
-use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
-use zenon_core::{
-    CoreClock, FrontlineLaneHandle, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId,
-    ZenonError,
-};
-use zenon_identity::{IdentityEngine, RoleId, UserId};
-use zenon_pool::ZenonPoolManager;
+use zenon_core::{CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError};
+use zenon_identity::{RoleId, UserId};
 use zenon_topology::{EntryPayload, LogEntry};
 use zenon_wal::TX_FLAG_DURABLE;
 
-use crate::config::ServerConfig;
-use crate::engine::{ReadSnapshot, WorkerReadMetrics, ZenonEngine};
-use crate::server::{AdminStats, EventFd, PoolStatsSnapshot};
-use crate::sql::ddl_namespace::exec_namespace_ddl_standalone;
+use crate::engine::ZenonEngine;
+use crate::server::{AdminStats, PoolStatsSnapshot};
+use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::exec_rbac_ddl_standalone;
-use crate::topology_runtime::{ClusterRuntime, LocalRaftView, NativeForwardConn, ReplicatedSqlOp};
+use crate::topology_runtime::{ClusterRuntime, LocalRaftView, ReplicatedSqlOp};
 
 use super::{
-    EngineCmd, PendingProposal, PendingProposalKind, PendingReply, ShadowCounters, WriteReply,
-    WriteReq,
+    EngineCmd, LogisticsHandle, PendingProposal, PendingProposalKind, PendingReply, SnapshotSlot,
+    WriteReply, WriteReq, WriterServices, WriterTelemetry,
 };
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CmdCtx<'a> {
+    pub(super) svc: &'a WriterServices<'a>,
+    pub(super) logistics: LogisticsHandle<'a>,
+    pub(super) telemetry: &'a mut WriterTelemetry<'a>,
+    pub(super) snap: &'a mut SnapshotSlot<'a>,
+}
+
 pub(super) fn handle_engine_cmd<E: StorageEnv>(
     cmd: EngineCmd,
     engine: &mut ZenonEngine<E>,
     cluster: Option<&mut ClusterRuntime<E>>,
-    cfg: &ServerConfig,
-    identity: &IdentityEngine,
-    forward_pool: &ZenonPoolManager<NativeForwardConn>,
-    worker_metrics: &[Arc<WorkerReadMetrics>],
-    logistics_tx: &FrontlineLaneHandle,
-    logistics_wake: &Arc<EventFd>,
-    wal_preconverted_slots: &AtomicU64,
-    pitr_archived_segments: &AtomicU64,
-    pitr_archive_gaps: &AtomicU64,
-    shadow_stats: &mut ShadowCounters,
-    current_snap: &mut Arc<ReadSnapshot>,
-    read_snapshot: &Arc<ArcSwap<ReadSnapshot>>,
+    ctx: &mut CmdCtx<'_>,
 ) -> bool {
+    let cfg = ctx.svc.cfg;
+    let identity = ctx.svc.identity;
+    let forward_pool = ctx.svc.forward_pool;
+    let worker_metrics = ctx.telemetry.worker_metrics;
+    let logistics_tx = ctx.logistics.tx;
+    let logistics_wake = ctx.logistics.wake;
+    let wal_preconverted_slots = ctx.telemetry.wal_preconverted_slots;
+    let pitr_archived_segments = ctx.telemetry.pitr_archived_segments;
+    let pitr_archive_gaps = ctx.telemetry.pitr_archive_gaps;
+    let shadow_stats = &mut *ctx.telemetry.shadow_stats;
+    let current_snap = &mut *ctx.snap.current;
+    let read_snapshot = ctx.snap.published;
     match cmd {
         EngineCmd::GetStats(reply) => {
             let mut es = engine.stats();
@@ -303,18 +303,22 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StandaloneBatchBufs<'a> {
+    pub(super) batch: &'a mut Vec<WriteReq>,
+    pub(super) pending_replies: &'a mut Vec<PendingReply>,
+    pub(super) dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
+}
+
 pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
     engine: &mut ZenonEngine<E>,
-    cfg: &ServerConfig,
-    identity: &IdentityEngine,
-    forward_pool: &ZenonPoolManager<NativeForwardConn>,
-    backup_profiles: &Mutex<BackupProfileRegistry>,
-    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
-    batch: &mut Vec<WriteReq>,
-    pending_replies: &mut Vec<PendingReply>,
-    batch_dirty_keys: &mut Vec<(TableId, Vec<u8>)>,
+    svc: &WriterServices<'_>,
+    bufs: &mut StandaloneBatchBufs<'_>,
 ) -> (bool, bool) {
+    let StandaloneBatchBufs {
+        batch,
+        pending_replies,
+        dirty_keys: batch_dirty_keys,
+    } = bufs;
     pending_replies.clear();
     batch_dirty_keys.clear();
     let mut wal_dirty = false;
@@ -332,7 +336,8 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                 stmt,
                 meta,
             } => {
-                let res = exec_rbac_ddl_standalone(identity, engine, forward_pool, &actor, &stmt);
+                let res =
+                    exec_rbac_ddl_standalone(svc.identity, engine, svc.forward_pool, &actor, &stmt);
                 pending_replies.push(PendingReply {
                     worker_id,
                     durability: TX_FLAG_DURABLE,
@@ -353,17 +358,16 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                 stmt,
                 meta,
             } => {
-                let res = exec_namespace_ddl_standalone(
-                    identity,
-                    engine,
-                    forward_pool,
-                    backup_profiles,
-                    backup_profiles_redacted,
-                    cfg.auth.is_identity(),
-                    ns_id,
-                    &actor,
-                    &stmt,
-                );
+                let ddl_ctx = NamespaceDdlCtx {
+                    identity: svc.identity,
+                    pool: svc.forward_pool,
+                    backup_profiles: svc.backup_profiles,
+                    backup_profiles_redacted: svc.backup_profiles_redacted,
+                    auth_is_identity: svc.cfg.auth.is_identity(),
+                    session_ns: ns_id,
+                    actor: &actor,
+                };
+                let res = exec_namespace_ddl_standalone(engine, &ddl_ctx, &stmt);
                 let reply_res = match res {
                     Ok((exec_res, rebuild)) => {
                         full_snapshot_rebuild |= rebuild;

@@ -49,6 +49,8 @@ impl ZenonResult {
     }
 }
 
+/// # Safety
+/// `res` must be null or a live `ZenonResult` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_chunk_count(res: *const ZenonResult) -> usize {
     if res.is_null() {
@@ -58,6 +60,8 @@ pub unsafe extern "C" fn zenon_result_chunk_count(res: *const ZenonResult) -> us
     unsafe { (*res).inner.raw_chunks.len() }
 }
 
+/// # Safety
+/// `res` must be null or live; non-null output pointers must be valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_chunk_raw(
     res: *const ZenonResult,
@@ -102,6 +106,8 @@ pub unsafe extern "C" fn zenon_result_chunk_raw(
     })
 }
 
+/// # Safety
+/// `res` must be null or a live `ZenonResult` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_rows_affected(res: *const ZenonResult) -> u64 {
     if res.is_null() {
@@ -111,6 +117,8 @@ pub unsafe extern "C" fn zenon_result_rows_affected(res: *const ZenonResult) -> 
     unsafe { (*res).inner.rows_affected }
 }
 
+/// # Safety
+/// `res` must be null or a live `ZenonResult` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_row_count(res: *const ZenonResult) -> usize {
     if res.is_null() {
@@ -120,6 +128,8 @@ pub unsafe extern "C" fn zenon_result_row_count(res: *const ZenonResult) -> usiz
     unsafe { (*res).inner.rows.len() }
 }
 
+/// # Safety
+/// `res` must be null or a live `ZenonResult` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_col_count(res: *const ZenonResult) -> usize {
     if res.is_null() {
@@ -129,6 +139,8 @@ pub unsafe extern "C" fn zenon_result_col_count(res: *const ZenonResult) -> usiz
     unsafe { (*res).inner.columns.len() }
 }
 
+/// # Safety
+/// `res` must be null or a live `ZenonResult` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_col_name(
     res: *const ZenonResult,
@@ -145,6 +157,8 @@ pub unsafe extern "C" fn zenon_result_col_name(
     }
 }
 
+/// # Safety
+/// `res` must be null or a live `ZenonResult` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_col_type(res: *const ZenonResult, col_idx: usize) -> u8 {
     if res.is_null() {
@@ -158,6 +172,8 @@ pub unsafe extern "C" fn zenon_result_col_type(res: *const ZenonResult, col_idx:
     }
 }
 
+/// # Safety
+/// `res` must be null or a live `ZenonResult` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_is_null(
     res: *const ZenonResult,
@@ -176,6 +192,8 @@ pub unsafe extern "C" fn zenon_result_is_null(
     }
 }
 
+/// # Safety
+/// `res` must be null or live; `out_val` must be null or valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_get_i64(
     res: *const ZenonResult,
@@ -211,6 +229,8 @@ pub unsafe extern "C" fn zenon_result_get_i64(
     })
 }
 
+/// # Safety
+/// `res` must be null or live; `out_val` must be null or valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_get_f64(
     res: *const ZenonResult,
@@ -246,6 +266,8 @@ pub unsafe extern "C" fn zenon_result_get_f64(
     })
 }
 
+/// # Safety
+/// `res` must be null or live; `out_val` must be null or valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_get_bool(
     res: *const ZenonResult,
@@ -281,6 +303,8 @@ pub unsafe extern "C" fn zenon_result_get_bool(
     })
 }
 
+/// # Safety
+/// `res` must be null or live; `out_ptr` and `out_len` must be null or valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_get_bytes(
     res: *const ZenonResult,

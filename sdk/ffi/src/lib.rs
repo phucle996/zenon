@@ -1,5 +1,3 @@
-#![allow(clippy::missing_safety_doc)]
-
 mod conn;
 mod query;
 mod result;
@@ -219,6 +217,8 @@ pub extern "C" fn zenon_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
 }
 
+/// # Safety
+/// `pool` must be null or a unique pointer returned by `zenon_pool_connect`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_pool_close(pool: *mut ZenonPool) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -231,6 +231,8 @@ pub unsafe extern "C" fn zenon_pool_close(pool: *mut ZenonPool) {
     }));
 }
 
+/// # Safety
+/// `stmt` must be null or a unique pointer returned by `zenon_prepare`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_stmt_close(stmt: *mut ZenonStmt) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -242,6 +244,8 @@ pub unsafe extern "C" fn zenon_stmt_close(stmt: *mut ZenonStmt) {
     }));
 }
 
+/// # Safety
+/// `res` must be null or a unique pointer returned by a query function.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_result_free(res: *mut ZenonResult) {
     let _ = catch_unwind(AssertUnwindSafe(|| {

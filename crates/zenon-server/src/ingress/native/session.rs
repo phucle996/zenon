@@ -12,12 +12,21 @@ use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
 use super::auth::{
     handle_auth_password, handle_auth_scram_continue, handle_auth_scram_start, handle_hello,
 };
-use super::dispatch::{dispatch_native_sql, handle_exec_prepared, handle_prepare};
-use super::wire::{send_error_resp, send_exec_result, send_ok_ack, send_zenon_error};
+use super::dispatch::{AuthedRequest, dispatch_native_sql, handle_exec_prepared, handle_prepare};
+use super::wire::{
+    FrameBufs, WireHeader, send_error_resp, send_exec_result, send_ok_ack, send_zenon_error,
+};
 use super::{
     ActiveNativeTx, NativeConn, NativeConnIo, NativeConnSlab, TlsHandshakeStep,
     advance_tls_handshake, flush_native_conn, read_native_io, send_topology_hint,
 };
+
+struct FrameDispatch<'a> {
+    handle: ConnHandle,
+    hdr: NativeFrameHeader,
+    payload: &'a [u8],
+    in_batch: bool,
+}
 
 pub(in crate::ingress) fn close_native_connection(
     handle: ConnHandle,
@@ -135,6 +144,20 @@ pub(in crate::ingress) fn handle_native_writer_reply(
 
     if !close_now {
         let crc_flag = if use_crc { NativeFlags::CRC32C } else { 0 };
+        let mut bufs = FrameBufs {
+            frame_slot,
+            payload_scratch,
+        };
+        let req_target = WireHeader {
+            stream_id,
+            ns_id,
+            tx_id: req_tx_id,
+            crc_flag,
+        };
+        let zero_target = WireHeader {
+            tx_id: 0,
+            ..req_target
+        };
         match NativeOp::from_u8(op) {
             Some(NativeOp::BeginTx) => match reply.result {
                 Ok(_) => {
@@ -153,72 +176,34 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                                 ns_id: tx_ns,
                             },
                         );
-                        close_now = send_ok_ack(
-                            conn,
-                            stream_id,
-                            ns_id,
-                            wire_tx_id,
-                            0,
-                            "BEGIN",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
-                        );
+                        let begin_target = WireHeader {
+                            tx_id: wire_tx_id,
+                            ..req_target
+                        };
+                        close_now = send_ok_ack(conn, begin_target, 0, "BEGIN", &mut bufs);
                     } else {
                         close_now = send_error_resp(
                             conn,
-                            stream_id,
-                            ns_id,
-                            0,
+                            zero_target,
                             *b"XX000",
                             500,
                             "failed to allocate transaction handle",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
+                            &mut bufs,
                         );
                     }
                 }
                 Err(e) => {
-                    close_now = send_zenon_error(
-                        conn,
-                        stream_id,
-                        ns_id,
-                        0,
-                        &e,
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    );
+                    close_now = send_zenon_error(conn, zero_target, &e, &mut bufs);
                 }
             },
             Some(NativeOp::CommitTx) => {
                 conn.active_txs.remove(&req_tx_id);
                 match reply.result {
                     Ok(_) => {
-                        close_now = send_ok_ack(
-                            conn,
-                            stream_id,
-                            ns_id,
-                            req_tx_id,
-                            0,
-                            "COMMIT",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
-                        );
+                        close_now = send_ok_ack(conn, req_target, 0, "COMMIT", &mut bufs);
                     }
                     Err(e) => {
-                        close_now = send_zenon_error(
-                            conn,
-                            stream_id,
-                            ns_id,
-                            req_tx_id,
-                            &e,
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
-                        );
+                        close_now = send_zenon_error(conn, req_target, &e, &mut bufs);
                     }
                 }
             }
@@ -226,29 +211,10 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                 conn.active_txs.remove(&req_tx_id);
                 match reply.result {
                     Ok(_) => {
-                        close_now = send_ok_ack(
-                            conn,
-                            stream_id,
-                            ns_id,
-                            req_tx_id,
-                            0,
-                            "ROLLBACK",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
-                        );
+                        close_now = send_ok_ack(conn, req_target, 0, "ROLLBACK", &mut bufs);
                     }
                     Err(e) => {
-                        close_now = send_zenon_error(
-                            conn,
-                            stream_id,
-                            ns_id,
-                            req_tx_id,
-                            &e,
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
-                        );
+                        close_now = send_zenon_error(conn, req_target, &e, &mut bufs);
                     }
                 }
             }
@@ -257,32 +223,13 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                     if req_tx_id != 0 && reply.conn_tx.is_none() {
                         conn.active_txs.remove(&req_tx_id);
                     }
-                    close_now = send_exec_result(
-                        conn,
-                        stream_id,
-                        ns_id,
-                        req_tx_id,
-                        req_flags,
-                        crc_flag,
-                        &exec,
-                        frame_slot,
-                        payload_scratch,
-                    );
+                    close_now = send_exec_result(conn, req_target, req_flags, &exec, &mut bufs);
                 }
                 Err(e) => {
                     if req_tx_id != 0 && (!reply.tx_still_pending || reply.conn_tx.is_none()) {
                         conn.active_txs.remove(&req_tx_id);
                     }
-                    close_now = send_zenon_error(
-                        conn,
-                        stream_id,
-                        ns_id,
-                        req_tx_id,
-                        &e,
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    );
+                    close_now = send_zenon_error(conn, req_target, &e, &mut bufs);
                 }
             },
         }
@@ -315,6 +262,10 @@ fn process_native_frames(
     payload_scratch: &mut Vec<u8>,
     ctx: &mut WorkerCtx<'_>,
 ) -> bool {
+    let mut bufs = FrameBufs {
+        frame_slot,
+        payload_scratch,
+    };
     loop {
         if conn.closing || conn.awaiting_writer {
             return false;
@@ -324,33 +275,25 @@ fn process_native_frames(
             let (hdr, payload) = match decode_znw1_frame(&sub_frame) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let crc_flag = conn.crc_flag();
-                    let _ = send_error_resp(
-                        conn,
-                        0,
-                        conn.ns_id.0,
-                        0,
-                        *b"08P01",
-                        400,
-                        &e.to_string(),
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    );
+                    let target = WireHeader {
+                        stream_id: 0,
+                        ns_id: conn.ns_id.0,
+                        tx_id: 0,
+                        crc_flag: conn.crc_flag(),
+                    };
+                    let _ =
+                        send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), &mut bufs);
                     conn.closing = true;
                     return false;
                 }
             };
-            let (close_now, dispatched) = handle_single_frame(
+            let frame = FrameDispatch {
                 handle,
-                conn,
                 hdr,
                 payload,
-                true,
-                frame_slot,
-                payload_scratch,
-                ctx,
-            );
+                in_batch: true,
+            };
+            let (close_now, dispatched) = handle_single_frame(conn, frame, &mut bufs, ctx);
             if close_now {
                 return true;
             }
@@ -367,18 +310,19 @@ fn process_native_frames(
         }
         let magic = u32::from_le_bytes([unread[0], unread[1], unread[2], unread[3]]);
         if magic != ZNW1_MAGIC {
-            let crc_flag = conn.crc_flag();
+            let target = WireHeader {
+                stream_id: 0,
+                ns_id: conn.ns_id.0,
+                tx_id: 0,
+                crc_flag: conn.crc_flag(),
+            };
             let _ = send_error_resp(
                 conn,
-                0,
-                conn.ns_id.0,
-                0,
+                target,
                 *b"08P01",
                 400,
                 &format!("invalid znw1 magic: 0x{magic:08X}"),
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
             conn.closing = true;
             return false;
@@ -386,18 +330,19 @@ fn process_native_frames(
         let payload_len =
             u32::from_le_bytes([unread[24], unread[25], unread[26], unread[27]]) as usize;
         if payload_len > ZNW1_MAX_PAYLOAD {
-            let crc_flag = conn.crc_flag();
+            let target = WireHeader {
+                stream_id: 0,
+                ns_id: conn.ns_id.0,
+                tx_id: 0,
+                crc_flag: conn.crc_flag(),
+            };
             let _ = send_error_resp(
                 conn,
-                0,
-                conn.ns_id.0,
-                0,
+                target,
                 *b"08P01",
                 400,
                 "znw1 payload exceeds max 32 KiB frame limit",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
             conn.closing = true;
             return false;
@@ -412,34 +357,25 @@ fn process_native_frames(
         let (hdr, payload) = match decode_znw1_frame(&raw_copy) {
             Ok(pair) => pair,
             Err(e) => {
-                let crc_flag = conn.crc_flag();
-                let _ = send_error_resp(
-                    conn,
-                    0,
-                    conn.ns_id.0,
-                    0,
-                    *b"08P01",
-                    400,
-                    &e.to_string(),
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                );
+                let target = WireHeader {
+                    stream_id: 0,
+                    ns_id: conn.ns_id.0,
+                    tx_id: 0,
+                    crc_flag: conn.crc_flag(),
+                };
+                let _ = send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), &mut bufs);
                 conn.closing = true;
                 return false;
             }
         };
 
-        let (close_now, dispatched) = handle_single_frame(
+        let frame = FrameDispatch {
             handle,
-            conn,
             hdr,
             payload,
-            false,
-            frame_slot,
-            payload_scratch,
-            ctx,
-        );
+            in_batch: false,
+        };
+        let (close_now, dispatched) = handle_single_frame(conn, frame, &mut bufs, ctx);
         if close_now {
             return true;
         }
@@ -450,31 +386,27 @@ fn process_native_frames(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_single_frame(
-    handle: ConnHandle,
     conn: &mut NativeConn,
-    hdr: NativeFrameHeader,
-    payload: &[u8],
-    in_batch: bool,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    frame: FrameDispatch<'_>,
+    bufs: &mut FrameBufs<'_>,
     ctx: &mut WorkerCtx<'_>,
 ) -> (bool, bool) {
+    let FrameDispatch {
+        handle,
+        hdr,
+        payload,
+        in_batch,
+    } = frame;
+    let crc_flag = conn.crc_flag();
+    let target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: hdr.tx_id,
+        crc_flag,
+    };
     let Some(op) = NativeOp::from_u8(hdr.op) else {
-        let crc_flag = conn.crc_flag();
-        let close = send_error_resp(
-            conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
-            *b"08P01",
-            400,
-            "unknown znw1 opcode",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        );
+        let close = send_error_resp(conn, target, *b"08P01", 400, "unknown znw1 opcode", bufs);
         return (close, false);
     };
 
@@ -483,55 +415,58 @@ fn handle_single_frame(
     {
         ctx.forward_pool
             .on_identity_epoch_change(ctx.identity.epoch(), Some(conn.identity.tenant_id));
-        let crc_flag = conn.crc_flag();
-        let close = send_error_resp(
-            conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
-            *b"28P01",
-            401,
-            "certificate revoked",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        );
+        let close = send_error_resp(conn, target, *b"28P01", 401, "certificate revoked", bufs);
         conn.closing = true;
         return (close, false);
     }
 
     match op {
         NativeOp::Hello => {
-            let close = handle_hello(conn, hdr, payload, frame_slot, payload_scratch, ctx);
+            let close = handle_hello(
+                conn,
+                hdr,
+                payload,
+                bufs.frame_slot,
+                bufs.payload_scratch,
+                ctx,
+            );
             (close, false)
         }
         NativeOp::AuthPassword => {
-            let close = handle_auth_password(conn, hdr, payload, frame_slot, payload_scratch, ctx);
+            let close = handle_auth_password(
+                conn,
+                hdr,
+                payload,
+                bufs.frame_slot,
+                bufs.payload_scratch,
+                ctx,
+            );
             (close, false)
         }
         NativeOp::AuthScramStart => {
-            let close =
-                handle_auth_scram_start(conn, hdr, payload, frame_slot, payload_scratch, ctx);
+            let close = handle_auth_scram_start(
+                conn,
+                hdr,
+                payload,
+                bufs.frame_slot,
+                bufs.payload_scratch,
+                ctx,
+            );
             (close, false)
         }
         NativeOp::AuthScramContinue => {
-            let close =
-                handle_auth_scram_continue(conn, hdr, payload, frame_slot, payload_scratch, ctx);
+            let close = handle_auth_scram_continue(
+                conn,
+                hdr,
+                payload,
+                bufs.frame_slot,
+                bufs.payload_scratch,
+                ctx,
+            );
             (close, false)
         }
         NativeOp::Ping => {
-            let crc_flag = conn.crc_flag();
-            let close = send_ok_ack(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
-                0,
-                "PONG",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            let close = send_ok_ack(conn, target, 0, "PONG", bufs);
             (close, false)
         }
         NativeOp::CreditAck => {
@@ -549,22 +484,17 @@ fn handle_single_frame(
         }
         NativeOp::BatchExec => {
             if in_batch {
-                let crc_flag = conn.crc_flag();
                 let close = send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    hdr.tx_id,
+                    target,
                     *b"08P01",
                     400,
                     "nested BatchExec is not permitted",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    bufs,
                 );
                 return (close, false);
             }
-            let close = handle_batch_exec(conn, hdr, payload, frame_slot, payload_scratch);
+            let close = handle_batch_exec(conn, target, payload, bufs);
             (close, false)
         }
         NativeOp::Query
@@ -573,66 +503,37 @@ fn handle_single_frame(
         | NativeOp::BeginTx
         | NativeOp::CommitTx
         | NativeOp::RollbackTx => {
-            let (target_ns, req_identity) =
-                match validate_authed_request(conn, hdr, frame_slot, payload_scratch, ctx) {
-                    Ok(pair) => pair,
-                    Err(close) => return (close, false),
-                };
+            let (target_ns, req_identity) = match validate_authed_request(conn, hdr, bufs, ctx) {
+                Ok(pair) => pair,
+                Err(close) => return (close, false),
+            };
+            let req_ctx = AuthedRequest {
+                hdr,
+                target_ns,
+                identity: req_identity,
+            };
             match op {
                 NativeOp::Query => {
                     let Ok(sql) = std::str::from_utf8(payload) else {
-                        let crc_flag = conn.crc_flag();
                         let close = send_error_resp(
                             conn,
-                            hdr.stream_id,
-                            hdr.ns_id,
-                            hdr.tx_id,
+                            target,
                             *b"22021",
                             400,
                             "invalid UTF-8 SQL payload",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
+                            bufs,
                         );
                         return (close, false);
                     };
-                    dispatch_native_sql(
-                        handle,
-                        conn,
-                        hdr,
-                        target_ns,
-                        req_identity,
-                        sql,
-                        Vec::new(),
-                        frame_slot,
-                        payload_scratch,
-                        ctx,
-                    )
+                    dispatch_native_sql(handle, conn, req_ctx, sql, Vec::new(), bufs, ctx)
                 }
                 NativeOp::Prepare => {
-                    let close = handle_prepare(
-                        conn,
-                        hdr,
-                        target_ns,
-                        req_identity,
-                        payload,
-                        frame_slot,
-                        payload_scratch,
-                        ctx,
-                    );
+                    let close = handle_prepare(conn, req_ctx, payload, bufs, ctx);
                     (close, false)
                 }
-                NativeOp::ExecPrepared => handle_exec_prepared(
-                    handle,
-                    conn,
-                    hdr,
-                    target_ns,
-                    req_identity,
-                    payload,
-                    frame_slot,
-                    payload_scratch,
-                    ctx,
-                ),
+                NativeOp::ExecPrepared => {
+                    handle_exec_prepared(handle, conn, req_ctx, payload, bufs, ctx)
+                }
                 NativeOp::BeginTx => {
                     push_to_writer_ring(
                         ctx.to_writer,
@@ -658,18 +559,13 @@ fn handle_single_frame(
                 }
                 NativeOp::CommitTx => {
                     let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
-                        let crc_flag = conn.crc_flag();
                         let close = send_error_resp(
                             conn,
-                            hdr.stream_id,
-                            hdr.ns_id,
-                            hdr.tx_id,
+                            target,
                             *b"25P01",
                             400,
                             "no active transaction for tx_id",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
+                            bufs,
                         );
                         return (close, false);
                     };
@@ -697,18 +593,13 @@ fn handle_single_frame(
                 }
                 NativeOp::RollbackTx => {
                     let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
-                        let crc_flag = conn.crc_flag();
                         let close = send_error_resp(
                             conn,
-                            hdr.stream_id,
-                            hdr.ns_id,
-                            hdr.tx_id,
+                            target,
                             *b"25P01",
                             400,
                             "no active transaction for tx_id",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
+                            bufs,
                         );
                         return (close, false);
                     };
@@ -738,18 +629,13 @@ fn handle_single_frame(
             }
         }
         NativeOp::ChunkData | NativeOp::TopologyHint | NativeOp::OkAck | NativeOp::ErrorResp => {
-            let crc_flag = conn.crc_flag();
             let close = send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
+                target,
                 *b"08P01",
                 400,
                 "unexpected server-only znw1 opcode from client",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
             (close, false)
         }
@@ -758,24 +644,12 @@ fn handle_single_frame(
 
 fn handle_batch_exec(
     conn: &mut NativeConn,
-    hdr: NativeFrameHeader,
+    target: WireHeader,
     payload: &[u8],
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
 ) -> bool {
-    let crc_flag = conn.crc_flag();
     if payload.is_empty() {
-        return send_ok_ack(
-            conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
-            0,
-            "BATCH 0",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        );
+        return send_ok_ack(conn, target, 0, "BATCH 0", bufs);
     }
     let mut cursor = 0usize;
     let mut frames: Vec<Vec<u8>> = Vec::new();
@@ -783,15 +657,11 @@ fn handle_batch_exec(
         if cursor + 4 > payload.len() {
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
+                target,
                 *b"08P01",
                 400,
                 "truncated BatchExec sub-frame length",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
         }
         let sub_len = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
@@ -801,15 +671,11 @@ fn handle_batch_exec(
         {
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
+                target,
                 *b"08P01",
                 400,
                 "invalid BatchExec sub-frame bounds",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
         }
         frames.push(payload[cursor..cursor + sub_len].to_vec());
@@ -824,23 +690,23 @@ fn handle_batch_exec(
 fn validate_authed_request(
     conn: &mut NativeConn,
     hdr: NativeFrameHeader,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
     ctx: &WorkerCtx<'_>,
 ) -> std::result::Result<(NamespaceId, SessionIdentityCache), bool> {
-    let crc_flag = conn.crc_flag();
+    let target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: hdr.tx_id,
+        crc_flag: conn.crc_flag(),
+    };
     if !conn.authenticated {
         let close = send_error_resp(
             conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
+            target,
             *b"28P01",
             401,
             "authentication required",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
+            bufs,
         );
         return Err(close);
     }
@@ -848,7 +714,14 @@ fn validate_authed_request(
     let topo_snap = ctx.topology_watch.current();
     let id_epoch = ctx.identity.epoch();
     if (conn.last_topology_epoch != topo_snap.epoch.0 || conn.last_identity_epoch != id_epoch)
-        && send_topology_hint(conn, &topo_snap, id_epoch, frame_slot, payload_scratch, ctx)
+        && send_topology_hint(
+            conn,
+            &topo_snap,
+            id_epoch,
+            bufs.frame_slot,
+            bufs.payload_scratch,
+            ctx,
+        )
     {
         return Err(true);
     }
@@ -864,18 +737,8 @@ fn validate_authed_request(
                         ctx.forward_pool
                             .on_identity_epoch_change(id_snap.epoch, Some(conn.ns_id.0));
                         conn.closing = true;
-                        let close = send_error_resp(
-                            conn,
-                            hdr.stream_id,
-                            hdr.ns_id,
-                            hdr.tx_id,
-                            *b"28P01",
-                            401,
-                            "session revoked",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
-                        );
+                        let close =
+                            send_error_resp(conn, target, *b"28P01", 401, "session revoked", bufs);
                         return Err(close);
                     }
                 }
@@ -886,18 +749,7 @@ fn validate_authed_request(
 
     let rsnap = ctx.read_snapshot.load();
     if !rsnap.namespaces.iter().any(|n| n.ns_id == hdr.ns_id) {
-        let close = send_error_resp(
-            conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
-            *b"42P01",
-            404,
-            "namespace not found",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        );
+        let close = send_error_resp(conn, target, *b"42P01", 404, "namespace not found", bufs);
         return Err(close);
     }
     if enforce {
@@ -907,15 +759,11 @@ fn validate_authed_request(
             Err(_) => {
                 let close = send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    hdr.tx_id,
+                    target,
                     *b"28P01",
                     401,
                     "namespace access denied",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    bufs,
                 );
                 Err(close)
             }

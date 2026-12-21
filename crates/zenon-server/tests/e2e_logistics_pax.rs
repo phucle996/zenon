@@ -84,7 +84,7 @@ fn count_pax_files(pax_dir: &std::path::Path) -> usize {
 }
 
 #[test]
-fn e2e_pax_on_disk_checkpoint_and_instant_boot_20k() {
+fn pax_checkpoint_boot_20k() {
     let dir = TempDirGuard::new("instant_boot_20k");
     let wal_seg = (SECTOR_SIZE as u64) * 512;
 
@@ -219,7 +219,7 @@ fn e2e_pax_on_disk_checkpoint_and_instant_boot_20k() {
 }
 
 #[test]
-fn e2e_torn_manifest_fallback_and_wal_tail_zero_loss() {
+fn torn_manifest_wal_tail() {
     let dir = TempDirGuard::new("torn_manifest");
     let wal_seg = (SECTOR_SIZE as u64) * 256;
 
@@ -369,7 +369,7 @@ fn e2e_torn_manifest_fallback_and_wal_tail_zero_loss() {
 }
 
 #[test]
-fn e2e_per_core_logistics_lane_preconvert_and_sighup() {
+fn logistics_lane_sighup() {
     let dir = TempDirGuard::new("logistics_preconvert_sighup");
     let cert_dir = dir.0.join("certs");
     std::fs::create_dir_all(&cert_dir).unwrap();

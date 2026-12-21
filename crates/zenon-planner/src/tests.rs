@@ -68,9 +68,11 @@ fn make_catalog() -> TestCatalog {
             col("balance", ColType::Int64, false),
         ],
         vec![0],
-        vec![1],
-        16,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![1],
+            bucket_count: 16,
+            pure_range: false,
+        },
     );
     users.indexes.push(IndexDef {
         id: IndexId(10),
@@ -102,9 +104,11 @@ fn make_catalog() -> TestCatalog {
             col("amount", ColType::Int64, false),
         ],
         vec![0],
-        vec![1],
-        16,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![1],
+            bucket_count: 16,
+            pure_range: false,
+        },
     );
     orders.indexes.push(IndexDef {
         id: IndexId(20),
@@ -270,7 +274,7 @@ fn parse_ddl_dml_queries() {
 }
 
 #[test]
-fn planner_shortcuts_and_cache() {
+fn planner_cache_shortcuts() {
     let cat = make_catalog();
 
     let preagg = plan_sql(
@@ -362,7 +366,7 @@ fn planner_shortcuts_and_cache() {
 }
 
 #[test]
-fn compile_op_tape_and_tx_classification() {
+fn compile_op_tape_tx() {
     let cat = make_catalog();
 
     let ro = compile_sql(&cat, "SELECT id, balance FROM users WHERE balance > 500").unwrap();
@@ -471,7 +475,7 @@ fn compile_op_tape_and_tx_classification() {
 }
 
 #[test]
-fn scatter_tasks_from_topology_and_gather_partial_merge() {
+fn scatter_gather_merge() {
     let cat = make_catalog();
 
     let standalone_empty =
@@ -490,146 +494,44 @@ fn scatter_tasks_from_topology_and_gather_partial_merge() {
             .all(|t| t.initial_credits == DEFAULT_INITIAL_CREDITS)
     );
 
-    let nodes = vec![
-        NodeInfo {
-            id: NodeId(1),
-            client_addr: "10.0.0.1:5432".into(),
-            peer_addr: "10.0.0.1:9432".into(),
+    let nodes: Vec<NodeInfo> = (1..=3u32)
+        .map(|i| NodeInfo {
+            id: NodeId(i),
+            client_addr: format!("10.0.0.{i}:5432"),
+            peer_addr: format!("10.0.0.{i}:9432"),
             domain: FailureDomain::default(),
             alive: true,
-        },
-        NodeInfo {
-            id: NodeId(2),
-            client_addr: "10.0.0.2:5432".into(),
-            peer_addr: "10.0.0.2:9432".into(),
-            domain: FailureDomain::default(),
-            alive: true,
-        },
-        NodeInfo {
-            id: NodeId(3),
-            client_addr: "10.0.0.3:5432".into(),
-            peer_addr: "10.0.0.3:9432".into(),
-            domain: FailureDomain::default(),
-            alive: true,
-        },
-    ];
+        })
+        .collect();
+    let mk_tablet = |id, bucket, leader, standby, core| TabletTopology {
+        tablet_id: TabletId(id),
+        table_id: TableId(2),
+        bucket_id: BucketId(bucket),
+        min_key: Vec::new(),
+        max_key: Vec::new(),
+        mode: TopologyMode::Quorum,
+        leader: Some(NodeId(leader)),
+        hot_standby: Some(NodeId(standby)),
+        replicas: [
+            (leader, ReplicaRole::Voter),
+            (standby, ReplicaRole::HotStandby),
+            (6 - leader - standby, ReplicaRole::Voter),
+        ]
+        .into_iter()
+        .map(|(n, role)| ReplicaDesc {
+            node_id: NodeId(n),
+            core_id: CoreId(core),
+            role,
+        })
+        .collect(),
+        lease_deadline_ns: 0,
+        epoch: TopologyEpoch(5),
+    };
     let tablets = vec![
-        TabletTopology {
-            tablet_id: TabletId(100),
-            table_id: TableId(2),
-            bucket_id: BucketId(0),
-            min_key: Vec::new(),
-            max_key: Vec::new(),
-            mode: TopologyMode::Quorum,
-            leader: Some(NodeId(1)),
-            hot_standby: Some(NodeId(2)),
-            replicas: vec![
-                ReplicaDesc {
-                    node_id: NodeId(1),
-                    core_id: CoreId(0),
-                    role: ReplicaRole::Voter,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(2),
-                    core_id: CoreId(0),
-                    role: ReplicaRole::HotStandby,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(3),
-                    core_id: CoreId(0),
-                    role: ReplicaRole::Voter,
-                },
-            ],
-            lease_deadline_ns: 0,
-            epoch: TopologyEpoch(5),
-        },
-        TabletTopology {
-            tablet_id: TabletId(101),
-            table_id: TableId(2),
-            bucket_id: BucketId(1),
-            min_key: Vec::new(),
-            max_key: Vec::new(),
-            mode: TopologyMode::Quorum,
-            leader: Some(NodeId(2)),
-            hot_standby: Some(NodeId(3)),
-            replicas: vec![
-                ReplicaDesc {
-                    node_id: NodeId(2),
-                    core_id: CoreId(2),
-                    role: ReplicaRole::Voter,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(3),
-                    core_id: CoreId(2),
-                    role: ReplicaRole::HotStandby,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(1),
-                    core_id: CoreId(2),
-                    role: ReplicaRole::Voter,
-                },
-            ],
-            lease_deadline_ns: 0,
-            epoch: TopologyEpoch(5),
-        },
-        TabletTopology {
-            tablet_id: TabletId(102),
-            table_id: TableId(2),
-            bucket_id: BucketId(2),
-            min_key: Vec::new(),
-            max_key: Vec::new(),
-            mode: TopologyMode::Quorum,
-            leader: Some(NodeId(3)),
-            hot_standby: Some(NodeId(1)),
-            replicas: vec![
-                ReplicaDesc {
-                    node_id: NodeId(3),
-                    core_id: CoreId(3),
-                    role: ReplicaRole::Voter,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(1),
-                    core_id: CoreId(3),
-                    role: ReplicaRole::HotStandby,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(2),
-                    core_id: CoreId(3),
-                    role: ReplicaRole::Voter,
-                },
-            ],
-            lease_deadline_ns: 0,
-            epoch: TopologyEpoch(5),
-        },
-        TabletTopology {
-            tablet_id: TabletId(103),
-            table_id: TableId(2),
-            bucket_id: BucketId(3),
-            min_key: Vec::new(),
-            max_key: Vec::new(),
-            mode: TopologyMode::Quorum,
-            leader: Some(NodeId(1)),
-            hot_standby: Some(NodeId(2)),
-            replicas: vec![
-                ReplicaDesc {
-                    node_id: NodeId(1),
-                    core_id: CoreId(1),
-                    role: ReplicaRole::Voter,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(2),
-                    core_id: CoreId(1),
-                    role: ReplicaRole::HotStandby,
-                },
-                ReplicaDesc {
-                    node_id: NodeId(3),
-                    core_id: CoreId(1),
-                    role: ReplicaRole::Voter,
-                },
-            ],
-            lease_deadline_ns: 0,
-            epoch: TopologyEpoch(5),
-        },
+        mk_tablet(100, 0, 1, 2, 0),
+        mk_tablet(101, 1, 2, 3, 2),
+        mk_tablet(102, 2, 3, 1, 3),
+        mk_tablet(103, 3, 1, 2, 1),
     ];
     let cluster_snap = TopologySnapshot::build(
         TopologyEpoch(5),
@@ -716,90 +618,28 @@ fn scatter_tasks_from_topology_and_gather_partial_merge() {
             ..
         }
     ));
-    let mut hash_merger = GatherMerger::from_plan(&hash_gather);
-    let worker_groups = [
-        vec![PartialGroupEntry {
-            group_keys: vec![Value::Int64(10)],
-            states: vec![
-                PartialAggState::Count(2),
-                PartialAggState::SumInt {
-                    sum: 30,
-                    has_val: true,
-                },
-                PartialAggState::Min(Some(Value::Int64(10))),
-                PartialAggState::Max(Some(Value::Int64(20))),
-                PartialAggState::Avg {
-                    sum: 30.0,
-                    count: 2,
-                },
-            ],
-        }],
-        vec![
-            PartialGroupEntry {
-                group_keys: vec![Value::Int64(10)],
-                states: vec![
-                    PartialAggState::Count(1),
-                    PartialAggState::SumInt {
-                        sum: 90,
-                        has_val: true,
-                    },
-                    PartialAggState::Min(Some(Value::Int64(90))),
-                    PartialAggState::Max(Some(Value::Int64(90))),
-                    PartialAggState::Avg {
-                        sum: 90.0,
-                        count: 1,
-                    },
-                ],
-            },
-            PartialGroupEntry {
-                group_keys: vec![Value::Int64(20)],
-                states: vec![
-                    PartialAggState::Count(3),
-                    PartialAggState::SumInt {
-                        sum: 150,
-                        has_val: true,
-                    },
-                    PartialAggState::Min(Some(Value::Int64(40))),
-                    PartialAggState::Max(Some(Value::Int64(60))),
-                    PartialAggState::Avg {
-                        sum: 150.0,
-                        count: 3,
-                    },
-                ],
+    let mk_partial = |key, cnt, sum, min, max| PartialGroupEntry {
+        group_keys: vec![Value::Int64(key)],
+        states: vec![
+            PartialAggState::Count(cnt),
+            PartialAggState::SumInt { sum, has_val: true },
+            PartialAggState::Min(Some(Value::Int64(min))),
+            PartialAggState::Max(Some(Value::Int64(max))),
+            PartialAggState::Avg {
+                sum: sum as f64,
+                count: cnt,
             },
         ],
-        vec![PartialGroupEntry {
-            group_keys: vec![Value::Int64(20)],
-            states: vec![
-                PartialAggState::Count(1),
-                PartialAggState::SumInt {
-                    sum: 10,
-                    has_val: true,
-                },
-                PartialAggState::Min(Some(Value::Int64(10))),
-                PartialAggState::Max(Some(Value::Int64(10))),
-                PartialAggState::Avg {
-                    sum: 10.0,
-                    count: 1,
-                },
-            ],
-        }],
-        vec![PartialGroupEntry {
-            group_keys: vec![Value::Int64(10)],
-            states: vec![
-                PartialAggState::Count(1),
-                PartialAggState::SumInt {
-                    sum: 40,
-                    has_val: true,
-                },
-                PartialAggState::Min(Some(Value::Int64(40))),
-                PartialAggState::Max(Some(Value::Int64(40))),
-                PartialAggState::Avg {
-                    sum: 40.0,
-                    count: 1,
-                },
-            ],
-        }],
+    };
+    let mut hash_merger = GatherMerger::from_plan(&hash_gather);
+    let worker_groups = [
+        vec![mk_partial(10, 2, 30, 10, 20)],
+        vec![
+            mk_partial(10, 1, 90, 90, 90),
+            mk_partial(20, 3, 150, 40, 60),
+        ],
+        vec![mk_partial(20, 1, 10, 10, 10)],
+        vec![mk_partial(10, 1, 40, 40, 40)],
     ];
     for wg in worker_groups {
         hash_merger.merge_group_partials(wg).unwrap();
@@ -1262,7 +1102,7 @@ fn parse_namespace_ddl() {
 }
 
 #[test]
-fn parse_snapshot_and_backup_profile_ddl() {
+fn parse_snap_backup_ddl() {
     use zenon_identity::PermMask;
 
     let snap_ns = parse_sql("SNAPSHOT NAMESPACE prod_orders AS pre_deploy_v1").unwrap();
@@ -1405,7 +1245,7 @@ fn parse_snapshot_and_backup_profile_ddl() {
 }
 
 #[test]
-fn parse_and_plan_auto_ids() {
+fn parse_auto_ids() {
     use zenon_core::{AutoIdKind, ZenonError};
 
     let ddl = parse_sql(
@@ -1462,9 +1302,11 @@ fn parse_and_plan_auto_ids() {
             ColDef::new("label", ColType::Text, false),
         ],
         vec![0],
-        vec![0],
-        4,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 4,
+            pure_range: false,
+        },
     );
     cat.add_table(schema);
 
@@ -1529,7 +1371,7 @@ fn parse_and_plan_auto_ids() {
 }
 
 #[test]
-fn vocab_lut_lexer_and_contextual_keywords() {
+fn vocab_lut_lexer() {
     use zenon_core::vocab::KeywordId;
 
     assert_eq!(lookup_keyword("select"), Some(KeywordId::Select));
@@ -1570,7 +1412,7 @@ fn vocab_lut_lexer_and_contextual_keywords() {
 }
 
 #[test]
-fn plan_wcte_guards_perms_and_alpha_micro_cache() {
+fn plan_wcte_micro_cache() {
     use zenon_core::AutoIdKind;
     use zenon_identity::PermMask;
 
@@ -1587,9 +1429,11 @@ fn plan_wcte_guards_perms_and_alpha_micro_cache() {
             ColDef::new("created_at", ColType::Int64, false),
         ],
         vec![0],
-        vec![0],
-        4,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 4,
+            pure_range: false,
+        },
     ));
     cat.add_table(TableSchema::new(
         TableId(102),
@@ -1602,9 +1446,11 @@ fn plan_wcte_guards_perms_and_alpha_micro_cache() {
             ColDef::new("body", ColType::Text, false),
         ],
         vec![0],
-        vec![0],
-        4,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 4,
+            pure_range: false,
+        },
     ));
     cat.add_table(TableSchema::new(
         TableId(103),
@@ -1618,9 +1464,11 @@ fn plan_wcte_guards_perms_and_alpha_micro_cache() {
             ColDef::new("kind", ColType::Text, false),
         ],
         vec![0],
-        vec![0],
-        4,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 4,
+            pure_range: false,
+        },
     ));
     cat.add_table(TableSchema::new(
         TableId(104),
@@ -1632,9 +1480,11 @@ fn plan_wcte_guards_perms_and_alpha_micro_cache() {
             ColDef::new("user_id", ColType::Int64, false),
         ],
         vec![0, 1],
-        vec![0],
-        4,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 4,
+            pure_range: false,
+        },
     ));
 
     let toggle_sql = "\

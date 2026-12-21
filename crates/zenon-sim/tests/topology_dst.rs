@@ -39,7 +39,7 @@ fn mk_node(id: u32, zone: &str, rack: &str, alive: bool) -> NodeInfo {
 }
 
 #[test]
-fn topology_dst_500_seeds_quorum_chaos() {
+fn topology_quorum_500() {
     let cfg = ClusterChaosConfig::default();
     let mut total_proposals = 0usize;
     let mut total_commits = 0usize;
@@ -129,7 +129,7 @@ fn topology_dst_500_seeds_quorum_chaos() {
 }
 
 #[test]
-fn topology_dst_meta_raft_and_rebalance() {
+fn topology_raft_rebalance() {
     let raft_cfg = RaftConfig::default();
     let net_cfg = SimNetworkConfig {
         drop_rate_bps: 0,
@@ -299,9 +299,11 @@ fn topology_dst_meta_raft_and_rebalance() {
         "rebal".into(),
         vec![ColDef::new("id", ColType::Int64, false)],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
     let mut pk = Vec::new();
     encode_key_into(&[Value::Int64(99)], &mut pk);
@@ -487,7 +489,7 @@ fn topology_dst_meta_raft_and_rebalance() {
 }
 
 #[test]
-fn topology_dst_local_async_and_elle_si_history() {
+fn topology_elle_si() {
     let raft_cfg = RaftConfig::default();
     let net_cfg = SimNetworkConfig {
         drop_rate_bps: 0,

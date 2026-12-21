@@ -1,153 +1,150 @@
-# Zenon — Long-Term Architecture Blueprint (RFC v1)
+# Zenon — System Architecture Blueprint
 
-Bản thiết kế kiến trúc dài hạn cho **Zenon** (`zenond`) — một **OLTP Database** độc lập, viết từ con số 0 bằng Rust (Edition 2024), tương thích giao thức PostgreSQL Wire v3 (`psql`, `pgx`, `velda-etp`), khai thác **triệt để Linux Kernel ngay từ dòng code đầu tiên (không công tắc bật/tắt, không fallback POSIX)**, tối ưu cho **độ trễ OLTP cực thấp** đồng thời **chạy query nặng siêu nhanh**, sẵn sàng mở rộng **Per-Tablet Raft Replication** ở Phase 2.
+Architectural blueprint for **Zenon** (`zenond`), a standalone Linux-kernel-native **OLTP & heavy-query relational database** written from scratch in Rust (Edition 2024 / Rust 1.98). Zenon communicates exclusively over **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`) backed by a standalone polyglot SDK (`sdk/` `v0.3.0`, 8 languages), organized across **15 engine crates** plus the independent `/sdk` workspace.
 
 > [!IMPORTANT]
-> **Ranh giới Hệ sinh thái & Triết lý Kernel-Native:**
-> - `velda-edge` giữ nguyên tính chất stateless / zero disk I/O trên hot path và gọi ra **Zenon** qua `velda-etp`.
-> - **Zenon** tách thành repository độc lập (`zenon`), tập trung thuần túy vào **Storage & Query** (không ôm Vector DB, Cache/KV hay Log Store).
-> - **Linux-First, Zero Fallback Toggles:** `zenond` yêu cầu Linux kernel hiện đại (6.1+ / 6.6+), fail-fast khi khởi động nếu thiếu primitive kernel cần thiết. Không duy trì nhánh fallback `std::fs` / `epoll` / `Tokio` hay công tắc tắt `io_uring`/`O_DIRECT` trong binary production.
+> **Ecosystem Boundaries & Hardware-Probed Kernel-Native Philosophy:**
+> - `velda-edge` remains stateless with zero disk I/O on its hot path and routes client/service traffic to **Zenon** clusters by `ns_id` / shard key.
+> - **Zenon** owns strictly **transactional storage, replication, security, backup, and relational query execution** (no Vector DB, KV cache, or log store).
+> - **Boot-Probed Kernel Acceleration with Runtime Downgrade:** `zenon-core` depends strictly on `libc` + `serde` and runs `bootstrap_probe()` once at startup to produce an immutable `BootstrapHardwareProfile` SOT. Each I/O crate owns its concrete engines and selects once from the SOT at boot: `zenon-wal` owns `LinuxIoUringEnv` (`O_DIRECT` + `RWF_DSYNC`) and `LinuxPosixEnv` downgrade; `zenon-transport` owns `SockZcEngine` (`SEND_ZC`); `zenon-topology` owns `PeerIoRing`.
 
 ---
 
-## 1. Tổng quan Kiến trúc (System Architecture)
+## 1. System Architecture
 
 ```mermaid
 flowchart TD
-    Clients["Clients: velda-etp / psql / pgx / Drivers"]
-    CP["Velda Control Plane (Tenant / Quota / Metrics API)"]
+    Clients["Clients: Polyglot SDK v0.3.0 (8 Languages) / velda-edge / velda-etp"]
+    Ops["zenonctl (0600 UDS + SO_PEERCRED + ZCTL)"]
 
-    subgraph IngressLayer["Protocol & Routing Layer"]
-        PGWire["PGv3 Wire + StartTLS + SCRAM-SHA-256"]
-        Mux["Built-in Connection Multiplexer & Plan Cache"]
-        Planner["SQL Parser + Cost/Rule Planner + Expression IR"]
-        Coord["Tx Coordinator (Single-Tablet Fast Path / Parallel Commits 2PC)"]
+    subgraph EdgeLayer["Wire, Auth & Security Layer"]
+        TLS["zenon-tls (TLS 1.3 mTLS, kTLS SOL_TLS, X.509 DER, tls_epoch)"]
+        ID["zenon-identity (UserNsBinding, RoleId, PermMask, SCRAM-SHA-256, ZID1 v2)"]
+        Wire["zenon-transport (ZNW1 32B Native Wire, SockZcEngine, rdma/, xdp/, uds/)"]
+        Pool["zenon-pool (ZenonPoolKey, CoreLane tzcnt, MuxBitmap, TopologyWatch)"]
     end
 
-    subgraph CorePool["Pinned CPU Cores (Asymmetric Ownership)"]
-        subgraph Core0["Core 0 (Exclusive Write Owner)"]
-            C0Buf["Per-Core Hot Buffer Pool"]
-            C0Hot["Hot-Row B-Tree + 64-bit Undo Log"]
-            C0Delta["Cold Delete Bitmap / Delta Overlay"]
-            C0Wal["Per-Core WAL (raft-engine + io_uring O_DIRECT)"]
+    subgraph QueryLayer["Planner & Control Layer (zenon-planner + zenon-config)"]
+        Cfg["zenon-config (zenon.toml + ZCF1 LKG fallback)"]
+        Planner["zenon-planner (117-Keyword LUT, wCTE, MicroPlanCache, Flat Op-Tape, Scatter/Gather)"]
+    end
+
+    subgraph CorePool["Pinned CPU Cores (1-to-1 FrontlineLane + LogisticsLane)"]
+        subgraph Frontline["FrontlineLane (zenon-worker + zenon-storage)"]
+            Arena["IsolatedWorkerArena (MMU Guard-Page) + 32 KiB Chunks + Credit/DRR"]
+            Hot["Hot-Row B-Tree + 64-bit Undo MVCC + Delete Overlay"]
+            Exec["AVX2 SIMD + HLC/MVCC/Parallel Commits 2PC + Parallel Batch Scan/Write"]
+            Wal["zenon-wal (Zero-Unlink Ring WAL / CoreWal / PartitionedWalCluster)"]
         end
-
-        subgraph CoreN["Core N (Exclusive Write Owner)"]
-            CNBuf["Per-Core Hot Buffer Pool"]
-            CNHot["Hot-Row B-Tree + 64-bit Undo Log"]
-            CNDelta["Cold Delete Bitmap / Delta Overlay"]
-            CNWal["Per-Core WAL (raft-engine + io_uring O_DIRECT)"]
+        subgraph Logistics["LogisticsLane (SCHED_IDLE + IOPRIO_CLASS_IDLE)"]
+            Maint["WAL Pre-Conversion + Cold-PAX Seal/Repack/Coalesce + NS Hibernation + ZBK1 Backup"]
         end
-
-        SPSC["Lock-Free SPSC Rings (Cross-Core 2PC & Exchange)"]
-        Core0 <--> SPSC
-        SPSC <--> CoreN
+        SPSC["!Sync SPSC LogisticsTask Ring"]
+        Frontline <--> SPSC
+        SPSC <--> Logistics
     end
 
-    subgraph ReadShared["Immutable Cold Storage (Lock-Free Shared Read)"]
-        PAX["Cold-Sealed-PAX Tablets (16KB/32KB Mini-Columnar + Zone Maps)"]
-        Morsel["Morsel-Driven Parallel Vectorized SIMD Engine (AVX2 / NEON)"]
-        Shadow["SCHED_IDLE Shadow Maintenance (Local Repack >20% / Coalesce <15% / WAL GC)"]
+    subgraph ColdLayer["Immutable Cold Storage, Namespaces & Backup"]
+        PAX["PaxDiskStore (ZPX1 *.pax O_DIRECT + Dual-Manifest ZMN1 + Fixed16 Auto-IDs)"]
+        NS["NamespaceRegistry (ZNS1 100k-NS, 2-level hex fanout, Local CoW Snapshots)"]
+        Backup["zenon-backup (ZBK1 NT-chunk Zstd+AES-256-GCM, ZBP1, S3 SigV4, In-RAM PITR)"]
     end
 
-    subgraph EnvLayer["Zero-Cost Deterministic Simulation Boundary (Static Dispatch)"]
-        ProdEnv["LinuxIoUringEnv (O_DIRECT + TSC Clock)"]
-        SimEnv["SimulatedEnv (Seeded Crash / Torn-Write / Network Faults)"]
+    subgraph TopoLayer["Unified Topology Engine (zenon-topology)"]
+        Topo["Standalone / Quorum Multi-Raft / LocalAsync + Meta-Raft Tablet 0 + PeerIoRing (mTLS)"]
     end
 
-    Clients --> PGWire --> Mux --> Planner --> Coord
-    CP --> Mux
-    Coord --> Core0
-    Coord --> CoreN
-    Core0 --> PAX
-    CoreN --> PAX
-    PAX --> Morsel
-    Morsel --> Coord
-    Shadow --> PAX
-    Shadow --> C0Wal
-    Shadow --> CNWal
-    Core0 --> EnvLayer
-    CoreN --> EnvLayer
+    subgraph Foundation["Pure Zero-IO Foundation & DST Boundary"]
+        Core["zenon-core (libc + serde: types/, sys/, mem/, algo/, bootstrap_probe, CoreClock)"]
+        Sim["zenon-sim (SimulatedEnv + SimulatedCluster — 14 Domain DST Suites, Test-Only)"]
+    end
+
+    Clients --> TLS --> Wire --> Pool --> Planner --> Arena
+    Ops --> Wire
+    Cfg --> Planner
+    ID --> TLS
+    ID --> Planner
+    Arena --> Exec --> Hot --> Wal
+    Wal --> Topo
+    Hot --> PAX
+    PAX --> Exec
+    Maint --> PAX
+    Maint --> NS
+    Maint --> Backup
+    Maint --> Wal
+    Core -.-> Foundation
+    Sim -.-> Wal
+    Sim -.-> Topo
 ```
 
 ---
 
-## 2. Bảng Chốt Các Quyết Định Kiến Trúc (Locked Design Decisions)
+## 2. Locked Architectural Decisions
 
-| Nhánh kiến trúc | Quyết định đã chốt | Lý do & Giá trị dài hạn |
+| Subsystem | Design Decision | Rationale & Invariants |
 | :--- | :--- | :--- |
-| **Repo & Ranh giới** | Repository độc lập (`zenon` / binary `zenond`), tách khỏi `velda-edge` | Giữ `velda-edge` 100% stateless/zero-IO; `velda-etp/src/postgres` kết nối thẳng qua PGv3 + StartTLS + SCRAM-SHA-256. |
-| **Linux Kernel-Native Core** | **Unified Per-Core `io_uring` Loop** (`SINGLE_ISSUER` + `DEFER_TASKRUN` + `COOP_TASKRUN`) gánh **cả Network PGv3 lẫn NVMe Disk I/O** trên cùng 1 ring (không dùng Tokio trên hot path). Bắt buộc từ đầu: `O_DIRECT`, Registered Fixed Buffers & Fixed Files, `FALLOC_FL_KEEP_SIZE`, 2MB HugePages + NUMA-local (`mbind` + `sched_setaffinity`), `SO_REUSEPORT` + `TCP_NODELAY`/`TCP_QUICKACK`/`TCP_FASTOPEN`, Multishot `ACCEPT`/`RECV` với `PBUF_RING`, `SEND_ZC`, và `SCHED_IDLE` + `IOPRIO_CLASS_IDLE` cho shadow maintenance | Không công tắc bật/tắt, không fallback POSIX: loại bỏ hoàn toàn double-buffering OS Page Cache, atomic `fdget/fdput`, dTLB miss và context-switch mạng/đĩa ngay từ kiến trúc gốc. |
-| **Storage Engine** | **Disk-backed B-Tree + Undo Log + WAL** (64-bit MVCC) | Cập nhật tại chỗ (in-place) cho P99 OLTP thấp nhất; loại bỏ hoàn toàn `autovacuum` và lỗi 32-bit XID wraparound của Postgres; hỗ trợ dataset lớn hơn RAM. |
-| **Partitioning & Sharding** | **Hash-Prefix Buckets + Disjoint Key-Range Tablets** (mặc định băm Partition Key/Tenant thành `B` bucket cố định; trong mỗi bucket tách Disjoint Range Tablet `[min, max)` khi đạt ngưỡng `N` pages; tùy chọn Pure Range nếu cần `ORDER BY PK` toàn cục) | Vá triệt để **Right-Edge Write Hotspot** với khóa tăng dần (`UUIDv7`/auto-id) trên 64 core và Raft đa node, vẫn giữ được khả năng đóng lạnh tablet theo dải khóa/thời gian bên trong từng bucket. |
-| **Hot / Cold Page Layout** | **Hot-Row / Cold-Sealed-PAX + Zone Maps** | Tablet nóng dùng Row B-Tree page (ghi/sửa đơn dòng cực nhanh). Khi chạm ngưỡng `N` pages, đóng lạnh thành **PAX** (mini-columnar bên trong page 16KB/32KB) kèm `min/max` Zone Maps từng cột để bỏ qua >90% trang thừa khi quét. |
-| **Chống phân mảnh dài hạn** | **Không có LSM Multi-Level Compaction**. Chỉ có 2 tác vụ cục bộ chạy dưới `SCHED_IDLE`: **(1)** Delete Bitmap / Delta Overlay trên Cold-PAX + **Local Single-Tablet Repack** khi dòng chết > 20%, **(2)** **Adjacent Tablet Coalesce** khi 2 tablet kề nhau cùng bucket tụt < 15% dung lượng | Giữ nguyên tính bất biến của Cold-PAX (phục vụ CoW Snapshot/S3), né hoàn toàn compaction storm/write-amplification, nhưng vẫn sống bền 3–5 năm không bị phình Raft group rỗng sau các đợt `DELETE` lớn. |
-| **Concurrency & CPU Model** | **Asymmetric Ownership + Cooperative OLTP Priority** | Ghi / Hot B-Tree / Undo / WAL sở hữu độc quyền **1 core duy nhất** (zero write lock, zero cache-line bounce). Riêng **Cold-Sealed-PAX** bất biến cho phép mọi core rảnh nhảy vào đọc song song không lock (**Morsel-Driven Parallelism**). Query nặng tự **yield sau mỗi batch 1024–2048 dòng (~10–20µs)** để bảo vệ P99 OLTP. |
-| **Transactions & Commit** | **Single-Tablet Fast Path (0 cross-core hop)** + **Cross-Tablet ACID Snapshot Isolation** qua **Parallel Commits 2PC** (trên lock-free SPSC ring + 64-bit HLC) | Giao dịch 1 tablet chạy thuần 1 core. Giao dịch xuyên tablet (multi-table hoặc Global Secondary Index) ghi Intent song song với Staging TX record chỉ tốn **đúng 1 vòng `fsync` (Phase 1) / 1 vòng Raft RTT (Phase 2)** thay vì 2 vòng như 2PC cổ điển. |
-| **Secondary Indexes** | **Hybrid:** Mặc định **Global Partitioned Secondary Index** (tập tablet riêng theo `(index_col, pk)`, cập nhật atomic qua Parallel Commits 2PC), hỗ trợ khai báo thêm **`LOCAL INDEX`** gắn theo Partition Key | Point-lookup (`WHERE email = ?`) và `UNIQUE` luôn chỉ chọc đúng **1 index tablet** bất kể bảng có hàng nghìn tablet; còn truy vấn nội bộ theo tenant/partition dùng `LOCAL INDEX` đạt **0 cross-core hop** khi ghi. |
-| **WAL & Durability** | **Per-Core Physical Segmented WAL** (64MB segments, Group Commit qua `io_uring O_DIRECT`, mặc định strict `fsync`, cho phép `async` per-session) theo mô hình **`raft-engine`** | Mỗi core chỉ ghi nối tiếp 1 luồng vật lý duy nhất để đạt max NVMe IOPS. Mỗi record gắn `(tablet_id, raft_term, tablet_lsn)`, đi kèm in-memory index `(tablet_id, raft_index) -> (segment_id, offset)` và `SCHED_IDLE` segment GC rewrite để cắt WAL độc lập từng tablet. |
-| **Query Execution** | **Pure Vectorized SIMD Operators** (AVX2/NEON theo batch 1024–2048 dòng) + **Expression IR sạch** | Đạt 90–95% tốc độ JIT ngay từ Phase 1, an toàn bộ nhớ tuyệt đối, dễ audit ASM; ranh giới Expression IR tách sạch để mở cửa cắm JIT backend sau này mà không sửa Planner hay Storage. |
-| **Wire & SQL Dialect** | **Phase 1:** PGv3 đầy đủ (Simple + Extended Query `Parse/Bind/Describe/Execute`, Binary/Text, SCRAM-SHA-256, StartTLS, `COPY`) + Clean Modern SQL Core để đối sánh 1-1 (`psql`, `sysbench`, differential oracle với PostgreSQL/`pgrust`). **Dài hạn (Phase 2+):** **Zenon Native Binary Wire** (0 overhead tương thích PGv3, pre-bound stmt ID + raw binary batch zero-copy tích hợp trực tiếp vào `velda-pack` SDK/pool/ORM và `velda-etp`) | Tách cứng `zenon-wire` ở tầng vỏ ngoài giúp Phase 1 benchmark chuẩn 1-1 với Postgres/`pgrust`, đồng thời chuyển sang Native Binary Wire dài hạn mà lõi `zenon-storage`/`zenon-tx`/`zenon-sql` không phải sửa 1 dòng nào. |
-| **Năng lực Native Velda** | **4 trụ cột lõi:** (1) Native Multi-Tenant & Resource Quotas (RAM/IOPS/disk/conn/timeout), (2) Built-in Connection Multiplexing & Plan Cache, (3) Instant CoW Snapshots / DB Branching (tận dụng Cold-PAX bất biến), (4) Velda Control Plane & Observability Hooks | Tạo khác biệt cấu trúc thật sự so với PostgreSQL ở tầng Edge mà vẫn giữ sự thuần khiết của một Storage/Query Engine. |
-| **Phase 2 Replication** | **Per-Tablet Raft Consensus** (mỗi tablet là 1 Raft group 3 bản sao độc lập; Phase 1 chạy single-voter 1-node) | Auto-failover RPO=0, cân bằng tải ghi/đọc trên cụm đa node. Phase 1 ghi sẵn `(raft_term, tablet_lsn)` trong WAL và đóng gói Cold-PAX bất biến nên chuyển lên Phase 2 không cần đập lại định dạng đĩa hay WAL. |
-| **Độ bền & Kiểm thử** | **Compile-Time Deterministic Simulation Testing (DST)** ngay từ dòng code đầu tiên (static-dispatch trait `StorageEnv`: `BlockIo`, `Clock`, `Rng` — `zenond` production monomorphize thẳng vào `LinuxKernelEnv` không qua bất kỳ runtime branch/toggle nào; `SimEnv` chỉ biên dịch ở binary test/sim) | Tái hiện 100% các lỗi hiếm gặp khi mất điện, torn-write, `fsync` reordering, Parallel Commits 2PC và phân mảnh mạng Raft bằng đúng 1 random seed mà không trả 1 nanosecond overhead nào ở production. |
+| **Crate Boundaries** | 15 bounded engine crates in root `Cargo.toml` + independent `/sdk` workspace (`v0.3.0`) | Keeps `zenon-core` pure (`libc` + `serde`), isolates I/O engines in owning crates, and keeps `/sdk` free of `velda` dependencies. |
+| **Hardware Probe & Kernel I/O** | One-shot `bootstrap_probe()` SOT (`zenon-core/src/sys/probe/`) selecting `SelectedBlockIoPath` + `SelectedSockIoPath` and auto-probing 100% online CPUs (no manual `cores` knob) | Enables `io_uring` (`SINGLE_ISSUER \| DEFER_TASKRUN \| COOP_TASKRUN`, `O_DIRECT`, fixed files/buffers, `RWF_DSYNC`, `SEND_ZC`) where supported, while cleanly downgrading to `LinuxPosixEnv` on older kernels without hot-path branches. |
+| **Wire Protocol & SDK** | Exclusive **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`, 32B header, 64-stream mux, Row Binary + `FLAG_COLUMNAR`) + `/sdk` `v0.3.0` (`libzenon.so`, 29 C-ABI symbols, 8 languages) | Eliminates PGv3 parsing/framing overhead. Commands and typed binary parameters never share a string buffer, making SQL injection structurally impossible. |
+| **Storage Engine** | Disk-backed Hot-Row B-Tree + 64-bit Undo MVCC + Cold-Sealed-PAX (`ZPX1`, `Fixed16` for 16B IDs) + `PaxDiskStore` dual-buffer atomic `manifest_a/b.bin` (`ZMN1`) | In-place OLTP updates with zero `VACUUM` or 32-bit XID wraparound; immutable Cold-PAX unlocks O(1) `PreAggregates`, `ZoneMap`, `BloomFilter64`, instant `65 ms` KVM boot, and hardlink CoW snapshots. |
+| **Partitioning & Parallelism** | Hash-Prefix Buckets + Disjoint Range Tablets with auto-split (85%) / adjacent coalesce (<15%), plus `route_core_by_key_asm` / `route_core_by_bytes_asm`, `BatchPartitionPlan`, and `PartitionedWalCluster` | Prevents right-edge write hotspots on monotonic keys (`BIGSERIAL`, `SNOWFLAKE`, `UUID7`, `ULID`), enables lock-free parallel Cold-PAX scans, and delivers atomic multi-shard batch commits with `(hlc_ts, core_idx, lsn)` recovery. |
+| **WAL & Durability** | Zero-Unlink Ring WAL (`4 MiB` `O_DIRECT` fixed buffers, 1-bit `TX_FLAG_DURABLE` + `slot_free_mask` `tzcnt`, AVX2 `vmovntdq` + `sfence`, single-SQE `RWF_DSYNC`) + `CoreWal` (`raft-engine` layout) | Single sequential write stream per core; zero double-WAL with Multi-Raft; zero LLC pollution on staging; torn-tail CRC32C prefix recovery. |
+| **Frontline vs Logistics Lanes** | 1-to-1 `FrontlineLane` (`TS`) + `LogisticsLane` (`SCHED_IDLE + IOPRIO_CLASS_IDLE`) connected via `!Sync` SPSC `LogisticsTask` ring | Keeps WAL pre-conversion, Cold-PAX sealing/repacking, namespace hibernation, `ZCTL` UDS servicing, and `ZBK1` backup chunking off the OLTP hot path. |
+| **SQL, Vocab LUT & `wCTE`** | Zero-dep parser over 1-byte `KeywordId(u8)` (117 keywords, 47-insn LUT, BMI2 `mulxq` `fast_range_asm`), flat linear `WriteCtePipeline` with `ExistenceGuard`, alpha-renaming power-of-2 `MicroPlanCache` | Single-`tx_id` / single-`RWF_DSYNC` atomic multi-table writes (`InsertPost`, `ToggleLike`) with pre-computed fail-fast RBAC union and zero `div` instructions on lexer/routing hot paths. |
+| **Auto-IDs** | Native `BIGSERIAL`, `SNOWFLAKE`, `UUID7`, `UUID4`, `ULID` | Per-table `AtomicI64` (`BIGSERIAL`), lock-free 35-insn BMI2 `bzhiq` + `lock cmpxchgq` (`SNOWFLAKE`), and fixed 16-byte binary `UUID7`/`UUID4`/`ULID` across Hot B-Tree, Cold-PAX `Fixed16`, `ZNW1`, and `/sdk/`. |
+| **Transactions & Replication** | Single-tablet fast path (0 cross-core hop) + Parallel Commits 2PC (1 `RWF_DSYNC` / 1 Raft RTT) + `zenon-topology` (`Standalone` / `Quorum` Multi-Raft / `LocalAsync`) | Pre-Vote, Hot-Standby Round-1 failover (`140.77 ms` live KVM `kill -9`), Quiescent idle tablets, Coalesced Heartbeats, 0-RTT Leader Lease Reads, Meta-Raft Tablet `0`, and `PeerIoRing` Mutual TLS 1.3 + `kTLS`. |
+| **Security & Multi-Tenancy** | `zenon-identity` (`UserNsBinding` zero-fallback 52-insn binary search, hidden `role_level`, 6-insn `andnq` `PermMask`, SCRAM-SHA-256, `ZID1` v2) + `zenon-tls` (TLS 1.3 mTLS, `SOL_TLS` `kTLS`, `tls_epoch`) + `NamespaceRegistry` (`ZNS1` 100k-NS) | Hard physical isolation via 2-level hex fanout (`namespaces/{hi}/{lo}/ns_{id:08x}/pax/`), lazy mount + `Dormant ↔ Active` hibernation, zero implicit fallback from `ns_0`, and live revocation across server & client pools. |
+| **Snapshots, Backup & PITR** | Local CoW hardlink snapshots (`zenon-storage`) strictly separated from off-node `ZBK1` multi-core NT-chunk Zstd + AES-256-GCM archives, S3 Multipart/SigV4, `ZBP1` profiles, and bounded in-RAM PITR (`zenon-backup`) | `< 1 ms` clone / `< 5 ms` rollback locally; zero-SDK encrypted off-node DR with selective single-NS `Range` restore and zero NVMe spill on in-RAM PITR queue. |
+| **Deterministic Simulation** | Compile-time static-dispatch `StorageEnv` & `TopologyNet` in `zenon-sim` (14 canonical `tests/*_dst.rs` files) | Zero runtime overhead in `zenond`; deterministic single-seed replay of power loss, torn sectors, out-of-order NVMe drops, network partitions, clock skew, RBAC escalation, DER/TOML/ZCTL/ZBK1/ZNW1 fuzzing, and parallel batch crashes. |
 
 ---
 
-## 3. Nguyên lý "Tiên phát chế nhân" (Ahead-of-Time Pre-Computation & Zero Event-Driven Stall)
+## 3. Ahead-of-Time Pre-Computation ("Tiên phát chế nhân")
 
-Đa phần database chậm vì vận hành **bị động theo sự kiện (event-driven)**: đợi query đến rồi mới bắt đầu parse, tìm đường, quét đĩa, giải mã MVCC, tính `SUM/COUNT`, hay đợi bộ đệm đầy mới đi flush. **Zenon** lật ngược hoàn toàn mô hình đó bằng **3 tầng tính toán trước** (nhưng vẫn bảo vệ tuyệt đối tốc độ ghi OLTP):
-
-### Tầng A — Tính toán trước lúc DDL / Load / Prepare (Zero Work trên Hot Path)
-* **Pre-Bound Physical Offsets & SIMD Dispatch:** Ngay khi biên dịch Catalog vào flat immutable snapshot trong RAM, tính sẵn byte-offset cố định từng cột, null-bitmap mask và con trỏ SIMD kernel — hot path truy xuất cột bằng `base_ptr + const_offset`, không bao giờ duyệt vòng lặp metadata schema.
-* **Pre-Baked PGv3 Wire Frames:** Lúc `Prepare` / vào Plan Cache, đóng gói sẵn nguyên mảng byte `RowDescription` + type OIDs — lúc trả kết quả chỉ đẩy thẳng ra `SEND_ZC` buffer.
-* **Flat L1 Routing Array:** Ánh xạ `hash_bucket -> (core_id, tablet_handle)` được dựng thành mảng phẳng nằm gọn L1 cache (O(1) array index, không tra `HashMap` động).
-
-### Tầng B — Tính toán trước lúc Seal Cold-PAX & trên Shadow `SCHED_IDLE` (Trả lời Query nặng trước khi Query đến)
-* **Seal-Time Pre-Aggregates:** Khi đóng Cold-Sealed-PAX, tính sẵn `COUNT`, `SUM`, `MIN`, `MAX`, `NULL_COUNT` ở cả cấp Page lẫn cấp Tablet — các câu tổng hợp lớn trên hàng trăm triệu dòng trả lời trong **microsecond (O(số tablet))** thay vì quét dữ liệu.
-* **Pre-Built Zone Maps, Dictionary & Bitset/Bloom Filters:** Tính sẵn cấu trúc lọc theo cột lúc đóng trang để query lọc loại bỏ >95% trang bằng phép bitmask trước khi đọc payload.
-* **Pre-Resolved MVCC (`all_visible` Flattening):** Các dòng đã commit dưới ngưỡng `min_active_tx` được chốt cứng 1 bit `all_visible` cấp trang lúc đóng lạnh — khi đọc bỏ qua 100% logic kiểm tra Undo Log / TxID từng dòng.
-* **Incremental Materialized Rollups (Shadow IVM):** Với các góc nhìn/tổng hợp nóng do backend đăng ký, shadow worker tiêu thụ trực tiếp luồng WAL delta để cộng dồn sẵn kết quả liên tục — query đến chỉ đọc kết quả O(1).
-* **Co-Located Physical Clustering (Pre-Joined Layout):** Các bảng quan hệ khai báo cùng Partition Key / Bucket được sắp xếp liền kề theo khóa cha ngay lúc ghi/seal để `JOIN` duyệt tuần tự O(N) thay vì bùng nổ Hash Join.
-
-### Tầng C — Chuẩn bị sẵn Tài nguyên & Đường băng I/O (0 Stall lúc chạy)
-* **Pre-Allocated WAL & Fixed Files:** Shadow worker pre-allocate (`FALLOC_FL_KEEP_SIZE`) segment WAL 64MB kế tiếp và đăng ký sẵn `io_uring_register_files` từ mốc 80% — rollover trên hot path chỉ là đổi con trỏ `< 10 ns`.
-* **Proactive Buffer Pool Runway:** Shadow flusher (`SCHED_IDLE` + `IOPRIO_CLASS_IDLE`) luôn giữ sẵn **5–10% frame trống sạch** — OLTP không bao giờ chờ synchronous dirty eviction.
-* **Pre-Split (mốc 85%) & Pipeline NVMe Read-Ahead:** Dựng sẵn tablet kế tiếp trước khi đầy 100%; quét range/Morsel luôn đẩy `IORING_OP_READ_FIXED` trước `K` trang + prefetch L1/L2 trước vòng lặp SIMD.
-* **Preemptive Admission Control:** Khóa quota RAM / IOPS / connection từng tenant ngay tại cửa PGv3 Multiplexer *trước khi* lọt vào core loop.
+1. **DDL / Prepare-Time (Zero Hot-Path Work):**
+   - Fixed column byte offsets, null-bitmap masks, and SIMD kernel dispatch resolved once into immutable snapshots.
+   - Pre-baked `ZNW1` Row/Columnar descriptors and per-core `PlanCache` / alpha-renaming `MicroPlanCache` (power-of-2 bitmasked, zero `div`).
+   - Flat L1 routing arrays (`hash_bucket -> (core_id, tablet_handle)`) and `route_core_by_key_asm` / `route_core_by_bytes_asm`.
+2. **Seal-Time & `LogisticsLane` (`SCHED_IDLE`):**
+   - Seal-time `PreAggregates` (`COUNT/SUM/MIN/MAX/NULL_COUNT`), `ZoneMap` bounds, and 64B `BloomFilter64` (including `Fixed16` ID columns) answer large aggregations in O(tablets) microseconds and prune >95% of irrelevant pages.
+   - `all_visible` MVCC flattening eliminates per-row Undo traversal on immutable Cold-PAX pages (with active-snapshot guard preventing unsafe compaction/repacking while older snapshots are live).
+   - Incremental Materialized Rollups consume WAL deltas on shadow lanes for O(1) hot views.
+3. **Resource Runway (Zero Runtime Stall):**
+   - 80% WAL pre-allocation (`FALLOC_FL_KEEP_SIZE`, `< 10 ns` rollover) executed asynchronously on `LogisticsLane`.
+   - 5–10% clean Buffer Pool runway maintained by background flushing.
+   - 85% tablet pre-split and preemptive admission control (`AuthRateLimiter`, `TlsHandshakeLimiter`, `NamespaceQuota`).
 
 ---
 
-## 4. Chiến lược Kiểm chứng An toàn & Benchmark Đối sánh 1-1
+## 4. Crate Ownership Map (15 Engine Crates + Standalone `/sdk`)
 
-* **An toàn 3 lớp:** (1) Lọc subset SQL/Isolation cốt lõi từ PostgreSQL + `sqllogictest` + driver tests (`velda-etp`, `pgx`, `tokio-postgres`, `psql`), (2) **Differential Fuzzing** lấy PostgreSQL gốc làm Oracle so từng dòng kết quả (Hot-Row vs Cold-PAX, Index vs Table), (3) **Deterministic Simulation Testing (DST)** trên `SimulatedEnv` + **Hermitage** (Phase 1) / **Elle-Jepsen** (Phase 2).
-* **Benchmark 1-1 (Zenon vs PostgreSQL vs `pgrust`):** Khóa công bằng tuyệt đối (`synchronous_commit = on` / strict `fdatasync`, cùng trần RAM bằng `cgroup v2 memory.max`, cùng `cpuset`, đo end-to-end qua PGv3) trên 4 kịch bản: *OLTP + Connection Storm (2k–10k conn)*, *TPC-C Multi-table + Global UNIQUE*, *Mixed HTAP (OLTP song song Query nặng)*, và *Long-Run Soak + `SIGKILL` Recovery*.
+| Layer | Crate | Core Ownership |
+| :--- | :--- | :--- |
+| **Foundation** | `zenon-core` | Pure zero-IO foundation (`libc` + `serde` only): `types/` (`ids`, `schema`, `vocab`, `auto_id`, `error`), `sys/` (`probe/`, `clock`, `lanes`, `storage_env`), `mem/` (`arena`, `hugepage`, `spsc`), `algo/` (`crc32c`, `stats`, `partition`). |
+| **Config & Ops** | `zenon-config` | Strict line-numbered `zenon.toml` parser, SOT fail-fast validation, atomic `0600` `config.lkg.bin` (`ZCF1` CRC32C). |
+| | `zenon-ctl` | Standalone `zenonctl` CLI over `0600` UDS (`ZCTL` + `SO_PEERCRED`): inspection, namespaces, local snapshots, `backup`/`restore` bare-metal DR, `attach` REPL, `config validate`. |
+| **Security** | `zenon-identity` | `UserNsBinding` zero-fallback RBAC, `RoleId(u16)`, hidden `role_level`, 2-tier `PermMask`, RFC 5802 SCRAM-SHA-256, `AuthRateLimiter`, `ZID1` v2, `ArcSwap` + `identity_epoch`. |
+| | `zenon-tls` | TLS 1.3-only mTLS, zero-dep ASN.1 DER X.509 v3 parser, `SOL_TLS` `kTLS` offload, `ArcSwap<TlsBundle>` + `tls_epoch` + `SIGHUP` rotation, `check_tls_epoch_asm`, `TlsHandshakeLimiter`. |
+| **Transport & Pool** | `zenon-transport` | `native/` (`ZNW1` 32B wire, `FLAG_COLUMNAR`), `sock/` (`SO_REUSEPORT` + `SockZcEngine` `SEND_ZC`), `rdma/`, `xdp/`, `uds/` (`0600` + `SO_PEERCRED` + `ZCTL`). |
+| | `zenon-pool` | Pure connection pooling logic: 24B `ZenonPoolKey`, `PageAlignedSlab`, per-core `CoreLane` (`tzcnt`), `MuxBitmap`, Dirty-TX drop guard, `TopologyWatch`, `on_identity_epoch_change`. |
+| **Storage & WAL** | `zenon-wal` | `LinuxIoUringEnv` & `LinuxPosixEnv`, Zero-Unlink Ring WAL (`ring/`), `PartitionedWalCluster`, `CoreWal` (`wal/`), batch/record codecs (`format/`). |
+| | `zenon-storage` | Buffer Pool, Hot-Row B-Tree, 64-bit Undo MVCC, Tablet split/coalesce/repack, Cold-PAX (`Fixed16`), `PaxDiskStore` (`ZPX1`/`ZMN1`), `NamespaceRegistry` (`ZNS1`), local CoW snapshots. |
+| | `zenon-backup` | `ZBK1` NT-chunk Zstd+AES-256-GCM archives, incremental `O(Δ PAX)` & selective single-NS `Range` restore, zero-SDK S3 Multipart/SigV4, `ZBP1` profiles, in-RAM `CoreWalArchiveQueue` PITR. |
+| **Replication** | `zenon-topology` | `Standalone`/`Quorum`/`LocalAsync`, pure `MultiRaftCore`, Pre-Vote, Hot-Standby, Quiescent Raft, Coalesced Heartbeats, Leader Lease Reads, Meta-Raft Tablet `0`, `PlacementDriver`, `PeerIoRing` mTLS mesh. |
+| **Execution** | `zenon-planner` | SQL & DDL lexer/parser (`KeywordId`), Pre-Bound Planner, `PlanCache`/`MicroPlanCache`, `WriteCtePipeline`, `CompiledProgram`, `TopologySnapshot` Scatter & Gather. |
+| | `zenon-worker` | `IsolatedWorkerArena` (MMU Guard-Page), 32 KiB chunks + credit/DRR preemption, 64-bit HLC/MVCC/Parallel Commits 2PC, `parallel.rs` Cold-PAX parallel agg & batch encoding, AVX2 SIMD. |
+| **Server & Sim** | `zenon-server` | `zenond` composition root (`engine/`, `ingress/native.rs`, `sql/`, `control/`, `logistics.rs`). |
+| | `zenon-sim` | Test-only `SimulatedEnv`, `SimulatedCluster`, 14 domain DST & fuzz suites, differential oracle, `zenon_bench`, `wal_poc_bench`. |
+| **Client SDK** | `sdk/` (`v0.3.0`) | Independent workspace (zero `velda` deps): `sdk/rust` (`zenon-client`), `sdk/ffi` (`libzenon.so`, 29 C-ABI symbols + `zenon.h`), and bindings for C11, C++20, Go 1.27, Python 3.14, Node.js 24/TS, Java 21 LTS, Zig 0.17.1. |
 
 ---
 
-## 5. Lộ trình Triển khai Đề xuất (Phased Roadmap)
+## 5. Verification Strategy
 
-```mermaid
-flowchart LR
-    M1["M1: StorageEnv DST + Per-Core WAL + Page Format"]
-    M2["M2: Hot-Row B-Tree + 64-bit Undo MVCC + Auto-Split"]
-    M3["M3: PGv3 Server + SQL Core + Single-Tablet Fast Path"]
-    M4["M4: Parallel Commits 2PC + Hybrid Secondary Index"]
-    M5["M5: Cold-Sealed-PAX + Zone Maps + Vectorized SIMD"]
-    M6["M6: Multi-Tenant Quotas + CoW Snapshots + Control Plane"]
-    P2["Phase 2: Per-Tablet Raft Consensus + Cluster Rebalance"]
+All invariants are verified through the unified 4-tier harness ([`scripts/test_harness.sh`](../scripts/test_harness.sh)):
+- **Tier 1 (Unit):** In-crate unit tests across the 14 engine library crates (excl. `zenon-sim`).
+- **Tier 2 (DST & Fuzz):** 14 canonical domain simulation/fuzz suites in `crates/zenon-sim/tests/` covering durability, consensus, isolation, security, wire, Auto-IDs, `wCTE`, and N-core batch partitioning.
+- **Tier 3 (Live E2E):** 11 live `zenond` suites in `crates/zenon-server/tests/` plus `crates/zenon-ctl/tests/cli_e2e.rs`.
+- **Tier 4 (Polyglot SDK):** 8-language live conformance runner (`sdk/run_polyglot_e2e.sh`) asserting 9/9 checks per language including strict SQLi and stacked-query rejection.
 
-    M1 --> M2 --> M3 --> M4 --> M5 --> M6 --> P2
-```
-
-### Phase 1 — Single-Node Production-Grade Core
-1. **M1 — Foundation & DST Harness:** Định nghĩa zero-cost `StorageEnv` (`BlockIo`, `Clock`, `Rng`), `LinuxIoUringEnv`, `SimulatedEnv` (fault injection: crash, torn page, dropped fsync), định dạng binary cho Page Header (checksum CRC32C) và Per-Core Segmented WAL (`raft-engine` layout với `(tablet_id, raft_term, tablet_lsn)`).
-2. **M2 — Transactional Storage Core:** Hot-Row B-Tree, 64-bit MVCC Undo Log, Per-Core Buffer Pool, Hash-Prefix Bucket Router, và Auto-Split Disjoint Range Tablets — toàn bộ được stress-test dưới `SimulatedEnv`.
-3. **M3 — PGv3 Wire & SQL Engine:** Server PGv3 (StartTLS, SCRAM-SHA-256, Simple/Extended Query, Built-in Multiplexer), Plan Cache, SQL Parser/Planner/Expression IR, chạy được `psql` và `velda-etp` end-to-end.
-4. **M4 — Cross-Tablet ACID & Hybrid Indexes:** Lock-free SPSC rings giữa các core, Parallel Commits 2PC (1-round `fsync` + reader intent resolution), Global Partitioned Secondary Indexes và `LOCAL INDEX`.
-5. **M5 — Heavy Query Acceleration:** Cơ chế đóng Cold-Sealed-PAX (16KB/32KB mini-columnar + Zone Maps), Delete Bitmap/Delta Overlay, Asymmetric Morsel-Driven Parallel Scan + Cooperative Batch Yielding, và Vectorized SIMD kernels (AVX2/NEON) + `SCHED_IDLE` Repack/Coalesce.
-6. **M6 — Velda Ecosystem Native Pillars:** Multi-Tenant Resource Quotas (RAM/IOPS/disk/conn/timeout), Instant CoW Snapshots / Branching (đẩy S3), và Control Plane / Telemetry API.
-
-### Phase 2 — Distributed Edge Cluster
-* Bật đa thành viên (3-voter) trên **Per-Tablet Raft** (tái sử dụng thẳng `(raft_term, tablet_lsn)` của WAL và Cold-PAX file cho Raft Snapshot).
-* Tích hợp Lease Reads (đọc local tại Leader không cần quorum RTT), Placement Driver điều phối cân bằng tablet theo tải/vùng, và mở rộng Parallel Commits 2PC qua mạng giữa các node.
+See [`FORMAL_PROOFS.md`](FORMAL_PROOFS.md), [`ASM_AUDIT.md`](ASM_AUDIT.md), [`TEST_PARITY.md`](TEST_PARITY.md), and [`BENCHMARK.md`](BENCHMARK.md) for detailed evidence.

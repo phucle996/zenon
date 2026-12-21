@@ -24,7 +24,7 @@ fn start_ncore_server(data_dir: PathBuf, cores: usize) -> ZenonServer {
 }
 
 #[test]
-fn e2e_phase15_parallel_pax_agg_equivalence() {
+fn ncore_pax_agg() {
     let data_dir = temp_data_dir("p15_pax_agg");
     let server = start_ncore_server(data_dir, 4);
     let mut cli = Znw1Client::connect_trust(server.listen_addr());
@@ -134,7 +134,7 @@ fn e2e_phase15_parallel_pax_agg_equivalence() {
 }
 
 #[test]
-fn e2e_phase15_parallel_batch_insert_key_affinity_and_rollback() {
+fn ncore_batch_insert_rollback() {
     let data_dir = temp_data_dir("p15_batch_write_rb");
     let server = start_ncore_server(data_dir.clone(), 4);
     let mut cli = Znw1Client::connect_trust(server.listen_addr());
@@ -255,7 +255,7 @@ fn e2e_phase15_parallel_batch_insert_key_affinity_and_rollback() {
 }
 
 #[test]
-fn e2e_phase15_ncore_wal_cluster_and_wcte_atomicity() {
+fn ncore_wal_wcte_atomicity() {
     let data_dir = temp_data_dir("p15_ncore_wcte");
     let server = start_ncore_server(data_dir.clone(), 4);
     let mut cli = Znw1Client::connect_trust(server.listen_addr());

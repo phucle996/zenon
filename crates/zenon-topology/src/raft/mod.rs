@@ -9,6 +9,8 @@ use zenon_wal::{CoreWal, WalRecord, WalRecordKind};
 
 use crate::mode::{NodeId, ReplicaDesc, ReplicaRole, TopologyMode};
 
+use election::VoteReq;
+use replication::{AppendEntriesReq, AppendRespArgs, InstallSnapshotReq};
 pub use replication::{pack_cold_pax_pages, unpack_cold_pax_pages};
 pub use state::{
     ActivityState, CoalescedHeartbeat, CoalescedHeartbeatAck, ConfChangeOp, EntryPayload,
@@ -308,12 +310,14 @@ impl MultiRaftCore {
                 last_log_term,
                 from_transfer,
             } => self.on_vote_req(
-                tablet_id,
-                term,
-                candidate_id,
-                last_log_index,
-                last_log_term,
-                from_transfer,
+                VoteReq {
+                    tablet_id,
+                    term,
+                    candidate_id,
+                    last_log_index,
+                    last_log_term,
+                    from_transfer,
+                },
                 now_ns,
             ),
             RaftMessage::VoteResp {
@@ -332,14 +336,16 @@ impl MultiRaftCore {
                 leader_commit,
                 read_seq,
             } => self.on_append_entries(
-                tablet_id,
-                term,
-                leader_id,
-                prev_log_index,
-                prev_log_term,
-                entries,
-                leader_commit,
-                read_seq,
+                AppendEntriesReq {
+                    tablet_id,
+                    term,
+                    leader_id,
+                    prev_log_index,
+                    prev_log_term,
+                    entries,
+                    leader_commit,
+                    read_seq,
+                },
                 now_ns,
             ),
             RaftMessage::AppendResp {
@@ -351,13 +357,15 @@ impl MultiRaftCore {
                 reject_hint,
                 read_seq,
             } => self.on_append_resp(
-                tablet_id,
-                term,
-                follower_id,
-                match_index,
-                success,
-                reject_hint,
-                read_seq,
+                AppendRespArgs {
+                    tablet_id,
+                    term,
+                    follower_id,
+                    match_index,
+                    success,
+                    reject_hint,
+                    read_seq,
+                },
                 now_ns,
             ),
             RaftMessage::CoalescedHeartbeat(hb) => self.on_coalesced_heartbeat(hb, now_ns),
@@ -374,13 +382,15 @@ impl MultiRaftCore {
                 pax_pages_bytes,
                 hot_delta_bytes,
             } => self.on_install_snapshot(
-                tablet_id,
-                term,
-                leader_id,
-                last_included_index,
-                last_included_term,
-                pax_pages_bytes,
-                hot_delta_bytes,
+                InstallSnapshotReq {
+                    tablet_id,
+                    term,
+                    leader_id,
+                    last_included_index,
+                    last_included_term,
+                    pax_pages_bytes,
+                    hot_delta_bytes,
+                },
                 now_ns,
             ),
             RaftMessage::InstallSnapshotResp {

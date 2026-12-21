@@ -9,7 +9,8 @@ pub mod topology_runtime;
 
 pub use config::{AuthMode, ServerConfig};
 pub use engine::{
-    EngineStats, NamespaceSnapshotEntry, PreparedPlanInfo, ZenonEngine, ZenonScanCursor,
+    EngineOpenOptions, EngineStats, NamespaceSnapshotEntry, PreparedPlanInfo, ZenonEngine,
+    ZenonScanCursor,
 };
 pub use server::{AdminStats, PoolStatsSnapshot, ZenonServer};
 pub use topology_runtime::{DATA_TABLET_ID, PeerSpec, parse_peer_specs, parse_topology_mode};

@@ -331,7 +331,7 @@ fn verify_pool_epoch_drain(
 }
 
 #[test]
-fn theorem12_strict_order_zero_escalation_and_epoch_revocation() {
+fn identity_rbac_dst() {
     let mut total_roles_created = 0usize;
     let mut total_users_created = 0usize;
     let mut total_grants = 0usize;

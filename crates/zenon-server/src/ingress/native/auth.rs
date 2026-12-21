@@ -15,7 +15,9 @@ use crate::engine::ReadSnapshot;
 use crate::ingress::WorkerCtx;
 use crate::server::DEFAULT_TENANT_ID;
 
-use super::wire::{send_error_resp, send_hello_ack, send_ok_ack, send_znw1_frame};
+use super::wire::{
+    FrameBufs, WireHeader, send_error_resp, send_hello_ack, send_ok_ack, send_znw1_frame,
+};
 use super::{NativeConn, ZNW1_MAX_STREAMS, ZNW1_SERVER_VERSION};
 
 pub(super) fn handle_hello(
@@ -28,22 +30,25 @@ pub(super) fn handle_hello(
 ) -> bool {
     conn.use_crc = !(conn.io.is_tls() && (hdr.flags & NativeFlags::CRC32C) == 0);
     let crc_flag = conn.crc_flag();
+    let mut bufs = FrameBufs {
+        frame_slot,
+        payload_scratch,
+    };
+    let req_target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: 0,
+        crc_flag,
+    };
+    let zero_target = WireHeader {
+        ns_id: 0,
+        ..req_target
+    };
     let req = match HelloReq::decode(payload) {
         Ok(r) => r,
         Err(e) => {
             conn.closing = true;
-            return send_error_resp(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                0,
-                *b"08P01",
-                400,
-                &e.to_string(),
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            return send_error_resp(conn, req_target, *b"08P01", 400, &e.to_string(), &mut bufs);
         }
     };
 
@@ -71,30 +76,22 @@ pub(super) fn handle_hello(
             conn.closing = true;
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                0,
-                0,
+                zero_target,
                 *b"28P01",
                 401,
                 "missing identity in client certificate",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
         };
         if !conn.hello_user.is_empty() && conn.hello_user != cert_user {
             conn.closing = true;
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                0,
-                0,
+                zero_target,
                 *b"28000",
                 401,
                 "certificate identity mismatch",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
         }
         if conn.hello_user.is_empty() {
@@ -107,30 +104,22 @@ pub(super) fn handle_hello(
             conn.closing = true;
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                0,
-                0,
+                zero_target,
                 *b"28P01",
                 401,
                 "missing identity in client certificate",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
         };
         if !conn.hello_user.is_empty() && conn.hello_user != cert_user {
             conn.closing = true;
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                0,
-                0,
+                zero_target,
                 *b"28000",
                 401,
                 "certificate identity mismatch",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
         }
         if conn.hello_user.is_empty() {
@@ -152,32 +141,17 @@ pub(super) fn handle_hello(
                 }
                 Err(ZenonError::NotFound(msg)) => {
                     conn.closing = true;
-                    return send_error_resp(
-                        conn,
-                        hdr.stream_id,
-                        0,
-                        0,
-                        *b"42P01",
-                        404,
-                        &msg,
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    );
+                    return send_error_resp(conn, zero_target, *b"42P01", 404, &msg, &mut bufs);
                 }
                 Err(e) => {
                     conn.closing = true;
                     return send_error_resp(
                         conn,
-                        hdr.stream_id,
-                        0,
-                        0,
+                        zero_target,
                         *b"28P01",
                         401,
                         &e.to_string(),
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
+                        &mut bufs,
                     );
                 }
             }
@@ -189,15 +163,11 @@ pub(super) fn handle_hello(
                         conn.closing = true;
                         return send_error_resp(
                             conn,
-                            hdr.stream_id,
-                            0,
-                            0,
+                            zero_target,
                             *b"42P01",
                             404,
                             "namespace not found",
-                            crc_flag,
-                            frame_slot,
-                            payload_scratch,
+                            &mut bufs,
                         );
                     }
                 },
@@ -223,8 +193,8 @@ pub(super) fn handle_hello(
             hdr.stream_id,
             &ack,
             crc_flag,
-            frame_slot,
-            payload_scratch,
+            bufs.frame_slot,
+            bufs.payload_scratch,
         );
     }
 
@@ -236,15 +206,11 @@ pub(super) fn handle_hello(
                     conn.closing = true;
                     return send_error_resp(
                         conn,
-                        hdr.stream_id,
-                        0,
-                        0,
+                        zero_target,
                         *b"42P01",
                         404,
                         "namespace not found",
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
+                        &mut bufs,
                     );
                 }
                 NamespaceId(DEFAULT_TENANT_ID)
@@ -286,8 +252,8 @@ pub(super) fn handle_hello(
         hdr.stream_id,
         &ack,
         crc_flag,
-        frame_slot,
-        payload_scratch,
+        bufs.frame_slot,
+        bufs.payload_scratch,
     )
 }
 
@@ -300,6 +266,20 @@ pub(super) fn handle_auth_password(
     ctx: &WorkerCtx<'_>,
 ) -> bool {
     let crc_flag = conn.crc_flag();
+    let mut bufs = FrameBufs {
+        frame_slot,
+        payload_scratch,
+    };
+    let req_target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: 0,
+        crc_flag,
+    };
+    let conn_ns_target = WireHeader {
+        ns_id: conn.ns_id.0,
+        ..req_target
+    };
     let (username, password) = if let Ok((u, p)) = decode_l4_auth_payload(payload) {
         let user = if u.is_empty() {
             conn.hello_user.clone()
@@ -313,15 +293,11 @@ pub(super) fn handle_auth_password(
         conn.closing = true;
         return send_error_resp(
             conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            0,
+            req_target,
             *b"08P01",
             400,
             "invalid AuthPassword payload",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
+            &mut bufs,
         );
     };
 
@@ -329,17 +305,7 @@ pub(super) fn handle_auth_password(
         AuthMode::Trust => {
             conn.authenticated = true;
             conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
-            send_ok_ack(
-                conn,
-                hdr.stream_id,
-                conn.ns_id.0,
-                0,
-                0,
-                "AUTH OK",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            )
+            send_ok_ack(conn, conn_ns_target, 0, "AUTH OK", &mut bufs)
         }
         AuthMode::Cleartext {
             user: exp_user,
@@ -349,30 +315,16 @@ pub(super) fn handle_auth_password(
             if user_ok && password == *exp_pass {
                 conn.authenticated = true;
                 conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
-                send_ok_ack(
-                    conn,
-                    hdr.stream_id,
-                    conn.ns_id.0,
-                    0,
-                    0,
-                    "AUTH OK",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                )
+                send_ok_ack(conn, conn_ns_target, 0, "AUTH OK", &mut bufs)
             } else {
                 conn.closing = true;
                 send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
+                    req_target,
                     *b"28P01",
                     401,
                     "authentication failed",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    &mut bufs,
                 )
             }
         }
@@ -380,15 +332,11 @@ pub(super) fn handle_auth_password(
             conn.closing = true;
             send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                0,
+                req_target,
                 *b"28P01",
                 401,
                 "SCRAM-SHA-256 authentication required",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             )
         }
         AuthMode::Identity { .. } => {
@@ -402,15 +350,11 @@ pub(super) fn handle_auth_password(
                 conn.closing = true;
                 return send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
+                    req_target,
                     *b"28P01",
                     429,
                     &e.to_string(),
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    &mut bufs,
                 );
             }
             let id_snap = ctx.identity.snapshot_guard();
@@ -423,15 +367,11 @@ pub(super) fn handle_auth_password(
                 conn.closing = true;
                 return send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
+                    req_target,
                     *b"28P01",
                     401,
                     "authentication failed",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    &mut bufs,
                 );
             };
             if !verify_password_direct(&password, scram) {
@@ -442,15 +382,11 @@ pub(super) fn handle_auth_password(
                 conn.closing = true;
                 return send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
+                    req_target,
                     *b"28P01",
                     401,
                     "authentication failed",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    &mut bufs,
                 );
             }
             let resolved = resolve_native_identity_login(&id_snap, &rsnap, uid, conn, hdr.ns_id);
@@ -464,47 +400,19 @@ pub(super) fn handle_auth_password(
                     conn.identity = cache;
                     conn.authenticated = true;
                     conn.last_identity_epoch = id_snap.epoch;
-                    send_ok_ack(
-                        conn,
-                        hdr.stream_id,
-                        resolved_ns.0,
-                        0,
-                        0,
-                        "AUTH OK",
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    )
+                    let ok_target = WireHeader {
+                        ns_id: resolved_ns.0,
+                        ..req_target
+                    };
+                    send_ok_ack(conn, ok_target, 0, "AUTH OK", &mut bufs)
                 }
                 Err(ZenonError::NotFound(msg)) => {
                     conn.closing = true;
-                    send_error_resp(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        0,
-                        *b"42P01",
-                        404,
-                        &msg,
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    )
+                    send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs)
                 }
                 Err(e) => {
                     conn.closing = true;
-                    send_error_resp(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        0,
-                        *b"28P01",
-                        401,
-                        &e.to_string(),
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    )
+                    send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs)
                 }
             }
         }
@@ -520,6 +428,16 @@ pub(super) fn handle_auth_scram_start(
     ctx: &WorkerCtx<'_>,
 ) -> bool {
     let crc_flag = conn.crc_flag();
+    let mut bufs = FrameBufs {
+        frame_slot,
+        payload_scratch,
+    };
+    let req_target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: 0,
+        crc_flag,
+    };
     let sasl_payload = if payload.starts_with(b"SCRAM-SHA-256\0") {
         payload.to_vec()
     } else {
@@ -543,15 +461,11 @@ pub(super) fn handle_auth_scram_start(
                 conn.closing = true;
                 return send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
+                    req_target,
                     *b"28P01",
                     401,
                     "authentication failed",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    &mut bufs,
                 );
             }
             (ScramServer::new(creds.clone()), None)
@@ -567,15 +481,11 @@ pub(super) fn handle_auth_scram_start(
                 conn.closing = true;
                 return send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
+                    req_target,
                     *b"28P01",
                     429,
                     &e.to_string(),
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    &mut bufs,
                 );
             }
             let id_snap = ctx.identity.snapshot_guard();
@@ -587,15 +497,11 @@ pub(super) fn handle_auth_scram_start(
                 conn.closing = true;
                 return send_error_resp(
                     conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
+                    req_target,
                     *b"28P01",
                     401,
                     "authentication failed",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
+                    &mut bufs,
                 );
             };
             (
@@ -607,15 +513,11 @@ pub(super) fn handle_auth_scram_start(
             conn.closing = true;
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                0,
+                req_target,
                 *b"28P01",
                 401,
                 "SCRAM authentication not enabled",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
         }
     };
@@ -630,18 +532,7 @@ pub(super) fn handle_auth_scram_start(
                     .record_failure(&uname, conn.peer_ip, CoreClock::wall_ms());
             }
             conn.closing = true;
-            return send_error_resp(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                0,
-                *b"28P01",
-                401,
-                &e.to_string(),
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            return send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs);
         }
     };
     conn.scram = Some(server);
@@ -658,7 +549,7 @@ pub(super) fn handle_auth_scram_start(
         payload_len: server_first.len() as u32,
         crc32c: 0,
     };
-    send_znw1_frame(conn, &resp_hdr, server_first.as_bytes(), frame_slot)
+    send_znw1_frame(conn, &resp_hdr, server_first.as_bytes(), bufs.frame_slot)
 }
 
 pub(super) fn handle_auth_scram_continue(
@@ -670,19 +561,25 @@ pub(super) fn handle_auth_scram_continue(
     ctx: &WorkerCtx<'_>,
 ) -> bool {
     let crc_flag = conn.crc_flag();
+    let mut bufs = FrameBufs {
+        frame_slot,
+        payload_scratch,
+    };
+    let req_target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: 0,
+        crc_flag,
+    };
     let Some(mut server) = conn.scram.take() else {
         conn.closing = true;
         return send_error_resp(
             conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            0,
+            req_target,
             *b"08P01",
             400,
             "SCRAM handshake not initialized",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
+            &mut bufs,
         );
     };
 
@@ -698,15 +595,11 @@ pub(super) fn handle_auth_scram_continue(
             conn.closing = true;
             return send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                0,
+                req_target,
                 *b"28P01",
                 401,
                 "authentication failed",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                &mut bufs,
             );
         }
     };
@@ -724,63 +617,29 @@ pub(super) fn handle_auth_scram_continue(
                 conn.identity = cache;
                 conn.authenticated = true;
                 conn.last_identity_epoch = id_snap.epoch;
-                send_ok_ack(
-                    conn,
-                    hdr.stream_id,
-                    resolved_ns.0,
-                    0,
-                    0,
-                    &server_final,
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                )
+                let ok_target = WireHeader {
+                    ns_id: resolved_ns.0,
+                    ..req_target
+                };
+                send_ok_ack(conn, ok_target, 0, &server_final, &mut bufs)
             }
             Err(ZenonError::NotFound(msg)) => {
                 conn.closing = true;
-                send_error_resp(
-                    conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
-                    *b"42P01",
-                    404,
-                    &msg,
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                )
+                send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs)
             }
             Err(e) => {
                 conn.closing = true;
-                send_error_resp(
-                    conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    0,
-                    *b"28P01",
-                    401,
-                    &e.to_string(),
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                )
+                send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs)
             }
         }
     } else {
         conn.authenticated = true;
         conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
-        send_ok_ack(
-            conn,
-            hdr.stream_id,
-            conn.ns_id.0,
-            0,
-            0,
-            &server_final,
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        )
+        let ok_target = WireHeader {
+            ns_id: conn.ns_id.0,
+            ..req_target
+        };
+        send_ok_ack(conn, ok_target, 0, &server_final, &mut bufs)
     }
 }
 

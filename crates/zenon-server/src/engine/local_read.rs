@@ -14,17 +14,32 @@ use super::{
     try_lenient_set_map, try_probe_query_common,
 };
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct LocalReadCtx<'a> {
+    pub(crate) snap: &'a ReadSnapshot,
+    pub(crate) ns_id: NamespaceId,
+    pub(crate) plan_cache: &'a mut PlanCache,
+    pub(crate) session_vars: &'a mut HashMap<String, String>,
+    pub(crate) metrics: &'a WorkerReadMetrics,
+    pub(crate) gate: ReadGate<'a>,
+}
+
 pub(crate) fn try_execute_local(
-    snap: &ReadSnapshot,
-    ns_id: NamespaceId,
-    plan_cache: &mut PlanCache,
-    session_vars: &mut HashMap<String, String>,
-    metrics: &WorkerReadMetrics,
-    gate: ReadGate<'_>,
+    ctx: &mut LocalReadCtx<'_>,
     sql: &str,
     params: &[Value],
 ) -> LocalTryResult {
+    let LocalReadCtx {
+        snap,
+        ns_id,
+        plan_cache,
+        session_vars,
+        metrics,
+        gate,
+    } = ctx;
+    let snap = *snap;
+    let ns_id = *ns_id;
+    let metrics = *metrics;
+    let gate = *gate;
     let trimmed = strip_trailing_semis(sql);
     if trimmed.is_empty() {
         return LocalTryResult::Handled(Ok(ExecResult {

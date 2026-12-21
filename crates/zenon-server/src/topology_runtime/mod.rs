@@ -11,7 +11,9 @@ use zenon_topology::{
     FailureDomain, NodeId, RaftRole, ReplicaRole, TabletRaftGroup, TopologyMode, TopologyWatch,
 };
 
-pub(crate) use forwarder::{ForwardReq, ForwardedReply, NativeForwardConn, run_forwarder_thread};
+pub(crate) use forwarder::{
+    ForwardReq, ForwardedReply, ForwarderArgs, NativeForwardConn, run_forwarder_thread,
+};
 pub(crate) use raft_loop::ClusterRuntime;
 
 pub const DATA_TABLET_ID: TabletId = TabletId(1);

@@ -22,7 +22,7 @@ use crate::simd::*;
 use crate::*;
 
 #[test]
-fn isolated_guard_page_arena_and_32k_chunk_codec() {
+fn guard_arena_chunk_codec() {
     let mut arena = IsolatedWorkerArena::new(4, 16 * 1024).unwrap();
     assert!(arena.has_guard_pages());
     assert_eq!(arena.slot_count(), 4);
@@ -91,7 +91,7 @@ fn isolated_guard_page_arena_and_32k_chunk_codec() {
 }
 
 #[test]
-fn worker_pool_spsc_scatter_credit_backpressure_drr_and_cancel() {
+fn worker_spsc_drr_cancel() {
     let mut pool = WorkerPool::new(WorkerPoolConfig {
         num_workers: 2,
         slots_per_worker: 16,
@@ -592,9 +592,11 @@ impl QueryBackend for MockBackend {
                     ct.name.clone(),
                     cols,
                     pk_cols,
-                    part_cols,
-                    buckets,
-                    pure_range,
+                    zenon_core::PartitionSpec {
+                        cols: part_cols,
+                        bucket_count: buckets,
+                        pure_range,
+                    },
                 );
                 self.add_table(schema);
                 Ok("CREATE TABLE".into())
@@ -640,9 +642,11 @@ fn make_test_backend() -> MockBackend {
             col("balance", ColType::Int64, false),
         ],
         vec![0],
-        vec![1],
-        16,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![1],
+            bucket_count: 16,
+            pure_range: false,
+        },
     );
     users.indexes.push(IndexDef {
         id: IndexId(10),
@@ -674,16 +678,18 @@ fn make_test_backend() -> MockBackend {
             col("amount", ColType::Int64, false),
         ],
         vec![0],
-        vec![1],
-        16,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![1],
+            bucket_count: 16,
+            pure_range: false,
+        },
     );
     b.add_table(orders);
     b
 }
 
 #[test]
-fn simd_avx2_equivalence() {
+fn simd_avx2() {
     let sizes = [0usize, 1, 3, 4, 7, 15, 1024, 1025];
     for &n in &sizes {
         let mut data = Vec::with_capacity(n);
@@ -901,9 +907,11 @@ fn kv_schema(id: u32, name: &str, buckets: u16, pure_range: bool) -> TableSchema
         name.into(),
         cols,
         vec![0],
-        vec![0],
-        buckets,
-        pure_range,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: buckets,
+            pure_range,
+        },
     )
 }
 
@@ -921,9 +929,11 @@ fn account_schema(id: u32, buckets: u16) -> TableSchema {
         "accounts".into(),
         cols,
         vec![0],
-        vec![0],
-        buckets,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: buckets,
+            pure_range: false,
+        },
     )
 }
 
@@ -1030,7 +1040,7 @@ fn single_tablet_fast_path() {
 }
 
 #[test]
-fn parallel_commits_2pc_multi_table() {
+fn parallel_2pc() {
     let env = SimulatedEnv::new(22);
     let dir = PathBuf::from("/sim/tx_2pc");
     let mut mgr = TxManager::open(env, &dir, test_wal_cfg()).unwrap();
@@ -1122,7 +1132,7 @@ fn parallel_commits_2pc_multi_table() {
 }
 
 #[test]
-fn hermitage_snapshot_isolation() {
+fn hermitage_si() {
     let env = SimulatedEnv::new(33);
     let dir = PathBuf::from("/sim/tx_hermitage");
     let mut mgr = TxManager::open(env, &dir, test_wal_cfg()).unwrap();
@@ -1281,7 +1291,7 @@ fn hermitage_snapshot_isolation() {
 }
 
 #[test]
-fn hybrid_global_and_local_unique_index() {
+fn unique_index_hybrid() {
     let env = SimulatedEnv::new(44);
     let dir = PathBuf::from("/sim/tx_hybrid_idx");
     let mut mgr = TxManager::open(env, &dir, test_wal_cfg()).unwrap();
@@ -1427,7 +1437,7 @@ fn hybrid_global_and_local_unique_index() {
 }
 
 #[test]
-fn incremental_rollup_consistency() {
+fn rollup_consistency() {
     let env = SimulatedEnv::new(55);
     let dir = PathBuf::from("/sim/tx_rollup");
     let mut mgr = TxManager::open(env, &dir, test_wal_cfg()).unwrap();
@@ -1444,9 +1454,11 @@ fn incremental_rollup_consistency() {
         "sales".into(),
         cols,
         vec![0],
-        vec![0],
-        4,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 4,
+            pure_range: false,
+        },
     ))
     .unwrap();
 
@@ -1536,7 +1548,7 @@ fn incremental_rollup_consistency() {
 }
 
 #[test]
-fn dst_parallel_commits_crash_recovery() {
+fn dst_2pc_crash_recovery() {
     let base_schema = || {
         let mut s = account_schema(1, 4);
         s.indexes.push(IndexDef {
@@ -1756,7 +1768,7 @@ fn dst_parallel_commits_crash_recovery() {
 }
 
 #[test]
-fn exec_auto_ids_and_uuid_ulid_queries() {
+fn exec_auto_ids() {
     let mut b = MockBackend::new();
     zenon_core::set_global_node_id(7);
     let run_sql = |backend: &mut MockBackend, sql: &str| {

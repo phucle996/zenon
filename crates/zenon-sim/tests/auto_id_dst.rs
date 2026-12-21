@@ -20,7 +20,7 @@ use zenon_transport::{
 };
 
 #[test]
-fn phase13_auto_id_monotonicity_clock_rollback_and_codec_fuzz() {
+fn auto_id_clock_fuzz() {
     const SEEDS: u64 = 200;
     const FUZZ_CASES: usize = 500;
 
@@ -232,7 +232,7 @@ fn phase13_auto_id_monotonicity_clock_rollback_and_codec_fuzz() {
 }
 
 #[test]
-fn phase13_fixed16_pax_zonemap_bloom_and_znw1_dst() {
+fn fixed16_pax_znw1_dst() {
     const SEEDS: u64 = 100;
 
     let mut rng = SimRng::new(0x5A50_5831_0000_0013);
@@ -276,9 +276,11 @@ fn phase13_fixed16_pax_zonemap_bloom_and_znw1_dst() {
             },
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
 
     let wire_cols = vec![

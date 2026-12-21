@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use zenon_core::{AlignedBuf, SECTOR_SIZE};
+use zenon_sim::{WalDstConfig, run_wal_dst};
 use zenon_wal::{
     CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES, PendingTxHandle,
     PerCoreRingWal, PerCoreRingWalConfig, RING_FIXED_SLOTS, RING_SLOT_BUF_BYTES, RingRecordKind,
@@ -49,7 +50,22 @@ fn data_rec(
 }
 
 #[test]
-fn pg_crash_recovery_and_checkpoint_replay() {
+fn wal_recovery_dst() {
+    let cfg = WalDstConfig {
+        steps: 140,
+        tablet_count: 4,
+        segment_size: 32 * 1024,
+        gc_live_ratio_threshold: 0.5,
+    };
+
+    for seed in 1000..1128u64 {
+        let rep = run_wal_dst(seed, cfg).unwrap_or_else(|e| panic!("seed {seed} failed: {e}"));
+        assert!(rep.records_appended > 0);
+    }
+}
+
+#[test]
+fn wal_checkpoint_replay() {
     let slot_bytes = 16 * SECTOR_SIZE;
     let mut disk_slots: Vec<AlignedBuf> = (0..4)
         .map(|_| AlignedBuf::new_zeroed(slot_bytes, SECTOR_SIZE))
@@ -170,19 +186,17 @@ fn pg_crash_recovery_and_checkpoint_replay() {
             _ => None,
         })
         .collect();
-    assert!(!recovered_tx_ids.contains(&1));
-    assert!(!recovered_tx_ids.contains(&2));
-    assert!(!recovered_tx_ids.contains(&3));
-    assert!(!recovered_tx_ids.contains(&4));
-    assert!(!recovered_tx_ids.contains(&9999));
-    assert!(recovered_tx_ids.contains(&500));
-    assert!(recovered_tx_ids.contains(&201));
-    assert!(recovered_tx_ids.contains(&204));
+    for absent in [1u64, 2, 3, 4, 9999] {
+        assert!(!recovered_tx_ids.contains(&absent));
+    }
+    for present in [500u64, 201, 204] {
+        assert!(recovered_tx_ids.contains(&present));
+    }
     assert!(full.checkpoints.iter().any(|&(t, l)| t == 1 && l == 12));
 }
 
 #[test]
-fn out_of_order_nvme_sector_drop_dst_512_seeds() {
+fn ring_wal_ooo_512() {
     let slot_sectors = 64usize;
     let slot_bytes = slot_sectors * SECTOR_SIZE;
     let mut disk = AlignedBuf::new_zeroed(slot_bytes, SECTOR_SIZE);
@@ -400,17 +414,14 @@ fn out_of_order_nvme_sector_drop_dst_512_seeds() {
             let got = rec_by_tx.get(tx_id).unwrap_or_else(|| {
                 panic!("seed {seed}: acknowledged TX {tx_id} lost after crash!")
             });
-            assert_eq!(
-                got, expected_rec,
-                "seed {seed}: TX {tx_id} payload mismatch"
-            );
+            assert_eq!(got, expected_rec, "seed {seed}: TX {tx_id} mismatch");
         }
 
         if let Some(hole_tx) = first_hole_tx {
             for &tx_id in rec_by_tx.keys() {
                 assert!(
                     tx_id < hole_tx,
-                    "seed {seed}: TX {tx_id} leaked past missing/torn hole at TX {hole_tx}!"
+                    "seed {seed}: TX {tx_id} leaked past hole at TX {hole_tx}"
                 );
             }
         }
@@ -419,11 +430,11 @@ fn out_of_order_nvme_sector_drop_dst_512_seeds() {
         for (&tx_id, rec) in &rec_by_tx {
             assert!(
                 all_submitted.get(&tx_id) == Some(rec),
-                "seed {seed}: corrupted or stale TX {tx_id} recovered"
+                "seed {seed}: corrupted or stale TX {tx_id}"
             );
             assert!(
                 tx_id == prev_tx + 1,
-                "seed {seed}: non-contiguous strict prefix ({prev_tx} -> {tx_id})"
+                "seed {seed}: non-contiguous prefix ({prev_tx} -> {tx_id})"
             );
             prev_tx = tx_id;
         }
@@ -431,7 +442,7 @@ fn out_of_order_nvme_sector_drop_dst_512_seeds() {
 }
 
 #[test]
-fn multi_raft_truncate_and_oversized_wal_chunk() {
+fn raft_truncate_and_chunk() {
     let mut slot0 = AlignedBuf::new_zeroed(2 * 1024 * 1024, SECTOR_SIZE);
     let mut slot1 = AlignedBuf::new_zeroed(2 * 1024 * 1024, SECTOR_SIZE);
     let mut scratch = [0u8; SECTOR_SIZE];
@@ -629,7 +640,7 @@ fn multi_raft_truncate_and_oversized_wal_chunk() {
 }
 
 #[test]
-fn linux_per_core_ring_wal_real_io_uring() {
+fn ring_wal_io_uring() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_ring_wal_linux");
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -653,8 +664,7 @@ fn linux_per_core_ring_wal_real_io_uring() {
 
         for i in 1..=20u64 {
             while !wal.can_submit() {
-                let done = wal.poll_completions(1).unwrap();
-                durable_tx_ids.extend(done);
+                durable_tx_ids.extend(wal.poll_completions(1).unwrap());
             }
             let rec = data_rec(
                 1 + (i % 2),
@@ -668,12 +678,10 @@ fn linux_per_core_ring_wal_real_io_uring() {
                 .unwrap();
             expected_recent.insert(i, rec);
             if i % 8 == 0 {
-                let done = wal.poll_completions(4).unwrap();
-                durable_tx_ids.extend(done);
+                durable_tx_ids.extend(wal.poll_completions(4).unwrap());
             }
         }
-        let tail = wal.flush_all().unwrap();
-        durable_tx_ids.extend(tail);
+        durable_tx_ids.extend(wal.flush_all().unwrap());
         assert_eq!(durable_tx_ids, (1..=20u64).collect::<Vec<_>>());
         assert!(wal.active_gen() >= 2);
         drop(wal);

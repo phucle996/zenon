@@ -1,20 +1,18 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use zenon_backup::{
-    BackupProfile, BackupProfileRegistry, BackupTargetKind, DEFAULT_ARCHIVE_MAX_RAM_BYTES,
-    DEFAULT_ARCHIVE_TIMEOUT_MS, DEFAULT_CHUNK_SIZE_BYTES, RedactedBackupProfile,
+    BackupProfile, BackupTargetKind, DEFAULT_ARCHIVE_MAX_RAM_BYTES, DEFAULT_ARCHIVE_TIMEOUT_MS,
+    DEFAULT_CHUNK_SIZE_BYTES,
 };
 use zenon_core::{ColType, CoreClock, NamespaceId, Result, StorageEnv, Value, ZenonError};
 use zenon_identity::{ActorContext, IdentityEngine, PermMask, RoleId, UserId};
 use zenon_planner::{OutputCol, Statement};
-use zenon_pool::ZenonPoolManager;
 use zenon_storage::SYSTEM_NS_ID;
 use zenon_worker::ExecResult;
 
 use crate::engine::ZenonEngine;
+use crate::sql::ddl_namespace::NamespaceDdlCtx;
 use crate::sql::ddl_rbac::rbac_ok_result;
-use crate::topology_runtime::NativeForwardConn;
 
 fn parse_hex_32(hex: &str) -> Result<[u8; 32]> {
     let trimmed = hex.trim();
@@ -176,18 +174,20 @@ fn check_backup_profile_admin(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_snapshot_backup_ddl<E: StorageEnv>(
-    identity: &IdentityEngine,
     engine: &mut ZenonEngine<E>,
-    pool: &ZenonPoolManager<NativeForwardConn>,
-    backup_profiles: &Mutex<BackupProfileRegistry>,
-    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
-    auth_is_identity: bool,
-    session_ns: NamespaceId,
-    actor: &ActorContext,
+    ctx: &NamespaceDdlCtx<'_>,
     stmt: &Statement,
 ) -> Result<(ExecResult, bool)> {
+    let NamespaceDdlCtx {
+        identity,
+        pool,
+        backup_profiles,
+        backup_profiles_redacted,
+        auth_is_identity,
+        session_ns,
+        actor,
+    } = *ctx;
     match stmt {
         Statement::SnapshotNamespace { ns_name, snap_name } => {
             let ns_id = engine

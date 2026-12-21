@@ -5,6 +5,15 @@ use crate::mode::{NodeId, ReplicaRole, TopologyMode};
 use super::MultiRaftCore;
 use super::state::{ActivityState, EntryPayload, LogEntry, OutboundMsg, RaftMessage, RaftRole};
 
+pub(super) struct VoteReq {
+    pub(super) tablet_id: TabletId,
+    pub(super) term: RaftTerm,
+    pub(super) candidate_id: NodeId,
+    pub(super) last_log_index: Lsn,
+    pub(super) last_log_term: RaftTerm,
+    pub(super) from_transfer: bool,
+}
+
 impl MultiRaftCore {
     #[inline(never)]
     pub fn is_lease_valid(&self, tablet_id: TabletId, now_ns: u64) -> bool {
@@ -288,17 +297,15 @@ impl MultiRaftCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn on_vote_req(
-        &mut self,
-        tablet_id: TabletId,
-        term: RaftTerm,
-        candidate_id: NodeId,
-        last_log_index: Lsn,
-        last_log_term: RaftTerm,
-        from_transfer: bool,
-        now_ns: u64,
-    ) {
+    pub(super) fn on_vote_req(&mut self, req: VoteReq, now_ns: u64) {
+        let VoteReq {
+            tablet_id,
+            term,
+            candidate_id,
+            last_log_index,
+            last_log_term,
+            from_transfer,
+        } = req;
         let local_node = self.local_node;
         let min_timeout = self.config.standby_election_timeout_ns;
         let lease_guard = self

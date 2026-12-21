@@ -482,20 +482,34 @@ fn build_chunk_aad(
     aad
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct ChunkFrameSpec {
+    pub chunk_id: u32,
+    pub ns_id: u32,
+    pub kind: BackupChunkKind,
+    pub part_index: u32,
+    pub part_count: u32,
+    pub rel_path: String,
+    pub zstd_level: i32,
+    pub aead_key: Option<[u8; 32]>,
+    pub backup_id: u64,
+}
+
 pub fn encode_chunk_frame(
-    chunk_id: u32,
-    ns_id: u32,
-    kind: BackupChunkKind,
-    part_index: u32,
-    part_count: u32,
-    rel_path: String,
+    spec: ChunkFrameSpec,
     raw: &[u8],
-    zstd_level: i32,
-    aead_key: Option<[u8; 32]>,
-    backup_id: u64,
     staging_slab: &mut AlignedChunkSlab,
 ) -> Result<(ChunkIndexEntry, Vec<u8>)> {
+    let ChunkFrameSpec {
+        chunk_id,
+        ns_id,
+        kind,
+        part_index,
+        part_count,
+        rel_path,
+        zstd_level,
+        aead_key,
+        backup_id,
+    } = spec;
     let raw_len = u32::try_from(raw.len())
         .map_err(|_| ZenonError::InvalidArg("chunk raw_len exceeds u32".into()))?;
     let raw_sha256 = sha256_bytes(raw);

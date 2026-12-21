@@ -100,7 +100,7 @@ fn gen_invalid_toml(rng: &mut Rng, idx: usize) -> String {
 }
 
 #[test]
-fn theorem16_toml_lkg_and_zctl_fuzz_invariants() {
+fn config_lkg_zctl_fuzz() {
     let mut rng = Rng::new(0x5A45_4E4F_4E5F_0016);
 
     for i in 0..300 {

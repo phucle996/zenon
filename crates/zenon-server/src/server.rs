@@ -23,13 +23,14 @@ use zenon_transport::{SockListener, UdsListener};
 use zenon_worker::IsolatedWorkerArena;
 
 use crate::config::{AuthMode, ServerConfig};
-use crate::control::{UdsCtlServer, run_admin_http};
-use crate::engine::wal_writer::{EngineCmd, WriterWake, run_writer_core};
+use crate::control::{AdminHttpCtx, UdsCtlServer, run_admin_http};
+use crate::engine::wal_writer::{EngineCmd, WriterCoreArgs, WriterWake, run_writer_core};
 use crate::engine::{EngineStats, NamespaceSnapshotEntry, ReadSnapshot, WorkerReadMetrics};
-use crate::ingress::run_frontline_worker;
-use crate::logistics::run_logistics_lane;
+use crate::ingress::{FrontlineWorkerArgs, run_frontline_worker};
+use crate::logistics::{LogisticsLaneArgs, run_logistics_lane};
 use crate::topology_runtime::{
-    ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn, run_forwarder_thread,
+    ForwardReq, ForwardedReply, ForwarderArgs, LocalRaftView, NativeForwardConn,
+    run_forwarder_thread,
 };
 
 pub(crate) const POLL_TIMEOUT_MS: i32 = 20;
@@ -325,18 +326,18 @@ impl ZenonServer {
                 let fh = thread::Builder::new()
                     .name("zenon-forwarder".into())
                     .spawn(move || {
-                        run_forwarder_thread(
-                            fw_node,
-                            fw_mode,
-                            fw_auth,
-                            fw_shutdown,
-                            fw_watch,
-                            fw_view,
-                            fw_pool,
-                            frx,
-                            rtx,
-                            fw_wake,
-                        );
+                        run_forwarder_thread(ForwarderArgs {
+                            local_node: fw_node,
+                            mode: fw_mode,
+                            auth: fw_auth,
+                            shutdown: fw_shutdown,
+                            watch: fw_watch,
+                            view: fw_view,
+                            pool: fw_pool,
+                            req_rx: frx,
+                            reply_tx: rtx,
+                            writer_wake: fw_wake,
+                        });
                     })?;
                 (Some(ftx), Some(rrx), Some(fh))
             } else {
@@ -365,32 +366,32 @@ impl ZenonServer {
             thread::Builder::new()
                 .name("zenon-writer".into())
                 .spawn(move || {
-                    run_writer_core(
-                        writer_core,
-                        wr_cfg,
-                        listen_addr,
+                    run_writer_core(WriterCoreArgs {
+                        core: writer_core,
+                        cfg: wr_cfg,
+                        bound_client_addr: listen_addr,
                         cmd_rx,
-                        wr_wake,
-                        wr_snap,
-                        wr_watch,
-                        wr_view,
-                        wr_pool,
-                        wr_identity,
+                        writer_wake: wr_wake,
+                        read_snapshot: wr_snap,
+                        topology_watch: wr_watch,
+                        local_raft_view: wr_view,
+                        forward_pool: wr_pool,
+                        identity: wr_identity,
                         forward_tx,
                         forwarded_reply_rx,
-                        wr_in_rings,
-                        wr_out_rings,
-                        wr_out_efds,
-                        wr_metrics,
-                        writer_logistics_tx,
-                        wr_logistics_wake,
-                        wr_preconverted,
-                        wr_pitr_archived,
-                        wr_pitr_gaps,
-                        wr_backup_profiles,
-                        wr_backup_redacted,
+                        in_rings: wr_in_rings,
+                        out_rings: wr_out_rings,
+                        out_efds: wr_out_efds,
+                        worker_metrics: wr_metrics,
+                        logistics_tx: writer_logistics_tx,
+                        logistics_wake: wr_logistics_wake,
+                        wal_preconverted_slots: wr_preconverted,
+                        pitr_archived_segments: wr_pitr_archived,
+                        pitr_archive_gaps: wr_pitr_gaps,
+                        backup_profiles: wr_backup_profiles,
+                        backup_profiles_redacted: wr_backup_redacted,
                         ready_tx,
-                    );
+                    });
                 })?;
 
         let peer_listen_addr = match ready_rx.recv() {
@@ -449,35 +450,35 @@ impl ZenonServer {
             let handle = thread::Builder::new()
                 .name(format!("zenon-frontline-{worker_id}"))
                 .spawn(move || {
-                    run_frontline_worker(
+                    run_frontline_worker(FrontlineWorkerArgs {
                         worker_id,
                         core,
                         listener,
-                        listen_addr,
+                        bound_addr: listen_addr,
                         worker_arena,
-                        w_cfg,
+                        cfg: w_cfg,
                         hardware,
-                        w_topology_watch,
-                        w_preconverted,
-                        w_pitr_archived,
-                        w_pitr_gaps,
-                        w_backup_redacted,
-                        w_shutdown,
-                        w_snap,
-                        w_view,
-                        w_identity,
-                        w_rate_limiter,
-                        w_tls_limiter,
-                        w_pool,
-                        w_to_writer,
-                        w_reply_ring,
-                        w_reply_efd,
-                        w_wake,
-                        w_metrics,
+                        topology_watch: w_topology_watch,
+                        wal_preconverted_slots: w_preconverted,
+                        pitr_archived_segments: w_pitr_archived,
+                        pitr_archive_gaps: w_pitr_gaps,
+                        backup_profiles_redacted: w_backup_redacted,
+                        shutdown: w_shutdown,
+                        read_snapshot: w_snap,
+                        raft_view: w_view,
+                        identity: w_identity,
+                        rate_limiter: w_rate_limiter,
+                        tls_limiter: w_tls_limiter,
+                        forward_pool: w_pool,
+                        to_writer: w_to_writer,
+                        reply_ring: w_reply_ring,
+                        reply_efd: w_reply_efd,
+                        writer_wake: w_wake,
+                        metrics: w_metrics,
                         logistics_tx,
-                        w_logistics_wake,
-                        w_sighup,
-                    );
+                        logistics_wake: w_logistics_wake,
+                        sighup_flag: w_sighup,
+                    });
                 })?;
             worker_handles.push(handle);
         }
@@ -537,25 +538,25 @@ impl ZenonServer {
             let handle = thread::Builder::new()
                 .name(format!("zenon-logistics-{lane_id}"))
                 .spawn(move || {
-                    run_logistics_lane(
+                    run_logistics_lane(LogisticsLaneArgs {
                         inbox,
-                        lg_writer_inbox,
-                        lg_wake,
-                        lg_shutdown,
-                        lg_cmd_tx,
-                        lg_writer_wake,
-                        lg_pool,
+                        writer_inbox: lg_writer_inbox,
+                        wake_efd: lg_wake,
+                        shutdown: lg_shutdown,
+                        cmd_tx: lg_cmd_tx,
+                        writer_wake: lg_writer_wake,
+                        forward_pool: lg_pool,
                         seal_threshold,
-                        logistics_interval,
-                        lg_tls,
-                        lg_preconverted,
-                        lg_pitr_archived,
-                        lg_pitr_gaps,
-                        lg_backup_profiles,
-                        lg_backup_redacted,
-                        lg_data_dir,
-                        lg_uds_ctl,
-                    );
+                        interval: logistics_interval,
+                        tls_engines: lg_tls,
+                        wal_preconverted_slots: lg_preconverted,
+                        pitr_archived_segments: lg_pitr_archived,
+                        pitr_archive_gaps: lg_pitr_gaps,
+                        backup_profiles: lg_backup_profiles,
+                        backup_profiles_redacted: lg_backup_redacted,
+                        data_dir: lg_data_dir,
+                        uds_ctl: lg_uds_ctl,
+                    });
                 })?;
             logistics_handles.push(handle);
         }
@@ -571,17 +572,17 @@ impl ZenonServer {
                 thread::Builder::new()
                     .name("zenon-admin".into())
                     .spawn(move || {
-                        run_admin_http(
-                            al,
-                            listen_addr,
+                        run_admin_http(AdminHttpCtx {
+                            listener: al,
+                            pg_addr: listen_addr,
                             hardware,
-                            ad_shutdown,
-                            ad_tx,
-                            ad_wake,
-                            ad_watch,
-                            ad_view,
-                            ad_identity,
-                        );
+                            shutdown: ad_shutdown,
+                            cmd_tx: ad_tx,
+                            writer_wake: ad_wake,
+                            topology_watch: ad_watch,
+                            local_raft_view: ad_view,
+                            identity: ad_identity,
+                        });
                     })?,
             )
         } else {

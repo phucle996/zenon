@@ -29,7 +29,7 @@ fn assert_wire_values_bit_eq(actual: &[Vec<WireValue>], expected: &[Vec<WireValu
 }
 
 #[test]
-fn phase12_znw1_frame_and_codec_fuzz_300_cases() {
+fn znw1_codec_fuzz_300() {
     let mut rng = SimRng::new(0x5A4E_5731_0000_0012);
 
     let mut frame_buf = vec![0u8; ZNW1_MAX_FRAME_BYTES];
@@ -392,7 +392,7 @@ fn phase12_znw1_frame_and_codec_fuzz_300_cases() {
 }
 
 #[test]
-fn phase12_row_vs_columnar_equivalence_200_seeds() {
+fn row_vs_columnar_200() {
     const SEEDS: u64 = 200;
 
     let col_types = [

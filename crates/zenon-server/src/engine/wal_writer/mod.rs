@@ -3,24 +3,31 @@ mod cluster;
 mod loop_core;
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use zenon_core::{Lsn, NamespaceId, RaftTerm, Result, SpscRing, TableId, TabletId, TxId, Value};
-use zenon_identity::ActorContext;
+use arc_swap::ArcSwap;
+use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
+use zenon_core::{
+    FrontlineLaneHandle, Lsn, NamespaceId, RaftTerm, Result, SpscRing, TableId, TabletId, TxId,
+    Value,
+};
+use zenon_identity::{ActorContext, IdentityEngine};
 use zenon_planner::Statement;
+use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_topology::NodeId;
 use zenon_wal::TxDurabilityBits;
 use zenon_worker::ExecResult;
 
-use crate::engine::{NamespaceSnapshotEntry, PreparedBackupView};
+use crate::config::ServerConfig;
+use crate::engine::{NamespaceSnapshotEntry, PreparedBackupView, ReadSnapshot, WorkerReadMetrics};
 use crate::ingress::ConnHandle;
 use crate::server::{AdminStats, EventFd};
+use crate::topology_runtime::NativeForwardConn;
 
-pub(crate) use loop_core::run_writer_core;
+pub(crate) use loop_core::{WriterCoreArgs, run_writer_core};
 
 pub(crate) struct WriterWake {
     sleeping: AtomicBool,
@@ -223,6 +230,38 @@ struct PendingMetaProposal {
     command_tag: &'static str,
     deadline_ns: u64,
     last_send_ns: u64,
+}
+
+struct WriterServices<'a> {
+    cfg: &'a ServerConfig,
+    identity: &'a IdentityEngine,
+    forward_pool: &'a ZenonPoolManager<NativeForwardConn>,
+    backup_profiles: &'a Mutex<BackupProfileRegistry>,
+    backup_profiles_redacted: &'a ArcSwap<Vec<RedactedBackupProfile>>,
+}
+
+struct WorkerReplyBus<'a> {
+    out_rings: &'a [Arc<SpscRing<WriteReply>>],
+    out_efds: &'a [Arc<EventFd>],
+    notify_workers: &'a mut [bool],
+}
+
+struct SnapshotSlot<'a> {
+    current: &'a mut Arc<ReadSnapshot>,
+    published: &'a Arc<ArcSwap<ReadSnapshot>>,
+}
+
+struct LogisticsHandle<'a> {
+    tx: &'a FrontlineLaneHandle,
+    wake: &'a Arc<EventFd>,
+}
+
+struct WriterTelemetry<'a> {
+    worker_metrics: &'a [Arc<WorkerReadMetrics>],
+    wal_preconverted_slots: &'a AtomicU64,
+    pitr_archived_segments: &'a AtomicU64,
+    pitr_archive_gaps: &'a AtomicU64,
+    shadow_stats: &'a mut ShadowCounters,
 }
 
 fn push_reply_to_worker(

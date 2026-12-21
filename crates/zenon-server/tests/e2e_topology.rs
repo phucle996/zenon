@@ -14,7 +14,7 @@ use common::{
 };
 
 #[test]
-fn e2e_3node_quorum_replication_and_leader_failover() {
+fn cluster_quorum_failover() {
     let base_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_zenond_e2e/quorum_3node");
     let _ = std::fs::remove_dir_all(&base_dir);
@@ -270,7 +270,7 @@ fn e2e_3node_quorum_replication_and_leader_failover() {
 }
 
 #[test]
-fn e2e_local_async_primary_and_learner_replica() {
+fn local_async_learner() {
     let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test_zenond_e2e/local_async_2node");
     let _ = std::fs::remove_dir_all(&base_dir);

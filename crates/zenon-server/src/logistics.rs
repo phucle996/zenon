@@ -26,26 +26,46 @@ use crate::topology_runtime::NativeForwardConn;
 
 const PRECONVERT_CHUNK_BYTES: usize = 512 * 1024;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_logistics_lane(
-    inbox: LogisticsLaneInbox,
-    writer_inbox: Option<LogisticsLaneInbox>,
-    wake_efd: Arc<EventFd>,
-    shutdown: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<EngineCmd>,
-    writer_wake: Arc<WriterWake>,
-    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
-    seal_threshold: usize,
-    interval: Duration,
-    tls_engines: Vec<Arc<TlsEngine>>,
-    wal_preconverted_slots: Arc<AtomicU64>,
-    pitr_archived_segments: Arc<AtomicU64>,
-    pitr_archive_gaps: Arc<AtomicU64>,
-    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
-    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
-    data_dir: PathBuf,
-    mut uds_ctl: Option<UdsCtlServer>,
-) {
+pub(crate) struct LogisticsLaneArgs {
+    pub(crate) inbox: LogisticsLaneInbox,
+    pub(crate) writer_inbox: Option<LogisticsLaneInbox>,
+    pub(crate) wake_efd: Arc<EventFd>,
+    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) cmd_tx: mpsc::Sender<EngineCmd>,
+    pub(crate) writer_wake: Arc<WriterWake>,
+    pub(crate) forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
+    pub(crate) seal_threshold: usize,
+    pub(crate) interval: Duration,
+    pub(crate) tls_engines: Vec<Arc<TlsEngine>>,
+    pub(crate) wal_preconverted_slots: Arc<AtomicU64>,
+    pub(crate) pitr_archived_segments: Arc<AtomicU64>,
+    pub(crate) pitr_archive_gaps: Arc<AtomicU64>,
+    pub(crate) backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
+    pub(crate) backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) uds_ctl: Option<UdsCtlServer>,
+}
+
+pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
+    let LogisticsLaneArgs {
+        inbox,
+        writer_inbox,
+        wake_efd,
+        shutdown,
+        cmd_tx,
+        writer_wake,
+        forward_pool,
+        seal_threshold,
+        interval,
+        tls_engines,
+        wal_preconverted_slots,
+        pitr_archived_segments,
+        pitr_archive_gaps,
+        backup_profiles,
+        backup_profiles_redacted,
+        data_dir,
+        mut uds_ctl,
+    } = args;
     let binding = inbox.binding;
     let _ = configure_logistics_thread(binding.logistics_core);
     let lane_id = binding.lane_id as usize;
@@ -149,18 +169,18 @@ pub(crate) fn run_logistics_lane(
         if now_ns.saturating_sub(last_tick_ns) >= interval_ns {
             last_tick_ns = now_ns;
             let _ = forward_pool.sweep_lane(lane_id, CoreClock::wall_ms());
-            poll_pitr_archive_tick(
+            poll_pitr_archive_tick(&mut PitrTickState {
                 lane_id,
-                &data_dir,
-                &backup_profiles,
-                &backup_profiles_redacted,
-                &mut pitr_queue,
-                &mut pitr_seen_segs,
-                &mut pitr_reported_archived,
-                &mut pitr_reported_gaps,
-                &pitr_archived_segments,
-                &pitr_archive_gaps,
-            );
+                data_dir: &data_dir,
+                backup_profiles: &backup_profiles,
+                backup_profiles_redacted: &backup_profiles_redacted,
+                queue: &mut pitr_queue,
+                seen_segs: &mut pitr_seen_segs,
+                reported_archived: &mut pitr_reported_archived,
+                reported_gaps: &mut pitr_reported_gaps,
+                archived_segments: &pitr_archived_segments,
+                archive_gaps: &pitr_archive_gaps,
+            });
             if lane_id == 0 {
                 if cmd_tx
                     .send(EngineCmd::ShadowTick { seal_threshold })
@@ -288,19 +308,35 @@ pub(crate) fn max_tls_epoch(client_tls: Option<&TlsEngine>, peer_tls: Option<&Tl
     e1.max(e2)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn poll_pitr_archive_tick(
+struct PitrTickState<'a> {
     lane_id: usize,
-    data_dir: &Path,
-    backup_profiles: &Mutex<BackupProfileRegistry>,
-    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
-    pitr_queue: &mut CoreWalArchiveQueue,
-    seen_segs: &mut hashbrown::HashSet<u64>,
-    reported_archived: &mut u64,
-    reported_gaps: &mut usize,
-    pitr_archived_segments: &AtomicU64,
-    pitr_archive_gaps: &AtomicU64,
-) {
+    data_dir: &'a Path,
+    backup_profiles: &'a Mutex<BackupProfileRegistry>,
+    backup_profiles_redacted: &'a ArcSwap<Vec<RedactedBackupProfile>>,
+    queue: &'a mut CoreWalArchiveQueue,
+    seen_segs: &'a mut hashbrown::HashSet<u64>,
+    reported_archived: &'a mut u64,
+    reported_gaps: &'a mut usize,
+    archived_segments: &'a AtomicU64,
+    archive_gaps: &'a AtomicU64,
+}
+
+fn poll_pitr_archive_tick(state: &mut PitrTickState<'_>) {
+    let PitrTickState {
+        lane_id,
+        data_dir,
+        backup_profiles,
+        backup_profiles_redacted,
+        queue: pitr_queue,
+        seen_segs,
+        reported_archived,
+        reported_gaps,
+        archived_segments: pitr_archived_segments,
+        archive_gaps: pitr_archive_gaps,
+    } = state;
+    let lane_id = *lane_id;
+    let reported_archived = &mut **reported_archived;
+    let reported_gaps = &mut **reported_gaps;
     let redacted = backup_profiles_redacted.load();
     let Some(profile_name) = redacted
         .iter()

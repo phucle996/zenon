@@ -249,9 +249,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     stmt.name.clone(),
                     cols,
                     pk_cols.clone(),
-                    partition_cols,
-                    bucket_count,
-                    pure_range,
+                    zenon_core::PartitionSpec {
+                        cols: partition_cols,
+                        bucket_count,
+                        pure_range,
+                    },
                 );
 
                 for (i, c) in stmt.columns.iter().enumerate() {

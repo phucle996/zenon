@@ -41,7 +41,7 @@ fn start_identity_server(tag: &str, root_password: &str) -> ZenonServer {
 }
 
 #[test]
-fn e2e_wcte_insert_post_3table_single_dsync() {
+fn wcte_insert_single_dsync() {
     let server = start_trust_server("wcte_insert_post");
     let mut cli = Znw1Client::connect_trust(server.listen_addr());
 
@@ -136,7 +136,7 @@ fn e2e_wcte_insert_post_3table_single_dsync() {
 }
 
 #[test]
-fn e2e_wcte_toggle_like_existence_guard_short_circuit() {
+fn wcte_toggle_like_guard() {
     let server = start_trust_server("wcte_toggle_like");
     let mut cli = Znw1Client::connect_trust(server.listen_addr());
 
@@ -210,7 +210,7 @@ fn e2e_wcte_toggle_like_existence_guard_short_circuit() {
 }
 
 #[test]
-fn e2e_wcte_atomicity_rollback_and_rbac_fail_fast() {
+fn wcte_rollback_and_rbac() {
     let server = start_identity_server("wcte_atomic_rbac", "root_secret");
     let addr = server.listen_addr();
     let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
@@ -289,7 +289,7 @@ fn e2e_wcte_atomicity_rollback_and_rbac_fail_fast() {
 }
 
 #[test]
-fn e2e_wcte_micro_plan_cache_cross_alias_hits() {
+fn wcte_micro_cache_alpha() {
     let server = start_trust_server("wcte_micro_cache");
     let mut cli = Znw1Client::connect_trust(server.listen_addr());
 
@@ -343,7 +343,7 @@ fn e2e_wcte_micro_plan_cache_cross_alias_hits() {
 }
 
 #[test]
-fn e2e_wcte_update_from_and_scalar_subquery() {
+fn wcte_update_from_scalar() {
     let server = start_trust_server("wcte_update_from");
     let mut cli = Znw1Client::connect_trust(server.listen_addr());
 

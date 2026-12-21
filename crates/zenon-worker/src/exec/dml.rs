@@ -4,17 +4,37 @@ use zenon_planner::{BoundExpr, BoundOnConflict, OutputCol};
 use super::scan::{BatchCursor, apply_vectorized_filter};
 use super::{ExecResult, InsertOutcome, QueryBackend, coerce_value, eval_expr, eval_projection};
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct InsertArgs<'a> {
+    pub(super) table_id: TableId,
+    pub(super) col_indices: &'a [u16],
+    pub(super) rows: &'a [Vec<BoundExpr>],
+    pub(super) on_conflict: Option<&'a BoundOnConflict>,
+    pub(super) returning: &'a [BoundExpr],
+    pub(super) output_cols: &'a [OutputCol],
+}
+
+pub(super) struct UpdateArgs<'a> {
+    pub(super) table_id: TableId,
+    pub(super) assignments: &'a [(u16, BoundExpr)],
+    pub(super) filter: Option<&'a BoundExpr>,
+    pub(super) pk_lookup: Option<&'a [BoundExpr]>,
+    pub(super) returning: &'a [BoundExpr],
+    pub(super) output_cols: &'a [OutputCol],
+}
+
 pub(super) fn exec_insert<B: QueryBackend>(
     backend: &mut B,
-    table_id: TableId,
-    col_indices: &[u16],
-    rows: &[Vec<BoundExpr>],
-    on_conflict: Option<&BoundOnConflict>,
-    returning: &[BoundExpr],
-    output_cols: &[OutputCol],
+    args: InsertArgs<'_>,
     params: &[Value],
 ) -> Result<ExecResult> {
+    let InsertArgs {
+        table_id,
+        col_indices,
+        rows,
+        on_conflict,
+        returning,
+        output_cols,
+    } = args;
     let schema = backend
         .table_by_id(table_id)
         .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?
@@ -89,17 +109,19 @@ pub(super) fn exec_insert<B: QueryBackend>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_update<B: QueryBackend>(
     backend: &mut B,
-    table_id: TableId,
-    assignments: &[(u16, BoundExpr)],
-    filter: Option<&BoundExpr>,
-    pk_lookup: Option<&[BoundExpr]>,
-    returning: &[BoundExpr],
-    output_cols: &[OutputCol],
+    args: UpdateArgs<'_>,
     params: &[Value],
 ) -> Result<ExecResult> {
+    let UpdateArgs {
+        table_id,
+        assignments,
+        filter,
+        pk_lookup,
+        returning,
+        output_cols,
+    } = args;
     let schema = backend
         .table_by_id(table_id)
         .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?

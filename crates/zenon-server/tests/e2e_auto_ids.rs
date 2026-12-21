@@ -42,7 +42,7 @@ fn start_server(data_dir: std::path::PathBuf, node_id: u32, cores: usize) -> Zen
 }
 
 #[test]
-fn e2e_all_five_auto_id_types_and_returning() {
+fn auto_id_types_returning() {
     let _guard = AUTO_ID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let data_dir = temp_data_dir("auto_ids_five");
     let expected_node_id = 317u32;
@@ -293,7 +293,7 @@ fn e2e_all_five_auto_id_types_and_returning() {
 }
 
 #[test]
-fn e2e_concurrent_bigserial_and_snowflake_zero_collisions() {
+fn auto_id_concurrent_unique() {
     let _guard = AUTO_ID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let data_dir = temp_data_dir("auto_ids_concurrent");
     let server = start_server(data_dir.clone(), 42, 2);
@@ -383,7 +383,7 @@ fn e2e_concurrent_bigserial_and_snowflake_zero_collisions() {
 }
 
 #[test]
-fn e2e_bigserial_explicit_sync_and_pax_restart_recovery() {
+fn bigserial_sync_restart() {
     let _guard = AUTO_ID_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let data_dir = temp_data_dir("auto_ids_pax_restart");
 

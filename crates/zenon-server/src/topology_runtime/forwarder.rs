@@ -129,19 +129,32 @@ impl LeaderKeyTracker {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_forwarder_thread(
-    local_node: NodeId,
-    mode: TopologyMode,
-    auth: AuthMode,
-    shutdown: Arc<AtomicBool>,
-    watch: TopologyWatch,
-    view: Arc<LocalRaftView>,
-    pool: Arc<ZenonPoolManager<NativeForwardConn>>,
-    req_rx: mpsc::Receiver<ForwardReq>,
-    reply_tx: mpsc::Sender<ForwardedReply>,
-    writer_wake: Arc<WriterWake>,
-) {
+pub(crate) struct ForwarderArgs {
+    pub(crate) local_node: NodeId,
+    pub(crate) mode: TopologyMode,
+    pub(crate) auth: AuthMode,
+    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) watch: TopologyWatch,
+    pub(crate) view: Arc<LocalRaftView>,
+    pub(crate) pool: Arc<ZenonPoolManager<NativeForwardConn>>,
+    pub(crate) req_rx: mpsc::Receiver<ForwardReq>,
+    pub(crate) reply_tx: mpsc::Sender<ForwardedReply>,
+    pub(crate) writer_wake: Arc<WriterWake>,
+}
+
+pub(crate) fn run_forwarder_thread(args: ForwarderArgs) {
+    let ForwarderArgs {
+        local_node,
+        mode,
+        auth,
+        shutdown,
+        watch,
+        view,
+        pool,
+        req_rx,
+        reply_tx,
+        writer_wake,
+    } = args;
     set_current_thread_lane(FORWARD_POOL_LANE);
     let _ = pool.sync_topology(&watch);
     let mut key_tracker = LeaderKeyTracker::default();
@@ -159,17 +172,15 @@ pub(crate) fn run_forwarder_thread(
 
         let _ = pool.sync_topology(&watch);
         let applied_before = view.applied_index().0;
-        let res = forward_with_retries(
+        let mut fwd_ctx = ForwarderCtx {
             local_node,
-            &auth,
-            &watch,
-            &view,
-            &pool,
-            &mut key_tracker,
-            req.preferred_leader,
-            &req.sql,
-            &req.params,
-        );
+            auth: &auth,
+            watch: &watch,
+            view: &view,
+            pool: &pool,
+            key_tracker: &mut key_tracker,
+        };
+        let res = forward_with_retries(&mut fwd_ctx, req.preferred_leader, &req.sql, &req.params);
 
         if res.is_ok() && mode == TopologyMode::Quorum {
             let deadline_ns =
@@ -196,18 +207,34 @@ pub(crate) fn run_forwarder_thread(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn forward_with_retries(
+struct ForwarderCtx<'a> {
     local_node: NodeId,
-    auth: &AuthMode,
-    watch: &TopologyWatch,
-    view: &LocalRaftView,
-    pool: &ZenonPoolManager<NativeForwardConn>,
-    key_tracker: &mut LeaderKeyTracker,
+    auth: &'a AuthMode,
+    watch: &'a TopologyWatch,
+    view: &'a LocalRaftView,
+    pool: &'a ZenonPoolManager<NativeForwardConn>,
+    key_tracker: &'a mut LeaderKeyTracker,
+}
+
+fn forward_with_retries(
+    ctx: &mut ForwarderCtx<'_>,
     preferred_leader: Option<(NodeId, SocketAddr)>,
     sql: &str,
     params: &[Value],
 ) -> Result<ExecResult> {
+    let ForwarderCtx {
+        local_node,
+        auth,
+        watch,
+        view,
+        pool,
+        key_tracker,
+    } = ctx;
+    let local_node = *local_node;
+    let auth = *auth;
+    let watch = *watch;
+    let view = *view;
+    let pool = *pool;
     let deadline_ns = CoreClock::coarse_ns().saturating_add(FORWARD_LEADER_WAIT_MS * 1_000_000);
     let mut last_err = ZenonError::TxConflict("no raft leader available for forwarding".into());
 

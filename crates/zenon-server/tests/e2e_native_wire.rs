@@ -1,13 +1,13 @@
+mod common;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use zenon_core::{SECTOR_SIZE, bootstrap_probe};
+use common::{host_ktls_enabled, temp_data_dir, test_wal_config};
 use zenon_identity::ScramClient;
 use zenon_server::{AuthMode, ServerConfig, ZenonServer};
 use zenon_tls::{ALPN_ZENON_NATIVE, ClientAuthMode, TlsEngine, TlsPemBundle, TlsStream, pki_gen};
@@ -18,40 +18,6 @@ use zenon_transport::{
     ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES, decode_columnar_chunk, decode_row_chunk, decode_znw1_frame,
     encode_znw1_frame,
 };
-use zenon_wal::WalConfig;
-
-static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn temp_data_dir(tag: &str) -> PathBuf {
-    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "zenon_{tag}_{}_{}_{}",
-        std::process::id(),
-        nanos,
-        seq
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn test_wal_config() -> WalConfig {
-    WalConfig {
-        segment_size: (SECTOR_SIZE as u64) * 32,
-        batch_buf_size: SECTOR_SIZE * 4,
-        gc_live_ratio_threshold: 0.5,
-    }
-}
-
-fn host_ktls_enabled() -> bool {
-    bootstrap_probe()
-        .map(|p| p.kernel.ktls_available)
-        .unwrap_or(false)
-}
 
 enum ClientIo {
     Plain(TcpStream),
@@ -480,7 +446,7 @@ impl NativeClient {
 }
 
 #[test]
-fn e2e_znw1_native_only_multiplex_prepare_columnar_and_tx() {
+fn znw1_multiplex_columnar_tx() {
     let dir = temp_data_dir("znw1_native_only");
 
     let cfg = ServerConfig {
@@ -697,7 +663,7 @@ fn e2e_znw1_native_only_multiplex_prepare_columnar_and_tx() {
 }
 
 #[test]
-fn e2e_znw1_tls13_ktls_zero_fallback_ns_rbac() {
+fn znw1_tls_ktls_ns_rbac() {
     let dir = temp_data_dir("znw1_tls_rbac");
     let ca = pki_gen::generate_ca("zenon-znw1-ca").unwrap();
     let srv_leaf = pki_gen::issue_leaf(&ca, 100, "zenon-srv", &["localhost"], &[], false).unwrap();
@@ -938,7 +904,7 @@ fn e2e_znw1_tls13_ktls_zero_fallback_ns_rbac() {
 }
 
 #[test]
-fn e2e_znw1_dirty_tx_disconnect_auto_rollback() {
+fn znw1_disconnect_tx_rollback() {
     let dir = temp_data_dir("znw1_dirty_tx_drop");
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),

@@ -7,7 +7,9 @@ use zenon_transport::{
 };
 
 use crate::engine::wal_writer::{ReplyMeta, WriteReq};
-use crate::engine::{LocalTryResult, prepare_statement_on_snapshot, try_execute_local};
+use crate::engine::{
+    LocalReadCtx, LocalTryResult, prepare_statement_on_snapshot, try_execute_local,
+};
 use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
 use crate::sql::ddl_namespace::exec_show_namespaces_for_user;
 use crate::sql::ddl_rbac::{exec_show_roles, exec_show_users};
@@ -15,38 +17,40 @@ use crate::sql::system_views::{exec_system_view_for_user, match_system_view_quer
 
 use super::auth::resolve_ns_id_from_str;
 use super::wire::{
-    col_type_to_wire, convert_wire_params, send_error_resp, send_exec_result, send_ok_ack,
-    send_zenon_error, send_znw1_frame,
+    FrameBufs, WireHeader, col_type_to_wire, convert_wire_params, send_error_resp,
+    send_exec_result, send_ok_ack, send_zenon_error, send_znw1_frame,
 };
 use super::{NativeConn, PreparedNativeStmt};
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AuthedRequest {
+    pub(super) hdr: NativeFrameHeader,
+    pub(super) target_ns: NamespaceId,
+    pub(super) identity: SessionIdentityCache,
+}
+
 pub(super) fn handle_prepare(
     conn: &mut NativeConn,
-    hdr: NativeFrameHeader,
-    target_ns: NamespaceId,
-    req_identity: SessionIdentityCache,
+    req_ctx: AuthedRequest,
     payload: &[u8],
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
     ctx: &mut WorkerCtx<'_>,
 ) -> bool {
+    let AuthedRequest {
+        hdr,
+        target_ns,
+        identity: req_identity,
+    } = req_ctx;
     let crc_flag = conn.crc_flag();
+    let target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: hdr.tx_id,
+        crc_flag,
+    };
     let req = match PrepareReq::decode(payload) {
         Ok(r) => r,
         Err(e) => {
-            return send_error_resp(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
-                *b"08P01",
-                400,
-                &e.to_string(),
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            return send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), bufs);
         }
     };
 
@@ -54,18 +58,7 @@ pub(super) fn handle_prepare(
     if let Ok(stmt) = parse_sql(trimmed)
         && !check_native_stmt_perm(&stmt, target_ns, &req_identity, ctx)
     {
-        return send_error_resp(
-            conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
-            *b"42501",
-            403,
-            "permission denied",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        );
+        return send_error_resp(conn, target, *b"42501", 403, "permission denied", bufs);
     }
 
     let rsnap = ctx.read_snapshot.load();
@@ -73,16 +66,7 @@ pub(super) fn handle_prepare(
     {
         Ok(i) => i,
         Err(e) => {
-            return send_zenon_error(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
-                &e,
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            return send_zenon_error(conn, target, &e, bufs);
         }
     };
 
@@ -111,8 +95,8 @@ pub(super) fn handle_prepare(
         param_count,
         columns,
     };
-    payload_scratch.clear();
-    if ack.encode(payload_scratch).is_err() {
+    bufs.payload_scratch.clear();
+    if ack.encode(bufs.payload_scratch).is_err() {
         return true;
     }
     let resp_hdr = NativeFrameHeader {
@@ -123,66 +107,49 @@ pub(super) fn handle_prepare(
         flags: NativeFlags::EOS | crc_flag,
         bucket_id: 0,
         tx_id: hdr.tx_id,
-        payload_len: payload_scratch.len() as u32,
+        payload_len: bufs.payload_scratch.len() as u32,
         crc32c: 0,
     };
-    send_znw1_frame(conn, &resp_hdr, payload_scratch, frame_slot)
+    send_znw1_frame(conn, &resp_hdr, bufs.payload_scratch, bufs.frame_slot)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_exec_prepared(
     handle: ConnHandle,
     conn: &mut NativeConn,
-    hdr: NativeFrameHeader,
-    target_ns: NamespaceId,
-    req_identity: SessionIdentityCache,
+    req_ctx: AuthedRequest,
     payload: &[u8],
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
     ctx: &mut WorkerCtx<'_>,
 ) -> (bool, bool) {
+    let hdr = req_ctx.hdr;
+    let target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: hdr.tx_id,
+        crc_flag: conn.crc_flag(),
+    };
     let req = match ExecPreparedReq::decode(payload) {
         Ok(r) => r,
         Err(e) => {
-            let crc_flag = conn.crc_flag();
-            let close = send_error_resp(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
-                *b"08P01",
-                400,
-                &e.to_string(),
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            let close = send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), bufs);
             return (close, false);
         }
     };
     let Some(stmt) = conn.prepared_stmts.get(&req.stmt_id) else {
-        let crc_flag = conn.crc_flag();
         let close = send_error_resp(
             conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
+            target,
             *b"26000",
             404,
             &format!("prepared statement {} does not exist", req.stmt_id),
-            crc_flag,
-            frame_slot,
-            payload_scratch,
+            bufs,
         );
         return (close, false);
     };
     if req.params.len() != stmt.param_oids.len() {
-        let crc_flag = conn.crc_flag();
         let close = send_error_resp(
             conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
+            target,
             *b"08P01",
             400,
             &format!(
@@ -190,9 +157,7 @@ pub(super) fn handle_exec_prepared(
                 stmt.param_oids.len(),
                 req.params.len()
             ),
-            crc_flag,
-            frame_slot,
-            payload_scratch,
+            bufs,
         );
         return (close, false);
     }
@@ -200,48 +165,34 @@ pub(super) fn handle_exec_prepared(
     let params = match convert_wire_params(&req.params, &stmt.param_oids, &stmt.param_types) {
         Ok(p) => p,
         Err(e) => {
-            let crc_flag = conn.crc_flag();
-            let close = send_zenon_error(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
-                &e,
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            let close = send_zenon_error(conn, target, &e, bufs);
             return (close, false);
         }
     };
-    dispatch_native_sql(
-        handle,
-        conn,
-        hdr,
-        target_ns,
-        req_identity,
-        &sql,
-        params,
-        frame_slot,
-        payload_scratch,
-        ctx,
-    )
+    dispatch_native_sql(handle, conn, req_ctx, &sql, params, bufs, ctx)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_native_sql(
     handle: ConnHandle,
     conn: &mut NativeConn,
-    hdr: NativeFrameHeader,
-    target_ns: NamespaceId,
-    req_identity: SessionIdentityCache,
+    req_ctx: AuthedRequest,
     sql: &str,
     params: Vec<Value>,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
     ctx: &mut WorkerCtx<'_>,
 ) -> (bool, bool) {
+    let AuthedRequest {
+        hdr,
+        target_ns,
+        identity: req_identity,
+    } = req_ctx;
     let crc_flag = conn.crc_flag();
+    let target = WireHeader {
+        stream_id: hdr.stream_id,
+        ns_id: hdr.ns_id,
+        tx_id: hdr.tx_id,
+        crc_flag,
+    };
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let parsed = parse_sql(trimmed).ok();
 
@@ -249,44 +200,14 @@ pub(super) fn dispatch_native_sql(
         if let Some((view_name, query)) = match_system_view_query(target_ns, stmt) {
             let res = exec_system_view_for_user(&view_name, &query, req_identity.user_id, ctx);
             let close = match res {
-                Ok(exec) => send_exec_result(
-                    conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    hdr.tx_id,
-                    hdr.flags,
-                    crc_flag,
-                    &exec,
-                    frame_slot,
-                    payload_scratch,
-                ),
-                Err(e) => send_zenon_error(
-                    conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    hdr.tx_id,
-                    &e,
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                ),
+                Ok(exec) => send_exec_result(conn, target, hdr.flags, &exec, bufs),
+                Err(e) => send_zenon_error(conn, target, &e, bufs),
             };
             return (close, false);
         }
 
         if !check_native_stmt_perm(stmt, target_ns, &req_identity, ctx) {
-            let close = send_error_resp(
-                conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
-                *b"42501",
-                403,
-                "permission denied",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
-            );
+            let close = send_error_resp(conn, target, *b"42501", 403, "permission denied", bufs);
             return (close, false);
         }
 
@@ -294,94 +215,29 @@ pub(super) fn dispatch_native_sql(
             Statement::ShowRoles => {
                 let res = exec_show_roles(ctx.identity, &req_identity.to_actor());
                 let close = match res {
-                    Ok(exec) => send_exec_result(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        hdr.tx_id,
-                        hdr.flags,
-                        crc_flag,
-                        &exec,
-                        frame_slot,
-                        payload_scratch,
-                    ),
-                    Err(e) => send_zenon_error(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        hdr.tx_id,
-                        &e,
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    ),
+                    Ok(exec) => send_exec_result(conn, target, hdr.flags, &exec, bufs),
+                    Err(e) => send_zenon_error(conn, target, &e, bufs),
                 };
                 return (close, false);
             }
             Statement::ShowUsers => {
                 let res = exec_show_users(ctx.identity, &req_identity.to_actor());
                 let close = match res {
-                    Ok(exec) => send_exec_result(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        hdr.tx_id,
-                        hdr.flags,
-                        crc_flag,
-                        &exec,
-                        frame_slot,
-                        payload_scratch,
-                    ),
-                    Err(e) => send_zenon_error(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        hdr.tx_id,
-                        &e,
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    ),
+                    Ok(exec) => send_exec_result(conn, target, hdr.flags, &exec, bufs),
+                    Err(e) => send_zenon_error(conn, target, &e, bufs),
                 };
                 return (close, false);
             }
             Statement::ShowNamespaces => {
                 let res = exec_show_namespaces_for_user(req_identity.user_id, ctx);
                 let close = match res {
-                    Ok(exec) => send_exec_result(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        hdr.tx_id,
-                        hdr.flags,
-                        crc_flag,
-                        &exec,
-                        frame_slot,
-                        payload_scratch,
-                    ),
-                    Err(e) => send_zenon_error(
-                        conn,
-                        hdr.stream_id,
-                        hdr.ns_id,
-                        hdr.tx_id,
-                        &e,
-                        crc_flag,
-                        frame_slot,
-                        payload_scratch,
-                    ),
+                    Ok(exec) => send_exec_result(conn, target, hdr.flags, &exec, bufs),
+                    Err(e) => send_zenon_error(conn, target, &e, bufs),
                 };
                 return (close, false);
             }
             Statement::UseNamespace { name } => {
-                let close = handle_use_namespace(
-                    conn,
-                    hdr,
-                    name,
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                    ctx,
-                );
+                let close = handle_use_namespace(conn, target, name, bufs, ctx);
                 return (close, false);
             }
             Statement::CreateNamespace(_)
@@ -451,30 +307,22 @@ pub(super) fn dispatch_native_sql(
         let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
             let close = send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
+                target,
                 *b"25P01",
                 400,
                 "no active transaction for tx_id",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
             return (close, false);
         };
         if active.ns_id != target_ns {
             let close = send_error_resp(
                 conn,
-                hdr.stream_id,
-                hdr.ns_id,
-                hdr.tx_id,
+                target,
                 *b"0A000",
                 400,
                 "cannot span namespaces within a single transaction",
-                crc_flag,
-                frame_slot,
-                payload_scratch,
+                bufs,
             );
             return (close, false);
         }
@@ -486,41 +334,21 @@ pub(super) fn dispatch_native_sql(
     if conn_tx.is_none() {
         let snap = ctx.read_snapshot.load();
         let gate = ctx.read_gate();
-        match try_execute_local(
-            &snap,
-            target_ns,
-            ctx.plan_cache,
-            &mut conn.session_vars,
-            ctx.metrics,
+        let mut local_ctx = LocalReadCtx {
+            snap: &snap,
+            ns_id: target_ns,
+            plan_cache: ctx.plan_cache,
+            session_vars: &mut conn.session_vars,
+            metrics: ctx.metrics,
             gate,
-            sql,
-            &params,
-        ) {
+        };
+        match try_execute_local(&mut local_ctx, sql, &params) {
             LocalTryResult::Handled(Ok(exec)) => {
-                let close = send_exec_result(
-                    conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    hdr.tx_id,
-                    hdr.flags,
-                    crc_flag,
-                    &exec,
-                    frame_slot,
-                    payload_scratch,
-                );
+                let close = send_exec_result(conn, target, hdr.flags, &exec, bufs);
                 return (close, false);
             }
             LocalTryResult::Handled(Err(e)) => {
-                let close = send_zenon_error(
-                    conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    hdr.tx_id,
-                    &e,
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                );
+                let close = send_zenon_error(conn, target, &e, bufs);
                 return (close, false);
             }
             LocalTryResult::NeedsWriter => {}
@@ -552,75 +380,41 @@ pub(super) fn dispatch_native_sql(
 
 fn handle_use_namespace(
     conn: &mut NativeConn,
-    hdr: NativeFrameHeader,
+    target: WireHeader,
     name: &str,
-    crc_flag: u8,
-    frame_slot: &mut [u8],
-    payload_scratch: &mut Vec<u8>,
+    bufs: &mut FrameBufs<'_>,
     ctx: &WorkerCtx<'_>,
 ) -> bool {
     if !conn.active_txs.is_empty() {
         return send_error_resp(
             conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
+            target,
             *b"25001",
             400,
             "cannot switch namespace with open transactions",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
+            bufs,
         );
     }
     let rsnap = ctx.read_snapshot.load();
     let Some(target_ns_id) = resolve_ns_id_from_str(&rsnap, name) else {
-        return send_error_resp(
-            conn,
-            hdr.stream_id,
-            hdr.ns_id,
-            hdr.tx_id,
-            *b"42P01",
-            404,
-            "namespace not found",
-            crc_flag,
-            frame_slot,
-            payload_scratch,
-        );
+        return send_error_resp(conn, target, *b"42P01", 404, "namespace not found", bufs);
     };
     if ctx.cfg.auth.is_identity() {
         let id_snap = ctx.identity.snapshot_guard();
         match id_snap.resolve_session_for_namespace(conn.identity.user_id, target_ns_id) {
             Ok(new_cache) => conn.identity = new_cache,
             Err(_) => {
-                return send_error_resp(
-                    conn,
-                    hdr.stream_id,
-                    hdr.ns_id,
-                    hdr.tx_id,
-                    *b"42P01",
-                    404,
-                    "namespace not found",
-                    crc_flag,
-                    frame_slot,
-                    payload_scratch,
-                );
+                return send_error_resp(conn, target, *b"42P01", 404, "namespace not found", bufs);
             }
         }
     }
     conn.ns_id = NamespaceId(target_ns_id);
     conn.prepared_stmts.clear();
-    send_ok_ack(
-        conn,
-        hdr.stream_id,
-        target_ns_id,
-        hdr.tx_id,
-        0,
-        "USE NAMESPACE",
-        crc_flag,
-        frame_slot,
-        payload_scratch,
-    )
+    let ok_target = WireHeader {
+        ns_id: target_ns_id,
+        ..target
+    };
+    send_ok_ack(conn, ok_target, 0, "USE NAMESPACE", bufs)
 }
 
 fn check_native_stmt_perm(

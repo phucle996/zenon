@@ -9,6 +9,8 @@ use crate::{
     read_opt_cstr, read_req_cstr,
 };
 
+/// # Safety
+/// `cfg` (with valid NUL-terminated string fields) and `out_pool` must be null or valid pointers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_pool_connect(
     cfg: *const ZenonConfig,
@@ -95,6 +97,8 @@ pub unsafe extern "C" fn zenon_pool_connect(
     })
 }
 
+/// # Safety
+/// `pool` must be null or a live pointer returned by `zenon_pool_connect`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_pool_ping(pool: *mut ZenonPool) -> ZenonStatus {
     guard_status(|| {
@@ -113,6 +117,8 @@ pub unsafe extern "C" fn zenon_pool_ping(pool: *mut ZenonPool) -> ZenonStatus {
     })
 }
 
+/// # Safety
+/// `pool` must be null or a live `ZenonPool` pointer; `out_tx` must be null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_tx_begin(
     pool: *mut ZenonPool,
@@ -157,6 +163,8 @@ pub unsafe extern "C" fn zenon_tx_begin(
     })
 }
 
+/// # Safety
+/// `tx` must be null or a unique pointer returned by `zenon_tx_begin` (consumed on call).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_tx_commit(tx: *mut ZenonTx) -> ZenonStatus {
     guard_status(|| {
@@ -181,6 +189,8 @@ pub unsafe extern "C" fn zenon_tx_commit(tx: *mut ZenonTx) -> ZenonStatus {
     })
 }
 
+/// # Safety
+/// `tx` must be null or a unique pointer returned by `zenon_tx_begin` (consumed on call).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_tx_rollback(tx: *mut ZenonTx) -> ZenonStatus {
     guard_status(|| {

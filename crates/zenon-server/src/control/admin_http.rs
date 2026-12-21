@@ -13,18 +13,30 @@ use crate::engine::wal_writer::{EngineCmd, WriterWake};
 use crate::server::POLL_TIMEOUT_MS;
 use crate::topology_runtime::{LocalRaftView, format_topology_json};
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_admin_http(
-    listener: TcpListener,
-    pg_addr: SocketAddr,
-    hardware: &'static BootstrapHardwareProfile,
-    shutdown: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<EngineCmd>,
-    writer_wake: Arc<WriterWake>,
-    topology_watch: TopologyWatch,
-    local_raft_view: Arc<LocalRaftView>,
-    identity: Arc<IdentityEngine>,
-) {
+pub(crate) struct AdminHttpCtx {
+    pub(crate) listener: TcpListener,
+    pub(crate) pg_addr: SocketAddr,
+    pub(crate) hardware: &'static BootstrapHardwareProfile,
+    pub(crate) shutdown: Arc<AtomicBool>,
+    pub(crate) cmd_tx: mpsc::Sender<EngineCmd>,
+    pub(crate) writer_wake: Arc<WriterWake>,
+    pub(crate) topology_watch: TopologyWatch,
+    pub(crate) local_raft_view: Arc<LocalRaftView>,
+    pub(crate) identity: Arc<IdentityEngine>,
+}
+
+pub(crate) fn run_admin_http(ctx: AdminHttpCtx) {
+    let AdminHttpCtx {
+        listener,
+        pg_addr,
+        hardware,
+        shutdown,
+        cmd_tx,
+        writer_wake,
+        topology_watch,
+        local_raft_view,
+        identity,
+    } = ctx;
     let fd = listener.as_raw_fd();
     while !shutdown.load(Ordering::Acquire) {
         let mut pfd = libc::pollfd {

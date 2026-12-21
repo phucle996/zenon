@@ -155,7 +155,7 @@ fn agg_cold_pages(pages: &[ColdPaxPage], min_vi: i64) -> BTreeMap<Option<i64>, A
 }
 
 #[test]
-fn route_core_and_batch_slice_10k() {
+fn route_core_10k() {
     let mut rng = SimRng::new(0x5A50_3135_0000_0001);
     let core_choices = [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 16, 24, 31, 48, 64];
 
@@ -241,7 +241,7 @@ fn route_core_and_batch_slice_10k() {
 }
 
 #[test]
-fn partitioned_wal_multicore_crash_hlc_dst() {
+fn wal_multicore_crash_dst() {
     const SEEDS: u64 = 200;
     const NUM_CORES: usize = 4;
 
@@ -415,7 +415,7 @@ fn partitioned_wal_multicore_crash_hlc_dst() {
 }
 
 #[test]
-fn parallel_pax_agg_and_batch_write_oracle_dst() {
+fn parallel_pax_oracle_dst() {
     const SEEDS: u64 = 150;
 
     let agg_schema = TableSchema::new(
@@ -430,9 +430,11 @@ fn parallel_pax_agg_and_batch_write_oracle_dst() {
             col_def("vf", ColType::Float64, true),
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
 
     let write_schema = TableSchema::new(
@@ -445,9 +447,11 @@ fn parallel_pax_agg_and_batch_write_oracle_dst() {
             col_def("bal", ColType::Int64, false),
         ],
         vec![0],
-        vec![0],
-        4,
-        false,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 4,
+            pure_range: false,
+        },
     );
 
     let mut rng = SimRng::new(0x5A50_4158_0000_0015);

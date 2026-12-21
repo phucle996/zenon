@@ -63,7 +63,7 @@ pub fn reserve_ports(count: usize) -> Vec<u16> {
         .collect()
 }
 
-pub fn wire_value_to_text(v: &WireValue) -> Option<String> {
+fn wire_value_to_text(v: &WireValue) -> Option<String> {
     match v {
         WireValue::Null => None,
         WireValue::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
@@ -279,7 +279,7 @@ impl Znw1Client {
         self.io.flush()
     }
 
-    pub fn try_read_frame(&mut self) -> Option<(NativeFrameHeader, Vec<u8>)> {
+    fn try_read_frame(&mut self) -> Option<(NativeFrameHeader, Vec<u8>)> {
         loop {
             let mut hdr_bytes = [0u8; ZNW1_HEADER_SIZE];
             if self.io.read_exact(&mut hdr_bytes).is_err() {
@@ -497,37 +497,12 @@ impl Znw1Client {
     }
 
     pub fn query(&mut self, sql: &str) -> Znw1Reply {
-        self.query_in_ns(self.ns_id, sql)
-    }
-
-    pub fn query_in_ns(&mut self, ns_id: u32, sql: &str) -> Znw1Reply {
-        let sid = self.alloc_stream_id();
-        if self
-            .send_frame(
-                sid,
-                ns_id,
-                0,
-                NativeOp::Query,
-                NativeFlags::EOS,
-                sql.as_bytes(),
-            )
-            .is_err()
-        {
-            return Znw1Reply {
-                closed: true,
-                ..Znw1Reply::default()
-            };
-        }
-        self.read_query_reply()
-    }
-
-    pub fn query_tx(&mut self, tx_id: u64, sql: &str) -> Znw1Reply {
         let sid = self.alloc_stream_id();
         if self
             .send_frame(
                 sid,
                 self.ns_id,
-                tx_id,
+                0,
                 NativeOp::Query,
                 NativeFlags::EOS,
                 sql.as_bytes(),
@@ -569,15 +544,6 @@ impl Znw1Client {
     }
 
     pub fn exec_prepared(&mut self, stmt_id: u32, params: &[WireValue]) -> Znw1Reply {
-        self.exec_prepared_tx(0, stmt_id, params)
-    }
-
-    pub fn exec_prepared_tx(
-        &mut self,
-        tx_id: u64,
-        stmt_id: u32,
-        params: &[WireValue],
-    ) -> Znw1Reply {
         let sid = self.alloc_stream_id();
         let mut payload = Vec::with_capacity(64);
         payload.extend_from_slice(&stmt_id.to_le_bytes());
@@ -592,7 +558,7 @@ impl Znw1Client {
             .send_frame(
                 sid,
                 self.ns_id,
-                tx_id,
+                0,
                 NativeOp::ExecPrepared,
                 NativeFlags::EOS,
                 &payload,

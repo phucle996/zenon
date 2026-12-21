@@ -12,7 +12,7 @@ use zenon_transport::WireValue;
 use common::{Znw1Client, http_request, reserve_ports, temp_data_dir, test_wal_config, wait_until};
 
 #[test]
-fn e2e_znw1_identity_scram_hierarchy_and_live_revocation() {
+fn scram_rbac_revoke() {
     let data_dir = temp_data_dir("znw1_rbac");
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -217,7 +217,7 @@ fn e2e_znw1_identity_scram_hierarchy_and_live_revocation() {
 }
 
 #[test]
-fn e2e_znw1_password_auth_and_revocation() {
+fn password_auth_revoke() {
     let data_dir = temp_data_dir("znw1_pw_rbac");
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -308,7 +308,7 @@ fn e2e_znw1_password_auth_and_revocation() {
 }
 
 #[test]
-fn e2e_cluster_3node_identity_meta_raft_and_revocation() {
+fn cluster_meta_raft_identity() {
     let base_dir = temp_data_dir("cluster_3node");
     let ports = reserve_ports(9);
     let client_addrs: [SocketAddr; 3] = [

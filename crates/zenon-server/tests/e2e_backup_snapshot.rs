@@ -26,7 +26,7 @@ fn assert_ok(reply: &Znw1Reply, sql: &str) {
 }
 
 #[test]
-fn e2e_local_cow_snapshot_rollback_and_clone() {
+fn cow_snapshot_clone() {
     let data_dir = temp_data_dir("p11_cow_snap");
     let uds_path = data_dir.join("zenond.sock");
     let cfg = ServerConfig {
@@ -199,7 +199,7 @@ fn e2e_local_cow_snapshot_rollback_and_clone() {
 }
 
 #[test]
-fn e2e_ns0_backup_profile_rbac_chunked_zbk_and_offline_dr_restore() {
+fn backup_zbk_dr_restore() {
     let orig_dir = temp_data_dir("p11_dr_orig");
     let backup_dir = temp_data_dir("p11_dr_bk");
     let restored_dir = temp_data_dir("p11_dr_restored");
@@ -603,7 +603,7 @@ fn handle_mock_s3_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockS3State>>) 
 }
 
 #[test]
-fn e2e_s3_multipart_backup_and_online_selective_ns_restore() {
+fn s3_mpu_selective_restore() {
     let data_dir = temp_data_dir("p11_s3_online");
     let uds_path = data_dir.join("zenond.sock");
     let (s3_addr, s3_state, s3_stop, s3_handle) = spawn_mock_s3();

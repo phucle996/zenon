@@ -17,50 +17,55 @@ use zenon_topology::{TopologyMode, TopologyWatch};
 use zenon_wal::{LinuxIoUringEnv, LinuxPosixEnv, TX_FLAG_ABORTED, TX_FLAG_DURABLE};
 
 use crate::config::ServerConfig;
-use crate::engine::{ReadSnapshot, WorkerReadMetrics, ZenonEngine};
+use crate::engine::{EngineOpenOptions, ReadSnapshot, WorkerReadMetrics, ZenonEngine};
 use crate::server::{CLUSTER_POLL_TIMEOUT_MS, EventFd, MAX_GROUP_COMMIT_BATCH, POLL_TIMEOUT_MS};
 use crate::topology_runtime::{
     ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn, ReplicatedStmt,
 };
 
-use super::apply::{apply_committed_cluster_entries, apply_standalone_batch, handle_engine_cmd};
+use super::apply::{
+    CmdCtx, StandaloneBatchBufs, apply_committed_cluster_entries, apply_standalone_batch,
+    handle_engine_cmd,
+};
 use super::cluster::{
-    complete_pending_reads, fail_lost_leadership_proposals, poll_cluster_and_meta,
-    submit_cluster_batch,
+    ClusterBatchState, complete_pending_reads, fail_lost_leadership_proposals,
+    poll_cluster_and_meta, submit_cluster_batch,
 };
 use super::{
-    EngineCmd, PendingMetaProposal, PendingProposal, PendingRead, PendingReply, ShadowCounters,
-    WriteReply, WriteReq, WriterWake, flush_worker_signals, push_reply_to_worker,
+    EngineCmd, LogisticsHandle, PendingMetaProposal, PendingProposal, PendingRead, PendingReply,
+    ShadowCounters, SnapshotSlot, WorkerReplyBus, WriteReply, WriteReq, WriterServices,
+    WriterTelemetry, WriterWake, flush_worker_signals, push_reply_to_worker,
 };
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_writer_core(
-    core: CoreId,
-    cfg: ServerConfig,
-    bound_client_addr: SocketAddr,
-    cmd_rx: mpsc::Receiver<EngineCmd>,
-    writer_wake: Arc<WriterWake>,
-    read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
-    topology_watch: TopologyWatch,
-    local_raft_view: Arc<LocalRaftView>,
-    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
-    identity: Arc<IdentityEngine>,
-    forward_tx: Option<mpsc::Sender<ForwardReq>>,
-    forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
-    in_rings: Vec<Arc<SpscRing<WriteReq>>>,
-    out_rings: Vec<Arc<SpscRing<WriteReply>>>,
-    out_efds: Vec<Arc<EventFd>>,
-    worker_metrics: Vec<Arc<WorkerReadMetrics>>,
-    logistics_tx: FrontlineLaneHandle,
-    logistics_wake: Arc<EventFd>,
-    wal_preconverted_slots: Arc<AtomicU64>,
-    pitr_archived_segments: Arc<AtomicU64>,
-    pitr_archive_gaps: Arc<AtomicU64>,
-    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
-    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
-    ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
-) {
-    let _ = pin_thread_to_core(core);
+pub(crate) struct WriterCoreArgs {
+    pub(crate) core: CoreId,
+    pub(crate) cfg: ServerConfig,
+    pub(crate) bound_client_addr: SocketAddr,
+    pub(crate) cmd_rx: mpsc::Receiver<EngineCmd>,
+    pub(crate) writer_wake: Arc<WriterWake>,
+    pub(crate) read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    pub(crate) topology_watch: TopologyWatch,
+    pub(crate) local_raft_view: Arc<LocalRaftView>,
+    pub(crate) forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
+    pub(crate) identity: Arc<IdentityEngine>,
+    pub(crate) forward_tx: Option<mpsc::Sender<ForwardReq>>,
+    pub(crate) forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
+    pub(crate) in_rings: Vec<Arc<SpscRing<WriteReq>>>,
+    pub(crate) out_rings: Vec<Arc<SpscRing<WriteReply>>>,
+    pub(crate) out_efds: Vec<Arc<EventFd>>,
+    pub(crate) worker_metrics: Vec<Arc<WorkerReadMetrics>>,
+    pub(crate) logistics_tx: FrontlineLaneHandle,
+    pub(crate) logistics_wake: Arc<EventFd>,
+    pub(crate) wal_preconverted_slots: Arc<AtomicU64>,
+    pub(crate) pitr_archived_segments: Arc<AtomicU64>,
+    pub(crate) pitr_archive_gaps: Arc<AtomicU64>,
+    pub(crate) backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
+    pub(crate) backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
+    pub(crate) ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
+}
+
+pub(crate) fn run_writer_core(args: WriterCoreArgs) {
+    let _ = pin_thread_to_core(args.core);
 
     let probed = bootstrap_probe()
         .map(|p| p.block_io_path)
@@ -68,46 +73,27 @@ pub(crate) fn run_writer_core(
     if probed == SelectedBlockIoPath::IoUringDirect
         && let Ok(env) = LinuxIoUringEnv::new(0x5A45_4E4F_4E01)
     {
-        run_writer_core_typed(
-            env,
-            LinuxIoUringEnv::new,
-            cfg,
-            bound_client_addr,
-            cmd_rx,
-            writer_wake,
-            read_snapshot,
-            topology_watch,
-            local_raft_view,
-            forward_pool,
-            identity,
-            forward_tx,
-            forwarded_reply_rx,
-            in_rings,
-            out_rings,
-            out_efds,
-            worker_metrics,
-            logistics_tx,
-            logistics_wake,
-            wal_preconverted_slots,
-            pitr_archived_segments,
-            pitr_archive_gaps,
-            backup_profiles,
-            backup_profiles_redacted,
-            ready_tx,
-        );
+        run_writer_core_typed(env, LinuxIoUringEnv::new, args);
         return;
     }
 
     let env = match LinuxPosixEnv::new(0x5A45_4E4F_4E01) {
         Ok(e) => e,
         Err(e) => {
-            let _ = ready_tx.send(Err(e));
+            let _ = args.ready_tx.send(Err(e));
             return;
         }
     };
-    run_writer_core_typed(
-        env,
-        LinuxPosixEnv::new,
+    run_writer_core_typed(env, LinuxPosixEnv::new, args);
+}
+
+fn run_writer_core_typed<E: StorageEnv + Send>(
+    env: E,
+    open_raft_env: fn(u64) -> Result<E>,
+    args: WriterCoreArgs,
+) {
+    let WriterCoreArgs {
+        core: _,
         cfg,
         bound_client_addr,
         cmd_rx,
@@ -131,45 +117,17 @@ pub(crate) fn run_writer_core(
         backup_profiles,
         backup_profiles_redacted,
         ready_tx,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_writer_core_typed<E: StorageEnv + Send>(
-    env: E,
-    open_raft_env: fn(u64) -> Result<E>,
-    cfg: ServerConfig,
-    bound_client_addr: SocketAddr,
-    cmd_rx: mpsc::Receiver<EngineCmd>,
-    writer_wake: Arc<WriterWake>,
-    read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
-    topology_watch: TopologyWatch,
-    local_raft_view: Arc<LocalRaftView>,
-    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
-    identity: Arc<IdentityEngine>,
-    forward_tx: Option<mpsc::Sender<ForwardReq>>,
-    forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
-    in_rings: Vec<Arc<SpscRing<WriteReq>>>,
-    out_rings: Vec<Arc<SpscRing<WriteReply>>>,
-    out_efds: Vec<Arc<EventFd>>,
-    worker_metrics: Vec<Arc<WorkerReadMetrics>>,
-    logistics_tx: FrontlineLaneHandle,
-    logistics_wake: Arc<EventFd>,
-    wal_preconverted_slots: Arc<AtomicU64>,
-    pitr_archived_segments: Arc<AtomicU64>,
-    pitr_archive_gaps: Arc<AtomicU64>,
-    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
-    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
-    ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
-) {
+    } = args;
     let mut engine = match ZenonEngine::open_with_wal_cluster(
         env,
         &cfg.data_dir,
-        cfg.wal_config,
-        true,
-        cfg.max_namespaces,
-        cfg.max_active_namespaces,
-        cfg.cores.max(1),
+        EngineOpenOptions {
+            wal_cfg: cfg.wal_config,
+            enable_pax: true,
+            max_namespaces: cfg.max_namespaces,
+            max_active_namespaces: cfg.max_active_namespaces,
+            wal_cores: cfg.cores.max(1),
+        },
         |core_idx| open_raft_env(0x5A45_4E4F_4E10 + core_idx as u64),
     ) {
         Ok(eng) => eng,
@@ -230,22 +188,32 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     };
     let mut last_preconvert_path: Option<PathBuf> = None;
 
+    let svc = WriterServices {
+        cfg: &cfg,
+        identity: &identity,
+        forward_pool: &forward_pool,
+        backup_profiles: &backup_profiles,
+        backup_profiles_redacted: &backup_profiles_redacted,
+    };
     let mut stop = false;
     loop {
         let mut did_work = false;
 
-        if let Some(cl) = cluster.as_mut()
-            && poll_cluster_and_meta(
+        if let Some(cl) = cluster.as_mut() {
+            let mut reply_bus = WorkerReplyBus {
+                out_rings: &out_rings,
+                out_efds: &out_efds,
+                notify_workers: &mut notify_workers,
+            };
+            if poll_cluster_and_meta(
                 cl,
                 &identity,
                 &forward_pool,
                 &mut pending_meta_proposals,
-                &out_rings,
-                &out_efds,
-                &mut notify_workers,
-            )
-        {
-            did_work = true;
+                &mut reply_bus,
+            ) {
+                did_work = true;
+            }
         }
 
         if let Some(rx) = forwarded_reply_rx.as_ref() {
@@ -264,23 +232,27 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
 
         while let Ok(cmd) = cmd_rx.try_recv() {
             did_work = true;
-            if handle_engine_cmd(
-                cmd,
-                &mut engine,
-                cluster.as_mut(),
-                &cfg,
-                &identity,
-                &forward_pool,
-                &worker_metrics,
-                &logistics_tx,
-                &logistics_wake,
-                &wal_preconverted_slots,
-                &pitr_archived_segments,
-                &pitr_archive_gaps,
-                &mut shadow_stats,
-                &mut current_snap,
-                &read_snapshot,
-            ) {
+            let mut telemetry = WriterTelemetry {
+                worker_metrics: &worker_metrics,
+                wal_preconverted_slots: &wal_preconverted_slots,
+                pitr_archived_segments: &pitr_archived_segments,
+                pitr_archive_gaps: &pitr_archive_gaps,
+                shadow_stats: &mut shadow_stats,
+            };
+            let mut snap = SnapshotSlot {
+                current: &mut current_snap,
+                published: &read_snapshot,
+            };
+            let mut cmd_ctx = CmdCtx {
+                svc: &svc,
+                logistics: LogisticsHandle {
+                    tx: &logistics_tx,
+                    wake: &logistics_wake,
+                },
+                telemetry: &mut telemetry,
+                snap: &mut snap,
+            };
+            if handle_engine_cmd(cmd, &mut engine, cluster.as_mut(), &mut cmd_ctx) {
                 stop = true;
             }
         }
@@ -307,27 +279,26 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         if let Some(cl) = cluster.as_mut() {
             if !batch.is_empty() {
                 did_work = true;
-                submit_cluster_batch(
-                    cl,
-                    &mut engine,
-                    &cfg,
-                    &identity,
-                    &forward_pool,
-                    &backup_profiles,
-                    &backup_profiles_redacted,
-                    forward_tx.as_ref(),
+                let mut snap = SnapshotSlot {
+                    current: &mut current_snap,
+                    published: &read_snapshot,
+                };
+                let mut reply_bus = WorkerReplyBus {
+                    out_rings: &out_rings,
+                    out_efds: &out_efds,
+                    notify_workers: &mut notify_workers,
+                };
+                let mut state = ClusterBatchState {
+                    forward_tx: forward_tx.as_ref(),
                     max_staleness_ns,
-                    &mut batch,
-                    &mut tx_buffered_stmts,
-                    &mut pending_proposals,
-                    &mut pending_meta_proposals,
-                    &mut pending_reads,
-                    &mut current_snap,
-                    &read_snapshot,
-                    &out_rings,
-                    &out_efds,
-                    &mut notify_workers,
-                );
+                    tx_buffered_stmts: &mut tx_buffered_stmts,
+                    pending_proposals: &mut pending_proposals,
+                    pending_meta_proposals: &mut pending_meta_proposals,
+                    pending_reads: &mut pending_reads,
+                    snap: &mut snap,
+                    reply_bus: &mut reply_bus,
+                };
+                submit_cluster_batch(cl, &mut engine, &svc, &mut batch, &mut state);
             }
 
             let committed = cl.drain_committed_data();
@@ -341,21 +312,29 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                     &mut pending_replies,
                     &mut batch_dirty_keys,
                 );
-                flush_wal_and_publish(
-                    &mut engine,
+                let mut snap = SnapshotSlot {
+                    current: &mut current_snap,
+                    published: &read_snapshot,
+                };
+                let mut reply_bus = WorkerReplyBus {
+                    out_rings: &out_rings,
+                    out_efds: &out_efds,
+                    notify_workers: &mut notify_workers,
+                };
+                let mut flush_ctx = FlushCtx {
                     wal_dirty,
                     full_snapshot_rebuild,
-                    &batch_dirty_keys,
-                    &mut current_snap,
-                    &read_snapshot,
-                    &logistics_tx,
-                    &logistics_wake,
-                    &mut last_preconvert_path,
-                    &mut pending_replies,
-                    &out_rings,
-                    &out_efds,
-                    &mut notify_workers,
-                );
+                    dirty_keys: &batch_dirty_keys,
+                    snap: &mut snap,
+                    logistics: LogisticsHandle {
+                        tx: &logistics_tx,
+                        wake: &logistics_wake,
+                    },
+                    last_preconvert_path: &mut last_preconvert_path,
+                    pending_replies: &mut pending_replies,
+                    reply_bus: &mut reply_bus,
+                };
+                flush_wal_and_publish(&mut engine, &mut flush_ctx);
             }
 
             if !pending_reads.is_empty()
@@ -393,32 +372,36 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         }
 
         if !batch.is_empty() {
-            let (wal_dirty, full_snapshot_rebuild) = apply_standalone_batch(
-                &mut engine,
-                &cfg,
-                &identity,
-                &forward_pool,
-                &backup_profiles,
-                &backup_profiles_redacted,
-                &mut batch,
-                &mut pending_replies,
-                &mut batch_dirty_keys,
-            );
-            flush_wal_and_publish(
-                &mut engine,
+            let mut bufs = StandaloneBatchBufs {
+                batch: &mut batch,
+                pending_replies: &mut pending_replies,
+                dirty_keys: &mut batch_dirty_keys,
+            };
+            let (wal_dirty, full_snapshot_rebuild) =
+                apply_standalone_batch(&mut engine, &svc, &mut bufs);
+            let mut snap = SnapshotSlot {
+                current: &mut current_snap,
+                published: &read_snapshot,
+            };
+            let mut reply_bus = WorkerReplyBus {
+                out_rings: &out_rings,
+                out_efds: &out_efds,
+                notify_workers: &mut notify_workers,
+            };
+            let mut flush_ctx = FlushCtx {
                 wal_dirty,
                 full_snapshot_rebuild,
-                &batch_dirty_keys,
-                &mut current_snap,
-                &read_snapshot,
-                &logistics_tx,
-                &logistics_wake,
-                &mut last_preconvert_path,
-                &mut pending_replies,
-                &out_rings,
-                &out_efds,
-                &mut notify_workers,
-            );
+                dirty_keys: &batch_dirty_keys,
+                snap: &mut snap,
+                logistics: LogisticsHandle {
+                    tx: &logistics_tx,
+                    wake: &logistics_wake,
+                },
+                last_preconvert_path: &mut last_preconvert_path,
+                pending_replies: &mut pending_replies,
+                reply_bus: &mut reply_bus,
+            };
+            flush_wal_and_publish(&mut engine, &mut flush_ctx);
             continue;
         }
 
@@ -437,22 +420,30 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let _ = engine.close();
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_wal_and_publish<E: StorageEnv>(
-    engine: &mut ZenonEngine<E>,
+struct FlushCtx<'a> {
     wal_dirty: bool,
     full_snapshot_rebuild: bool,
-    batch_dirty_keys: &[(TableId, Vec<u8>)],
-    current_snap: &mut Arc<ReadSnapshot>,
-    read_snapshot: &Arc<ArcSwap<ReadSnapshot>>,
-    logistics_tx: &FrontlineLaneHandle,
-    logistics_wake: &Arc<EventFd>,
-    last_preconvert_path: &mut Option<PathBuf>,
-    pending_replies: &mut Vec<PendingReply>,
-    out_rings: &[Arc<SpscRing<WriteReply>>],
-    out_efds: &[Arc<EventFd>],
-    notify_workers: &mut [bool],
-) {
+    dirty_keys: &'a [(TableId, Vec<u8>)],
+    snap: &'a mut SnapshotSlot<'a>,
+    logistics: LogisticsHandle<'a>,
+    last_preconvert_path: &'a mut Option<PathBuf>,
+    pending_replies: &'a mut Vec<PendingReply>,
+    reply_bus: &'a mut WorkerReplyBus<'a>,
+}
+
+fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut FlushCtx<'_>) {
+    let wal_dirty = ctx.wal_dirty;
+    let full_snapshot_rebuild = ctx.full_snapshot_rebuild;
+    let batch_dirty_keys = ctx.dirty_keys;
+    let current_snap = &mut *ctx.snap.current;
+    let read_snapshot = ctx.snap.published;
+    let logistics_tx = ctx.logistics.tx;
+    let logistics_wake = ctx.logistics.wake;
+    let last_preconvert_path = &mut *ctx.last_preconvert_path;
+    let pending_replies = &mut *ctx.pending_replies;
+    let out_rings = ctx.reply_bus.out_rings;
+    let out_efds = ctx.reply_bus.out_efds;
+    let notify_workers = &mut *ctx.reply_bus.notify_workers;
     if wal_dirty {
         match engine.flush_wal_group_commit() {
             Ok(_) => {

@@ -10,6 +10,37 @@ use super::state::{
     RaftRole, ReadIndexResult,
 };
 
+pub(super) struct AppendEntriesReq {
+    pub(super) tablet_id: TabletId,
+    pub(super) term: RaftTerm,
+    pub(super) leader_id: NodeId,
+    pub(super) prev_log_index: Lsn,
+    pub(super) prev_log_term: RaftTerm,
+    pub(super) entries: Vec<LogEntry>,
+    pub(super) leader_commit: Lsn,
+    pub(super) read_seq: u64,
+}
+
+pub(super) struct AppendRespArgs {
+    pub(super) tablet_id: TabletId,
+    pub(super) term: RaftTerm,
+    pub(super) follower_id: NodeId,
+    pub(super) match_index: Lsn,
+    pub(super) success: bool,
+    pub(super) reject_hint: Lsn,
+    pub(super) read_seq: u64,
+}
+
+pub(super) struct InstallSnapshotReq {
+    pub(super) tablet_id: TabletId,
+    pub(super) term: RaftTerm,
+    pub(super) leader_id: NodeId,
+    pub(super) last_included_index: Lsn,
+    pub(super) last_included_term: RaftTerm,
+    pub(super) pax_pages_bytes: Vec<u8>,
+    pub(super) hot_delta_bytes: Vec<u8>,
+}
+
 impl MultiRaftCore {
     pub fn propose(
         &mut self,
@@ -211,19 +242,17 @@ impl MultiRaftCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn on_append_entries(
-        &mut self,
-        tablet_id: TabletId,
-        term: RaftTerm,
-        leader_id: NodeId,
-        prev_log_index: Lsn,
-        prev_log_term: RaftTerm,
-        entries: Vec<LogEntry>,
-        leader_commit: Lsn,
-        read_seq: u64,
-        now_ns: u64,
-    ) {
+    pub(super) fn on_append_entries(&mut self, req: AppendEntriesReq, now_ns: u64) {
+        let AppendEntriesReq {
+            tablet_id,
+            term,
+            leader_id,
+            prev_log_index,
+            prev_log_term,
+            entries,
+            leader_commit,
+            read_seq,
+        } = req;
         let local_node = self.local_node;
         let Some(g) = self.tablets.get_mut(&tablet_id) else {
             return;
@@ -314,18 +343,16 @@ impl MultiRaftCore {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn on_append_resp(
-        &mut self,
-        tablet_id: TabletId,
-        term: RaftTerm,
-        follower_id: NodeId,
-        match_index: Lsn,
-        success: bool,
-        reject_hint: Lsn,
-        read_seq: u64,
-        now_ns: u64,
-    ) {
+    pub(super) fn on_append_resp(&mut self, resp: AppendRespArgs, now_ns: u64) {
+        let AppendRespArgs {
+            tablet_id,
+            term,
+            follower_id,
+            match_index,
+            success,
+            reject_hint,
+            read_seq,
+        } = resp;
         let local_node = self.local_node;
         let lease_span = self
             .config
@@ -502,18 +529,16 @@ impl MultiRaftCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn on_install_snapshot(
-        &mut self,
-        tablet_id: TabletId,
-        term: RaftTerm,
-        leader_id: NodeId,
-        last_included_index: Lsn,
-        last_included_term: RaftTerm,
-        pax_pages_bytes: Vec<u8>,
-        hot_delta_bytes: Vec<u8>,
-        now_ns: u64,
-    ) {
+    pub(super) fn on_install_snapshot(&mut self, req: InstallSnapshotReq, now_ns: u64) {
+        let InstallSnapshotReq {
+            tablet_id,
+            term,
+            leader_id,
+            last_included_index,
+            last_included_term,
+            pax_pages_bytes,
+            hot_delta_bytes,
+        } = req;
         let local_node = self.local_node;
         let Some(g) = self.tablets.get_mut(&tablet_id) else {
             return;

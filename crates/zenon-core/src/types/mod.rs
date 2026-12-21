@@ -12,8 +12,8 @@ pub use auto_id::{
 pub use error::{Result, ZenonError};
 pub use ids::*;
 pub use schema::{
-    ColDef, ColType, IndexDef, IndexKind, TableSchema, TupleLayout, Value, decode_tuple,
-    encode_key_into, encode_tuple_into, hash_partition_bucket,
+    ColDef, ColType, IndexDef, IndexKind, PartitionSpec, TableSchema, TupleLayout, Value,
+    decode_tuple, encode_key_into, encode_tuple_into, hash_partition_bucket,
 };
 pub use vocab::{
     KEYWORD_BUCKET_LUT, KEYWORD_CLASS_LUT, KEYWORD_COUNT, KEYWORD_ENTRIES, KEYWORD_STR_LUT,

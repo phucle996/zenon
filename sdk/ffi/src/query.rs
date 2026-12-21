@@ -133,6 +133,8 @@ pub(crate) fn decode_ffi_params(
     Ok(out)
 }
 
+/// # Safety
+/// `pool` must be live, `sql` NUL-terminated, and `out_res` writable (or null to error).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_query(
     pool: *mut ZenonPool,
@@ -171,6 +173,8 @@ pub unsafe extern "C" fn zenon_query(
     })
 }
 
+/// # Safety
+/// `pool` must be live, `sql` NUL-terminated, and `out_stmt` writable (or null to error).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_prepare(
     pool: *mut ZenonPool,
@@ -209,6 +213,8 @@ pub unsafe extern "C" fn zenon_prepare(
     })
 }
 
+/// # Safety
+/// `pool`/`stmt` must be live, `params` valid for `param_count` items, and `out_res` writable (or null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_exec_prepared(
     pool: *mut ZenonPool,
@@ -253,6 +259,8 @@ pub unsafe extern "C" fn zenon_exec_prepared(
     })
 }
 
+/// # Safety
+/// `tx` must be exclusively borrowed, `sql` NUL-terminated, and `out_res` writable (or null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_tx_query(
     tx: *mut ZenonTx,
@@ -294,6 +302,8 @@ pub unsafe extern "C" fn zenon_tx_query(
     })
 }
 
+/// # Safety
+/// `tx` must be exclusively borrowed, `stmt` live, `params` valid for `param_count`, and `out_res` writable (or null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_tx_exec_prepared(
     tx: *mut ZenonTx,
@@ -345,6 +355,8 @@ pub unsafe extern "C" fn zenon_tx_exec_prepared(
     })
 }
 
+/// # Safety
+/// `pool` must be live, `sql` NUL-terminated, `params` valid for `param_count`, and `out_res` writable (or null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_query_params(
     pool: *mut ZenonPool,
@@ -389,6 +401,8 @@ pub unsafe extern "C" fn zenon_query_params(
     })
 }
 
+/// # Safety
+/// `tx` must be exclusively borrowed, `sql` NUL-terminated, `params` valid for `param_count`, and `out_res` writable (or null).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_tx_query_params(
     tx: *mut ZenonTx,

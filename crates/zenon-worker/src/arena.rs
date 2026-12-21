@@ -186,8 +186,7 @@ impl IsolatedWorkerArena {
     }
 
     #[inline(always)]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn shared_slot_mut(&self, slot_id: u16) -> Result<&mut [u8]> {
+    pub(crate) fn shared_slot_ptr(&self, slot_id: u16) -> Result<NonNull<u8>> {
         if slot_id >= self.slot_count {
             return Err(ZenonError::InvalidArg(format!(
                 "slot_id {} out of range (count {})",
@@ -195,11 +194,10 @@ impl IsolatedWorkerArena {
             )));
         }
         let offset = (slot_id as usize) * CHUNK_SLOT_BYTES;
-        // SAFETY: caller enforces exclusive slot ownership via the SPSC free/resp slot protocol,
-        // and slot_id < slot_count guarantees bounds within usable_bytes.
-        Ok(unsafe {
-            std::slice::from_raw_parts_mut(self.usable_ptr.as_ptr().add(offset), CHUNK_SLOT_BYTES)
-        })
+        // SAFETY: slot_id < slot_count guarantees [offset, offset + CHUNK_SLOT_BYTES) lies within usable_bytes.
+        let ptr = unsafe { self.usable_ptr.as_ptr().add(offset) };
+        // SAFETY: usable_ptr is non-null and offset stays within the mapped region.
+        Ok(unsafe { NonNull::new_unchecked(ptr) })
     }
 
     #[inline(always)]

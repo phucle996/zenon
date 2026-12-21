@@ -122,18 +122,47 @@ pub(super) fn exec_pk_point_lookup<B: QueryBackend>(
     Ok(vec![eval_projection(projection, &row, params)?])
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct IndexLookupArgs<'a> {
+    pub(super) table_id: TableId,
+    pub(super) index_id: IndexId,
+    pub(super) is_local: bool,
+    pub(super) bucket_prune: Option<&'a [BoundExpr]>,
+    pub(super) key_exprs: &'a [BoundExpr],
+    pub(super) residual_filter: Option<&'a BoundExpr>,
+    pub(super) projection: &'a [BoundExpr],
+}
+
+pub(super) struct TableScanArgs<'a> {
+    pub(super) table_id: TableId,
+    pub(super) bucket_prune: Option<&'a [BoundExpr]>,
+    pub(super) zone_predicates: &'a [ZonePredicate],
+    pub(super) filter: Option<&'a BoundExpr>,
+    pub(super) projection: &'a [BoundExpr],
+}
+
+pub(super) struct HashJoinArgs<'a> {
+    pub(super) left: &'a PhysicalPlan,
+    pub(super) right: &'a PhysicalPlan,
+    pub(super) join_type: JoinType,
+    pub(super) left_keys: &'a [BoundExpr],
+    pub(super) right_keys: &'a [BoundExpr],
+    pub(super) on_filter: Option<&'a BoundExpr>,
+}
+
 pub(super) fn exec_index_lookup<B: QueryBackend>(
     backend: &B,
-    table_id: TableId,
-    index_id: IndexId,
-    is_local: bool,
-    bucket_prune: Option<&[BoundExpr]>,
-    key_exprs: &[BoundExpr],
-    residual_filter: Option<&BoundExpr>,
-    projection: &[BoundExpr],
+    args: IndexLookupArgs<'_>,
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>> {
+    let IndexLookupArgs {
+        table_id,
+        index_id,
+        is_local,
+        bucket_prune,
+        key_exprs,
+        residual_filter,
+        projection,
+    } = args;
     let schema = backend
         .table_by_id(table_id)
         .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?;
@@ -162,17 +191,19 @@ pub(super) fn exec_index_lookup<B: QueryBackend>(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_parallel_table_scan<B: QueryBackend>(
     backend: &B,
-    table_id: TableId,
-    bucket_prune: Option<&[BoundExpr]>,
-    zone_predicates: &[ZonePredicate],
-    filter: Option<&BoundExpr>,
-    projection: &[BoundExpr],
+    args: TableScanArgs<'_>,
     params: &[Value],
     ctx: &mut ExecCtx,
 ) -> Result<Vec<Vec<Value>>> {
+    let TableScanArgs {
+        table_id,
+        bucket_prune,
+        zone_predicates,
+        filter,
+        projection,
+    } = args;
     let schema = backend
         .table_by_id(table_id)
         .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?;
@@ -233,18 +264,20 @@ pub(super) fn exec_cte_scan(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_hash_join<B: QueryBackend>(
     backend: &B,
-    left: &PhysicalPlan,
-    right: &PhysicalPlan,
-    join_type: JoinType,
-    left_keys: &[BoundExpr],
-    right_keys: &[BoundExpr],
-    on_filter: Option<&BoundExpr>,
+    args: HashJoinArgs<'_>,
     params: &[Value],
     ctx: &mut ExecCtx,
 ) -> Result<Vec<Vec<Value>>> {
+    let HashJoinArgs {
+        left,
+        right,
+        join_type,
+        left_keys,
+        right_keys,
+        on_filter,
+    } = args;
     let left_rows = exec_read_plan(backend, left, params, ctx)?;
     let right_rows = exec_read_plan(backend, right, params, ctx)?;
     let right_width = right.output_cols().len();

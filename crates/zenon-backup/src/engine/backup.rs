@@ -8,10 +8,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zenon_core::{Result, ZenonError};
 
 use crate::format::{
-    AlignedChunkSlab, BackupChunkKind, ChunkIndexEntry, ZBK_FLAG_AES256GCM, ZBK_FLAG_INCREMENTAL,
-    ZBK_FLAG_ZSTD, ZBK_FOOTER_LEN, ZBK_HEADER_LEN, ZBK_MAGIC, ZBK_VERSION, ZbkHeader,
-    compute_master_sha256, encode_chunk_frame, encode_chunk_index, encode_footer, encode_header,
-    hex_encode, sha256_bytes,
+    AlignedChunkSlab, BackupChunkKind, ChunkFrameSpec, ChunkIndexEntry, ZBK_FLAG_AES256GCM,
+    ZBK_FLAG_INCREMENTAL, ZBK_FLAG_ZSTD, ZBK_FOOTER_LEN, ZBK_HEADER_LEN, ZBK_MAGIC, ZBK_VERSION,
+    ZbkHeader, compute_master_sha256, encode_chunk_frame, encode_chunk_index, encode_footer,
+    encode_header, hex_encode, sha256_bytes,
 };
 use crate::target::BackupTarget;
 
@@ -283,16 +283,18 @@ fn process_backup_job(
     }
 
     let (entry, framed) = encode_chunk_frame(
-        job.chunk_id,
-        job.ns_id,
-        job.kind,
-        job.part_index,
-        job.part_count,
-        job.rel_path.clone(),
+        ChunkFrameSpec {
+            chunk_id: job.chunk_id,
+            ns_id: job.ns_id,
+            kind: job.kind,
+            part_index: job.part_index,
+            part_count: job.part_count,
+            rel_path: job.rel_path.clone(),
+            zstd_level,
+            aead_key,
+            backup_id,
+        },
         raw_buf,
-        zstd_level,
-        aead_key,
-        backup_id,
         slab,
     )?;
     Ok((entry, Some(framed)))

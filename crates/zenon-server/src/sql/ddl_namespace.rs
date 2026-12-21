@@ -15,16 +15,19 @@ use crate::sql::ddl_rbac::rbac_ok_result;
 use crate::sql::ddl_snapshot_backup::exec_snapshot_backup_ddl;
 use crate::topology_runtime::NativeForwardConn;
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct NamespaceDdlCtx<'a> {
+    pub(crate) identity: &'a IdentityEngine,
+    pub(crate) pool: &'a ZenonPoolManager<NativeForwardConn>,
+    pub(crate) backup_profiles: &'a Mutex<BackupProfileRegistry>,
+    pub(crate) backup_profiles_redacted: &'a ArcSwap<Vec<RedactedBackupProfile>>,
+    pub(crate) auth_is_identity: bool,
+    pub(crate) session_ns: NamespaceId,
+    pub(crate) actor: &'a ActorContext,
+}
+
 pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
-    identity: &IdentityEngine,
     engine: &mut ZenonEngine<E>,
-    pool: &ZenonPoolManager<NativeForwardConn>,
-    backup_profiles: &Mutex<BackupProfileRegistry>,
-    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
-    auth_is_identity: bool,
-    session_ns: NamespaceId,
-    actor: &ActorContext,
+    ctx: &NamespaceDdlCtx<'_>,
     stmt: &Statement,
 ) -> Result<(ExecResult, bool)> {
     match stmt {
@@ -42,24 +45,28 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
                 max_wal_bytes_per_sec: default_q.max_wal_bytes_per_sec,
             };
             let meta = engine.create_namespace(&s.name, s.ns_id, quota)?;
-            if auth_is_identity {
-                let bind_role = if actor.user_id == UserId::ROOT_USER_ID {
+            if ctx.auth_is_identity {
+                let bind_role = if ctx.actor.user_id == UserId::ROOT_USER_ID {
                     RoleId::ROOT
                 } else {
-                    actor.role_id
+                    ctx.actor.role_id
                 };
-                let ep = identity.bind_namespace_creator(actor.user_id, meta.ns_id, bind_role)?;
-                pool.on_identity_epoch_change(ep, Some(meta.ns_id));
+                let ep = ctx.identity.bind_namespace_creator(
+                    ctx.actor.user_id,
+                    meta.ns_id,
+                    bind_role,
+                )?;
+                ctx.pool.on_identity_epoch_change(ep, Some(meta.ns_id));
             }
             Ok((rbac_ok_result("CREATE NAMESPACE"), true))
         }
         Statement::DropNamespace { name, if_exists } => {
             let dropped = engine.drop_namespace(name, *if_exists)?;
             if let Some(ns_id) = dropped {
-                pool.poison_namespace(ns_id);
-                if auth_is_identity {
-                    let ep = identity.purge_namespace_bindings(ns_id.0)?;
-                    pool.on_identity_epoch_change(ep, Some(ns_id.0));
+                ctx.pool.poison_namespace(ns_id);
+                if ctx.auth_is_identity {
+                    let ep = ctx.identity.purge_namespace_bindings(ns_id.0)?;
+                    ctx.pool.on_identity_epoch_change(ep, Some(ns_id.0));
                 }
             }
             Ok((rbac_ok_result("DROP NAMESPACE"), dropped.is_some()))
@@ -70,17 +77,7 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
         | Statement::CloneNamespace { .. }
         | Statement::DropSnapshot { .. }
         | Statement::CreateBackupProfile { .. }
-        | Statement::DropBackupProfile { .. } => exec_snapshot_backup_ddl(
-            identity,
-            engine,
-            pool,
-            backup_profiles,
-            backup_profiles_redacted,
-            auth_is_identity,
-            session_ns,
-            actor,
-            stmt,
-        ),
+        | Statement::DropBackupProfile { .. } => exec_snapshot_backup_ddl(engine, ctx, stmt),
         _ => Err(ZenonError::InvalidSql(
             "unsupported namespace DDL statement".into(),
         )),

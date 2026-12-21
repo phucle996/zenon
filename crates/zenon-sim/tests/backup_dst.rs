@@ -240,9 +240,11 @@ fn cow_schema(ns_id: u32, table_id: TableId) -> TableSchema {
             ColDef::new("memo", ColType::Text, true),
         ],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     )
 }
 
@@ -311,7 +313,7 @@ fn read_snapshot_tablets(snap_dir: &Path) -> Vec<(TableId, ColdPaxTablet)> {
 }
 
 #[test]
-fn phase11_zbk1_tamper_fuzz_and_parallel_restore_dst() {
+fn zbk1_tamper_restore_dst() {
     let mut rng = SimRng::new(0x5A42_4B31_0000_0011);
     let guard = TempDirGuard::new("zbk1_fuzz");
     let src_dir = guard.path().join("src");
@@ -586,7 +588,7 @@ fn phase11_zbk1_tamper_fuzz_and_parallel_restore_dst() {
 }
 
 #[test]
-fn phase11_pitr_in_ram_chaos_and_cow_snapshot_dst() {
+fn pitr_cow_snapshot_dst() {
     const SEEDS: u64 = 150;
 
     let guard = TempDirGuard::new("pitr_cow_dst");

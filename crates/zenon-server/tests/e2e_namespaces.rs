@@ -13,7 +13,7 @@ use zenon_transport::{CtlOp, CtlStatus, UdsClient};
 use common::{Znw1Client, temp_data_dir, test_wal_config};
 
 #[test]
-fn ns_hard_isolation_and_quota() {
+fn ns_isolation_quota() {
     let data_dir = temp_data_dir("ns_iso_quota");
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -120,7 +120,7 @@ fn ns_hard_isolation_and_quota() {
 }
 
 #[test]
-fn ns_uniform_user_binding_and_switch() {
+fn ns_user_binding_switch() {
     let data_dir = temp_data_dir("ns_uniform_rbac");
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -294,7 +294,7 @@ fn ns_uniform_user_binding_and_switch() {
 }
 
 #[test]
-fn ns_hibernate_hardlink_drop_and_uds_ctl() {
+fn ns_hibernate_drop_ctl() {
     let data_dir = temp_data_dir("ns_hib_snap_uds");
     let uds_path = data_dir.join("zenond.sock");
     let cfg = ServerConfig {

@@ -34,7 +34,7 @@ fn connect_peer_tls(
 }
 
 #[test]
-fn e2e_znw1_tls13_mtls_cert_identity_reload_and_revocation() {
+fn mtls_cert_reload_revoke() {
     let data_dir = temp_data_dir("tls_znw1_cert_id");
     let enable_ktls = host_ktls_enabled();
 
@@ -220,7 +220,7 @@ fn e2e_znw1_tls13_mtls_cert_identity_reload_and_revocation() {
 }
 
 #[test]
-fn e2e_znw1_mtls_2factor_scram_and_revocation() {
+fn mtls_scram_2fa_revoke() {
     let data_dir = temp_data_dir("tls_2fa_znw1");
     let enable_ktls = host_ktls_enabled();
 
@@ -364,7 +364,7 @@ fn e2e_znw1_mtls_2factor_scram_and_revocation() {
 }
 
 #[test]
-fn e2e_cluster_3node_mtls_peer_mesh_and_revocation() {
+fn cluster_mtls_peer_revoke() {
     let base_dir = temp_data_dir("tls_cluster_3node");
     let enable_ktls = host_ktls_enabled();
 

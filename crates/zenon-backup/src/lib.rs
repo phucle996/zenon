@@ -12,11 +12,12 @@ pub use engine::{
     run_parallel_restore, verify_backup,
 };
 pub use format::{
-    AlignedChunkSlab, BackupChunkKind, ChunkIndexEntry, ZBK_END_MAGIC, ZBK_FLAG_AES256GCM,
-    ZBK_FLAG_INCREMENTAL, ZBK_FLAG_ZSTD, ZBK_FOOTER_LEN, ZBK_HEADER_LEN, ZBK_MAGIC, ZBK_VERSION,
-    ZbkFooter, ZbkHeader, compute_master_sha256, decode_chunk_frame, decode_chunk_index,
-    decode_footer, decode_header, encode_chunk_frame, encode_chunk_index, encode_footer,
-    encode_header, hex_encode, nt_stage_backup_chunk_asm, sha256_bytes, zbk_parse_footer_asm,
+    AlignedChunkSlab, BackupChunkKind, ChunkFrameSpec, ChunkIndexEntry, ZBK_END_MAGIC,
+    ZBK_FLAG_AES256GCM, ZBK_FLAG_INCREMENTAL, ZBK_FLAG_ZSTD, ZBK_FOOTER_LEN, ZBK_HEADER_LEN,
+    ZBK_MAGIC, ZBK_VERSION, ZbkFooter, ZbkHeader, compute_master_sha256, decode_chunk_frame,
+    decode_chunk_index, decode_footer, decode_header, encode_chunk_frame, encode_chunk_index,
+    encode_footer, encode_header, hex_encode, nt_stage_backup_chunk_asm, sha256_bytes,
+    zbk_parse_footer_asm,
 };
 pub use pitr::{
     CoreWalArchiveQueue, PitrArchiveGap, PitrGapReason, WalArchiveEntry, WalArchiveHeader,

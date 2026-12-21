@@ -559,15 +559,16 @@ fn step_job(
         (flag, clamped, is_last)
     };
 
-    // SAFETY: `slot_id` was popped from this worker's private `free_slots` stack,
-    // so no consumer or other thread accesses this slot until `resp_ring.try_push`.
-    let slot_buf = match unsafe { arena.shared_slot_mut(slot_id) } {
-        Ok(buf) => buf,
+    let slot_ptr = match arena.shared_slot_ptr(slot_id) {
+        Ok(ptr) => ptr,
         Err(_) => {
             free_slots.push(slot_id);
             return StepOutcome::Done;
         }
     };
+    // SAFETY: `slot_id` was popped from this worker's private `free_slots` stack,
+    // so no consumer or other thread accesses this slot until `resp_ring.try_push`.
+    let slot_buf = unsafe { std::slice::from_raw_parts_mut(slot_ptr.as_ptr(), CHUNK_SLOT_BYTES) };
 
     let frame_len = match encode_chunk_frame(job.req_id, chunk_seq, flags, payload, slot_buf) {
         Ok(n) => n as u32,

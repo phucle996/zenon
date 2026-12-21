@@ -62,7 +62,7 @@ fn pump_cluster(nodes: &mut [MultiRaftCore], now_ns: u64, blocked: &[NodeId]) ->
 }
 
 #[test]
-fn standalone_zero_rtt_commit_and_routing() {
+fn standalone_zero_rtt() {
     let mut core = MultiRaftCore::new(NodeId(1), RaftConfig::default()).unwrap();
     let mut net = NoopLocalNet;
     let reps = vec![mk_replica(1, ReplicaRole::Voter)];
@@ -215,7 +215,7 @@ fn standalone_zero_rtt_commit_and_routing() {
 }
 
 #[test]
-fn raft_3node_quorum_election_and_replication() {
+fn raft_3node_quorum() {
     let cfg = RaftConfig::default();
     let reps = vec![
         mk_replica(1, ReplicaRole::Voter),
@@ -272,7 +272,7 @@ fn raft_3node_quorum_election_and_replication() {
 }
 
 #[test]
-fn hot_standby_priority_failover_no_split_vote() {
+fn raft_failover() {
     let cfg = RaftConfig::default();
     let reps = vec![
         mk_replica(1, ReplicaRole::Voter),
@@ -354,7 +354,7 @@ fn hot_standby_priority_failover_no_split_vote() {
 }
 
 #[test]
-fn prevote_prevents_partitioned_term_inflation() {
+fn prevote_term_guard() {
     let cfg = RaftConfig::default();
     let reps = vec![
         mk_replica(1, ReplicaRole::Voter),
@@ -427,7 +427,7 @@ fn prevote_prevents_partitioned_term_inflation() {
 }
 
 #[test]
-fn coalesced_heartbeats_and_quiescent_idle() {
+fn coalesced_heartbeats() {
     let cfg = RaftConfig {
         quiescent_idle_ticks: 3,
         ..RaftConfig::default()
@@ -514,7 +514,7 @@ fn coalesced_heartbeats_and_quiescent_idle() {
 }
 
 #[test]
-fn leader_lease_read_and_learner_local_async() {
+fn lease_read_learner() {
     let cfg = RaftConfig::default();
     let reps = vec![
         mk_replica(1, ReplicaRole::Voter),
@@ -602,7 +602,7 @@ fn leader_lease_read_and_learner_local_async() {
 }
 
 #[test]
-fn joint_consensus_rebalance_and_cold_pax_snapshot() {
+fn joint_consensus_snap() {
     let cfg = RaftConfig::default();
     let reps = vec![
         mk_replica(1, ReplicaRole::Voter),
@@ -688,9 +688,11 @@ fn joint_consensus_rebalance_and_cold_pax_snapshot() {
         "t".into(),
         vec![ColDef::new("id", ColType::Int64, false)],
         vec![0],
-        vec![0],
-        1,
-        true,
+        zenon_core::PartitionSpec {
+            cols: vec![0],
+            bucket_count: 1,
+            pure_range: true,
+        },
     );
     let mut pk = Vec::new();
     encode_key_into(&[Value::Int64(42)], &mut pk);
@@ -780,7 +782,7 @@ fn joint_consensus_rebalance_and_cold_pax_snapshot() {
 }
 
 #[test]
-fn peer_frame_crc32c_and_linux_mesh_roundtrip() {
+fn peer_mesh_crc32c() {
     let mut frame = Vec::new();
     encode_peer_frame(PeerMsgType::RaftMsg, NodeId(1), b"raft-ping", &mut frame).unwrap();
     assert_eq!(frame.len(), PEER_FRAME_HEADER_SIZE + 9);
@@ -849,7 +851,7 @@ fn peer_frame_crc32c_and_linux_mesh_roundtrip() {
 }
 
 #[test]
-fn peer_mesh_mtls_spoofing_and_revocation() {
+fn peer_mesh_mtls_revoke() {
     use std::sync::Arc;
     use zenon_core::bootstrap_probe;
     use zenon_tls::{ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsPemBundle, pki_gen};

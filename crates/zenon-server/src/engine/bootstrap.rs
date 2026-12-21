@@ -37,6 +37,15 @@ use super::{
     default_session_vars_map, estimate_table_store_ram,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub struct EngineOpenOptions {
+    pub wal_cfg: WalConfig,
+    pub enable_pax: bool,
+    pub max_namespaces: usize,
+    pub max_active_namespaces: usize,
+    pub wal_cores: usize,
+}
+
 impl<E: StorageEnv> ZenonEngine<E> {
     pub fn open(env: E, data_dir: impl Into<PathBuf>, wal_cfg: WalConfig) -> Result<Self> {
         Self::open_inner(
@@ -78,35 +87,22 @@ impl<E: StorageEnv> ZenonEngine<E> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn open_with_wal_cluster<F>(
         env: E,
         data_dir: impl Into<PathBuf>,
-        wal_cfg: WalConfig,
-        enable_pax: bool,
-        max_namespaces: usize,
-        max_active_namespaces: usize,
-        wal_cores: usize,
+        mut opts: EngineOpenOptions,
         make_shard_env: F,
     ) -> Result<Self>
     where
         F: FnMut(usize) -> Result<E>,
     {
-        let clamped_cores = wal_cores.clamp(1, MAX_BATCH_WORKERS);
-        Self::open_core(
-            env,
-            data_dir.into(),
-            wal_cfg,
-            enable_pax,
-            max_namespaces,
-            max_active_namespaces,
-            clamped_cores,
-            if clamped_cores > 1 {
-                Some(make_shard_env)
-            } else {
-                None
-            },
-        )
+        opts.wal_cores = opts.wal_cores.clamp(1, MAX_BATCH_WORKERS);
+        let shard_factory = if opts.wal_cores > 1 {
+            Some(make_shard_env)
+        } else {
+            None
+        };
+        Self::open_core(env, data_dir.into(), opts, shard_factory)
     }
 
     fn open_inner(
@@ -117,32 +113,32 @@ impl<E: StorageEnv> ZenonEngine<E> {
         max_namespaces: usize,
         max_active_namespaces: usize,
     ) -> Result<Self> {
-        Self::open_core::<fn(usize) -> Result<E>>(
-            env,
-            data_dir,
+        let opts = EngineOpenOptions {
             wal_cfg,
             enable_pax,
             max_namespaces,
             max_active_namespaces,
-            1,
-            None,
-        )
+            wal_cores: 1,
+        };
+        Self::open_core::<fn(usize) -> Result<E>>(env, data_dir, opts, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_core<F>(
         env: E,
         data_dir: PathBuf,
-        wal_cfg: WalConfig,
-        enable_pax: bool,
-        max_namespaces: usize,
-        max_active_namespaces: usize,
-        wal_cores: usize,
+        opts: EngineOpenOptions,
         make_shard_env: Option<F>,
     ) -> Result<Self>
     where
         F: FnMut(usize) -> Result<E>,
     {
+        let EngineOpenOptions {
+            wal_cfg,
+            enable_pax,
+            max_namespaces,
+            max_active_namespaces,
+            wal_cores,
+        } = opts;
         let boot_start_ns = CoreClock::now_ns();
         fs::create_dir_all(&data_dir)?;
         let wal_dir = data_dir.join("wal");
