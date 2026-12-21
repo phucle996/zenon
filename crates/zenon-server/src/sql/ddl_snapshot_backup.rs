@@ -5,7 +5,7 @@ use zenon_backup::{
     BackupProfile, BackupProfileRegistry, BackupTargetKind, DEFAULT_ARCHIVE_MAX_RAM_BYTES,
     DEFAULT_ARCHIVE_TIMEOUT_MS, DEFAULT_CHUNK_SIZE_BYTES, RedactedBackupProfile,
 };
-use zenon_core::{ColType, CoreClock, LinuxKernelEnv, NamespaceId, Result, Value, ZenonError};
+use zenon_core::{ColType, CoreClock, NamespaceId, Result, StorageEnv, Value, ZenonError};
 use zenon_identity::{ActorContext, IdentityEngine, PermMask, RoleId, UserId};
 use zenon_planner::{OutputCol, Statement};
 use zenon_pool::ZenonPoolManager;
@@ -177,9 +177,9 @@ fn check_backup_profile_admin(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn exec_snapshot_backup_ddl(
+pub(crate) fn exec_snapshot_backup_ddl<E: StorageEnv>(
     identity: &IdentityEngine,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
+    engine: &mut ZenonEngine<E>,
     pool: &ZenonPoolManager<NativeForwardConn>,
     backup_profiles: &Mutex<BackupProfileRegistry>,
     backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,

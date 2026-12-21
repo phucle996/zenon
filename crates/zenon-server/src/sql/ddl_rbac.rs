@@ -1,4 +1,4 @@
-use zenon_core::{ColType, LinuxKernelEnv, NamespaceId, Result, Value, ZenonError};
+use zenon_core::{ColType, NamespaceId, Result, StorageEnv, Value, ZenonError};
 use zenon_identity::{ActorContext, IdentityEngine, IdentityOp, PermMask, decode_identity_op};
 use zenon_planner::{OutputCol, Statement};
 use zenon_pool::ZenonPoolManager;
@@ -151,9 +151,9 @@ pub(crate) fn identity_op_affected_tenant(
     }
 }
 
-pub(crate) fn exec_rbac_ddl_standalone(
+pub(crate) fn exec_rbac_ddl_standalone<E: StorageEnv>(
     identity: &IdentityEngine,
-    engine: &ZenonEngine<LinuxKernelEnv>,
+    engine: &ZenonEngine<E>,
     pool: &ZenonPoolManager<NativeForwardConn>,
     actor: &ActorContext,
     stmt: &Statement,
@@ -347,9 +347,9 @@ pub(crate) fn exec_rbac_ddl_standalone(
     }
 }
 
-pub(crate) fn prepare_rbac_ddl_op(
+pub(crate) fn prepare_rbac_ddl_op<E: StorageEnv>(
     identity: &IdentityEngine,
-    engine: &ZenonEngine<LinuxKernelEnv>,
+    engine: &ZenonEngine<E>,
     actor: &ActorContext,
     stmt: &Statement,
 ) -> Result<(Vec<u8>, &'static str)> {

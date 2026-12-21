@@ -1,4 +1,5 @@
 pub mod format;
+pub mod linux_io;
 pub mod ring;
 pub mod wal;
 
@@ -7,6 +8,7 @@ pub use format::{
     WAL_RECORD_MAGIC, WAL_VERSION, WalRecord, WalRecordKind, decode_record, encode_record_into,
     encoded_record_len,
 };
+pub use linux_io::{BlockIoPath, LinuxCoreRing, LinuxIoUringEnv, LinuxKernelEnv, LinuxPosixEnv};
 pub use ring as ring_wal;
 pub use ring::{
     CHUNK_FLAG_CONT, CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES,
@@ -25,7 +27,7 @@ pub use wal::{CoreWal, WalConfig, WalLocation};
 mod tests {
     use std::path::PathBuf;
 
-    use zenon_core::{LinuxKernelEnv, Lsn, RaftTerm, SECTOR_SIZE, TabletId, TxId};
+    use zenon_core::{Lsn, RaftTerm, SECTOR_SIZE, TabletId, TxId};
     use zenon_sim::SimulatedEnv;
 
     use super::*;

@@ -549,9 +549,7 @@ dependencies = [
 name = "zenon-core"
 version = "0.1.0"
 dependencies = [
- "io-uring",
  "libc",
- "ring",
  "serde",
 ]
 
@@ -631,6 +629,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "hashbrown",
+ "io-uring",
  "libc",
  "rustls",
  "rustls-pki-types",
@@ -646,6 +645,7 @@ dependencies = [
 name = "zenon-transport"
 version = "0.1.0"
 dependencies = [
+ "io-uring",
  "libc",
  "serde",
  "zenon-core",

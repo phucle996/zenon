@@ -1,10 +1,9 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
-use crate::clock::CoreClock;
+use crate::CoreClock;
 
 pub const ZENON_EPOCH_MS: u64 = 1_735_689_600_000;
 
@@ -166,9 +165,26 @@ impl EntropyPool {
 
     #[cold]
     fn refill(&mut self) {
-        let rng = SystemRandom::new();
-        rng.fill(&mut self.buf)
-            .expect("OS CSPRNG refill failed for auto-ID entropy pool");
+        let mut offset = 0usize;
+        while offset < self.buf.len() {
+            // SAFETY: `self.buf[offset..]` is valid writable memory of length `self.buf.len() - offset`.
+            let n = unsafe {
+                libc::getrandom(
+                    self.buf[offset..].as_mut_ptr().cast::<libc::c_void>(),
+                    self.buf.len() - offset,
+                    0,
+                )
+            };
+            if n > 0 {
+                offset += n as usize;
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            panic!("OS getrandom refill failed for auto-ID entropy pool: {err}");
+        }
         self.pos = 0;
     }
 }

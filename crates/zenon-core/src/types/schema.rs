@@ -3,9 +3,9 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use crate::auto_id::{AutoIdKind, format_ulid_string, format_uuid_string};
-use crate::error::{Result, ZenonError};
-use crate::ids::{BucketId, DbId, IndexId, TableId, TenantId};
+use super::auto_id::{AutoIdKind, format_ulid_string, format_uuid_string};
+use super::error::{Result, ZenonError};
+use super::ids::{BucketId, DbId, IndexId, TableId, TenantId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -696,10 +696,10 @@ mod tests {
             64,
             false,
         );
-        let u1 = crate::auto_id::Uuid7Gen::next_at(1_740_000_000_001);
-        let u2 = crate::auto_id::Uuid7Gen::next_at(1_740_000_000_002);
-        let l1 = crate::auto_id::UlidGen::next_at(1_740_000_000_001);
-        let l2 = crate::auto_id::UlidGen::next_at(1_740_000_000_002);
+        let u1 = crate::Uuid7Gen::next_at(1_740_000_000_001);
+        let u2 = crate::Uuid7Gen::next_at(1_740_000_000_002);
+        let l1 = crate::UlidGen::next_at(1_740_000_000_001);
+        let l2 = crate::UlidGen::next_at(1_740_000_000_002);
         let row = vec![
             Value::Int64(42),
             Value::Text("alice".into()),

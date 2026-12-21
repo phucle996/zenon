@@ -13,7 +13,7 @@ pub use proto::{
 pub use rdma::{
     QpState, RdmaCompletion, RdmaMemoryRegion, RdmaQueuePair, RdmaWorkReq, open_hardware_device,
 };
-pub use sock::{SockChunkLink, SockListener, tune_accepted_socket};
+pub use sock::{SockChunkLink, SockListener, SockZcEngine, tune_accepted_socket};
 pub use uds::{
     CtlFrameHeader, CtlOp, CtlStatus, UDS_CTL_HEADER_SIZE, UDS_CTL_MAGIC, UDS_CTL_MAX_PAYLOAD,
     UdsClient, UdsListener, UdsPeerCred, decode_ctl_frame, encode_ctl_frame, peer_cred,
@@ -29,7 +29,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::thread;
 
-    use zenon_core::{CoreId, LinuxCoreRing, ZenonError, bootstrap_probe};
+    use zenon_core::{CoreId, SelectedSockIoPath, ZenonError, bootstrap_probe};
     use zenon_pool::{
         PoolConfig, PoolMode, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager,
     };
@@ -57,7 +57,8 @@ mod tests {
 
         let server = thread::spawn(move || {
             let mut link = accept_loop(&listener);
-            let mut ring = LinuxCoreRing::new(7).unwrap();
+            let mut engine = SockZcEngine::new();
+            assert_eq!(engine.io_path(), SelectedSockIoPath::IoUringSendZc);
             let mut req_slot = vec![0u8; CHUNK_SLOT_BYTES];
             let (hdr, req_len) = link.recv_l4_req(&mut req_slot).unwrap();
             assert_eq!(hdr.req_id, 42);
@@ -76,7 +77,20 @@ mod tests {
                 &mut chunk_slot,
             )
             .unwrap();
-            link.send_chunk_zc(&mut ring, &chunk_slot[..chunk_len])
+            link.send_chunk_zc(&mut engine, &chunk_slot[..chunk_len])
+                .unwrap();
+
+            let mut fallback = SockZcEngine::new_posix_fallback();
+            assert_eq!(fallback.io_path(), SelectedSockIoPath::PosixSend);
+            let chunk_len2 = encode_chunk_frame(
+                hdr.req_id,
+                1,
+                CHUNK_FLAG_EOS_OK | CHUNK_FLAG_PRIORITY_OLTP,
+                &payload,
+                &mut chunk_slot,
+            )
+            .unwrap();
+            link.send_chunk_zc(&mut fallback, &chunk_slot[..chunk_len2])
                 .unwrap();
         });
 
@@ -101,6 +115,16 @@ mod tests {
         assert_eq!(frame_len, CHUNK_HEADER_SIZE + 4096);
         assert!(
             resp_slot[CHUNK_HEADER_SIZE..frame_len]
+                .iter()
+                .all(|&b| b == 0xAB)
+        );
+
+        let (chunk_hdr2, frame_len2) = client.recv_chunk_frame(&mut resp_slot).unwrap();
+        assert_eq!(chunk_hdr2.req_id, 42);
+        assert_eq!(chunk_hdr2.chunk_seq, 1);
+        assert_eq!(frame_len2, CHUNK_HEADER_SIZE + 4096);
+        assert!(
+            resp_slot[CHUNK_HEADER_SIZE..frame_len2]
                 .iter()
                 .all(|&b| b == 0xAB)
         );

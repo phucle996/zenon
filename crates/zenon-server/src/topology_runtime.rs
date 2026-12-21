@@ -8,7 +8,7 @@ use std::time::Duration;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    BucketId, ColType, CoreClock, CoreId, LinuxKernelEnv, Lsn, RaftTerm, Result, TableId, TabletId,
+    BucketId, ColType, CoreClock, CoreId, Lsn, RaftTerm, Result, StorageEnv, TableId, TabletId,
     TxId, Value, ZenonError,
 };
 use zenon_identity::ScramClient;
@@ -436,7 +436,7 @@ impl PeerTransport {
     }
 }
 
-pub(crate) struct ClusterRuntime {
+pub(crate) struct ClusterRuntime<E: StorageEnv> {
     mode: TopologyMode,
     local_node: NodeId,
     raft: MultiRaftCore,
@@ -444,7 +444,7 @@ pub(crate) struct ClusterRuntime {
     watch: TopologyWatch,
     view: Arc<LocalRaftView>,
     transport: PeerTransport,
-    raft_wal: CoreWal<LinuxKernelEnv>,
+    raft_wal: CoreWal<E>,
     peer_client_addrs: HashMap<NodeId, SocketAddr>,
     incoming_buf: Vec<(NodeId, Vec<u8>)>,
     frame_scratch: Vec<u8>,
@@ -454,12 +454,13 @@ pub(crate) struct ClusterRuntime {
     next_read_req_id: u64,
 }
 
-impl ClusterRuntime {
+impl<E: StorageEnv> ClusterRuntime<E> {
     pub(crate) fn open(
         cfg: &ServerConfig,
         bound_client_addr: SocketAddr,
         watch: TopologyWatch,
         view: Arc<LocalRaftView>,
+        open_env: fn(u64) -> Result<E>,
     ) -> Result<Self> {
         let local_node = cfg.node_id;
         if local_node.0 == 0 {
@@ -553,7 +554,8 @@ impl ClusterRuntime {
         )?;
 
         let raft_wal_dir = cfg.data_dir.join("raft_wal");
-        let mut raft_wal = open_or_recover_raft_wal(&raft_wal_dir, cfg.wal_config, seed + 2)?;
+        let mut raft_wal =
+            open_or_recover_raft_wal(&raft_wal_dir, cfg.wal_config, seed + 2, open_env)?;
         let _ = raft.recover_raft_state(&mut raft_wal)?;
 
         let mut meta = MetaState::new(local_node, mode);
@@ -980,12 +982,13 @@ impl ClusterRuntime {
     }
 }
 
-fn open_or_recover_raft_wal(
+fn open_or_recover_raft_wal<E: StorageEnv>(
     dir: &Path,
     wal_cfg: WalConfig,
     seed: u64,
-) -> Result<CoreWal<LinuxKernelEnv>> {
-    let env = LinuxKernelEnv::new(seed)?;
+    open_env: fn(u64) -> Result<E>,
+) -> Result<CoreWal<E>> {
+    let env = open_env(seed)?;
     let has_segments = std::fs::read_dir(dir)
         .ok()
         .into_iter()

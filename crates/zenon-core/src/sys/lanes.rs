@@ -3,9 +3,8 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::linux_io::pin_thread_to_core;
-use crate::probe::CorePlan;
-use crate::{CoreId, Lsn, NamespaceId, Result, SpscRing, TableId, TabletId};
+use super::probe::CorePlan;
+use crate::{CoreId, Lsn, NamespaceId, Result, SpscRing, TableId, TabletId, ZenonError};
 
 pub const DEFAULT_LOGISTICS_RING_CAP: usize = 256;
 
@@ -184,6 +183,19 @@ pub fn build_lane_bindings(requested_cores: usize, plan: &CorePlan) -> Vec<LaneB
     bindings
 }
 
+pub fn pin_thread_to_core(core: CoreId) -> Result<()> {
+    // SAFETY: cpu_set_t is a plain POD struct initialized via CPU_ZERO / CPU_SET.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(core.0 as usize, &mut set);
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            return Err(ZenonError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
 pub fn configure_frontline_thread(core: CoreId) -> Result<()> {
     pin_thread_to_core(core)
 }
@@ -198,6 +210,10 @@ pub fn configure_logistics_thread(core: CoreId) -> Result<()> {
         let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, ioprio);
     }
     Ok(())
+}
+
+pub fn configure_shadow_thread(core: CoreId) -> Result<()> {
+    configure_logistics_thread(core)
 }
 
 #[cfg(test)]

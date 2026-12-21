@@ -488,7 +488,7 @@ unsafe fn fast_hash_bytes_sse42(data: &[u8]) -> u64 {
 fn fast_hash_bytes_software(data: &[u8]) -> u64 {
     const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
     let len = data.len() as u64;
-    let c1 = crate::crc32c::crc32c_append(len as u32, data);
+    let c1 = crate::crc32c_append(len as u32, data);
     let mut h2 = len.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ 0x517C_C1B7_2722_0A95;
 
     let (chunks, remainder) = data.as_chunks::<8>();

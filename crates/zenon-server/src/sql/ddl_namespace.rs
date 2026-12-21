@@ -2,7 +2,7 @@ use std::sync::Mutex;
 
 use arc_swap::ArcSwap;
 use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
-use zenon_core::{ColType, LinuxKernelEnv, NamespaceId, Result, Value, ZenonError};
+use zenon_core::{ColType, NamespaceId, Result, StorageEnv, Value, ZenonError};
 use zenon_identity::{ActorContext, IdentityEngine, RoleId, UserId};
 use zenon_planner::{OutputCol, Statement};
 use zenon_pool::ZenonPoolManager;
@@ -16,9 +16,9 @@ use crate::sql::ddl_snapshot_backup::exec_snapshot_backup_ddl;
 use crate::topology_runtime::NativeForwardConn;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn exec_namespace_ddl_standalone(
+pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
     identity: &IdentityEngine,
-    engine: &mut ZenonEngine<LinuxKernelEnv>,
+    engine: &mut ZenonEngine<E>,
     pool: &ZenonPoolManager<NativeForwardConn>,
     backup_profiles: &Mutex<BackupProfileRegistry>,
     backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,

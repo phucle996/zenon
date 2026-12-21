@@ -5,10 +5,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zenon_core::{CoreId, LinuxKernelEnv, Lsn, RaftTerm, TabletId, TxId, pin_thread_to_core};
+use zenon_core::{CoreId, Lsn, RaftTerm, TabletId, TxId, pin_thread_to_core};
 use zenon_wal::{
-    CoreWal, PerCoreRingWal, PerCoreRingWalConfig, RingRecordKind, WalConfig, WalRecord,
-    WalRecordKind,
+    CoreWal, LinuxKernelEnv, PerCoreRingWal, PerCoreRingWalConfig, RingRecordKind, WalConfig,
+    WalRecord, WalRecordKind,
 };
 
 const HOT_TABLE_U64S: usize = 8192;

@@ -5,7 +5,5 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-io-uring = { workspace = true }
 libc = { workspace = true }
-ring = { workspace = true }
 serde = { workspace = true }

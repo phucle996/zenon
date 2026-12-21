@@ -123,3 +123,16 @@ impl Drop for HugeSlab {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_slab_alloc() {
+        let mut slab = HugeSlab::allocate(64 * 1024).unwrap();
+        assert!(slab.len() >= 64 * 1024);
+        slab[0] = 0x5A;
+        assert_eq!(slab[0], 0x5A);
+    }
+}

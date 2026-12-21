@@ -9,8 +9,22 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 pub use cpu::{CorePlan, CpuIsa, probe_cpu, probe_isa};
-pub use kernel::{KernelCapabilities, KernelGeneration, KernelVersion, probe_kernel};
+pub use kernel::{
+    KernelCapabilities, KernelGeneration, KernelVersion, probe_kernel, probe_kernel_capabilities,
+};
 pub use net::{NetHardwareInfo, NicQueueInfo, RdmaDeviceInfo, SelectedTransport, probe_net};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectedBlockIoPath {
+    IoUringDirect,
+    PosixFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectedSockIoPath {
+    IoUringSendZc,
+    PosixSend,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapHardwareProfile {
@@ -18,6 +32,8 @@ pub struct BootstrapHardwareProfile {
     pub cpu: CorePlan,
     pub isa: CpuIsa,
     pub net: NetHardwareInfo,
+    pub block_io_path: SelectedBlockIoPath,
+    pub sock_io_path: SelectedSockIoPath,
 }
 
 static HARDWARE_PROFILE: OnceLock<BootstrapHardwareProfile> = OnceLock::new();
@@ -26,11 +42,24 @@ pub fn bootstrap_probe() -> Result<&'static BootstrapHardwareProfile> {
     if let Some(profile) = HARDWARE_PROFILE.get() {
         return Ok(profile);
     }
+    let kernel = probe_kernel()?;
+    let block_io_path = if kernel.single_issuer && kernel.read_write_fixed && kernel.fixed_files {
+        SelectedBlockIoPath::IoUringDirect
+    } else {
+        SelectedBlockIoPath::PosixFallback
+    };
+    let sock_io_path = if kernel.single_issuer && kernel.send_zc {
+        SelectedSockIoPath::IoUringSendZc
+    } else {
+        SelectedSockIoPath::PosixSend
+    };
     let profile = BootstrapHardwareProfile {
-        kernel: probe_kernel()?,
+        kernel,
         cpu: probe_cpu(),
         isa: probe_isa(),
         net: probe_net(),
+        block_io_path,
+        sock_io_path,
     };
     Ok(HARDWARE_PROFILE.get_or_init(|| profile))
 }
@@ -42,9 +71,11 @@ impl BootstrapHardwareProfile {
         let i = &self.isa;
         let n = &self.net;
         format!(
-            "linux {} ({:?}) uring[fixed={} pbuf={} zc={} multi={} sqpoll={} atomic={} zcrx={} bbr={} ktls={}] cpu[{}C/{}T numa={} frontline={} logistics={} cache={}K/{}K/{}K hp2m={}/{} thp={}] isa[sse42={} avx2={} avx512={} vaes={} rdtscp={} tsc={}] net[peer={:?} client={:?} rdma={} nics={} xdp={}]",
+            "linux {} ({:?}) io[blk={:?} sock={:?}] uring[fixed={} pbuf={} zc={} multi={} sqpoll={} atomic={} zcrx={} bbr={} ktls={}] cpu[{}C/{}T numa={} frontline={} logistics={} cache={}K/{}K/{}K hp2m={}/{} thp={}] isa[sse42={} avx2={} avx512={} vaes={} rdtscp={} tsc={}] net[peer={:?} client={:?} rdma={} nics={} xdp={}]",
             k.version,
             k.generation,
+            self.block_io_path,
+            self.sock_io_path,
             k.fixed_files,
             k.pbuf_ring,
             k.send_zc,
@@ -91,6 +122,8 @@ mod tests {
         assert!(std::ptr::eq(p1, p2));
         assert!(p1.kernel.generation >= KernelGeneration::V6_1);
         assert!(p1.kernel.single_issuer && p1.kernel.read_write_fixed && p1.kernel.send_zc);
+        assert_eq!(p1.block_io_path, SelectedBlockIoPath::IoUringDirect);
+        assert_eq!(p1.sock_io_path, SelectedSockIoPath::IoUringSendZc);
         assert!(p1.cpu.physical_cores >= 1);
         assert!(!p1.cpu.frontline_cores.is_empty());
         assert!(p1.isa.sse42_crc32c);

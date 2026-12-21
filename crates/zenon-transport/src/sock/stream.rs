@@ -1,7 +1,7 @@
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
-use zenon_core::{LinuxCoreRing, Result, ZenonError};
+use zenon_core::{Result, ZenonError};
 use zenon_pool::PoolableResource;
 use zenon_worker::{
     CHUNK_HEADER_SIZE, CHUNK_MAGIC, CHUNK_MAX_PAYLOAD, CHUNK_SLOT_BYTES, ChunkHeader,
@@ -13,6 +13,7 @@ use crate::proto::{
     decode_l4_req,
 };
 use crate::sock::listener::tune_accepted_socket;
+use crate::sock::zc::SockZcEngine;
 
 #[derive(Debug)]
 pub struct SockChunkLink {
@@ -133,7 +134,7 @@ impl SockChunkLink {
         Ok((hdr, frame_len))
     }
 
-    pub fn send_chunk_zc(&mut self, ring: &mut LinuxCoreRing, frame: &[u8]) -> Result<()> {
+    pub fn send_chunk_zc(&mut self, engine: &mut SockZcEngine, frame: &[u8]) -> Result<()> {
         if frame.len() < CHUNK_HEADER_SIZE || frame.len() > CHUNK_SLOT_BYTES {
             return Err(ZenonError::InvalidArg(format!(
                 "invalid chunk frame length {}",
@@ -143,7 +144,7 @@ impl SockChunkLink {
         let fd = self.as_raw_fd()?;
         let mut offset = 0usize;
         while offset < frame.len() {
-            match ring.submit_send_zc(fd, &frame[offset..]) {
+            match engine.send_zc(fd, &frame[offset..]) {
                 Ok(0) => {
                     self.healthy = false;
                     return Err(ZenonError::Io(std::io::Error::new(

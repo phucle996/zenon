@@ -8,5 +8,6 @@ rust-version.workspace = true
 zenon-core = { workspace = true }
 zenon-pool = { workspace = true }
 zenon-worker = { workspace = true }
+io-uring = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }

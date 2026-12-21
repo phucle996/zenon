@@ -9,15 +9,18 @@ use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
 use zenon_core::{
-    CoreClock, CoreId, FrontlineLaneHandle, LinuxKernelEnv, LogisticsTask, Lsn, NamespaceId,
-    RaftTerm, Result, SpscRing, TableId, TabletId, TxId, Value, ZenonError, pin_thread_to_core,
+    CoreClock, CoreId, FrontlineLaneHandle, LogisticsTask, Lsn, NamespaceId, RaftTerm, Result,
+    SelectedBlockIoPath, SpscRing, StorageEnv, TableId, TabletId, TxId, Value, ZenonError,
+    bootstrap_probe, pin_thread_to_core,
 };
 use zenon_identity::{ActorContext, IdentityEngine, RoleId, UserId};
 use zenon_planner::Statement;
 use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_topology::{EntryPayload, NodeId, TopologyMode, TopologyWatch};
-use zenon_wal::{TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits};
+use zenon_wal::{
+    LinuxIoUringEnv, LinuxPosixEnv, TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits,
+};
 use zenon_worker::ExecResult;
 
 use crate::config::ServerConfig;
@@ -302,13 +305,106 @@ pub(crate) fn run_writer_core(
 ) {
     let _ = pin_thread_to_core(core);
 
-    let env = match LinuxKernelEnv::new(0x5A45_4E4F_4E01) {
+    let probed = bootstrap_probe()
+        .map(|p| p.block_io_path)
+        .unwrap_or(SelectedBlockIoPath::PosixFallback);
+    if probed == SelectedBlockIoPath::IoUringDirect
+        && let Ok(env) = LinuxIoUringEnv::new(0x5A45_4E4F_4E01)
+    {
+        run_writer_core_typed(
+            env,
+            LinuxIoUringEnv::new,
+            cfg,
+            bound_client_addr,
+            cmd_rx,
+            writer_wake,
+            read_snapshot,
+            topology_watch,
+            local_raft_view,
+            forward_pool,
+            identity,
+            forward_tx,
+            forwarded_reply_rx,
+            in_rings,
+            out_rings,
+            out_efds,
+            worker_metrics,
+            logistics_tx,
+            logistics_wake,
+            wal_preconverted_slots,
+            pitr_archived_segments,
+            pitr_archive_gaps,
+            backup_profiles,
+            backup_profiles_redacted,
+            ready_tx,
+        );
+        return;
+    }
+
+    let env = match LinuxPosixEnv::new(0x5A45_4E4F_4E01) {
         Ok(e) => e,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
             return;
         }
     };
+    run_writer_core_typed(
+        env,
+        LinuxPosixEnv::new,
+        cfg,
+        bound_client_addr,
+        cmd_rx,
+        writer_wake,
+        read_snapshot,
+        topology_watch,
+        local_raft_view,
+        forward_pool,
+        identity,
+        forward_tx,
+        forwarded_reply_rx,
+        in_rings,
+        out_rings,
+        out_efds,
+        worker_metrics,
+        logistics_tx,
+        logistics_wake,
+        wal_preconverted_slots,
+        pitr_archived_segments,
+        pitr_archive_gaps,
+        backup_profiles,
+        backup_profiles_redacted,
+        ready_tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_writer_core_typed<E: StorageEnv>(
+    env: E,
+    open_raft_env: fn(u64) -> Result<E>,
+    cfg: ServerConfig,
+    bound_client_addr: SocketAddr,
+    cmd_rx: mpsc::Receiver<EngineCmd>,
+    writer_wake: Arc<WriterWake>,
+    read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    topology_watch: TopologyWatch,
+    local_raft_view: Arc<LocalRaftView>,
+    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
+    identity: Arc<IdentityEngine>,
+    forward_tx: Option<mpsc::Sender<ForwardReq>>,
+    forwarded_reply_rx: Option<mpsc::Receiver<ForwardedReply>>,
+    in_rings: Vec<Arc<SpscRing<WriteReq>>>,
+    out_rings: Vec<Arc<SpscRing<WriteReply>>>,
+    out_efds: Vec<Arc<EventFd>>,
+    worker_metrics: Vec<Arc<WorkerReadMetrics>>,
+    logistics_tx: FrontlineLaneHandle,
+    logistics_wake: Arc<EventFd>,
+    wal_preconverted_slots: Arc<AtomicU64>,
+    pitr_archived_segments: Arc<AtomicU64>,
+    pitr_archive_gaps: Arc<AtomicU64>,
+    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
+    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
+    ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
+) {
     let mut engine = match ZenonEngine::open_with_namespace_limits(
         env,
         &cfg.data_dir,
@@ -330,6 +426,7 @@ pub(crate) fn run_writer_core(
             bound_client_addr,
             topology_watch,
             Arc::clone(&local_raft_view),
+            open_raft_env,
         ) {
             Ok(c) => Some(c),
             Err(e) => {

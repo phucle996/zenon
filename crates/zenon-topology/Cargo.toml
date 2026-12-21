@@ -15,6 +15,7 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+io-uring = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]

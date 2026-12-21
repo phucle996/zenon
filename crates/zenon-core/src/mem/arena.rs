@@ -2,7 +2,7 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
-use crate::ids::{SECTOR_SIZE, align_up};
+use crate::{SECTOR_SIZE, align_up};
 
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
