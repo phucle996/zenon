@@ -4,7 +4,9 @@ use zenon_core::{
 };
 
 use crate::ast::JoinType;
-use crate::ir::{BoundExpr, PhysicalPlan, WriteCteStepKind, ZoneOp, sql_fingerprint_hash};
+use crate::ir::{
+    BoundExpr, JoinSink, PhysicalPlan, WriteCteStepKind, ZoneOp, sql_fingerprint_hash,
+};
 use crate::planner::{CatalogProvider, plan_sql};
 use crate::scatter::CHUNK_MAX_BYTES;
 
@@ -60,10 +62,14 @@ pub enum OpCode {
     CoLocatedJoin {
         join_type: JoinType,
         key_count: u16,
+        sink: JoinSink,
+        output_swapped: bool,
     },
     HashJoin {
         join_type: JoinType,
         key_count: u16,
+        sink: JoinSink,
+        output_swapped: bool,
     },
     Sort {
         key_count: u16,
@@ -311,11 +317,12 @@ fn plan_can_stream(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::Filter { input, .. }
         | PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Limit { input, .. } => plan_can_stream(input),
+        PhysicalPlan::HashJoin { sink, .. } | PhysicalPlan::CoLocatedJoin { sink, .. } => {
+            *sink == JoinSink::StreamChunks
+        }
         PhysicalPlan::HashAggregate { .. }
         | PhysicalPlan::Sort { .. }
         | PhysicalPlan::Distinct { .. }
-        | PhysicalPlan::HashJoin { .. }
-        | PhysicalPlan::CoLocatedJoin { .. }
         | PhysicalPlan::WithCte { .. }
         | PhysicalPlan::DmlInsert { .. }
         | PhysicalPlan::DmlUpdate { .. }
@@ -601,6 +608,8 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
             join_type,
             left_keys,
             on_filter,
+            sink,
+            output_swapped,
             ..
         } => {
             emit_query_ops(left, ops);
@@ -608,6 +617,8 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
             ops.push(OpCode::CoLocatedJoin {
                 join_type: *join_type,
                 key_count: left_keys.len() as u16,
+                sink: *sink,
+                output_swapped: *output_swapped,
             });
             if on_filter.is_some() {
                 ops.push(OpCode::FilterExpr);
@@ -619,6 +630,8 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
             join_type,
             left_keys,
             on_filter,
+            sink,
+            output_swapped,
             ..
         } => {
             emit_query_ops(left, ops);
@@ -626,6 +639,8 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
             ops.push(OpCode::HashJoin {
                 join_type: *join_type,
                 key_count: left_keys.len() as u16,
+                sink: *sink,
+                output_swapped: *output_swapped,
             });
             if on_filter.is_some() {
                 ops.push(OpCode::FilterExpr);

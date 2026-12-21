@@ -1,10 +1,8 @@
-use ahash::RandomState;
-use hashbrown::HashMap;
 use zenon_core::{
     BloomFilter64, BucketId, IndexId, Result, TableId, TableSchema, VECTOR_BATCH_SIZE, Value,
     ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
 };
-use zenon_planner::{BinOpAst, BoundExpr, JoinType, PhysicalPlan, ZoneOp, ZonePredicate};
+use zenon_planner::{BinOpAst, BoundExpr, ZoneOp, ZonePredicate};
 
 use crate::batch::{ColumnVector, VectorBatch};
 use crate::simd::{
@@ -12,9 +10,7 @@ use crate::simd::{
     simd_filter_lt_i64,
 };
 
-use super::{
-    ExecCtx, QueryBackend, coerce_value, eval_expr, eval_pred, eval_projection, exec_read_plan,
-};
+use super::{ExecCtx, QueryBackend, coerce_value, eval_expr, eval_pred, eval_projection};
 
 pub trait BatchCursor {
     fn next_batch(&mut self) -> Result<Option<VectorBatch>>;
@@ -140,15 +136,6 @@ pub(super) struct TableScanArgs<'a> {
     pub(super) projection: &'a [BoundExpr],
 }
 
-pub(super) struct HashJoinArgs<'a> {
-    pub(super) left: &'a PhysicalPlan,
-    pub(super) right: &'a PhysicalPlan,
-    pub(super) join_type: JoinType,
-    pub(super) left_keys: &'a [BoundExpr],
-    pub(super) right_keys: &'a [BoundExpr],
-    pub(super) on_filter: Option<&'a BoundExpr>,
-}
-
 pub(super) fn exec_index_lookup<B: QueryBackend>(
     backend: &B,
     args: IndexLookupArgs<'_>,
@@ -262,129 +249,6 @@ pub(super) fn exec_cte_scan(
         )?);
     }
     Ok(out)
-}
-
-pub(super) fn exec_hash_join<B: QueryBackend>(
-    backend: &B,
-    args: HashJoinArgs<'_>,
-    params: &[Value],
-    ctx: &mut ExecCtx,
-) -> Result<Vec<Vec<Value>>> {
-    let HashJoinArgs {
-        left,
-        right,
-        join_type,
-        left_keys,
-        right_keys,
-        on_filter,
-    } = args;
-    let left_rows = exec_read_plan(backend, left, params, ctx)?;
-    let right_rows = exec_read_plan(backend, right, params, ctx)?;
-    let right_width = right.output_cols().len();
-
-    let mut out = Vec::new();
-    if left_keys.is_empty() {
-        for lr in &left_rows {
-            let mut matched = false;
-            for rr in &right_rows {
-                let mut combined = Vec::with_capacity(lr.len() + rr.len());
-                combined.extend_from_slice(lr);
-                combined.extend_from_slice(rr);
-                let ok = match on_filter {
-                    Some(f) => eval_pred(f, &combined, params)?,
-                    None => true,
-                };
-                if ok {
-                    out.push(combined);
-                    matched = true;
-                }
-            }
-            if !matched && join_type == JoinType::Left {
-                let mut combined = Vec::with_capacity(lr.len() + right_width);
-                combined.extend_from_slice(lr);
-                combined.resize(lr.len() + right_width, Value::Null);
-                out.push(combined);
-            }
-        }
-        return Ok(out);
-    }
-
-    let mut ht: HashMap<Vec<u8>, Vec<usize>, RandomState> =
-        HashMap::with_capacity_and_hasher(right_rows.len(), RandomState::default());
-    let mut key_vals = Vec::with_capacity(right_keys.len());
-    let mut key_buf = Vec::new();
-
-    for (ri, rr) in right_rows.iter().enumerate() {
-        key_vals.clear();
-        let mut any_null = false;
-        for rk in right_keys {
-            let v = eval_expr(rk, rr, params)?;
-            if v.is_null() {
-                any_null = true;
-                break;
-            }
-            key_vals.push(normalize_join_key(v));
-        }
-        if any_null {
-            continue;
-        }
-        key_buf.clear();
-        encode_key_into(&key_vals, &mut key_buf);
-        ht.entry(key_buf.clone()).or_default().push(ri);
-    }
-
-    for (idx, lr) in left_rows.iter().enumerate() {
-        key_vals.clear();
-        let mut any_null = false;
-        for lk in left_keys {
-            let v = eval_expr(lk, lr, params)?;
-            if v.is_null() {
-                any_null = true;
-                break;
-            }
-            key_vals.push(normalize_join_key(v));
-        }
-        let mut matched = false;
-        if !any_null {
-            key_buf.clear();
-            encode_key_into(&key_vals, &mut key_buf);
-            if let Some(matches) = ht.get(&key_buf) {
-                for &ri in matches {
-                    let rr = &right_rows[ri];
-                    let mut combined = Vec::with_capacity(lr.len() + rr.len());
-                    combined.extend_from_slice(lr);
-                    combined.extend_from_slice(rr);
-                    let ok = match on_filter {
-                        Some(f) => eval_pred(f, &combined, params)?,
-                        None => true,
-                    };
-                    if ok {
-                        out.push(combined);
-                        matched = true;
-                    }
-                }
-            }
-        }
-        if !matched && join_type == JoinType::Left {
-            let mut combined = Vec::with_capacity(lr.len() + right_width);
-            combined.extend_from_slice(lr);
-            combined.resize(lr.len() + right_width, Value::Null);
-            out.push(combined);
-        }
-        if (idx + 1) % VECTOR_BATCH_SIZE == 0 {
-            ctx.batches_yielded += 1;
-            backend.cooperative_yield();
-        }
-    }
-
-    Ok(out)
-}
-
-fn normalize_join_key(v: Value) -> Value {
-    match v {
-        Value::Int32(n) => Value::Int64(n as i64),
-        other => other,
-    }
 }
 
 fn eval_bucket_prune(

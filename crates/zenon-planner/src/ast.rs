@@ -294,6 +294,9 @@ pub struct CteDef {
 pub enum JoinType {
     Inner,
     Left,
+    Right,
+    Semi,
+    Anti,
 }
 
 #[derive(Debug, Clone, PartialEq)]

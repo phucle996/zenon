@@ -1,6 +1,7 @@
 mod agg;
 mod dml;
 mod eval;
+pub mod join;
 mod scan;
 mod wcte;
 
@@ -344,6 +345,9 @@ fn exec_read_plan<B: QueryBackend>(
             left_keys,
             right_keys,
             on_filter,
+            sink,
+            output_swapped,
+            limit_hint,
             ..
         }
         | PhysicalPlan::CoLocatedJoin {
@@ -353,16 +357,23 @@ fn exec_read_plan<B: QueryBackend>(
             left_keys,
             right_keys,
             on_filter,
+            sink,
+            output_swapped,
+            limit_hint,
             ..
-        } => scan::exec_hash_join(
+        } => join::exec_flat_hash_join(
             backend,
-            scan::HashJoinArgs {
+            join::FlatJoinArgs {
                 left,
                 right,
                 join_type: *join_type,
                 left_keys,
                 right_keys,
                 on_filter: on_filter.as_ref(),
+                sink: *sink,
+                output_swapped: *output_swapped,
+                limit_hint: *limit_hint,
+                max_build_bytes: join::flat_table::DEFAULT_MAX_JOIN_BUILD_BYTES,
             },
             params,
             ctx,

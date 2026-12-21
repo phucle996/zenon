@@ -1,0 +1,706 @@
+use zenon_core::{ColType, Value, bootstrap_probe};
+
+pub const FLAT_CHUNK_TARGET_BYTES: usize = 32 * 1024;
+pub const DEFAULT_MAX_JOIN_BUILD_BYTES: usize = 64 * 1024 * 1024;
+pub const EMPTY_ROW_IDX: u32 = u32::MAX;
+
+#[inline]
+pub fn l2_join_batch_rows(row_width_bytes: usize) -> usize {
+    let l2_bytes = bootstrap_probe()
+        .map(|p| (p.cpu.l2_kib as usize) * 1024)
+        .unwrap_or(512 * 1024);
+    let l2_budget = (l2_bytes / 4).clamp(64 * 1024, 256 * 1024);
+    let chunk_target = FLAT_CHUNK_TARGET_BYTES.min(l2_budget / 2);
+    (chunk_target / row_width_bytes.max(16)).clamp(256, 2048)
+}
+
+#[inline]
+pub fn estimate_row_width_bytes(types: &[ColType]) -> usize {
+    if types.is_empty() {
+        return 16;
+    }
+    let mut width = 0usize;
+    for &t in types {
+        width += match t {
+            ColType::Bool => 1,
+            ColType::Int32 => 4,
+            ColType::Int64 | ColType::Float64 | ColType::Timestamp => 8,
+            ColType::Uuid | ColType::Ulid => 16,
+            ColType::Text | ColType::Bytes | ColType::Jsonb => 24,
+        };
+    }
+    width.max(16)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarKind {
+    Text,
+    Bytes,
+    Jsonb,
+}
+
+#[derive(Debug, Clone)]
+pub enum FlatCol {
+    Bool {
+        vals: Vec<u8>,
+        nulls: Vec<u64>,
+    },
+    Int32 {
+        vals: Vec<i32>,
+        nulls: Vec<u64>,
+    },
+    Int64 {
+        vals: Vec<i64>,
+        nulls: Vec<u64>,
+    },
+    Float64 {
+        vals: Vec<f64>,
+        nulls: Vec<u64>,
+    },
+    Timestamp {
+        vals: Vec<i64>,
+        nulls: Vec<u64>,
+    },
+    Uuid {
+        vals: Vec<[u8; 16]>,
+        nulls: Vec<u64>,
+    },
+    Ulid {
+        vals: Vec<[u8; 16]>,
+        nulls: Vec<u64>,
+    },
+    VarBytes {
+        kind: VarKind,
+        data: Vec<u8>,
+        offsets: Vec<u32>,
+        nulls: Vec<u64>,
+    },
+}
+
+#[inline(always)]
+fn set_null_bit(nulls: &mut Vec<u64>, idx: usize, is_null: bool) {
+    let word = idx >> 6;
+    let bit = idx & 63;
+    if word >= nulls.len() {
+        nulls.resize(word + 1, 0);
+    }
+    if is_null {
+        nulls[word] |= 1u64 << bit;
+    } else {
+        nulls[word] &= !(1u64 << bit);
+    }
+}
+
+#[inline(always)]
+fn is_null_bit(nulls: &[u64], idx: usize) -> bool {
+    let word = idx >> 6;
+    match nulls.get(word) {
+        Some(&w) => (w >> (idx & 63)) & 1 != 0,
+        None => false,
+    }
+}
+
+impl FlatCol {
+    pub fn with_capacity(col_type: ColType, cap: usize) -> Self {
+        let null_words = cap.div_ceil(64);
+        match col_type {
+            ColType::Bool => Self::Bool {
+                vals: Vec::with_capacity(cap),
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Int32 => Self::Int32 {
+                vals: Vec::with_capacity(cap),
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Int64 => Self::Int64 {
+                vals: Vec::with_capacity(cap),
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Float64 => Self::Float64 {
+                vals: Vec::with_capacity(cap),
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Timestamp => Self::Timestamp {
+                vals: Vec::with_capacity(cap),
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Uuid => Self::Uuid {
+                vals: Vec::with_capacity(cap),
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Ulid => Self::Ulid {
+                vals: Vec::with_capacity(cap),
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Text => {
+                let mut offsets = Vec::with_capacity(cap + 1);
+                offsets.push(0);
+                Self::VarBytes {
+                    kind: VarKind::Text,
+                    data: Vec::with_capacity(cap.saturating_mul(16)),
+                    offsets,
+                    nulls: Vec::with_capacity(null_words),
+                }
+            }
+            ColType::Bytes => {
+                let mut offsets = Vec::with_capacity(cap + 1);
+                offsets.push(0);
+                Self::VarBytes {
+                    kind: VarKind::Bytes,
+                    data: Vec::with_capacity(cap.saturating_mul(16)),
+                    offsets,
+                    nulls: Vec::with_capacity(null_words),
+                }
+            }
+            ColType::Jsonb => {
+                let mut offsets = Vec::with_capacity(cap + 1);
+                offsets.push(0);
+                Self::VarBytes {
+                    kind: VarKind::Jsonb,
+                    data: Vec::with_capacity(cap.saturating_mul(16)),
+                    offsets,
+                    nulls: Vec::with_capacity(null_words),
+                }
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match self {
+            Self::Bool { vals, nulls } => {
+                vals.clear();
+                nulls.clear();
+            }
+            Self::Int32 { vals, nulls } => {
+                vals.clear();
+                nulls.clear();
+            }
+            Self::Int64 { vals, nulls } | Self::Timestamp { vals, nulls } => {
+                vals.clear();
+                nulls.clear();
+            }
+            Self::Float64 { vals, nulls } => {
+                vals.clear();
+                nulls.clear();
+            }
+            Self::Uuid { vals, nulls } | Self::Ulid { vals, nulls } => {
+                vals.clear();
+                nulls.clear();
+            }
+            Self::VarBytes {
+                data,
+                offsets,
+                nulls,
+                ..
+            } => {
+                data.clear();
+                offsets.clear();
+                offsets.push(0);
+                nulls.clear();
+            }
+        }
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Bool { vals, nulls } => vals.capacity() + nulls.capacity() * 8,
+            Self::Int32 { vals, nulls } => vals.capacity() * 4 + nulls.capacity() * 8,
+            Self::Int64 { vals, nulls } | Self::Timestamp { vals, nulls } => {
+                vals.capacity() * 8 + nulls.capacity() * 8
+            }
+            Self::Float64 { vals, nulls } => vals.capacity() * 8 + nulls.capacity() * 8,
+            Self::Uuid { vals, nulls } | Self::Ulid { vals, nulls } => {
+                vals.capacity() * 16 + nulls.capacity() * 8
+            }
+            Self::VarBytes {
+                data,
+                offsets,
+                nulls,
+                ..
+            } => data.capacity() + offsets.capacity() * 4 + nulls.capacity() * 8,
+        }
+    }
+
+    pub fn push_null(&mut self) {
+        match self {
+            Self::Bool { vals, nulls } => {
+                let idx = vals.len();
+                vals.push(0);
+                set_null_bit(nulls, idx, true);
+            }
+            Self::Int32 { vals, nulls } => {
+                let idx = vals.len();
+                vals.push(0);
+                set_null_bit(nulls, idx, true);
+            }
+            Self::Int64 { vals, nulls } | Self::Timestamp { vals, nulls } => {
+                let idx = vals.len();
+                vals.push(0);
+                set_null_bit(nulls, idx, true);
+            }
+            Self::Float64 { vals, nulls } => {
+                let idx = vals.len();
+                vals.push(0.0);
+                set_null_bit(nulls, idx, true);
+            }
+            Self::Uuid { vals, nulls } | Self::Ulid { vals, nulls } => {
+                let idx = vals.len();
+                vals.push([0u8; 16]);
+                set_null_bit(nulls, idx, true);
+            }
+            Self::VarBytes {
+                data,
+                offsets,
+                nulls,
+                ..
+            } => {
+                let idx = offsets.len() - 1;
+                offsets.push(data.len() as u32);
+                set_null_bit(nulls, idx, true);
+            }
+        }
+    }
+
+    pub fn push_value(&mut self, val: &Value) {
+        if matches!(val, Value::Null) {
+            self.push_null();
+            return;
+        }
+        match (self, val) {
+            (Self::Bool { vals, nulls }, Value::Bool(b)) => {
+                let idx = vals.len();
+                vals.push(u8::from(*b));
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Int32 { vals, nulls }, Value::Int32(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Int32 { vals, nulls }, Value::Int64(v)) => {
+                let idx = vals.len();
+                vals.push(*v as i32);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Int64 { vals, nulls }, Value::Int64(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Int64 { vals, nulls }, Value::Int32(v)) => {
+                let idx = vals.len();
+                vals.push(*v as i64);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Int64 { vals, nulls }, Value::Timestamp(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Float64 { vals, nulls }, Value::Float64(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Float64 { vals, nulls }, Value::Int64(v)) => {
+                let idx = vals.len();
+                vals.push(*v as f64);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Float64 { vals, nulls }, Value::Int32(v)) => {
+                let idx = vals.len();
+                vals.push(*v as f64);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Timestamp { vals, nulls }, Value::Timestamp(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Timestamp { vals, nulls }, Value::Int64(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Uuid { vals, nulls }, Value::Uuid(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Ulid { vals, nulls }, Value::Ulid(v)) => {
+                let idx = vals.len();
+                vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (
+                Self::VarBytes {
+                    data,
+                    offsets,
+                    nulls,
+                    ..
+                },
+                Value::Text(s),
+            ) => {
+                let idx = offsets.len() - 1;
+                data.extend_from_slice(s.as_bytes());
+                offsets.push(data.len() as u32);
+                set_null_bit(nulls, idx, false);
+            }
+            (
+                Self::VarBytes {
+                    data,
+                    offsets,
+                    nulls,
+                    ..
+                },
+                Value::Bytes(b) | Value::Jsonb(b),
+            ) => {
+                let idx = offsets.len() - 1;
+                data.extend_from_slice(b);
+                offsets.push(data.len() as u32);
+                set_null_bit(nulls, idx, false);
+            }
+            (col, _) => col.push_null(),
+        }
+    }
+
+    pub fn copy_from(&mut self, src: &FlatCol, src_idx: usize) {
+        if src_idx == EMPTY_ROW_IDX as usize {
+            self.push_null();
+            return;
+        }
+        match (self, src) {
+            (
+                Self::Bool { vals, nulls },
+                Self::Bool {
+                    vals: svals,
+                    nulls: snulls,
+                },
+            ) => {
+                let dst = vals.len();
+                let is_null = is_null_bit(snulls, src_idx);
+                vals.push(if is_null { 0 } else { svals[src_idx] });
+                set_null_bit(nulls, dst, is_null);
+            }
+            (
+                Self::Int32 { vals, nulls },
+                Self::Int32 {
+                    vals: svals,
+                    nulls: snulls,
+                },
+            ) => {
+                let dst = vals.len();
+                let is_null = is_null_bit(snulls, src_idx);
+                vals.push(if is_null { 0 } else { svals[src_idx] });
+                set_null_bit(nulls, dst, is_null);
+            }
+            (
+                Self::Int64 { vals, nulls },
+                Self::Int64 {
+                    vals: svals,
+                    nulls: snulls,
+                },
+            )
+            | (
+                Self::Timestamp { vals, nulls },
+                Self::Timestamp {
+                    vals: svals,
+                    nulls: snulls,
+                },
+            ) => {
+                let dst = vals.len();
+                let is_null = is_null_bit(snulls, src_idx);
+                vals.push(if is_null { 0 } else { svals[src_idx] });
+                set_null_bit(nulls, dst, is_null);
+            }
+            (
+                Self::Float64 { vals, nulls },
+                Self::Float64 {
+                    vals: svals,
+                    nulls: snulls,
+                },
+            ) => {
+                let dst = vals.len();
+                let is_null = is_null_bit(snulls, src_idx);
+                vals.push(if is_null { 0.0 } else { svals[src_idx] });
+                set_null_bit(nulls, dst, is_null);
+            }
+            (
+                Self::Uuid { vals, nulls },
+                Self::Uuid {
+                    vals: svals,
+                    nulls: snulls,
+                },
+            )
+            | (
+                Self::Ulid { vals, nulls },
+                Self::Ulid {
+                    vals: svals,
+                    nulls: snulls,
+                },
+            ) => {
+                let dst = vals.len();
+                let is_null = is_null_bit(snulls, src_idx);
+                vals.push(if is_null { [0u8; 16] } else { svals[src_idx] });
+                set_null_bit(nulls, dst, is_null);
+            }
+            (
+                Self::VarBytes {
+                    data,
+                    offsets,
+                    nulls,
+                    ..
+                },
+                Self::VarBytes {
+                    data: sdata,
+                    offsets: soffsets,
+                    nulls: snulls,
+                    ..
+                },
+            ) => {
+                let dst = offsets.len() - 1;
+                let is_null = is_null_bit(snulls, src_idx);
+                if !is_null {
+                    let start = soffsets[src_idx] as usize;
+                    let end = soffsets[src_idx + 1] as usize;
+                    data.extend_from_slice(&sdata[start..end]);
+                }
+                offsets.push(data.len() as u32);
+                set_null_bit(nulls, dst, is_null);
+            }
+            (dst, _) => dst.push_null(),
+        }
+    }
+
+    pub fn get_value(&self, idx: usize) -> Value {
+        match self {
+            Self::Bool { vals, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Bool(vals[idx] != 0)
+                }
+            }
+            Self::Int32 { vals, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Int32(vals[idx])
+                }
+            }
+            Self::Int64 { vals, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Int64(vals[idx])
+                }
+            }
+            Self::Float64 { vals, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Float64(vals[idx])
+                }
+            }
+            Self::Timestamp { vals, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Timestamp(vals[idx])
+                }
+            }
+            Self::Uuid { vals, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Uuid(vals[idx])
+                }
+            }
+            Self::Ulid { vals, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Ulid(vals[idx])
+                }
+            }
+            Self::VarBytes {
+                kind,
+                data,
+                offsets,
+                nulls,
+            } => {
+                if is_null_bit(nulls, idx) {
+                    return Value::Null;
+                }
+                let start = offsets[idx] as usize;
+                let end = offsets[idx + 1] as usize;
+                let slice = &data[start..end];
+                match kind {
+                    VarKind::Text => Value::Text(String::from_utf8_lossy(slice).into_owned()),
+                    VarKind::Bytes => Value::Bytes(slice.to_vec()),
+                    VarKind::Jsonb => Value::Jsonb(slice.to_vec()),
+                }
+            }
+        }
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone)]
+pub struct FlatTableBuffer {
+    pub cols: Vec<FlatCol>,
+    pub col_types: Vec<ColType>,
+    pub row_count: usize,
+}
+
+impl FlatTableBuffer {
+    pub fn with_schema(types: &[ColType], capacity: usize) -> Self {
+        let cols = types
+            .iter()
+            .map(|&t| FlatCol::with_capacity(t, capacity))
+            .collect();
+        Self {
+            cols,
+            col_types: types.to_vec(),
+            row_count: 0,
+        }
+    }
+
+    pub fn from_rows(types: &[ColType], rows: &[Vec<Value>]) -> Self {
+        let mut buf = Self::with_schema(types, rows.len());
+        for row in rows {
+            buf.push_row(row);
+        }
+        buf
+    }
+
+    pub fn from_rows_resolved(declared: &[ColType], rows: &[Vec<Value>]) -> Self {
+        let types = resolve_col_types(declared, rows);
+        Self::from_rows(&types, rows)
+    }
+
+    pub fn clear(&mut self) {
+        for col in &mut self.cols {
+            col.clear();
+        }
+        self.row_count = 0;
+    }
+
+    pub fn push_row(&mut self, row: &[Value]) {
+        for (i, col) in self.cols.iter_mut().enumerate() {
+            match row.get(i) {
+                Some(v) => col.push_value(v),
+                None => col.push_null(),
+            }
+        }
+        self.row_count += 1;
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        self.cols.iter().map(FlatCol::estimated_bytes).sum()
+    }
+
+    pub fn get_row(&self, idx: usize, dst: &mut Vec<Value>) {
+        dst.clear();
+        dst.reserve(self.cols.len());
+        for col in &self.cols {
+            dst.push(col.get_value(idx));
+        }
+    }
+
+    pub fn gather_pairs_into(
+        &mut self,
+        probe: &FlatTableBuffer,
+        build: &FlatTableBuffer,
+        probe_idxs: &[u32],
+        build_idxs: &[u32],
+        emit_build_first: bool,
+        semi_only: bool,
+    ) {
+        let n = probe_idxs.len().min(build_idxs.len());
+        if semi_only {
+            for c in 0..probe.cols.len() {
+                let dst = &mut self.cols[c];
+                let src = &probe.cols[c];
+                for &pi in &probe_idxs[..n] {
+                    dst.copy_from(src, pi as usize);
+                }
+            }
+            self.row_count += n;
+            return;
+        }
+
+        let probe_w = probe.cols.len();
+        let build_w = build.cols.len();
+        if emit_build_first {
+            for c in 0..build_w {
+                let dst = &mut self.cols[c];
+                let src = &build.cols[c];
+                for &bi in &build_idxs[..n] {
+                    dst.copy_from(src, bi as usize);
+                }
+            }
+            for c in 0..probe_w {
+                let dst = &mut self.cols[build_w + c];
+                let src = &probe.cols[c];
+                for &pi in &probe_idxs[..n] {
+                    dst.copy_from(src, pi as usize);
+                }
+            }
+        } else {
+            for c in 0..probe_w {
+                let dst = &mut self.cols[c];
+                let src = &probe.cols[c];
+                for &pi in &probe_idxs[..n] {
+                    dst.copy_from(src, pi as usize);
+                }
+            }
+            for c in 0..build_w {
+                let dst = &mut self.cols[probe_w + c];
+                let src = &build.cols[c];
+                for &bi in &build_idxs[..n] {
+                    dst.copy_from(src, bi as usize);
+                }
+            }
+        }
+        self.row_count += n;
+    }
+
+    pub fn drain_to_rows(&mut self, out: &mut Vec<Vec<Value>>) {
+        let width = self.cols.len();
+        out.reserve(self.row_count);
+        for r in 0..self.row_count {
+            let mut row = Vec::with_capacity(width);
+            for col in &self.cols {
+                row.push(col.get_value(r));
+            }
+            out.push(row);
+        }
+        self.clear();
+    }
+}
+
+pub fn resolve_col_types(declared: &[ColType], rows: &[Vec<Value>]) -> Vec<ColType> {
+    let mut types = declared.to_vec();
+    for (ci, t) in types.iter_mut().enumerate() {
+        for row in rows {
+            if let Some(v) = row.get(ci) {
+                match v {
+                    Value::Null => continue,
+                    Value::Bool(_) => *t = ColType::Bool,
+                    Value::Int32(_) => *t = ColType::Int32,
+                    Value::Int64(_) => *t = ColType::Int64,
+                    Value::Float64(_) => *t = ColType::Float64,
+                    Value::Text(_) => *t = ColType::Text,
+                    Value::Bytes(_) => *t = ColType::Bytes,
+                    Value::Timestamp(_) => *t = ColType::Timestamp,
+                    Value::Uuid(_) => *t = ColType::Uuid,
+                    Value::Jsonb(_) => *t = ColType::Jsonb,
+                    Value::Ulid(_) => *t = ColType::Ulid,
+                }
+                break;
+            }
+        }
+    }
+    types
+}

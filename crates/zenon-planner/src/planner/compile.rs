@@ -1,7 +1,9 @@
 use zenon_core::{ColType, IndexKind, Result, TableSchema, ZenonError};
 
-use crate::ast::{AggFuncAst, BinOpAst, CteBody, Expr, QueryStmt, SelectItem};
-use crate::ir::{BoundExpr, CtePlan, OutputCol, PhysicalPlan, PreAggSpec, SortKey, ZonePredicate};
+use crate::ast::{AggFuncAst, BinOpAst, CteBody, Expr, JoinType, QueryStmt, SelectItem};
+use crate::ir::{
+    BoundExpr, CtePlan, JoinSink, OutputCol, PhysicalPlan, PreAggSpec, SortKey, ZonePredicate,
+};
 
 use super::CatalogProvider;
 use super::expr::{
@@ -252,11 +254,13 @@ pub(super) fn plan_query<C: CatalogProvider>(
         Ok(main_plan)
     } else {
         let output_cols = main_plan.output_cols().to_vec();
-        Ok(PhysicalPlan::WithCte {
+        let mut plan = PhysicalPlan::WithCte {
             ctes: own_ctes,
             main: Box::new(main_plan),
             output_cols,
-        })
+        };
+        assign_join_sinks(&mut plan, JoinSink::StreamChunks, None);
+        Ok(plan)
     }
 }
 
@@ -440,24 +444,62 @@ fn plan_query_body<C: CatalogProvider>(
         let (_, join_out) = combined_scope.identity_projection();
         let on_filter = combine_conjuncts(residual_on);
 
-        base_plan = if is_colocated(left_base_schema, right_schema, &left_keys, &right_keys) {
-            PhysicalPlan::CoLocatedJoin {
-                left: Box::new(base_plan),
-                right: Box::new(right_plan),
-                join_type: join.join_type,
+        let (
+            join_left,
+            join_right,
+            join_type,
+            join_left_keys,
+            join_right_keys,
+            output_swapped,
+            colocated,
+        ) = if join.join_type == JoinType::Right {
+            let coloc = is_colocated(right_schema, left_base_schema, &right_keys, &left_keys);
+            (
+                right_plan,
+                base_plan,
+                JoinType::Left,
+                right_keys,
+                left_keys,
+                true,
+                coloc,
+            )
+        } else {
+            let coloc = is_colocated(left_base_schema, right_schema, &left_keys, &right_keys);
+            (
+                base_plan,
+                right_plan,
+                join.join_type,
                 left_keys,
                 right_keys,
+                false,
+                coloc,
+            )
+        };
+
+        base_plan = if colocated {
+            PhysicalPlan::CoLocatedJoin {
+                left: Box::new(join_left),
+                right: Box::new(join_right),
+                join_type,
+                left_keys: join_left_keys,
+                right_keys: join_right_keys,
                 on_filter,
+                sink: JoinSink::OrderedMaterialize,
+                output_swapped,
+                limit_hint: None,
                 output_cols: join_out,
             }
         } else {
             PhysicalPlan::HashJoin {
-                left: Box::new(base_plan),
-                right: Box::new(right_plan),
-                join_type: join.join_type,
-                left_keys,
-                right_keys,
+                left: Box::new(join_left),
+                right: Box::new(join_right),
+                join_type,
+                left_keys: join_left_keys,
+                right_keys: join_right_keys,
                 on_filter,
+                sink: JoinSink::OrderedMaterialize,
+                output_swapped,
+                limit_hint: None,
                 output_cols: join_out,
             }
         };
@@ -665,5 +707,67 @@ fn plan_query_body<C: CatalogProvider>(
         };
     }
 
+    assign_join_sinks(&mut plan, JoinSink::StreamChunks, None);
+
     Ok(plan)
+}
+
+fn assign_join_sinks(plan: &mut PhysicalPlan, parent_sink: JoinSink, parent_limit: Option<usize>) {
+    match plan {
+        PhysicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => {
+            if *offset > 0 {
+                assign_join_sinks(input, JoinSink::OrderedMaterialize, None);
+            } else {
+                assign_join_sinks(input, parent_sink, *limit);
+            }
+        }
+        PhysicalPlan::Sort { input, .. } | PhysicalPlan::Distinct { input } => {
+            assign_join_sinks(input, JoinSink::OrderedMaterialize, None);
+        }
+        PhysicalPlan::HashAggregate { input, .. } => {
+            assign_join_sinks(input, JoinSink::Aggregate, None);
+        }
+        PhysicalPlan::Filter { input, .. } => {
+            assign_join_sinks(input, parent_sink, None);
+        }
+        PhysicalPlan::Project { input, .. } => {
+            assign_join_sinks(input, parent_sink, parent_limit);
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            on_filter,
+            sink,
+            limit_hint,
+            ..
+        }
+        | PhysicalPlan::CoLocatedJoin {
+            left,
+            right,
+            on_filter,
+            sink,
+            limit_hint,
+            ..
+        } => {
+            *sink = parent_sink;
+            *limit_hint = if on_filter.is_none() && parent_sink == JoinSink::StreamChunks {
+                parent_limit
+            } else {
+                None
+            };
+            assign_join_sinks(left, JoinSink::OrderedMaterialize, None);
+            assign_join_sinks(right, JoinSink::OrderedMaterialize, None);
+        }
+        PhysicalPlan::WithCte { ctes, main, .. } => {
+            for cte in ctes {
+                assign_join_sinks(&mut cte.plan, JoinSink::OrderedMaterialize, None);
+            }
+            assign_join_sinks(main, parent_sink, parent_limit);
+        }
+        _ => {}
+    }
 }

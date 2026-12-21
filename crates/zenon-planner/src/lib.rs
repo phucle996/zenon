@@ -15,10 +15,10 @@ pub use ast::{
     SelectItem, Statement, TableRef, UnaryOpAst, UpdateStmt,
 };
 pub use ir::{
-    AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CteGuard, CtePlan, DdlPlan, OutputCol,
-    ParamIdx, PhysicalPlan, PlanCache, PreAggSpec, ScalarFuncKind, SortKey, TxControlPlan,
-    WriteCteFinal, WriteCtePipeline, WriteCteStep, WriteCteStepKind, ZoneOp, ZonePredicate,
-    format_explain, normalize_sql_fingerprint, sql_fingerprint_hash, value_col_type,
+    AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CteGuard, CtePlan, DdlPlan, JoinSink,
+    OutputCol, ParamIdx, PhysicalPlan, PlanCache, PreAggSpec, ScalarFuncKind, SortKey,
+    TxControlPlan, WriteCteFinal, WriteCtePipeline, WriteCteStep, WriteCteStepKind, ZoneOp,
+    ZonePredicate, format_explain, normalize_sql_fingerprint, sql_fingerprint_hash, value_col_type,
 };
 pub use lexer::{Keyword, Token, TokenKind, lookup_keyword, tokenize};
 pub use parser::{parse_multi, parse_sql};

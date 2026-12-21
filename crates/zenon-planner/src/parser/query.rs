@@ -312,6 +312,10 @@ impl Parser {
                     let _ = self.consume_kw(Keyword::Outer);
                     self.expect_kw(Keyword::Join)?;
                     JoinType::Left
+                } else if self.consume_kw(Keyword::Right) {
+                    let _ = self.consume_kw(Keyword::Outer);
+                    self.expect_kw(Keyword::Join)?;
+                    JoinType::Right
                 } else if self.consume_kw(Keyword::Join) {
                     JoinType::Inner
                 } else {

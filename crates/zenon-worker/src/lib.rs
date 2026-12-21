@@ -22,6 +22,12 @@ pub use chunk::{
     decode_chunk_frame, encode_chunk_frame,
 };
 pub use coordinator::{MaintenanceReport, PreEncodedPutRow, TxManager};
+pub use exec::join::hash_table::{
+    EMPTY_SLOT, FlatHashBuildI64, FlatHashProbeBytes, FlatHashProbeI64, FlatJoinBuildArena,
+    PROBE_MODE_ANTI, PROBE_MODE_INNER, PROBE_MODE_LEFT, PROBE_MODE_SEMI, hash_join_keys_i64_asm,
+    probe_flat_hash_i64_l2_asm,
+};
+pub use exec::join::{flat_table, hash_table};
 pub use exec::{
     BatchCursor, EvaluatedZonePred, ExecResult, InsertOutcome, QueryBackend, TxExecResult,
     coerce_value, eval_expr, execute_plan, execute_program,

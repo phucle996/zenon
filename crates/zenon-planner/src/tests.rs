@@ -1570,3 +1570,210 @@ fn plan_wcte_micro_cache() {
         BoundExpr::Literal(Value::Text("alert".into()))
     );
 }
+
+#[test]
+fn right_join_normalizes_to_left() {
+    let cat = make_catalog();
+
+    let p = plan_sql(
+        &cat,
+        "SELECT u.id, o.amount FROM users u RIGHT OUTER JOIN orders o ON u.id = o.user_id AND o.amount > 10",
+    )
+    .unwrap();
+    let PhysicalPlan::Project { input, .. } = &p else {
+        panic!("expected Project, got {p:?}");
+    };
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        join_type,
+        left_keys,
+        right_keys,
+        on_filter,
+        output_swapped,
+        output_cols,
+        ..
+    } = input.as_ref()
+    else {
+        panic!("expected HashJoin, got {input:?}");
+    };
+    assert_eq!(*join_type, JoinType::Left);
+    assert!(*output_swapped);
+    assert!(matches!(
+        left.as_ref(),
+        PhysicalPlan::ParallelTableScan {
+            table_id: TableId(2),
+            ..
+        }
+    ));
+    assert!(matches!(
+        right.as_ref(),
+        PhysicalPlan::ParallelTableScan {
+            table_id: TableId(1),
+            ..
+        }
+    ));
+    assert_eq!(
+        left_keys,
+        &[BoundExpr::Col {
+            idx: 2,
+            col_type: ColType::Int64,
+        }]
+    );
+    assert_eq!(
+        right_keys,
+        &[BoundExpr::Col {
+            idx: 0,
+            col_type: ColType::Int64,
+        }]
+    );
+    assert!(matches!(
+        on_filter,
+        Some(BoundExpr::Binary {
+            op: BinOpAst::Gt,
+            left,
+            ..
+        }) if matches!(left.as_ref(), BoundExpr::Col { idx: 8, .. })
+    ));
+    assert_eq!(output_cols.len(), 9);
+    assert_eq!(output_cols[0].name, "id");
+    assert_eq!(output_cols[5].name, "order_id");
+    assert!(
+        format_explain(&p)
+            .iter()
+            .any(|l| l.contains("swapped=true"))
+    );
+
+    let coloc = plan_sql(
+        &cat,
+        "SELECT u.id, o.amount FROM users u RIGHT JOIN orders o ON u.tenant_id = o.tenant_id",
+    )
+    .unwrap();
+    assert!(matches!(
+        coloc,
+        PhysicalPlan::Project { input, .. } if matches!(
+            input.as_ref(),
+            PhysicalPlan::CoLocatedJoin {
+                join_type: JoinType::Left,
+                output_swapped: true,
+                ..
+            }
+        )
+    ));
+}
+
+#[test]
+fn join_sink_classification() {
+    let cat = make_catalog();
+
+    fn unwrap_join(plan: &PhysicalPlan) -> (JoinSink, Option<usize>) {
+        match plan {
+            PhysicalPlan::HashJoin {
+                sink, limit_hint, ..
+            }
+            | PhysicalPlan::CoLocatedJoin {
+                sink, limit_hint, ..
+            } => (*sink, *limit_hint),
+            PhysicalPlan::Limit { input, .. }
+            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::Distinct { input }
+            | PhysicalPlan::HashAggregate { input, .. }
+            | PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Project { input, .. } => unwrap_join(input),
+            other => panic!("expected join under {other:?}"),
+        }
+    }
+
+    let lim = compile_sql(
+        &cat,
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id LIMIT 10",
+    )
+    .unwrap();
+    assert_eq!(unwrap_join(&lim.plan), (JoinSink::StreamChunks, Some(10)));
+    assert!(lim.can_stream_chunks);
+    assert!(
+        format_explain(&lim.plan)
+            .iter()
+            .any(|l| { l.contains("sink=StreamChunks") && l.contains("limit=10") })
+    );
+
+    let on_filt = compile_sql(
+        &cat,
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id AND o.amount > 5 LIMIT 10",
+    )
+    .unwrap();
+    assert_eq!(unwrap_join(&on_filt.plan), (JoinSink::StreamChunks, None));
+    assert!(on_filt.can_stream_chunks);
+
+    let where_filt = compile_sql(
+        &cat,
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id WHERE o.amount > 5 LIMIT 10",
+    )
+    .unwrap();
+    assert_eq!(
+        unwrap_join(&where_filt.plan),
+        (JoinSink::StreamChunks, None)
+    );
+    assert!(where_filt.can_stream_chunks);
+
+    let agg = compile_sql(
+        &cat,
+        "SELECT COUNT(*) FROM users u INNER JOIN orders o ON u.id = o.user_id",
+    )
+    .unwrap();
+    assert_eq!(unwrap_join(&agg.plan), (JoinSink::Aggregate, None));
+    assert!(!agg.can_stream_chunks);
+
+    for sql in [
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id ORDER BY u.id LIMIT 10",
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id LIMIT 10 OFFSET 5",
+        "SELECT DISTINCT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id LIMIT 10",
+    ] {
+        let p = compile_sql(&cat, sql).unwrap();
+        assert_eq!(
+            unwrap_join(&p.plan),
+            (JoinSink::OrderedMaterialize, None),
+            "sql={sql}"
+        );
+        assert!(!p.can_stream_chunks, "sql={sql}");
+    }
+
+    let chained = plan_sql(
+        &cat,
+        "SELECT u.id, o1.amount, o2.amount FROM users u INNER JOIN orders o1 ON u.id = o1.user_id INNER JOIN orders o2 ON o1.user_id = o2.user_id LIMIT 5",
+    )
+    .unwrap();
+    let PhysicalPlan::Limit { input, .. } = &chained else {
+        panic!("expected Limit");
+    };
+    let PhysicalPlan::Project { input, .. } = input.as_ref() else {
+        panic!("expected Project");
+    };
+    let PhysicalPlan::HashJoin {
+        left,
+        sink: outer_sink,
+        limit_hint: outer_limit,
+        ..
+    } = input.as_ref()
+    else {
+        panic!("expected outer HashJoin");
+    };
+    assert_eq!(
+        (*outer_sink, *outer_limit),
+        (JoinSink::StreamChunks, Some(5))
+    );
+    assert_eq!(unwrap_join(left), (JoinSink::OrderedMaterialize, None));
+
+    let cte_plan = plan_sql(
+        &cat,
+        "WITH j AS (SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id LIMIT 3) SELECT id FROM j",
+    )
+    .unwrap();
+    let PhysicalPlan::WithCte { ctes, .. } = &cte_plan else {
+        panic!("expected WithCte");
+    };
+    assert_eq!(
+        unwrap_join(&ctes[0].plan),
+        (JoinSink::OrderedMaterialize, None)
+    );
+}

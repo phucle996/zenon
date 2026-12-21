@@ -2,7 +2,7 @@
 
 This report documents Zenon's current **4-tier verification harness** ([`scripts/test_harness.sh`](../scripts/test_harness.sh)) and provides an honest compatibility matrix comparing **Zenon**, **PostgreSQL 18 (`regress` / `isolation`)**, and **`pgrust`**.
 
-> Exact per-tier test totals are re-verified dynamically whenever `./scripts/test_harness.sh` runs (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, zero `allow(clippy::...)` suppressions, and Tiers 1–4). The last full workspace snapshot recorded **`200/200` passing tests (`0` failures, `0` warnings)** across the 15 engine crates + SDK workspace, **27,100+ DST/security/fuzz/routing/crash cases**, **360 Hot-vs-Cold differential oracle checks**, and **22 formal theorems**.
+> Exact per-tier test totals are re-verified dynamically whenever `./scripts/test_harness.sh` runs (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, zero `allow(clippy::...)` suppressions, and Tiers 1–4). The snapshot below includes **15 domain DST & fuzz suites**, **12 live server E2E suites**, and **23 formal theorems**.
 
 ---
 
@@ -22,15 +22,15 @@ Executed via `cargo test --workspace --lib --exclude zenon-sim` across all 14 en
 
 | Crate | Key Unit Coverage |
 | :--- | :--- |
-| `zenon-core` | `bootstrap_probe()` SOT (`kernel`/`cpu`/`net`), `CoreClock` (`rdtscp` / vDSO), `FrontlineLane`/`LogisticsLane` SPSC, `HugeSlab`, SSE4.2 CRC32C, `SpscRing`, `vocab.rs` 117-keyword LUT (`47` insns, `0` `div`), `fast_range_asm` (BMI2 `mulxq`), `fast_hash_bytes_asm`, `auto_id.rs` (`SNOWFLAKE`/`UUID7`/`UUID4`/`ULID`), `algo/partition.rs` (`route_core_by_key_asm`, `route_core_by_bytes_asm`, `BatchPartitionPlan`) |
+| `zenon-core` | `bootstrap_probe()` SOT (`kernel`/`cpu`/`net`), `CoreClock` (`rdtscp` / vDSO), `FrontlineLane`/`LogisticsLane` SPSC, `HugeSlab`, SSE4.2 CRC32C, `SpscRing`, `vocab.rs` 118-keyword LUT (`KeywordId::Right`, `47` insns, `0` `div`), `fast_range_asm` (BMI2 `mulxq`), `fast_hash_bytes_asm`, `auto_id.rs` (`SNOWFLAKE`/`UUID7`/`UUID4`/`ULID`), `algo/partition.rs` (`route_core_by_key_asm`, `route_core_by_bytes_asm`, `BatchPartitionPlan`) |
 | `zenon-config` | Strict line-numbered `zenon.toml` parser, SOT fail-fast validation, atomic `0600` `config.lkg.bin` (`ZCF1` CRC32C) fallback |
 | `zenon-identity` | Bit-packed `RoleId(u16)`, hidden `role_level`, peer invisibility, 2-tier 64-bit `PermMask` (`andnq`), uniform multi-namespace `UserNsBinding` (zero-fallback `52`-insn binary search), RFC 5802 SCRAM-SHA-256 + `AuthRateLimiter`, `ZID1` v2 CRC32C, `identity_epoch` live revocation |
 | `zenon-tls` | ECDSA-P256 PKI test gen, zero-dep ASN.1 DER X.509 v3 parser, TLS 1.3-only mTLS, `SOL_TLS` `kTLS` ABI/loopback, `reload_from_pem`, `revoke_serial` + `check_tls_epoch_asm`, `TlsHandshakeLimiter` |
 | `zenon-wal` | Record/batch codecs, `CoreWal` rollover & GC, `LinuxIoUringEnv` direct WAL, zero-unlink slot recycling & pre-zeroed recovery, `PartitionedWalCluster` share-nothing shards |
 | `zenon-topology` | `Standalone` 0-RTT, 3-node `Quorum`, Hot-Standby failover, Pre-Vote, Coalesced Heartbeats, Quiescent Raft, Leader Lease Read, Joint Consensus, Cold-PAX snapshot, `MetaCommand::IdentityOp`, `LinuxPeerMesh` (`PeerIoRing` + mTLS `NodeId` SAN spoofing & revocation) |
 | `zenon-pool` | 24B `ZenonPoolKey`, `PageAlignedSlab`, per-core `CoreLane` (`tzcnt`), 64B `MuxBitmap`, Dirty-TX drop guard, `TopologyWatch` proactive failover drain, `on_identity_epoch_change` poisoning |
-| `zenon-planner` | SQL lexer/parser (`KeywordId`), Pre-Bound Planner, `PlanCache` & alpha-renaming `MicroPlanCache`, `WriteCtePipeline` + `ExistenceGuard`, `CompiledProgram` Flat Op-Tape, RBAC/Namespace/Snapshot/Backup DDL, `required_permission` O(1) classifier, Scatter & Gather |
-| `zenon-worker` | MMU Guard-Page `IsolatedWorkerArena`, 32 KiB chunk codec, SPSC triad + Credit Backpressure + DRR OLTP preemption, AVX2 SIMD equivalence, HLC, Hermitage SI, Parallel Commits 2PC, `parallel.rs` deterministic Cold-PAX parallel agg & key-affinity batch encoding |
+| `zenon-planner` | SQL lexer/parser (`KeywordId`), Pre-Bound Planner, `RIGHT [OUTER] JOIN` normalization (`JoinType::Left` + `output_swapped`), static `JoinSink` classification (`StreamChunks`/`Aggregate`/`OrderedMaterialize`), `PlanCache` & alpha-renaming `MicroPlanCache`, `WriteCtePipeline` + `ExistenceGuard`, `CompiledProgram` Flat Op-Tape, RBAC/Namespace/Snapshot/Backup DDL, `required_permission` O(1) classifier, Scatter & Gather |
+| `zenon-worker` | MMU Guard-Page `IsolatedWorkerArena`, 32 KiB chunk codec, SPSC triad + Credit Backpressure + DRR OLTP preemption, AVX2 SIMD equivalence, HLC, Hermitage SI, Parallel Commits 2PC, `parallel.rs` deterministic Cold-PAX parallel agg & key-affinity batch encoding, unified `exec/join/` (`FlatTableBuffer` SoA, `FlatJoinBuildArena`, `hash_join_keys_i64_asm`, L2-prefetched `probe_flat_hash_i64_l2_asm` with `0` `div` / `prefetcht1`) |
 | `zenon-transport` | `ZNW1` 32B `NativeFrameHeader` (`encode`/`decode`), Row Binary + `FLAG_COLUMNAR` dual-acc AVX2 `2× vpaddq`, 18 `NativeOp` codecs, `SockListener` + `SockZcEngine` (`SO_REUSEPORT`, `SEND_ZC`), `RdmaMemoryRegion`/`RdmaQueuePair`, `XdpUmemArena`/`XdpBucketSteerer`, `UdsListener` (`0600` + `SO_PEERCRED` + `ZCTL`) |
 | `zenon-storage` | Buffer pool runway, Hot-Row B-Tree, 64-bit Undo MVCC, auto-split/coalesce, Cold-PAX (`Fixed16`) + Delete Overlay + active-snapshot-guarded `repack_local`, `PaxDiskStore` (`ZPX1`/`ZMN1`), `NamespaceRegistry` (`ZNS1` 100k-NS, 2-level hex fanout, hibernation, quota), local CoW snapshots |
 | `zenon-backup` | `ZBP1` `ns_0` profile registry (`0600` + redaction), multi-core NT-chunk Zstd + AES-256-GCM `ZBK1`, incremental `O(Δ PAX)` & selective single-NS `Range` restore, zero-SDK AWS SigV4 S3 Multipart, bounded in-RAM `CoreWalArchiveQueue` PITR |
@@ -39,7 +39,7 @@ Executed via `cargo test --workspace --lib --exclude zenon-sim` across all 14 en
 
 ### Tier 2 — Deterministic Simulation & Fuzz Suite (`crates/zenon-sim/tests/`)
 
-Executed via `cargo test -p zenon-sim` across all **14 canonical domain DST & fuzz files**:
+Executed via `cargo test -p zenon-sim` across all **15 canonical domain DST & fuzz files**:
 
 | DST File | Domain & Invariant Coverage |
 | :--- | :--- |
@@ -57,10 +57,11 @@ Executed via `cargo test -p zenon-sim` across all **14 canonical domain DST & fu
 | `auto_id_dst.rs` | `200`-seed clock-rollback & multi-thread DST (`49,497` Snowflakes, `7,700` UUID7, `3,200` UUID4, `3,200` ULID), `500` codec fuzz cases, and `100`-seed `Fixed16` `ZoneMap`/`BloomFilter64` DST (`9,423` probes, `0` false negatives) |
 | `wcte_dst.rs` | `117`-keyword case-permutation bijection + `500` fuzz probes, `10,000` `fast_range_asm` & hash checks, `150`-seed cross-alias `MicroPlanCache` DST (`0` leaks), and `150`-seed `wCTE` atomicity/short-circuit/rollback/crash recovery & fail-fast RBAC DST |
 | `ncore_batch_dst.rs` | `10,000` core-routing bounds/affinity probes + `1,474` `BatchPartitionPlan` checks, `200`-seed 4-core WAL crash DST (`3,363` commits, `388` uncommitted prepares discarded, `395` torn tails survived), and `150`-seed Cold-PAX parallel agg oracle |
+| `join_dst.rs` | `200`-seed differential oracle (`4,798` queries across `INNER`/`LEFT`/`RIGHT`/`SEMI`/`ANTI`, duplicates, NULLs, composite keys, residual `ON` filters, `LIMIT`, `ORDER BY + OFFSET`, 3-table chains), `43,174` `probe_flat_hash_i64_l2_asm` + `10,727` `probe_bytes_l2` tiny-cap fuzz calls, `max_build_bytes` guard, and `4,600`-row parallel-vs-sequential exact equality |
 
 ### Tier 3 — Live Server & CLI E2E Suite
 
-Executed via `cargo test -p zenon-server --tests && cargo test -p zenon-ctl --tests` across **11 live `zenond` domain suites + 1 CLI suite**:
+Executed via `cargo test -p zenon-server --tests && cargo test -p zenon-ctl --tests` across **12 live `zenond` domain suites + 1 CLI suite**:
 
 - `crates/zenon-server/tests/`:
   1. `e2e_native_wire.rs` — Unified `ZNW1` Row Binary, `FLAG_COLUMNAR`, `Prepare`/`ExecPrepared`, explicit transactions, disconnect auto-rollback, `TopologyHint`
@@ -74,6 +75,7 @@ Executed via `cargo test -p zenon-server --tests && cargo test -p zenon-ctl --te
   9. `e2e_config_uds_ctl.rs` — `zenon.toml` boot, LKG fallback on corrupt TOML, `0600` + `SO_PEERCRED` `UdsListener` on `LogisticsLane[0]` serving all control ops incl. live `TlsReload`, `TlsRevoke`, and graceful `Shutdown`
   10. `e2e_namespaces.rs` — Hard table/PAX/hex-dir/quota isolation, multi-namespace `UserNsBinding` zero-fallback rejection (`28P01`/`42P01`), `ns_0`-gated `system.*` views, `Dormant ↔ Active` hibernation, `< 1 ms` hardlink CoW, `DROP NAMESPACE` cleanup
   11. `e2e_backup_snapshot.rs` — Local CoW snapshot/rollback/clone, `ns_0` `BACKUP_ADMIN` profile & redaction, 4-core `ZBK1` backup/verify/tamper-reject + total-wipe bare-metal DR restore, zero-SDK S3 Multipart backup + online selective single-NS `Range` restore
+  12. `e2e_join.rs` — Pure `ZNW1` `INNER`/`LEFT`/`RIGHT` (column order + NULL padding), chained multi-table joins, `ORDER BY + OFFSET + LIMIT` (`OrderedMaterialize`), `LIMIT` early stop (`StreamChunks`), `GROUP BY` agg (`Aggregate`), NULL key semantics, composite + residual `ON` filters, `5,000`-row parallel join, and `EXPLAIN` output
 - `crates/zenon-ctl/tests/cli_e2e.rs` — Standalone `zenonctl` binary (`config validate`, one-shot commands, non-Ok exit codes, interactive `attach` REPL)
 
 ### Tier 4 — Polyglot SDK `v0.3.0` (8 Languages Live Against `zenond`)
@@ -103,14 +105,14 @@ Legend: **Full** = implemented & verified; **Core** = core OLTP/HTAP subset impl
 | **Core Data Types** | `INT4`, `INT8`, `FLOAT8`, `BOOL`, `TEXT`, `BYTEA`, `TIMESTAMP`, `UUID`/`UUID7`/`UUID4`, `ULID`, `BIGSERIAL`, `SNOWFLAKE`, `JSONB`, `NULL` | Full (+ 100+ legacy/domain/range/geo types) | Core SQL types | **Core** (incl. fixed 16B binary `UUID7`/`UUID4`/`ULID` & lock-free `BIGSERIAL`/`SNOWFLAKE`) | `sql_oracle_dst.rs`, `auto_id_dst.rs`, `e2e_auto_ids.rs` |
 | **SQL 3-Valued Logic** | `AND`/`OR`/`NOT` with `NULL`, `IS [NOT] NULL`, `[NOT] IN`, `[NOT] BETWEEN`, `COALESCE` | Full | Full | **Full** (SQL-standard Kleene 3VL verified) | `sql_oracle_dst.rs` |
 | **Expressions & Casts** | Arithmetic, `||`, `LIKE`/`NOT LIKE`, searched & simple `CASE`, `CAST`/`::`, `ABS`/`LOWER`/`UPPER`/`LENGTH` | Full (+ regex, rich catalog) | Core expressions | **Core** (Expression IR + AVX2 SIMD filter acceleration) | `sql_oracle_dst.rs`, `zenon-worker` |
-| **Joins & Subplans** | `INNER JOIN`, `LEFT JOIN`, `WITH` CTEs, atomic `wCTE` + `ExistenceGuard`, Co-Located / Hash Join | Full (+ `RIGHT`/`FULL`/`LATERAL`, recursive CTE) | Core joins + CTEs | **Core** + **single-`RWF_DSYNC` atomic `wCTE` & `MicroPlanCache`** | `sql_oracle_dst.rs`, `wcte_dst.rs`, `e2e_wcte.rs` |
+| **Joins & Subplans** | `INNER JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `WITH` CTEs, atomic `wCTE` + `ExistenceGuard`, Unified `FlatHashJoin` (L2 SoA `FlatTableBuffer`, `JoinSink`) | Full (+ `FULL`/`LATERAL`, recursive CTE) | Core joins + CTEs | **Core** + **unified L2-prefetched `FlatHashJoin` (`INNER`/`LEFT`/`RIGHT`/`SEMI`/`ANTI`), `JoinSink`, single-`RWF_DSYNC` atomic `wCTE` & `MicroPlanCache`** | `sql_oracle_dst.rs`, `join_dst.rs`, `e2e_join.rs`, `wcte_dst.rs`, `e2e_wcte.rs` |
 | **Aggregation & Sorting** | `GROUP BY`, `HAVING`, `COUNT(*)`/`COUNT(col)`/`COUNT(DISTINCT)`, `SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY ASC/DESC NULLS FIRST/LAST`, `LIMIT`/`OFFSET`, `DISTINCT` | Full (+ window functions, `ROLLUP`/`CUBE`) | Core agg/sort | **Core** + **O(1) Cold-PAX Pre-Aggregate Shortcut** + **parallel intra-table Cold-PAX agg** | `sql_oracle_dst.rs`, `ncore_batch_dst.rs`, `e2e_ncore_batch.rs` |
 | **DML & Upsert** | Multi-row `INSERT`, `ON CONFLICT DO NOTHING / DO UPDATE` (`EXCLUDED`), `UPDATE`, `DELETE`, `RETURNING` | Full (+ `MERGE`, `INSERT ... SELECT`) | Core DML + upsert | **Full** for core OLTP DML, upsert & `RETURNING` | `sql_oracle_dst.rs`, `e2e_native_wire.rs` |
 | **Indexes** | Primary Key, `UNIQUE`, Global Secondary Index, `LOCAL INDEX` (partition-scoped) | B-Tree/GIN/GiST/BRIN (single-node heap) | B-Tree / Secondary | **Hybrid** (Global Partitioned 2PC + zero-hop `LOCAL INDEX`) | `sql_oracle_dst.rs`, `zenon-worker` |
 | **Isolation (Hermitage)** | `G0`, `G1a`, `G1b`, `G1c`, `P4`, Non-Repeatable Read, `G-single` | Full (`REPEATABLE READ` / SI) | Snapshot Isolation | **Full** (64-bit Undo MVCC + FCW; active-snapshot guard on repack/seal) | `sql_oracle_dst.rs`, `zenon-worker` |
 | **Isolation (SSI)** | `G2-item` (Write Skew) / `G2` (Anti-dependency cycles) | Full (`SERIALIZABLE` SSI) | Not implemented (SI) | **Planned** (SI boundary explicitly proved & tested) | `FORMAL_PROOFS.md`, `sql_oracle_dst.rs` |
 | **Legacy PG Surface** | `VACUUM`/`AUTOVACUUM`, 32-bit XID wraparound, `INHERITS`, `CREATE RULE`, `PL/pgSQL`, deep `pg_catalog` OIDs | Full | Partial / Omitted | **Intentional Divergence** (eliminated by design) | Section 3 below |
-| **Beyond PG / `pgrust`** | Compile-time DST & fuzz (14 domain suites, zero runtime overhead) | None | None / Limited | **Full** | `crates/zenon-sim/tests/` |
+| **Beyond PG / `pgrust`** | Compile-time DST & fuzz (15 domain suites, zero runtime overhead) | None | None / Limited | **Full** | `crates/zenon-sim/tests/` |
 | **Beyond PG / `pgrust`** | Parallel Commits 2PC (1 `RWF_DSYNC` / 1 Raft RTT) & Per-Tablet Multi-Raft (`Quorum`/`LocalAsync`) | 2-phase `PREPARE TRANSACTION` (2 RTTs), no built-in Raft | Single-node only | **Full** (`140.77 ms` live `kill -9` failover on KVM) | `topology_dst.rs`, `e2e_topology.rs` |
 | **Beyond PG / `pgrust`** | Hot-Row / Cold-Sealed-PAX (`Fixed16`) + `ZoneMap` + `BloomFilter64` + O(1) Pre-Aggregates + Instant Boot | Heap-only | Row-only | **Full** (`65 ms` cold restart on KVM, `360` bit-identical oracle checks) | `storage_pax_dst.rs`, `e2e_logistics_pax.rs` |
 | **Beyond PG / `pgrust`** | Hard 100k-NS isolation + `UserNsBinding` zero-fallback RBAC + `kTLS` offload + Local CoW Snapshots + `ZBK1`/S3/in-RAM PITR | External extensions / tools | Basic / External | **Full** (built-in engine primitives) | `namespace_dst.rs`, `identity_dst.rs`, `tls_dst.rs`, `backup_dst.rs` |

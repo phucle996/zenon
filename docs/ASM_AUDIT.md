@@ -1406,3 +1406,66 @@ compute_batch_slice_asm:               # cold once-per-batch setup (0B stack, 0 
 
 ### Partition Routing Post-Audit Optimization Resolved (`crates/zenon-core/src/{types/vocab.rs, algo/partition.rs}`)
 - **PART-1 Fixed & Re-Verified (`audit_asm.py`):** Exposing `#[inline(always)]` `fast_hash_u64`, `fast_range`, `fast_hash_bytes`, and `route_core_by_key` fused `route_core_by_key_asm` into a **24-insn leaf function (0 B stack, 0 GOT calls, 0 `div`, 0 panics, 0 spills)** ending in BMI2 `mulxq %rax, %rax, %rax`, and fused `route_core_by_bytes_asm` into **78 insns (0 GOT calls — down from 4 total across the chain, 0 `div`, 0 panics, 0 spills)** with inline dual-lane SSE4.2 `crc32q` + BMI2 `mulxq`. `compute_batch_slice_asm` remains **30 insns, 0 B stack, 0 alloc, 0 GOT, 0 panics**.
+
+---
+
+## Flat Hash Join & L2-Targeted Prefetch
+
+### Build Configuration & Scope
+- **Toolchain:** `rustc 1.98.0 (88d9e12ae 2026-08-18)`
+- **Target & Profile:** `RUSTFLAGS="-C target-cpu=x86-64-v3"`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`
+- **Reproduction:** `RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc --release -p zenon-worker --lib -- --emit=asm`
+- **Audited Source:** `crates/zenon-worker/src/exec/join/hash_table.rs` (re-exported from `crates/zenon-worker/src/lib.rs`)
+- **Assembly Artifact:** `target/release/deps/zenon_worker-c4ec38b9a5ae1127.s` (`audit_asm.py` + direct disassembly verification through `.Lfunc_end260` and `.Lfunc_end261`)
+
+### Measured Summary Table (`audit_asm.py` + Direct Disassembly)
+
+| Symbol | Insns | Stack Frame | Heap Allocs | `div`/`idiv` | GOT / PLT / Ext Calls | Panic Stubs | Spills (W/R) | `lock` Atomics | `prefetcht1` | `prefetcht0` | NT Stores (`vmovnt*`/`movnti`) | Verdict |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `hash_join_keys_i64_asm` | 89 | 16 B (`2x pushq`) | 0 | 0 | 0 | 0 | 0 / 0 | 0 | 0 | 0 | 0 | **PASS** |
+| `probe_flat_hash_i64_l2_asm` | 285 | 48 B (`6x pushq`, +40 B red-zone) | 0 | 0 | 0 | 0 | 5 / 29 | 0 | 4 | 0 | 0 | **PASS** |
+
+*All other `audit_asm.py` invariants for both symbols: `Cold Dealloc = 0`, `Clock Calls = 0`, `Stack Probes = 0`, `Syscalls = 0`, `Indirect Jumps = 0`, `Aligned/Unaligned Vec = 0/0`.*
+
+### Hardware Verification Notes
+
+- **`hash_join_keys_i64_asm` (89 insns, 16 B stack, 0 alloc, 0 `div`, 0 GOT, 0 panics, 0 spills):**
+  - Pure leaf function with a 4× unrolled inline splitmix64 hot loop (`.LBB260_5`: `8x imulq` per 4 keys) and a scalar tail loop (`.LBB260_6`: `2x imulq` per key).
+  - Input length clamping uses branchless `cmpq`/`cmovbq`; zero bounds checks or panic paths exist anywhere in the function.
+- **`probe_flat_hash_i64_l2_asm` (285 insns, 48 B stack + 40 B red-zone, 0 alloc, 0 `div`, 0 GOT, 0 panics, 4 `prefetcht1`, 0 `prefetcht0`, 0 NT stores):**
+  - Power-of-two slot table validation uses hardware `popcntq`; slot indexing uses pure bitmasking (`andq %rbp, %rax`) with zero division.
+  - Emits **4** L2-targeted `prefetcht1 (%r8,%rax,4)` instructions — one inside each specialized join-mode loop (`INNER`, `LEFT`, `SEMI`, `ANTI`) — prefetching `slots[probe_hashes[i + 16] & mask]` at lookahead distance `PREFETCH_DIST = 16`.
+  - Emits **0** `prefetcht0` instructions (preventing L1D cache thrashing on large hash tables) and **0** non-temporal store instructions (`vmovntdq`/`vmovntps`/`movnti`).
+  - The 5 W / 29 R stack accesses are strictly callee-saved red-zone pointer reloads (`-16(%rsp)..-40(%rsp)`) and SysV stack argument loads (`56(%rsp)`, `64(%rsp)`) across the 4 specialized join-mode loops; zero heap allocations or external calls occur on any path.
+
+### Verified Instruction Excerpts
+
+```asm
+hash_join_keys_i64_asm:                 # 89 insns, 16 B stack, 0 div, 0 GOT, 0 panic, 0 spills
+.LBB260_5:                              # 4x unrolled inline splitmix64 loop
+	movq	(%rdi,%rcx,8), %r11
+	movq	8(%rdi,%rcx,8), %rbx
+	movq	16(%rdi,%rcx,8), %r10
+	movq	24(%rdi,%rcx,8), %r9
+	movq	%r11, %r14
+	shrq	$30, %r14
+	xorq	%r11, %r14
+	imulq	%rax, %r14
+	...                                 # 4 keys hashed & stored to (%rdx,%rcx,8)..24(%rdx,%rcx,8)
+
+probe_flat_hash_i64_l2_asm:             # 285 insns, 48 B stack, 0 div, 0 GOT, 0 panic
+	...
+	leaq	16(%r9), %rax               # PREFETCH_DIST = 16 lookahead
+	cmpq	%r11, %rax
+	jae	.LBB261_15
+	movq	-32(%rsp), %rax             # probe_hashes.as_ptr()
+	movq	128(%rax,%r9,8), %rax       # probe_hashes[i + 16]
+	andq	%rbp, %rax                  # & (slot_count - 1)  (0 div)
+	movq	-40(%rsp), %r8              # slots.as_ptr()
+	prefetcht1	(%r8,%rax,4)            # L2-targeted prefetch (0 prefetcht0, 0 NT stores)
+.LBB261_15:
+	movq	%rsi, %rax
+	andq	%rbp, %rax
+	movq	-40(%rsp), %r8
+	movl	(%r8,%rax,4), %eax          # slots[h & mask]
+```

@@ -365,6 +365,13 @@ pub enum TxControlPlan {
     Copy(CopyStmt),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSink {
+    StreamChunks,
+    Aggregate,
+    OrderedMaterialize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysicalPlan {
     Values {
@@ -419,6 +426,9 @@ pub enum PhysicalPlan {
         left_keys: Vec<BoundExpr>,
         right_keys: Vec<BoundExpr>,
         on_filter: Option<BoundExpr>,
+        sink: JoinSink,
+        output_swapped: bool,
+        limit_hint: Option<usize>,
         output_cols: Vec<OutputCol>,
     },
     CoLocatedJoin {
@@ -428,6 +438,9 @@ pub enum PhysicalPlan {
         left_keys: Vec<BoundExpr>,
         right_keys: Vec<BoundExpr>,
         on_filter: Option<BoundExpr>,
+        sink: JoinSink,
+        output_swapped: bool,
+        limit_hint: Option<usize>,
         output_cols: Vec<OutputCol>,
     },
     HashAggregate {
@@ -604,12 +617,23 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             right,
             join_type,
             left_keys,
+            sink,
+            output_swapped,
+            limit_hint,
             ..
         } => {
-            out.push(format!(
-                "{indent}HashJoin ({join_type:?}, keys={})",
+            let mut line = format!(
+                "{indent}HashJoin ({join_type:?}, keys={}, sink={sink:?}",
                 left_keys.len()
-            ));
+            );
+            if *output_swapped {
+                line.push_str(", swapped=true");
+            }
+            if let Some(n) = limit_hint {
+                let _ = write!(line, ", limit={n}");
+            }
+            line.push(')');
+            out.push(line);
             fmt_plan_node(left, depth + 1, out);
             fmt_plan_node(right, depth + 1, out);
         }
@@ -618,12 +642,23 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             right,
             join_type,
             left_keys,
+            sink,
+            output_swapped,
+            limit_hint,
             ..
         } => {
-            out.push(format!(
-                "{indent}CoLocatedJoin [Partition-Aligned] ({join_type:?}, keys={})",
+            let mut line = format!(
+                "{indent}CoLocatedJoin [Partition-Aligned] ({join_type:?}, keys={}, sink={sink:?}",
                 left_keys.len()
-            ));
+            );
+            if *output_swapped {
+                line.push_str(", swapped=true");
+            }
+            if let Some(n) = limit_hint {
+                let _ = write!(line, ", limit={n}");
+            }
+            line.push(')');
+            out.push(line);
             fmt_plan_node(left, depth + 1, out);
             fmt_plan_node(right, depth + 1, out);
         }

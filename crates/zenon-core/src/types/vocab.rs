@@ -1,5 +1,5 @@
 pub const VOCAB_LUT_LEN: usize = 128;
-pub const KEYWORD_COUNT: usize = 117;
+pub const KEYWORD_COUNT: usize = 118;
 
 pub const KW_CLASS_DML: u8 = 1 << 0;
 pub const KW_CLASS_DDL: u8 = 1 << 1;
@@ -131,6 +131,7 @@ pub enum KeywordId {
     MaxRamMb = 115,
     MaxDiskMb = 116,
     MaxConns = 117,
+    Right = 118,
 }
 
 const KEYWORD_DEFS: [(&str, KeywordId, u8); KEYWORD_COUNT] = [
@@ -240,6 +241,7 @@ const KEYWORD_DEFS: [(&str, KeywordId, u8); KEYWORD_COUNT] = [
         KW_CLASS_DML | KW_CLASS_CLAUSE,
     ),
     ("REVOKE", KeywordId::Revoke, KW_CLASS_ADMIN),
+    ("RIGHT", KeywordId::Right, KW_CLASS_CLAUSE),
     ("ROLE", KeywordId::Role, KW_CLASS_ADMIN),
     ("ROLLBACK", KeywordId::Rollback, KW_CLASS_TX),
     ("ROLLUP", KeywordId::Rollup, KW_CLASS_DDL),
