@@ -29,9 +29,8 @@ pub type LinuxCoreRing = LinuxIoUringEnv;
 
 impl LinuxIoUringEnv {
     pub fn new(seed: u64) -> Result<Self> {
+        // QUIRK: LinuxIoUringEnv implements Send and runs across scoped threads in PartitionedWalCluster; omit SINGLE_ISSUER/DEFER_TASKRUN so thread handoff never fails with EEXIST.
         let ring: IoUring = IoUring::builder()
-            .setup_single_issuer()
-            .setup_defer_taskrun()
             .setup_coop_taskrun()
             .build(RING_ENTRIES)
             .map_err(|e| {

@@ -472,7 +472,7 @@ pub(super) fn coerce_i64_to_type(v: i64, ty: ColType) -> Value {
     }
 }
 
-pub(super) fn coerce_value(val: Value, target: ColType) -> Result<Value> {
+pub fn coerce_value(val: Value, target: ColType) -> Result<Value> {
     if val.is_null() {
         return Ok(Value::Null);
     }

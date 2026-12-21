@@ -116,7 +116,7 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn submit_cluster_batch<E: StorageEnv>(
+pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
     cl: &mut ClusterRuntime<E>,
     engine: &mut ZenonEngine<E>,
     cfg: &ServerConfig,
@@ -660,7 +660,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv>(
     flush_worker_signals(out_efds, notify_workers);
 }
 
-pub(super) fn complete_pending_reads<E: StorageEnv>(
+pub(super) fn complete_pending_reads<E: StorageEnv + Send>(
     cl: &mut ClusterRuntime<E>,
     engine: &mut ZenonEngine<E>,
     pending_reads: &mut Vec<PendingRead>,

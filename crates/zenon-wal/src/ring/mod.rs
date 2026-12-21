@@ -1,4 +1,5 @@
 pub mod barrier;
+pub mod cluster;
 pub mod io_ring;
 pub mod recovery;
 pub mod sector;
@@ -6,6 +7,11 @@ pub mod sector;
 use zenon_core::SECTOR_SIZE;
 
 pub use barrier::{InOrderCommitBarrier, PendingTxHandle, RingSlotPool, RingWalSlotState};
+pub use cluster::{
+    PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE, PART_WAL_TAG_SINGLE,
+    PartitionedWalCluster, PreparedMultiShardBatch, RecoveredPartitionedRecord, ShardWriteItem,
+    recover_partitioned_hlc,
+};
 pub use io_ring::{PerCoreRingWal, PerCoreRingWalConfig};
 pub use recovery::{
     RecoveredCoreWal, RecoveredSlot, recover_multi_core_hlc_ordered, recover_ring_slot_bytes,

@@ -53,7 +53,7 @@ Zenon is **not** a PostgreSQL clone. Its SQL dialect is built 100% from scratch 
 
 Testbed: `velda-obs` → `velda-gw` (`Linux 6.8`, 4 vCPUs pinned disjointly, `host-passthrough`, `virtio-blk cache=none`, strict `fdatasync`/`RWF_DSYNC` / `synchronous_commit = on`):
 
-- **Correctness:** **`186/186` workspace + SDK tests pass (`0` warnings)**, **15,280+ DST, RBAC security, DER/TOML/LKG/ZCTL/ZBK1/ZBP1/ZNW1/Auto-ID/Vocab/wCTE fuzz, Dual-Manifest, 100k-NS & PITR chaos seeds**, **360 Hot-vs-Cold differential oracle checks**, and **21 formal theorems**.
+- **Correctness:** **`200/200` workspace + SDK tests pass (`0` warnings)**, **27,100+ DST, RBAC security, DER/TOML/LKG/ZCTL/ZBK1/ZBP1/ZNW1/Auto-ID/Vocab/wCTE/N-Core WAL fuzz, Dual-Manifest, 100k-NS & PITR chaos seeds**, **360 Hot-vs-Cold differential oracle checks**, and **22 formal theorems**.
 - **Zenon Pure `ZNW1` Surpasses PostgreSQL 17.12 Across 100% of Benchmark Categories (`20,000` rows, `0` errors):**
   - `point_select` (16c): **`100,749 QPS`** (`P50 145 µs`, **`P99 350 µs`**) vs PG17 `26,908 QPS` (**`3.74× PG17`**).
   - `point_select` (64c): **`131,663 QPS`** (`P50 420 µs`) vs PG17 `52,953 QPS` (**`2.49× PG17`**).
@@ -88,8 +88,8 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond --bin zen
 ## Documentation
 
 - [Architecture Blueprint (RFC v1)](docs/ARCHITECTURE.md)
-- [Formal Mathematical Proofs (Theorems 1–21)](docs/FORMAL_PROOFS.md)
-- [x86-64-v3 Assembly Audit (Phases 1–14)](docs/ASM_AUDIT.md)
+- [Formal Mathematical Proofs (Theorems 1–22)](docs/FORMAL_PROOFS.md)
+- [x86-64-v3 Assembly Audit (Phases 1–15)](docs/ASM_AUDIT.md)
 - [PostgreSQL & `pgrust` Test Parity Report](docs/TEST_PARITY.md)
 - [Dual-VM KVM Benchmark & Kernel PMU Report](docs/BENCHMARK.md)
 - [Operations & Verification Runbook](docs/RUNBOOK.md)
@@ -103,6 +103,7 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond --bin zen
 - [Phase 11 RFC — Local CoW Snapshot vs Off-Node Multi-Core NT-Chunk Backup/Restore & In-RAM PITR](docs/PHASE11_BACKUP_RFC.md)
 - [Phase 12 RFC — Zenon Native Binary Wire v1 (`ZNW1`) & Standalone Polyglot SDK (`sdk/`)](docs/PHASE12_NATIVE_WIRE_RFC.md)
 - [Phase 14 RFC — Core SQL Vocabulary LUT, Zero-`div` Fast Hashing & Semantic Micro-Query `wCTE`](docs/PHASE14_VOCAB_WCTE_RFC.md)
+- [Phase 15 RFC — N-Core Share-Nothing `PerCoreRingWal[0..C-1]` & Parallel Intra-Table Batch Scan/Write](docs/PHASE15_NCORE_BATCH_RFC.md)
 - [Example `zenon.toml` Configuration](docs/zenon.example.toml)
 - [Engineering & Coding Style Contract](AGENTS.md)
 
@@ -122,7 +123,7 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond --bin zen
 - **Phase 12 (Complete):** Unified **Zenon Native Binary Wire v1 (`ZNW1`)** (32B zero-padding header, 19-insn `kTLS` fast path, 64-stream multiplexing, Row Binary + PAX-native `FLAG_COLUMNAR` dual-acc AVX2 `2x vpaddq`, AOT `Prepare`/`ExecPrepared`, explicit `tx_id` + disconnect auto-rollback, `TopologyHint`), **complete retirement of PGv3 (`crates/zenon-wire/`, `pgwire.rs`, `l4.rs`)**, **standalone `/sdk/` workspace** (`sdk/rust` `zenon-client`, `sdk/ffi` `libzenon.so` `4.5 MiB` + `zenon.h`, live-verified **C11 / Go / Python** bindings), Theorem 19, 500-case fuzz/columnar DST, and Dual-VM KVM **`100,749 QPS` `point_select` (`3.74×` PG17)** / **`111,014 QPS` `agg_full` (`58.6×` PG17)** / **`14,964 TPS` 16c & `25,439 TPS` 64c `oltp_update` (`1.87×` PG17)** @ **`77.9 MiB` RSS**!
 - **Phase 13 (Complete):** **Native Auto-ID Engine** (`BIGSERIAL`, `SNOWFLAKE`, `UUID7`, `UUID4`, `ULID`) — per-table lock-free `AtomicI64` `BIGSERIAL` with boot/PAX/rollback/restore recovery & `fetch_max`, `35`-insn lock-free `SNOWFLAKE` (BMI2 `bzhiq` + `lock cmpxchgq`, clock-rollback safe), fixed **16-byte binary** `UUID7`/`UUID4`/`ULID` across Hot B-Tree, Cold-PAX `Fixed16` (`ZoneMap` + `BloomFilter64`, `0` false negatives), `ZNW1`, and `/sdk/` (branchless `format_uuid_36_asm` & `encode_ulid_26_asm` `0B` stack), Theorem 20 & 800-case DST.
 - **Phase 14 (Complete):** **Core SQL Vocab LUT, Zero-`div` Fast Hashing & Semantic Micro-Query `wCTE`** — `zenon-core/src/vocab.rs` 1-byte `KeywordId(u8)` (`117` keywords, `lookup_keyword_lut_asm` `47` insns / `0 B` stack / `0` GOT / `0` `div`, `fast_range_asm` `3` insns BMI2 `mulxq`, `fast_hash_bytes_asm` `54` insns dual-lane SSE4.2 `crc32q`), flat linear `WriteCtePipeline` with `CteRegister[0..K-1]`, semantic `ExistenceGuard` (`RequiresNonEmpty`/`RequiresEmpty`) 1-branch short-circuiting, alpha-renaming power-of-2 bitmasked `MicroPlanCache` (`0` `div`), pre-computed fail-fast RBAC union, single-`tx_id` / **single-`RWF_DSYNC`** atomic commit with full rollback on error, Theorem 21 & 10,800-case DST/fuzz suite.
-- **Phase 15 (Next):** N-Core Share-Nothing Partitioned `wal_writer` & Parallel Intra-Table Batch Scan/Write (`PerCoreRingWal[0..C-1]`, Lemire `fast_range_asm` core routing).
+- **Phase 15 (Complete):** **N-Core Share-Nothing `PartitionedWalCluster` & Parallel Intra-Table Batch Scan/Write** — `zenon-core/src/algo/partition.rs` (`route_core_by_key_asm` `24` insns / `0 B` stack / `0` GOT / `0` `div`, `route_core_by_bytes_asm` `78` insns / `0` GOT / `0` `div`, `BatchPartitionPlan` stack-resident disjoint cover), `zenon-wal/src/ring/cluster.rs` (lock-free `std::thread::scope` parallel `C`-core shards + atomic cross-core prepare/commit + HLC recovery), `zenon-worker/src/parallel.rs` deterministic Cold-PAX parallel agg & key-affinity batch insert encoding, Theorem 22 & 200-seed/150-seed DST.
 
 ## License
 

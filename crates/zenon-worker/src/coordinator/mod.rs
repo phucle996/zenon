@@ -40,6 +40,14 @@ pub struct MaintenanceReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct PreEncodedPutRow {
+    pub part_bytes: Vec<u8>,
+    pub pk_bytes: Vec<u8>,
+    pub row: Vec<Value>,
+    pub tuple_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub(super) enum WriteOp {
     Put {
         part_bytes: Vec<u8>,

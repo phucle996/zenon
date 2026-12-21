@@ -1331,3 +1331,78 @@ _RNvNtCsVLv66h0YYr_10zenon_core5vocab17fast_hash_u64_asm:
 
 ### Phase 14 Post-Audit Optimizations Resolved (`crates/zenon-core/src/vocab.rs:403-408`)
 - **P14-1 & P14-2 Fixed & Re-Verified (`audit_asm.py`):** Replacing `&KEYWORD_ENTRIES[start..start+count]` with `KEYWORD_ENTRIES.get(...)` and switching `eq_ignore_ascii_case` to single-side `a.to_ascii_uppercase() == b` reduced `lookup_keyword_lut_asm` from **61 → 47 insns (-23%)**, **8 B → 0 B stack** (`0` pushes, pure leaf function), **1 → 0 GOT calls**, **1 → 0 panic stubs** (`0` allocs, `0` spills, `0` `div`, `0` `lock`), folding the inner byte compare directly against memory (`cmpb (%r8,%r9), %r11b`).
+
+---
+
+## Phase 15 — Core-Partition Routing & Batch Slice Planning (`algo/partition.rs`) x86-64-v3 ASM Audit
+
+### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-core --release --lib -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_core-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Stack Bytes | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | GOT / Panic Stubs | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :---: | :--- | :--- |
+| `zenon-core` | `route_core_by_key_asm` *(post P15-1)* | 24 | 0 B | 0 | **0** | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 | **3× `imulq`** + splitmix64 + BMI2 **`mulxq %rax, %rax, %rax`** | **PASS** (24-insn leaf fn, 0B stack, 0 GOT, 0 `div`, 0 alloc, 0 panic) |
+| `zenon-core` | `route_core_by_bytes_asm` *(post P15-1)* | 78 | 0 B *(<=1 core)* / 32 B *(loop)* | 0 | **0** | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 | Dual-lane **`2× crc32q`** + **`2× crc32b`** + **`8× imulq`** + BMI2 **`mulxq`** | **PASS** (0 GOT, 0 `div`, 0 alloc, 0 panic, 0 spill, 0 `lock`) |
+| `zenon-core` | `compute_batch_slice_asm` *(once per batch — cold setup)* | 30 | 0 B | 0 | 2 *(`divq` / fast 32-bit `divl`)* | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 | Single `divl`/`divq` (quot+rem) + branchless `adcq`/`cmovbq` | **PASS** (30-insn leaf fn, 0B stack, 0 alloc, 0 GOT, 0 panic; cold per-batch setup, NOT per-row) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops and `0` explicit `syscall` instructions across all 3 symbols. Both per-key/per-row routing functions (`route_core_by_key_asm`, `route_core_by_bytes_asm`) and their callees (`fast_hash_u64_asm`, `fast_hash_bytes_asm`, `fast_range_asm`) emit **strictly `0` `div`/`idiv`/`divq`/`idivq`** instructions. `compute_batch_slice_asm` runs once per batch slice setup (never per-row), returning both `(base, rem)` from a single division (`divl` when `< 2^32`, `divq` otherwise) with zero allocations, zero panic stubs, and zero GOT calls.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `route_core_by_key_asm` (24 insns, 0B stack, 0 GOT, 0 `div` — fully inlined `imulq` + splitmix64 + BMI2 `mulxq`)
+```asm
+route_core_by_key_asm:
+	cmpq	$2, %rdx
+	jae	.LBB171_2
+	xorl	%eax, %eax
+	retq
+.LBB171_2:
+	movq	%rdx, %rax
+	movl	%edi, %ecx
+	movabsq	$-7046029254386353131, %rdx   # GOLDEN_RATIO_64
+	imulq	%rcx, %rdx
+	xorq	%rsi, %rdx
+	movq	%rdx, %rcx
+	shrq	$30, %rcx
+	xorq	%rdx, %rcx
+	movabsq	$-4658895280553007687, %rdx
+	imulq	%rcx, %rdx
+	movq	%rdx, %rcx
+	shrq	$27, %rcx
+	xorq	%rdx, %rcx
+	movabsq	$-7723592293110705685, %rsi
+	imulq	%rcx, %rsi
+	movq	%rsi, %rdx
+	shrq	$31, %rdx
+	xorq	%rsi, %rdx
+	mulxq	%rax, %rax, %rax              # BMI2 Lemire fast_range, 0 divq
+	retq
+
+compute_batch_slice_asm:               # cold once-per-batch setup (0B stack, 0 panic, 0 GOT)
+	...
+.LBB169_3:                             # fast 32-bit divl path when (total_items | num_workers) < 2^32
+	xorl	%edx, %edx
+	divl	%esi                       # single div yields both base (%rax) and rem (%rdx)
+.LBB169_5:
+	cmpq	%rdx, %rcx                 # worker_idx < rem -> CF
+	movq	%rax, %rsi
+	adcq	$0, %rsi                   # len = base + (worker_idx < rem)
+	imulq	%rcx, %rax                 # worker_idx * base
+	cmpq	%rcx, %rdx
+	cmovbq	%rdx, %rcx                 # min(worker_idx, rem)
+	addq	%rax, %rcx                 # start
+	movq	%rcx, %rax
+	movq	%rsi, %rdx
+	retq
+```
+
+### Phase 15 Post-Audit Optimization Resolved (`crates/zenon-core/src/{types/vocab.rs, algo/partition.rs}`)
+- **P15-1 Fixed & Re-Verified (`audit_asm.py`):** Exposing `#[inline(always)]` `fast_hash_u64`, `fast_range`, `fast_hash_bytes`, and `route_core_by_key` fused `route_core_by_key_asm` into a **24-insn leaf function (0 B stack, 0 GOT calls, 0 `div`, 0 panics, 0 spills)** ending in BMI2 `mulxq %rax, %rax, %rax`, and fused `route_core_by_bytes_asm` into **78 insns (0 GOT calls — down from 4 total across the chain, 0 `div`, 0 panics, 0 spills)** with inline dual-lane SSE4.2 `crc32q` + BMI2 `mulxq`. `compute_batch_slice_asm` remains **30 insns, 0 B stack, 0 alloc, 0 GOT, 0 panics**.

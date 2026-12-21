@@ -3,7 +3,10 @@ pub mod mem;
 pub mod sys;
 pub mod types;
 
-pub use algo::{BloomFilter64, PreAggregates, ZoneMap, crc32c, crc32c_append};
+pub use algo::{
+    BatchPartitionPlan, BatchSlice, BloomFilter64, MAX_BATCH_WORKERS, PreAggregates, ZoneMap,
+    compute_batch_slice_asm, crc32c, crc32c_append, route_core_by_bytes_asm, route_core_by_key_asm,
+};
 pub use mem::{AlignedBuf, CachePadded, HugeSlab, ScratchArena, SpscRing};
 pub use sys::probe;
 pub use sys::{

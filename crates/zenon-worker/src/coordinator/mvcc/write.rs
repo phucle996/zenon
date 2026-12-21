@@ -1,15 +1,106 @@
+use hashbrown::HashSet;
 use zenon_core::{
-    BucketId, IndexDef, IndexKind, Result, StorageEnv, TX_ID_NONE, TableId, TxId, Value,
+    BucketId, IndexDef, IndexId, IndexKind, Result, StorageEnv, TX_ID_NONE, TableId, TxId, Value,
     ZenonError, decode_tuple, encode_key_into, encode_tuple_into,
 };
 use zenon_storage::Snapshot;
 
 use crate::tx_table::TxState;
 
-use super::super::{KeyVisibility, TxManager, WriteOp};
+use super::super::{KeyVisibility, PreEncodedPutRow, TxManager, WriteOp};
 use super::{derive_part_key_from_pk, extract_key_bytes, next_prefix_bytes};
 
 impl<E: StorageEnv> TxManager<E> {
+    pub fn tx_put_preencoded_batch(
+        &mut self,
+        tx_id: TxId,
+        table_id: TableId,
+        rows: Vec<PreEncodedPutRow>,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.ensure_tx_pending(tx_id)?;
+        let store = self
+            .tables
+            .get(&table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {}", table_id.0)))?;
+        let snap = self.tx_table.snapshot(tx_id);
+        let mut batch_pks: HashSet<&[u8]> = HashSet::with_capacity(rows.len());
+        let mut batch_unique: HashSet<(IndexId, Vec<u8>)> = HashSet::new();
+        let has_unique_indexes = store.schema.indexes.iter().any(|i| i.unique);
+
+        for item in &rows {
+            let part_bytes = &item.part_bytes;
+            let pk_bytes = &item.pk_bytes;
+            let row = &item.row;
+            if !batch_pks.insert(pk_bytes.as_slice()) {
+                return Err(ZenonError::DuplicateKey(format!(
+                    "duplicate key in table '{}'",
+                    store.schema.name
+                )));
+            }
+            let ws_op = self
+                .write_sets
+                .get(&tx_id)
+                .and_then(|ws| ws.ops.get(&(table_id, pk_bytes.clone())));
+            match ws_op {
+                Some(WriteOp::Put { .. }) => {
+                    return Err(ZenonError::DuplicateKey(format!(
+                        "duplicate key in table '{}'",
+                        store.schema.name
+                    )));
+                }
+                Some(WriteOp::Delete { .. }) => {}
+                None => {
+                    let tid = store.route_tablet(part_bytes, pk_bytes);
+                    if let Some(tablet) = store.tablet(tid)
+                        && matches!(
+                            self.resolve_tablet_key(tablet, &store.schema, pk_bytes, &snap)?,
+                            KeyVisibility::Visible(_)
+                        )
+                    {
+                        return Err(ZenonError::DuplicateKey(format!(
+                            "duplicate key in table '{}'",
+                            store.schema.name
+                        )));
+                    }
+                }
+            }
+            self.check_write_conflict(table_id, part_bytes, pk_bytes, tx_id, &snap)?;
+            if has_unique_indexes {
+                for idx_def in &store.schema.indexes {
+                    if !idx_def.unique {
+                        continue;
+                    }
+                    let (idx_prefix, has_null) = extract_key_bytes(&idx_def.cols, row);
+                    if !has_null && !batch_unique.insert((idx_def.id, idx_prefix)) {
+                        return Err(ZenonError::DuplicateKey(format!(
+                            "duplicate key in unique index '{}'",
+                            idx_def.name
+                        )));
+                    }
+                }
+                self.check_unique_indexes_for_put(tx_id, table_id, pk_bytes, row)?;
+            }
+        }
+
+        drop(batch_pks);
+
+        let ops = &mut self.write_sets.entry(tx_id).or_default().ops;
+        for item in rows {
+            ops.insert(
+                (table_id, item.pk_bytes),
+                WriteOp::Put {
+                    part_bytes: item.part_bytes,
+                    row: item.row,
+                    tuple_bytes: item.tuple_bytes,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub fn tx_put(&mut self, tx_id: TxId, table_id: TableId, row: Vec<Value>) -> Result<()> {
         self.ensure_tx_pending(tx_id)?;
         let (part_bytes, pk_bytes, tuple_bytes) = {

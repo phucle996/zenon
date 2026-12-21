@@ -12,14 +12,17 @@ pub use linux_io::{BlockIoPath, LinuxCoreRing, LinuxIoUringEnv, LinuxKernelEnv, 
 pub use ring as ring_wal;
 pub use ring::{
     CHUNK_FLAG_CONT, CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES,
-    PendingTxHandle, PerCoreRingWal, PerCoreRingWalConfig, RING_FIXED_SLOTS,
-    RING_SECTOR_HEADER_SIZE, RING_SECTOR_MAGIC, RING_SECTOR_PAYLOAD_CAP, RING_SLOT_BUF_BYTES,
-    RecoveredCoreWal, RecoveredSlot, RingRecordKind, RingSlotPool, RingWalSlotState,
-    SEC_FLAG_BATCH_END, SEC_FLAG_BATCH_START, SEC_FLAG_HAS_CHUNK, SEC_FLAG_HAS_TRUNCATE,
+    PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE, PART_WAL_TAG_SINGLE,
+    PartitionedWalCluster, PendingTxHandle, PerCoreRingWal, PerCoreRingWalConfig,
+    PreparedMultiShardBatch, RING_FIXED_SLOTS, RING_SECTOR_HEADER_SIZE, RING_SECTOR_MAGIC,
+    RING_SECTOR_PAYLOAD_CAP, RING_SLOT_BUF_BYTES, RecoveredCoreWal, RecoveredPartitionedRecord,
+    RecoveredSlot, RingRecordKind, RingSlotPool, RingWalSlotState, SEC_FLAG_BATCH_END,
+    SEC_FLAG_BATCH_START, SEC_FLAG_HAS_CHUNK, SEC_FLAG_HAS_TRUNCATE, ShardWriteItem,
     TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits, batch_encoded_sectors,
     encode_batch_into_sectors, encode_oversized_as_chunks, nt_sfence,
-    recover_multi_core_hlc_ordered, recover_ring_slot_bytes, recover_ring_slots,
-    recover_ring_wal_dir, recover_ring_wal_multi_core, stream_sector_nt, stream_sector_regular,
+    recover_multi_core_hlc_ordered, recover_partitioned_hlc, recover_ring_slot_bytes,
+    recover_ring_slots, recover_ring_wal_dir, recover_ring_wal_multi_core, stream_sector_nt,
+    stream_sector_regular,
 };
 pub use wal::{CoreWal, WalConfig, WalLocation};
 

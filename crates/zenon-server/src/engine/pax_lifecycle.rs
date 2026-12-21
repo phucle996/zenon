@@ -2,10 +2,11 @@ use std::fs;
 
 use hashbrown::HashMap;
 
-use zenon_core::{Lsn, NamespaceId, Result, StorageEnv, TableId, TabletId, ZenonError};
+use zenon_core::{Lsn, NamespaceId, Result, StorageEnv, TableId, TabletId, ZenonError, crc32c};
 use zenon_storage::{ColdPaxTablet, CowSnapshotManifest, SYSTEM_NS_ID, Tablet};
 use zenon_worker::MaintenanceReport;
 
+use super::bootstrap::PAX_CKPT_HLC_FILE;
 use super::{SealCheckpointOutcome, ZenonEngine, atomic_write_file};
 
 impl<E: StorageEnv> ZenonEngine<E> {
@@ -162,6 +163,16 @@ impl<E: StorageEnv> ZenonEngine<E> {
             return Ok(None);
         };
         let manifest = store.commit_checkpoint(&sealed_refs, checkpoint_lsn)?;
+        if self.wal_cluster.is_some() {
+            let wal_shards_dir = self.data_dir.join("wal_shards");
+            fs::create_dir_all(&wal_shards_dir)?;
+            let hlc_val = self.tx_mgr.hlc().current().0;
+            let mut buf = [0u8; 12];
+            buf[..8].copy_from_slice(&hlc_val.to_le_bytes());
+            let crc = crc32c(&buf[..8]);
+            buf[8..12].copy_from_slice(&crc.to_le_bytes());
+            atomic_write_file(&wal_shards_dir.join(PAX_CKPT_HLC_FILE), &buf)?;
+        }
         Ok(Some(manifest.checkpoint_lsn))
     }
 

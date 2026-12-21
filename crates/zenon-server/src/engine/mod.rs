@@ -25,6 +25,7 @@ use zenon_core::{
 };
 use zenon_planner::{CatalogProvider, OutputCol, PlanCache};
 use zenon_storage::{NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, TableStore};
+use zenon_wal::PartitionedWalCluster;
 use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
 use crate::topology_runtime::LocalRaftView;
@@ -93,6 +94,14 @@ pub struct EngineStats {
     pub micro_plan_cache_misses: u64,
     #[serde(default)]
     pub micro_plan_cache_entries: usize,
+    #[serde(default)]
+    pub wal_cores: usize,
+    #[serde(default)]
+    pub partitioned_wal_commits: u64,
+    #[serde(default)]
+    pub parallel_batch_scans: u64,
+    #[serde(default)]
+    pub parallel_batch_writes: u64,
 }
 
 #[repr(align(64))]
@@ -109,6 +118,7 @@ pub(crate) struct WorkerReadMetrics {
     pub(crate) pre_agg_hits: AtomicU64,
     pub(crate) pages_pruned: AtomicU64,
     pub(crate) batches_yielded: AtomicU64,
+    pub(crate) parallel_batch_scans: AtomicU64,
     pub(crate) guard_pages_active: AtomicBool,
 }
 
@@ -159,6 +169,8 @@ pub(crate) struct SealCheckpointOutcome {
 
 pub struct ZenonEngine<E: StorageEnv> {
     tx_mgr: TxManager<E>,
+    wal_cluster: Option<PartitionedWalCluster<E>>,
+    wal_cores: usize,
     pax_store: Option<PaxDiskStore>,
     ns_mgr: NamespaceLifecycleManager,
     active_ns: NamespaceId,
@@ -174,9 +186,13 @@ pub struct ZenonEngine<E: StorageEnv> {
     active_tx: Option<TxId>,
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
     tx_dirty_keys: HashMap<TxId, Vec<(TableId, Vec<u8>)>>,
+    tx_use_partitioned_wal: HashSet<TxId>,
     session_vars: HashMap<String, String>,
     queries_executed: u64,
     wal_sync_barriers: u64,
+    partitioned_wal_commits: u64,
+    parallel_batch_scans: Cell<u64>,
+    parallel_batch_writes: u64,
     pre_agg_hits: Cell<u64>,
     pages_pruned: Cell<u64>,
     batches_yielded: Cell<u64>,
@@ -213,6 +229,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 
     pub fn close(self) -> Result<E> {
+        if let Some(cluster) = self.wal_cluster {
+            let _ = cluster.close()?;
+        }
         self.tx_mgr.close()
     }
 
@@ -227,6 +246,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
     pub fn abort_tx(&mut self, tx_id: TxId) {
         self.tx_dirty_tables.remove(&tx_id);
         self.tx_dirty_keys.remove(&tx_id);
+        self.tx_use_partitioned_wal.remove(&tx_id);
         let _ = self.tx_mgr.abort_tx(tx_id);
     }
 
@@ -271,6 +291,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
             micro_plan_cache_hits: micro.hits,
             micro_plan_cache_misses: micro.misses,
             micro_plan_cache_entries: micro.entries,
+            wal_cores: self.wal_cores,
+            partitioned_wal_commits: self.partitioned_wal_commits,
+            parallel_batch_scans: self.parallel_batch_scans.get(),
+            parallel_batch_writes: self.parallel_batch_writes,
         }
     }
 

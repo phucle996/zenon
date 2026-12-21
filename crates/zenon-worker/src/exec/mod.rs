@@ -13,12 +13,12 @@ use zenon_planner::{
     format_explain,
 };
 
-pub use eval::eval_expr;
+pub use eval::{coerce_value, eval_expr};
 pub use scan::{BatchCursor, EvaluatedZonePred};
 
 use eval::{
-    coerce_i64_to_type, coerce_value, eval_expr_with_ctes, eval_pred, eval_pred_with_ctes,
-    eval_projection, eval_projection_with_ctes,
+    coerce_i64_to_type, eval_expr_with_ctes, eval_pred, eval_pred_with_ctes, eval_projection,
+    eval_projection_with_ctes,
 };
 
 #[derive(Debug, Clone)]

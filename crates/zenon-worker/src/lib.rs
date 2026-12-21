@@ -4,6 +4,7 @@ pub mod chunk;
 pub mod coordinator;
 pub mod exec;
 pub mod hlc;
+pub mod parallel;
 pub mod rollup;
 pub mod runtime;
 pub mod simd;
@@ -20,14 +21,18 @@ pub use chunk::{
     ChunkSlotRef, CreditTracker, DEFAULT_INITIAL_CREDITS, DrrChunkScheduler, MAX_INITIAL_CREDITS,
     decode_chunk_frame, encode_chunk_frame,
 };
-pub use coordinator::{MaintenanceReport, TxManager};
+pub use coordinator::{MaintenanceReport, PreEncodedPutRow, TxManager};
 pub use exec::{
     BatchCursor, EvaluatedZonePred, ExecResult, InsertOutcome, QueryBackend, TxExecResult,
-    eval_expr, execute_plan, execute_program,
+    coerce_value, eval_expr, execute_plan, execute_program,
 };
 pub use hlc::{
     HLC_LOGICAL_BITS, HLC_LOGICAL_MASK, HLC_PHYSICAL_MASK, HlcClock, hlc_logical, hlc_physical_ms,
     pack_hlc,
+};
+pub use parallel::{
+    PARALLEL_SCAN_MIN_PAGES, PARALLEL_SCAN_MIN_ROWS, PARALLEL_WRITE_MIN_ROWS, batch_worker_count,
+    parallel_encode_write_shards, parallel_map_pages, partition_indices_by_key,
 };
 pub use rollup::{RollupDef, RollupStore};
 pub use runtime::{WorkerJob, WorkerPool, WorkerPoolConfig, WorkerReq, WorkerStats};

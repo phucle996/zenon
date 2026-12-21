@@ -6,13 +6,30 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use hashbrown::{HashMap, HashSet};
 use zenon_core::{
-    AutoIdKind, CoreClock, IndexDef, NamespaceId, Result, StorageEnv, TableId, TableSchema, Value,
-    ZenonError, decode_tuple,
+    AutoIdKind, CoreClock, IndexDef, MAX_BATCH_WORKERS, NamespaceId, Result, StorageEnv, TableId,
+    TableSchema, Value, ZenonError, crc32c, decode_tuple,
 };
 use zenon_planner::PlanCache;
 use zenon_storage::{NamespaceLifecycleManager, PaxDiskStore, SYSTEM_NS_ID, namespace_dir};
-use zenon_wal::WalConfig;
+use zenon_wal::{PartitionedWalCluster, WalConfig};
 use zenon_worker::{RollupDef, TxManager};
+
+pub(super) const PAX_CKPT_HLC_FILE: &str = "pax_checkpoint_hlc.bin";
+
+fn read_pax_checkpoint_hlc(wal_shards_dir: &std::path::Path) -> u64 {
+    let path = wal_shards_dir.join(PAX_CKPT_HLC_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return 0;
+    };
+    if bytes.len() != 12 {
+        return 0;
+    }
+    let stored_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if crc32c(&bytes[..8]) != stored_crc {
+        return 0;
+    }
+    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
 
 use super::catalog::{Catalog, NS_CATALOG_FILE_NAME, PersistedCatalog, PersistedNamespaceCatalog};
 use super::{
@@ -61,6 +78,37 @@ impl<E: StorageEnv> ZenonEngine<E> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_wal_cluster<F>(
+        env: E,
+        data_dir: impl Into<PathBuf>,
+        wal_cfg: WalConfig,
+        enable_pax: bool,
+        max_namespaces: usize,
+        max_active_namespaces: usize,
+        wal_cores: usize,
+        make_shard_env: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(usize) -> Result<E>,
+    {
+        let clamped_cores = wal_cores.clamp(1, MAX_BATCH_WORKERS);
+        Self::open_core(
+            env,
+            data_dir.into(),
+            wal_cfg,
+            enable_pax,
+            max_namespaces,
+            max_active_namespaces,
+            clamped_cores,
+            if clamped_cores > 1 {
+                Some(make_shard_env)
+            } else {
+                None
+            },
+        )
+    }
+
     fn open_inner(
         env: E,
         data_dir: PathBuf,
@@ -69,6 +117,32 @@ impl<E: StorageEnv> ZenonEngine<E> {
         max_namespaces: usize,
         max_active_namespaces: usize,
     ) -> Result<Self> {
+        Self::open_core::<fn(usize) -> Result<E>>(
+            env,
+            data_dir,
+            wal_cfg,
+            enable_pax,
+            max_namespaces,
+            max_active_namespaces,
+            1,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_core<F>(
+        env: E,
+        data_dir: PathBuf,
+        wal_cfg: WalConfig,
+        enable_pax: bool,
+        max_namespaces: usize,
+        max_active_namespaces: usize,
+        wal_cores: usize,
+        make_shard_env: Option<F>,
+    ) -> Result<Self>
+    where
+        F: FnMut(usize) -> Result<E>,
+    {
         let boot_start_ns = CoreClock::now_ns();
         fs::create_dir_all(&data_dir)?;
         let wal_dir = data_dir.join("wal");
@@ -170,6 +244,23 @@ impl<E: StorageEnv> ZenonEngine<E> {
             (None, mgr)
         };
 
+        let wal_cluster = if let Some(shard_factory) = make_shard_env {
+            let wal_shards_dir = data_dir.join("wal_shards");
+            let (cluster, part_records) = PartitionedWalCluster::recover_open(
+                &wal_shards_dir,
+                wal_cores,
+                wal_cfg,
+                shard_factory,
+            )?;
+            let pax_ckpt_hlc = read_pax_checkpoint_hlc(&wal_shards_dir);
+            if !part_records.is_empty() {
+                tx_mgr.replay_partitioned_records(&part_records, pax_ckpt_hlc)?;
+            }
+            Some(cluster)
+        } else {
+            None
+        };
+
         for idx in deferred_indexes {
             tx_mgr.create_index(idx)?;
         }
@@ -213,6 +304,8 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
         let mut engine = Self {
             tx_mgr,
+            wal_cluster,
+            wal_cores,
             pax_store,
             ns_mgr,
             active_ns: NamespaceId::DEFAULT,
@@ -228,9 +321,13 @@ impl<E: StorageEnv> ZenonEngine<E> {
             active_tx: None,
             tx_dirty_tables: HashMap::new(),
             tx_dirty_keys: HashMap::new(),
+            tx_use_partitioned_wal: HashSet::new(),
             session_vars,
             queries_executed: 0,
             wal_sync_barriers: 0,
+            partitioned_wal_commits: 0,
+            parallel_batch_scans: Cell::new(0),
+            parallel_batch_writes: 0,
             pre_agg_hits: Cell::new(0),
             pages_pruned: Cell::new(0),
             batches_yielded: Cell::new(0),

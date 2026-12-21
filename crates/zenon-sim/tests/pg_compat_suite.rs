@@ -48,7 +48,7 @@ fn fresh_test_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn exec_ok<E: StorageEnv>(
+fn exec_ok<E: StorageEnv + Send>(
     engine: &mut ZenonEngine<E>,
     sess: &mut Option<TxId>,
     sql: &str,
@@ -58,7 +58,7 @@ fn exec_ok<E: StorageEnv>(
         .unwrap_or_else(|e| panic!("SQL failed:\n  {sql}\nerror: {e}"))
 }
 
-fn exec_params_ok<E: StorageEnv>(
+fn exec_params_ok<E: StorageEnv + Send>(
     engine: &mut ZenonEngine<E>,
     sess: &mut Option<TxId>,
     sql: &str,

@@ -1,51 +1,34 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use hashbrown::HashSet;
 use zenon_core::{
     AutoIdKind, BucketId, ColType, IndexId, NamespaceId, PreAggregates, Result, StorageEnv,
     TableId, TableSchema, TxId, VECTOR_BATCH_SIZE, Value, ZenonError, decode_tuple,
-    encode_key_into, hash_partition_bucket,
+    encode_key_into, encode_tuple_into, hash_partition_bucket,
 };
 use zenon_planner::{
-    CatalogProvider, CompiledPlan, DdlPlan, OutputCol, PhysicalPlan, Statement, TxControlPlan,
-    parse_sql, plan_sql_cached,
+    BoundExpr, CatalogProvider, CompiledPlan, DdlPlan, OutputCol, PhysicalPlan, Statement,
+    TxControlPlan, parse_sql, plan_sql_cached,
 };
 use zenon_storage::{PAX_PAGE_ROWS, Tablet};
 use zenon_worker::{
-    EvaluatedZonePred, ExecResult, InsertOutcome, QueryBackend, TxExecResult, VectorBatch,
-    execute_plan,
+    EvaluatedZonePred, ExecResult, InsertOutcome, PARALLEL_WRITE_MIN_ROWS, PreEncodedPutRow,
+    QueryBackend, TxExecResult, VectorBatch, coerce_value, eval_expr, execute_plan,
+    parallel_encode_write_shards, partition_indices_by_key,
 };
 
 use super::catalog::NsCatalogView;
 use super::local_read::{is_read_only_plan, looks_like_write_sql};
-use super::pax_scan::{PageSelResult, pax_page_live_sel, pax_page_to_batch_direct};
+use super::pax_scan::{
+    PageSelResult, extract_key_bytes, pax_page_live_sel, pax_page_to_batch_direct,
+};
 use super::{
     DeferredExecOutcome, SqlClusterKind, ZenonEngine, ZenonScanCursor, estimate_row_ram,
     strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
 };
 
 impl<E: StorageEnv> ZenonEngine<E> {
-    pub fn execute_sql_statement(
-        &mut self,
-        conn_tx: &mut Option<TxId>,
-        sql: &str,
-        params: &[Value],
-    ) -> Result<ExecResult> {
-        let outcome =
-            self.execute_sql_statement_inner(NamespaceId::DEFAULT, conn_tx, sql, params, true)?;
-        Ok(outcome.result)
-    }
-
-    pub(crate) fn execute_sql_statement_deferred(
-        &mut self,
-        ns_id: NamespaceId,
-        conn_tx: &mut Option<TxId>,
-        sql: &str,
-        params: &[Value],
-    ) -> Result<DeferredExecOutcome> {
-        self.execute_sql_statement_inner(ns_id, conn_tx, sql, params, false)
-    }
-
     pub(crate) fn flush_wal_group_commit(&mut self) -> Result<()> {
         self.tx_mgr.wal_mut().flush_group_commit(true)?;
         self.wal_sync_barriers += 1;
@@ -102,6 +85,29 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 _ => SqlClusterKind::ReadOnly,
             },
         }
+    }
+}
+
+impl<E: StorageEnv + Send> ZenonEngine<E> {
+    pub fn execute_sql_statement(
+        &mut self,
+        conn_tx: &mut Option<TxId>,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<ExecResult> {
+        let outcome =
+            self.execute_sql_statement_inner(NamespaceId::DEFAULT, conn_tx, sql, params, true)?;
+        Ok(outcome.result)
+    }
+
+    pub(crate) fn execute_sql_statement_deferred(
+        &mut self,
+        ns_id: NamespaceId,
+        conn_tx: &mut Option<TxId>,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<DeferredExecOutcome> {
+        self.execute_sql_statement_inner(ns_id, conn_tx, sql, params, false)
     }
 
     fn execute_sql_statement_inner(
@@ -217,7 +223,15 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     if let Some(tx_id) = conn_tx.take() {
                         self.tx_dirty_tables.remove(&tx_id);
                         dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
-                        if sync_wal {
+                        let use_part = self.tx_use_partitioned_wal.remove(&tx_id);
+                        if use_part && !dirty_keys.is_empty() && self.wal_cluster.is_some() {
+                            let mut cluster = self.wal_cluster.take().unwrap();
+                            let commit_res = self.tx_mgr.commit_tx_partitioned(tx_id, &mut cluster);
+                            self.wal_cluster = Some(cluster);
+                            let (_, touched) = commit_res?;
+                            self.partitioned_wal_commits += touched as u64;
+                            self.wal_sync_barriers += 1;
+                        } else if sync_wal {
                             self.tx_mgr.commit_tx(tx_id)?;
                             if !dirty_keys.is_empty() {
                                 self.wal_sync_barriers += 1;
@@ -244,6 +258,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     if let Some(tx_id) = conn_tx.take() {
                         self.tx_dirty_tables.remove(&tx_id);
                         self.tx_dirty_keys.remove(&tx_id);
+                        self.tx_use_partitioned_wal.remove(&tx_id);
                         let _ = self.tx_mgr.abort_tx(tx_id);
                     }
                     Ok(DeferredExecOutcome {
@@ -291,24 +306,56 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     None => (self.tx_mgr.begin_tx(), true),
                 };
                 self.active_tx = Some(tx_id);
-                let exec_res = execute_plan(self, &compiled.plan, params);
+                let exec_res = match &compiled.plan {
+                    PhysicalPlan::DmlInsert {
+                        table_id,
+                        col_indices,
+                        rows,
+                        on_conflict: None,
+                        returning,
+                        output_cols,
+                    } if rows.len() >= PARALLEL_WRITE_MIN_ROWS && self.wal_cores > 1 => self
+                        .exec_parallel_batch_insert(
+                            tx_id,
+                            *table_id,
+                            col_indices,
+                            rows,
+                            returning,
+                            output_cols,
+                            params,
+                        ),
+                    _ => execute_plan(self, &compiled.plan, params),
+                };
                 self.active_tx = None;
 
                 if auto_commit {
                     self.tx_dirty_tables.remove(&tx_id);
                     let dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
+                    let use_part = self.tx_use_partitioned_wal.remove(&tx_id)
+                        || matches!(compiled.plan, PhysicalPlan::WriteCtePipeline(_));
                     match exec_res {
                         Ok(res) => {
-                            let wal_dirty = if sync_wal {
-                                self.tx_mgr.commit_tx(tx_id)?;
-                                if !dirty_keys.is_empty() {
+                            let wal_dirty =
+                                if use_part && !dirty_keys.is_empty() && self.wal_cluster.is_some()
+                                {
+                                    let mut cluster = self.wal_cluster.take().unwrap();
+                                    let commit_res =
+                                        self.tx_mgr.commit_tx_partitioned(tx_id, &mut cluster);
+                                    self.wal_cluster = Some(cluster);
+                                    let (_, touched) = commit_res?;
+                                    self.partitioned_wal_commits += touched as u64;
                                     self.wal_sync_barriers += 1;
-                                }
-                                false
-                            } else {
-                                self.tx_mgr.commit_tx_deferred(tx_id)?;
-                                !dirty_keys.is_empty()
-                            };
+                                    false
+                                } else if sync_wal {
+                                    self.tx_mgr.commit_tx(tx_id)?;
+                                    if !dirty_keys.is_empty() {
+                                        self.wal_sync_barriers += 1;
+                                    }
+                                    false
+                                } else {
+                                    self.tx_mgr.commit_tx_deferred(tx_id)?;
+                                    !dirty_keys.is_empty()
+                                };
                             Ok(DeferredExecOutcome {
                                 result: res,
                                 wal_dirty,
@@ -323,16 +370,24 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     }
                 } else {
                     match exec_res {
-                        Ok(result) => Ok(DeferredExecOutcome {
-                            result,
-                            wal_dirty: false,
-                            full_snapshot_rebuild: false,
-                            dirty_keys: Vec::new(),
-                        }),
+                        Ok(result) => {
+                            if matches!(compiled.plan, PhysicalPlan::WriteCtePipeline(_))
+                                && self.wal_cluster.is_some()
+                            {
+                                self.tx_use_partitioned_wal.insert(tx_id);
+                            }
+                            Ok(DeferredExecOutcome {
+                                result,
+                                wal_dirty: false,
+                                full_snapshot_rebuild: false,
+                                dirty_keys: Vec::new(),
+                            })
+                        }
                         Err(e) => {
                             if matches!(compiled.plan, PhysicalPlan::WriteCtePipeline(_)) {
                                 self.tx_dirty_tables.remove(&tx_id);
                                 self.tx_dirty_keys.remove(&tx_id);
+                                self.tx_use_partitioned_wal.remove(&tx_id);
                                 let _ = self.tx_mgr.abort_tx(tx_id);
                                 *conn_tx = None;
                             }
@@ -340,6 +395,209 @@ impl<E: StorageEnv> ZenonEngine<E> {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_parallel_batch_insert(
+        &mut self,
+        tx_id: TxId,
+        table_id: TableId,
+        col_indices: &[u16],
+        rows: &[Vec<BoundExpr>],
+        returning: &[BoundExpr],
+        output_cols: &[OutputCol],
+        params: &[Value],
+    ) -> Result<ExecResult> {
+        let schema = self
+            .catalog
+            .table_by_id(table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?
+            .clone();
+
+        let bigserial_cols: Vec<u16> = schema
+            .cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.auto_id == AutoIdKind::BigSerial)
+            .map(|(i, _)| i as u16)
+            .collect();
+        let saved_bigserial: Vec<(u16, i64)> = bigserial_cols
+            .iter()
+            .map(|&col_idx| {
+                let prev = self
+                    .bigserial_counters
+                    .get(&(table_id, col_idx))
+                    .map_or(0, |c| c.load(Ordering::Relaxed));
+                (col_idx, prev)
+            })
+            .collect();
+
+        struct EvaluatedBatchInsert {
+            rows: Vec<Vec<Value>>,
+            encoded_pks: Vec<Vec<u8>>,
+            bigserial_max: Vec<i64>,
+            total_ram: u64,
+        }
+
+        let eval_result: Result<EvaluatedBatchInsert> = (|| {
+            let mut eval_rows = Vec::with_capacity(rows.len());
+            let mut encoded_pks = Vec::with_capacity(rows.len());
+            let mut bigserial_max = vec![0i64; bigserial_cols.len()];
+            let mut total_ram = 0u64;
+
+            for row_exprs in rows {
+                let mut full_row = vec![Value::Null; schema.cols.len()];
+                for (&col_idx, expr) in col_indices.iter().zip(row_exprs.iter()) {
+                    let v = match expr {
+                        BoundExpr::AutoId(AutoIdKind::BigSerial) => {
+                            Value::Int64(self.next_bigserial(table_id, col_idx)?)
+                        }
+                        other => eval_expr(other, &[], params)?,
+                    };
+                    full_row[col_idx as usize] =
+                        coerce_value(v, schema.cols[col_idx as usize].col_type)?;
+                }
+                for (col, val) in schema.cols.iter().zip(full_row.iter()) {
+                    if val.is_null() && !col.nullable {
+                        return Err(ZenonError::InvalidArg(format!(
+                            "null value in column '{}' violates NOT NULL constraint",
+                            col.name
+                        )));
+                    }
+                }
+                for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
+                    if let Value::Int64(v) = full_row[col_idx as usize]
+                        && v > bigserial_max[slot]
+                    {
+                        bigserial_max[slot] = v;
+                    }
+                }
+                total_ram = total_ram.saturating_add(estimate_row_ram(&full_row));
+                encoded_pks.push(extract_key_bytes(&schema.layout.pk_cols, &full_row));
+                eval_rows.push(full_row);
+            }
+            self.check_ns_write_quota(schema.tenant_id, total_ram)?;
+            Ok(EvaluatedBatchInsert {
+                rows: eval_rows,
+                encoded_pks,
+                bigserial_max,
+                total_ram,
+            })
+        })();
+
+        let EvaluatedBatchInsert {
+            rows: eval_rows,
+            encoded_pks,
+            bigserial_max,
+            total_ram,
+        } = match eval_result {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_bigserial_counters(table_id, &saved_bigserial);
+                return Err(e);
+            }
+        };
+
+        let shards = partition_indices_by_key(table_id, &encoded_pks, self.wal_cores);
+        let same_part_as_pk = schema.layout.partition_cols == schema.layout.pk_cols;
+        let encoded_shards =
+            parallel_encode_write_shards(&shards, &eval_rows, |_core_idx, indices, all_rows| {
+                let mut seen_pks: HashSet<&[u8]> = HashSet::with_capacity(indices.len());
+                let mut out = Vec::with_capacity(indices.len());
+                for &row_idx in indices {
+                    let pk = &encoded_pks[row_idx];
+                    if !seen_pks.insert(pk.as_slice()) {
+                        return Err(ZenonError::DuplicateKey(format!(
+                            "duplicate key in table '{}'",
+                            schema.name
+                        )));
+                    }
+                    let row = &all_rows[row_idx];
+                    let part_bytes = if same_part_as_pk {
+                        pk.clone()
+                    } else {
+                        extract_key_bytes(&schema.layout.partition_cols, row)
+                    };
+                    let mut tuple_bytes = Vec::with_capacity(64);
+                    encode_tuple_into(&schema, row, &mut tuple_bytes)?;
+                    out.push((row_idx, part_bytes, pk.clone(), tuple_bytes));
+                }
+                Ok(out)
+            });
+
+        let encoded_shards = match encoded_shards {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_bigserial_counters(table_id, &saved_bigserial);
+                return Err(e);
+            }
+        };
+
+        let mut preencoded: Vec<PreEncodedPutRow> = Vec::with_capacity(eval_rows.len());
+        let mut ret_rows = if returning.is_empty() {
+            Vec::new()
+        } else {
+            let mut r = Vec::with_capacity(eval_rows.len());
+            for row in &eval_rows {
+                let mut proj = Vec::with_capacity(returning.len());
+                for expr in returning {
+                    proj.push(eval_expr(expr, row, params)?);
+                }
+                r.push(proj);
+            }
+            r
+        };
+
+        let mut row_slots: Vec<Option<Vec<Value>>> = eval_rows.into_iter().map(Some).collect();
+        for shard_rows in encoded_shards {
+            for (row_idx, part_bytes, pk_bytes, tuple_bytes) in shard_rows {
+                let row = row_slots[row_idx].take().unwrap();
+                preencoded.push(PreEncodedPutRow {
+                    part_bytes,
+                    pk_bytes,
+                    row,
+                    tuple_bytes,
+                });
+            }
+        }
+
+        if let Err(e) = self
+            .tx_mgr
+            .tx_put_preencoded_batch(tx_id, table_id, preencoded)
+        {
+            self.restore_bigserial_counters(table_id, &saved_bigserial);
+            ret_rows.clear();
+            return Err(e);
+        }
+
+        for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
+            if bigserial_max[slot] > 0 {
+                self.sync_bigserial_max(table_id, col_idx, bigserial_max[slot]);
+            }
+        }
+        self.add_ns_ram_usage(schema.tenant_id, total_ram);
+        for pk_bytes in encoded_pks {
+            self.mark_tx_dirty(tx_id, table_id, pk_bytes);
+        }
+        self.tx_use_partitioned_wal.insert(tx_id);
+        self.parallel_batch_writes += 1;
+
+        let affected = rows.len() as u64;
+        Ok(ExecResult {
+            columns: output_cols.to_vec(),
+            rows: ret_rows,
+            rows_affected: affected,
+            command_tag: format!("INSERT 0 {affected}"),
+            batches_yielded: 0,
+        })
+    }
+
+    fn restore_bigserial_counters(&mut self, table_id: TableId, saved: &[(u16, i64)]) {
+        for &(col_idx, prev) in saved {
+            if let Some(counter) = self.bigserial_counters.get(&(table_id, col_idx)) {
+                counter.store(prev, Ordering::Relaxed);
             }
         }
     }

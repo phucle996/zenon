@@ -421,18 +421,28 @@ const fn splitmix64_mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-#[inline(never)]
-pub fn fast_hash_u64_asm(x: u64) -> u64 {
+#[inline(always)]
+pub const fn fast_hash_u64(x: u64) -> u64 {
     splitmix64_mix(x)
 }
 
 #[inline(never)]
-pub fn fast_range_asm(hash: u64, buckets: u64) -> u64 {
+pub fn fast_hash_u64_asm(x: u64) -> u64 {
+    fast_hash_u64(x)
+}
+
+#[inline(always)]
+pub const fn fast_range(hash: u64, buckets: u64) -> u64 {
     (((hash as u128).wrapping_mul(buckets as u128)) >> 64) as u64
 }
 
 #[inline(never)]
-pub fn fast_hash_bytes_asm(data: &[u8]) -> u64 {
+pub fn fast_range_asm(hash: u64, buckets: u64) -> u64 {
+    fast_range(hash, buckets)
+}
+
+#[inline(always)]
+pub fn fast_hash_bytes(data: &[u8]) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         #[cfg(target_feature = "sse4.2")]
@@ -453,6 +463,11 @@ pub fn fast_hash_bytes_asm(data: &[u8]) -> u64 {
     {
         fast_hash_bytes_software(data)
     }
+}
+
+#[inline(never)]
+pub fn fast_hash_bytes_asm(data: &[u8]) -> u64 {
+    fast_hash_bytes(data)
 }
 
 #[cfg(target_arch = "x86_64")]

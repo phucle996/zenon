@@ -60,6 +60,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 es.pre_agg_hits += wm.pre_agg_hits.load(Ordering::Relaxed);
                 es.pages_pruned += wm.pages_pruned.load(Ordering::Relaxed);
                 es.batches_yielded += wm.batches_yielded.load(Ordering::Relaxed);
+                es.parallel_batch_scans += wm.parallel_batch_scans.load(Ordering::Relaxed);
                 all_guard_pages &= wm.guard_pages_active.load(Ordering::Acquire);
             }
             let st = AdminStats {
@@ -303,7 +304,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn apply_standalone_batch<E: StorageEnv>(
+pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
     engine: &mut ZenonEngine<E>,
     cfg: &ServerConfig,
     identity: &IdentityEngine,
@@ -433,7 +434,7 @@ pub(super) fn apply_standalone_batch<E: StorageEnv>(
     (wal_dirty, full_snapshot_rebuild)
 }
 
-pub(super) fn apply_committed_cluster_entries<E: StorageEnv>(
+pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
     committed: Vec<LogEntry>,
     engine: &mut ZenonEngine<E>,
     local_raft_view: &LocalRaftView,

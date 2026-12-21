@@ -1,3 +1,4 @@
+use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::Ordering;
 
 use hashbrown::HashMap;
@@ -5,15 +6,16 @@ use zenon_core::{
     BucketId, ColType, Result, TableSchema, Value, ZenonError, decode_tuple, encode_key_into,
     hash_partition_bucket,
 };
-use zenon_planner::{AggFuncAst, BinOpAst, BoundExpr, PhysicalPlan};
-use zenon_storage::{PAX_PAGE_ROWS, PaxColumn};
+use zenon_planner::{AggFuncAst, BinOpAst, BoundExpr, PhysicalPlan, SortKey};
+use zenon_storage::{ColdPaxPage, PAX_PAGE_ROWS, PaxColumn};
 use zenon_worker::{
-    EvaluatedZonePred, ExecResult, eval_expr, simd_filter_between_i64, simd_filter_eq_i64,
+    EvaluatedZonePred, ExecResult, PARALLEL_SCAN_MIN_PAGES, PARALLEL_SCAN_MIN_ROWS,
+    batch_worker_count, eval_expr, parallel_map_pages, simd_filter_between_i64, simd_filter_eq_i64,
     simd_filter_ge_i64, simd_filter_gt_i64, simd_filter_lt_i64,
 };
 
 use super::pax_scan::pax_col_has_nulls;
-use super::read_snapshot::ReadSnapshot;
+use super::read_snapshot::{ReadSnapshot, TabletSnapshot};
 use super::{DENSE_GROUP_LIMIT, WorkerReadMetrics};
 
 #[derive(Clone, Copy)]
@@ -124,6 +126,57 @@ impl FastAggAcc {
         }
     }
 
+    #[inline]
+    fn merge(&mut self, other: &Self) {
+        if other.count == 0 && !other.has_val {
+            return;
+        }
+        self.count += other.count;
+        match self.func {
+            AggFuncAst::Count => {}
+            AggFuncAst::Sum => {
+                if self.col_type == ColType::Float64 {
+                    self.sum_f64 += other.sum_f64;
+                } else {
+                    self.sum_i128 += other.sum_i128;
+                }
+            }
+            AggFuncAst::Avg => {
+                self.sum_f64 += other.sum_f64;
+            }
+            AggFuncAst::Min => {
+                if other.has_val {
+                    if !self.has_val {
+                        self.min_i64 = other.min_i64;
+                        self.min_f64 = other.min_f64;
+                        self.has_val = true;
+                    } else if self.col_type == ColType::Float64 {
+                        if other.min_f64 < self.min_f64 {
+                            self.min_f64 = other.min_f64;
+                        }
+                    } else if other.min_i64 < self.min_i64 {
+                        self.min_i64 = other.min_i64;
+                    }
+                }
+            }
+            AggFuncAst::Max => {
+                if other.has_val {
+                    if !self.has_val {
+                        self.max_i64 = other.max_i64;
+                        self.max_f64 = other.max_f64;
+                        self.has_val = true;
+                    } else if self.col_type == ColType::Float64 {
+                        if other.max_f64 > self.max_f64 {
+                            self.max_f64 = other.max_f64;
+                        }
+                    } else if other.max_i64 > self.max_i64 {
+                        self.max_i64 = other.max_i64;
+                    }
+                }
+            }
+        }
+    }
+
     fn finalize(self) -> Value {
         match self.func {
             AggFuncAst::Count => Value::Int64(self.count as i64),
@@ -165,12 +218,277 @@ impl FastAggAcc {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ColdPageRef<'a> {
+    tablet: &'a TabletSnapshot,
+    page_idx: usize,
+    page: &'a ColdPaxPage,
+}
+
+struct PartialAggState {
+    dense_used: [bool; DENSE_GROUP_LIMIT],
+    dense_acc: Vec<Vec<FastAggAcc>>,
+    overflow_acc: HashMap<Option<i64>, Vec<FastAggAcc>>,
+    ungrouped_acc: Vec<FastAggAcc>,
+    pruned_pages: u64,
+    batches_yielded: u64,
+    unsupported: bool,
+}
+
+impl PartialAggState {
+    fn new(fast_aggs: &[FastAggSpec], grouped: bool) -> Self {
+        let mut dense_acc = Vec::new();
+        if grouped {
+            dense_acc.resize_with(DENSE_GROUP_LIMIT, || {
+                fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
+            });
+        }
+        Self {
+            dense_used: [false; DENSE_GROUP_LIMIT],
+            dense_acc,
+            overflow_acc: HashMap::new(),
+            ungrouped_acc: fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect(),
+            pruned_pages: 0,
+            batches_yielded: 0,
+            unsupported: false,
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self, fast_aggs: &[FastAggSpec], grouped: bool) {
+        self.pruned_pages += other.pruned_pages;
+        self.batches_yielded += other.batches_yielded;
+        self.unsupported |= other.unsupported;
+        if grouped {
+            for idx in 0..DENSE_GROUP_LIMIT {
+                if !other.dense_used[idx] {
+                    continue;
+                }
+                self.dense_used[idx] = true;
+                for (dst, src) in self.dense_acc[idx]
+                    .iter_mut()
+                    .zip(other.dense_acc[idx].iter())
+                {
+                    dst.merge(src);
+                }
+            }
+            for (g_key, other_accs) in &other.overflow_acc {
+                let entry = self
+                    .overflow_acc
+                    .entry(*g_key)
+                    .or_insert_with(|| fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect());
+                for (dst, src) in entry.iter_mut().zip(other_accs.iter()) {
+                    dst.merge(src);
+                }
+            }
+        } else {
+            for (dst, src) in self
+                .ungrouped_acc
+                .iter_mut()
+                .zip(other.ungrouped_acc.iter())
+            {
+                dst.merge(src);
+            }
+        }
+    }
+}
+
+fn scan_cold_page_slice(
+    slice: &[ColdPageRef<'_>],
+    eval_zps: &[EvaluatedZonePred],
+    preds: &[SimpleIntPred],
+    primary_simd_pred_idx: Option<usize>,
+    group_col: Option<(usize, ColType)>,
+    fast_aggs: &[FastAggSpec],
+) -> PartialAggState {
+    let mut state = PartialAggState::new(fast_aggs, group_col.is_some());
+    let mut sel_buf = vec![0u16; PAX_PAGE_ROWS];
+
+    for item in slice {
+        let tablet = item.tablet;
+        let page_idx = item.page_idx;
+        let page = item.page;
+        if eval_zps.iter().any(|zp| {
+            !zp.may_match(&page.zone_maps[zp.col_idx as usize])
+                || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
+        }) {
+            state.pruned_pages += 1;
+            continue;
+        }
+        let dead_in_page = tablet.page_dead_count(page_idx, page.row_count);
+        if dead_in_page >= page.row_count {
+            continue;
+        }
+        let base = page_idx * PAX_PAGE_ROWS;
+        state.batches_yielded += 1;
+
+        let matched_len = if let Some(p_idx) = primary_simd_pred_idx {
+            let pred = preds[p_idx];
+            let PaxColumn::I64 { values, nulls } = &page.columns[pred.tbl_col] else {
+                state.unsupported = true;
+                return state;
+            };
+            let mut n = run_simd_i64_pred(values, pred, &mut sel_buf);
+            let col_has_null = nulls.iter().any(|&w| w != 0);
+            if col_has_null || dead_in_page > 0 || preds.len() > 1 {
+                let mut w = 0usize;
+                for i in 0..n {
+                    let r = sel_buf[i] as usize;
+                    if dead_in_page > 0 && tablet.is_cold_deleted(base + r) {
+                        continue;
+                    }
+                    if col_has_null && page.columns[pred.tbl_col].is_null(r) {
+                        continue;
+                    }
+                    let mut ok = true;
+                    for (j, opred) in preds.iter().enumerate() {
+                        if j == p_idx {
+                            continue;
+                        }
+                        if !eval_pax_int_pred(&page.columns[opred.tbl_col], r, *opred) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        sel_buf[w] = sel_buf[i];
+                        w += 1;
+                    }
+                }
+                n = w;
+            }
+            n
+        } else {
+            let mut w = 0usize;
+            for r in 0..page.row_count {
+                if dead_in_page > 0 && tablet.is_cold_deleted(base + r) {
+                    continue;
+                }
+                let mut ok = true;
+                for pred in preds {
+                    if !eval_pax_int_pred(&page.columns[pred.tbl_col], r, *pred) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    sel_buf[w] = r as u16;
+                    w += 1;
+                }
+            }
+            w
+        };
+
+        if matched_len == 0 {
+            continue;
+        }
+
+        if let Some((g_col_idx, _)) = group_col {
+            let g_col = &page.columns[g_col_idx];
+            let g_has_null = pax_col_has_nulls(g_col);
+            for &r_u16 in &sel_buf[..matched_len] {
+                let r = r_u16 as usize;
+                let g_key = if g_has_null && g_col.is_null(r) {
+                    None
+                } else {
+                    match g_col {
+                        PaxColumn::I32 { values, .. } => Some(values[r] as i64),
+                        PaxColumn::I64 { values, .. } => Some(values[r]),
+                        _ => {
+                            state.unsupported = true;
+                            return state;
+                        }
+                    }
+                };
+                let accs = match g_key {
+                    Some(k) if (0..DENSE_GROUP_LIMIT as i64).contains(&k) => {
+                        let idx = k as usize;
+                        state.dense_used[idx] = true;
+                        &mut state.dense_acc[idx]
+                    }
+                    other => state
+                        .overflow_acc
+                        .entry(other)
+                        .or_insert_with(|| fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()),
+                };
+                update_accs_from_pax(accs, fast_aggs, &page.columns, r);
+            }
+        } else {
+            for &r_u16 in &sel_buf[..matched_len] {
+                update_accs_from_pax(
+                    &mut state.ungrouped_acc,
+                    fast_aggs,
+                    &page.columns,
+                    r_u16 as usize,
+                );
+            }
+        }
+    }
+
+    state
+}
+
+fn sort_agg_rows(rows: &mut Vec<Vec<Value>>, keys: &[SortKey], params: &[Value]) -> Result<()> {
+    let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        let mut k = Vec::with_capacity(keys.len());
+        for sk in keys {
+            k.push(eval_expr(&sk.expr, &row, params)?);
+        }
+        keyed.push((k, row));
+    }
+    keyed.sort_by(|(ka, _), (kb, _)| {
+        for (i, sk) in keys.iter().enumerate() {
+            let va = &ka[i];
+            let vb = &kb[i];
+            let ord = match (va.is_null(), vb.is_null()) {
+                (true, true) => CmpOrdering::Equal,
+                (true, false) => {
+                    if sk.nulls_first.unwrap_or(sk.desc) {
+                        CmpOrdering::Less
+                    } else {
+                        CmpOrdering::Greater
+                    }
+                }
+                (false, true) => {
+                    if sk.nulls_first.unwrap_or(sk.desc) {
+                        CmpOrdering::Greater
+                    } else {
+                        CmpOrdering::Less
+                    }
+                }
+                (false, false) => {
+                    let c = va.cmp_sql(vb);
+                    if sk.desc { c.reverse() } else { c }
+                }
+            };
+            if ord != CmpOrdering::Equal {
+                return ord;
+            }
+        }
+        CmpOrdering::Equal
+    });
+    rows.extend(keyed.into_iter().map(|(_, r)| r));
+    Ok(())
+}
+
 pub(super) fn try_exec_pax_hash_aggregate(
     snap: &ReadSnapshot,
     plan: &PhysicalPlan,
     params: &[Value],
     metrics: &WorkerReadMetrics,
 ) -> Option<Result<ExecResult>> {
+    let (limit_opt, offset, after_limit) = match plan {
+        PhysicalPlan::Limit {
+            input,
+            limit,
+            offset,
+        } => (*limit, *offset, input.as_ref()),
+        other => (None, 0, other),
+    };
+    let (sort_keys, agg_plan) = match after_limit {
+        PhysicalPlan::Sort { input, keys } => (Some(keys.as_slice()), input.as_ref()),
+        other => (None, other),
+    };
     let PhysicalPlan::HashAggregate {
         input,
         group_exprs,
@@ -178,7 +496,7 @@ pub(super) fn try_exec_pax_hash_aggregate(
         having,
         post_proj,
         output_cols,
-    } = plan
+    } = agg_plan
     else {
         return None;
     };
@@ -271,18 +589,6 @@ pub(super) fn try_exec_pax_hash_aggregate(
     }
 
     let target_tablets = table.tablets_for_bucket(bucket);
-    let mut dense_used = [false; DENSE_GROUP_LIMIT];
-    let mut dense_acc: Vec<Vec<FastAggAcc>> = Vec::new();
-    let mut overflow_acc: HashMap<Option<i64>, Vec<FastAggAcc>> = HashMap::new();
-    let mut ungrouped_acc: Vec<FastAggAcc> =
-        fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect();
-
-    if group_col.is_some() {
-        dense_acc.resize_with(DENSE_GROUP_LIMIT, || {
-            fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
-        });
-    }
-
     let primary_simd_pred_idx = preds.iter().position(|p| {
         matches!(
             schema.cols[p.tbl_col].col_type,
@@ -290,129 +596,67 @@ pub(super) fn try_exec_pax_hash_aggregate(
         )
     });
 
-    let mut sel_buf = vec![0u16; PAX_PAGE_ROWS];
-    let mut pruned_pages = 0u64;
-    let mut batches_yielded = 0u64;
-
-    for tablet in target_tablets {
+    let mut cold_pages: Vec<ColdPageRef<'_>> = Vec::new();
+    let mut total_cold_rows = 0usize;
+    for tablet in &target_tablets {
         if let Some(cold) = tablet.cold.as_ref() {
             for (page_idx, page) in cold.pages.iter().enumerate() {
                 if page.row_count == 0 {
                     continue;
                 }
-                if eval_zps.iter().any(|zp| {
-                    !zp.may_match(&page.zone_maps[zp.col_idx as usize])
-                        || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
-                }) {
-                    pruned_pages += 1;
-                    continue;
-                }
-                let dead_in_page = tablet.page_dead_count(page_idx, page.row_count);
-                if dead_in_page >= page.row_count {
-                    continue;
-                }
-                let base = page_idx * PAX_PAGE_ROWS;
-                batches_yielded += 1;
-
-                let matched_len = if let Some(p_idx) = primary_simd_pred_idx {
-                    let pred = preds[p_idx];
-                    let PaxColumn::I64 { values, nulls } = &page.columns[pred.tbl_col] else {
-                        return None;
-                    };
-                    let mut n = run_simd_i64_pred(values, pred, &mut sel_buf);
-                    let col_has_null = nulls.iter().any(|&w| w != 0);
-                    if col_has_null || dead_in_page > 0 || preds.len() > 1 {
-                        let mut w = 0usize;
-                        for i in 0..n {
-                            let r = sel_buf[i] as usize;
-                            if dead_in_page > 0 && tablet.is_cold_deleted(base + r) {
-                                continue;
-                            }
-                            if col_has_null && page.columns[pred.tbl_col].is_null(r) {
-                                continue;
-                            }
-                            let mut ok = true;
-                            for (j, opred) in preds.iter().enumerate() {
-                                if j == p_idx {
-                                    continue;
-                                }
-                                if !eval_pax_int_pred(&page.columns[opred.tbl_col], r, *opred) {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok {
-                                sel_buf[w] = sel_buf[i];
-                                w += 1;
-                            }
-                        }
-                        n = w;
-                    }
-                    n
-                } else {
-                    let mut w = 0usize;
-                    for r in 0..page.row_count {
-                        if dead_in_page > 0 && tablet.is_cold_deleted(base + r) {
-                            continue;
-                        }
-                        let mut ok = true;
-                        for pred in &preds {
-                            if !eval_pax_int_pred(&page.columns[pred.tbl_col], r, *pred) {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
-                            sel_buf[w] = r as u16;
-                            w += 1;
-                        }
-                    }
-                    w
-                };
-
-                if matched_len == 0 {
-                    continue;
-                }
-
-                if let Some((g_col_idx, _)) = group_col {
-                    let g_col = &page.columns[g_col_idx];
-                    let g_has_null = pax_col_has_nulls(g_col);
-                    for &r_u16 in &sel_buf[..matched_len] {
-                        let r = r_u16 as usize;
-                        let g_key = if g_has_null && g_col.is_null(r) {
-                            None
-                        } else {
-                            match g_col {
-                                PaxColumn::I32 { values, .. } => Some(values[r] as i64),
-                                PaxColumn::I64 { values, .. } => Some(values[r]),
-                                _ => return None,
-                            }
-                        };
-                        let accs = match g_key {
-                            Some(k) if (0..DENSE_GROUP_LIMIT as i64).contains(&k) => {
-                                let idx = k as usize;
-                                dense_used[idx] = true;
-                                &mut dense_acc[idx]
-                            }
-                            other => overflow_acc.entry(other).or_insert_with(|| {
-                                fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
-                            }),
-                        };
-                        update_accs_from_pax(accs, &fast_aggs, &page.columns, r);
-                    }
-                } else {
-                    for &r_u16 in &sel_buf[..matched_len] {
-                        update_accs_from_pax(
-                            &mut ungrouped_acc,
-                            &fast_aggs,
-                            &page.columns,
-                            r_u16 as usize,
-                        );
-                    }
-                }
+                total_cold_rows += page.row_count;
+                cold_pages.push(ColdPageRef {
+                    tablet,
+                    page_idx,
+                    page,
+                });
             }
         }
+    }
 
+    let num_workers = batch_worker_count();
+    let grouped = group_col.is_some();
+    let mut state = if cold_pages.len() >= PARALLEL_SCAN_MIN_PAGES
+        && total_cold_rows >= PARALLEL_SCAN_MIN_ROWS
+        && num_workers > 1
+    {
+        let partials = parallel_map_pages(&cold_pages, num_workers, |slice| {
+            scan_cold_page_slice(
+                slice,
+                &eval_zps,
+                &preds,
+                primary_simd_pred_idx,
+                group_col,
+                &fast_aggs,
+            )
+        });
+        metrics.parallel_batch_scans.fetch_add(1, Ordering::Relaxed);
+        let mut iter = partials.into_iter();
+        let mut merged = iter
+            .next()
+            .unwrap_or_else(|| PartialAggState::new(&fast_aggs, grouped));
+        for partial in iter {
+            merged.merge_from(&partial, &fast_aggs, grouped);
+        }
+        merged
+    } else if !cold_pages.is_empty() {
+        scan_cold_page_slice(
+            &cold_pages,
+            &eval_zps,
+            &preds,
+            primary_simd_pred_idx,
+            group_col,
+            &fast_aggs,
+        )
+    } else {
+        PartialAggState::new(&fast_aggs, grouped)
+    };
+
+    if state.unsupported {
+        return None;
+    }
+
+    for tablet in &target_tablets {
         if tablet.hot_overlay.has_live() {
             let mut err_slot: Option<ZenonError> = None;
             tablet.hot_overlay.for_each_live(|_pk, payload| {
@@ -436,16 +680,16 @@ pub(super) fn try_exec_pax_hash_aggregate(
                     let accs = match g_key {
                         Some(k) if (0..DENSE_GROUP_LIMIT as i64).contains(&k) => {
                             let idx = k as usize;
-                            dense_used[idx] = true;
-                            &mut dense_acc[idx]
+                            state.dense_used[idx] = true;
+                            &mut state.dense_acc[idx]
                         }
-                        other => overflow_acc.entry(other).or_insert_with(|| {
+                        other => state.overflow_acc.entry(other).or_insert_with(|| {
                             fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
                         }),
                     };
                     update_accs_from_row(accs, &fast_aggs, &row);
                 } else {
-                    update_accs_from_row(&mut ungrouped_acc, &fast_aggs, &row);
+                    update_accs_from_row(&mut state.ungrouped_acc, &fast_aggs, &row);
                 }
             });
             if let Some(e) = err_slot {
@@ -454,6 +698,8 @@ pub(super) fn try_exec_pax_hash_aggregate(
         }
     }
 
+    let pruned_pages = state.pruned_pages;
+    let batches_yielded = state.batches_yielded;
     if pruned_pages > 0 {
         metrics
             .pages_pruned
@@ -467,11 +713,11 @@ pub(super) fn try_exec_pax_hash_aggregate(
 
     let mut out_rows = Vec::new();
     if let Some((_, g_ct)) = group_col {
-        for (idx, used) in dense_used.iter().enumerate() {
+        for (idx, used) in state.dense_used.iter().enumerate() {
             if !*used {
                 continue;
             }
-            let accs = std::mem::take(&mut dense_acc[idx]);
+            let accs = std::mem::take(&mut state.dense_acc[idx]);
             let mut combined = Vec::with_capacity(1 + accs.len());
             combined.push(coerce_i64_value(idx as i64, g_ct));
             combined.extend(accs.into_iter().map(FastAggAcc::finalize));
@@ -487,7 +733,7 @@ pub(super) fn try_exec_pax_hash_aggregate(
                 Err(e) => return Some(Err(e)),
             }
         }
-        for (g_key, accs) in overflow_acc {
+        for (g_key, accs) in state.overflow_acc {
             let mut combined = Vec::with_capacity(1 + accs.len());
             combined.push(match g_key {
                 Some(v) => coerce_i64_value(v, g_ct),
@@ -507,7 +753,8 @@ pub(super) fn try_exec_pax_hash_aggregate(
             }
         }
     } else {
-        let combined: Vec<Value> = ungrouped_acc
+        let combined: Vec<Value> = state
+            .ungrouped_acc
             .into_iter()
             .map(FastAggAcc::finalize)
             .collect();
@@ -525,6 +772,19 @@ pub(super) fn try_exec_pax_hash_aggregate(
                 Err(e) => return Some(Err(e)),
             }
         }
+    }
+
+    if let Some(keys) = sort_keys
+        && let Err(e) = sort_agg_rows(&mut out_rows, keys, params)
+    {
+        return Some(Err(e));
+    }
+    if offset > 0 || limit_opt.is_some() {
+        let iter = out_rows.into_iter().skip(offset);
+        out_rows = match limit_opt {
+            Some(n) => iter.take(n).collect(),
+            None => iter.collect(),
+        };
     }
 
     let count = out_rows.len() as u64;

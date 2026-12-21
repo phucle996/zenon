@@ -9,11 +9,12 @@ use zenon_core::{
 };
 use zenon_planner::{CatalogProvider, DdlPlan, TxControlPlan};
 use zenon_storage::{
-    BucketRangeTable, ColdPaxTablet, DEFAULT_NS_ID, PAX_PAGE_ROWS, SYSTEM_NS_ID, TableStore,
-    Tablet, hash_bytes_u64,
+    BucketRangeTable, ColdPaxPage, ColdPaxTablet, DEFAULT_NS_ID, PAX_PAGE_ROWS, SYSTEM_NS_ID,
+    TableStore, Tablet, hash_bytes_u64,
 };
 use zenon_worker::{
-    EvaluatedZonePred, InsertOutcome, QueryBackend, RollupDef, TxExecResult, VectorBatch,
+    EvaluatedZonePred, InsertOutcome, PARALLEL_SCAN_MIN_PAGES, PARALLEL_SCAN_MIN_ROWS,
+    QueryBackend, RollupDef, TxExecResult, VectorBatch, batch_worker_count, parallel_map_pages,
 };
 
 use super::pax_scan::{
@@ -395,7 +396,15 @@ impl TableSnapshot {
                 }
                 v
             }
-            None => self.tablets.values().map(Arc::as_ref).collect(),
+            None => {
+                let mut pairs: Vec<(TabletId, &TabletSnapshot)> = self
+                    .tablets
+                    .iter()
+                    .map(|(&id, t)| (id, t.as_ref()))
+                    .collect();
+                pairs.sort_unstable_by_key(|(id, _)| *id);
+                pairs.into_iter().map(|(_, t)| t).collect()
+            }
         }
     }
 }
@@ -619,42 +628,92 @@ impl QueryBackend for SnapshotBackend<'_> {
         let mut hot_rows: Vec<Vec<Value>> = Vec::new();
         let mut pruned_pages = 0u64;
 
-        for tablet in target_tablets {
+        struct ScanPageRef<'p> {
+            tablet: &'p TabletSnapshot,
+            page_idx: usize,
+            page: &'p ColdPaxPage,
+        }
+
+        let mut cold_pages: Vec<ScanPageRef<'_>> = Vec::new();
+        let mut total_cold_rows = 0usize;
+        for tablet in &target_tablets {
             if let Some(cold) = tablet.cold.as_ref() {
                 for (page_idx, page) in cold.pages.iter().enumerate() {
                     if page.row_count == 0 {
                         continue;
                     }
-                    let pruned = zone_preds.iter().any(|zp| {
-                        !zp.may_match(&page.zone_maps[zp.col_idx as usize])
-                            || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
-                    });
-                    if pruned {
-                        pruned_pages += 1;
-                        continue;
-                    }
-                    let dead_in_page = tablet.page_dead_count(page_idx, page.row_count);
-                    if dead_in_page >= page.row_count {
-                        continue;
-                    }
-                    let base = page_idx * PAX_PAGE_ROWS;
-                    match pax_page_live_sel(
+                    total_cold_rows += page.row_count;
+                    cold_pages.push(ScanPageRef {
+                        tablet,
+                        page_idx,
                         page,
-                        dead_in_page,
-                        |r| tablet.is_cold_deleted(base + r),
-                        zone_preds,
-                    ) {
-                        PageSelResult::Empty => continue,
-                        PageSelResult::AllLive => {
-                            batches.push(pax_page_to_batch_direct(page, &col_types, None)?);
-                        }
-                        PageSelResult::Selected(sel) => {
-                            batches.push(pax_page_to_batch_direct(page, &col_types, Some(sel))?);
-                        }
+                    });
+                }
+            }
+        }
+
+        let decode_slice = |slice: &[ScanPageRef<'_>]| -> Result<(Vec<VectorBatch>, u64)> {
+            let mut local_batches = Vec::with_capacity(slice.len());
+            let mut local_pruned = 0u64;
+            for item in slice {
+                let pruned = zone_preds.iter().any(|zp| {
+                    !zp.may_match(&item.page.zone_maps[zp.col_idx as usize])
+                        || !zp.may_match_bloom(&item.page.bloom_filters[zp.col_idx as usize])
+                });
+                if pruned {
+                    local_pruned += 1;
+                    continue;
+                }
+                let dead_in_page = item
+                    .tablet
+                    .page_dead_count(item.page_idx, item.page.row_count);
+                if dead_in_page >= item.page.row_count {
+                    continue;
+                }
+                let base = item.page_idx * PAX_PAGE_ROWS;
+                match pax_page_live_sel(
+                    item.page,
+                    dead_in_page,
+                    |r| item.tablet.is_cold_deleted(base + r),
+                    zone_preds,
+                ) {
+                    PageSelResult::Empty => continue,
+                    PageSelResult::AllLive => {
+                        local_batches.push(pax_page_to_batch_direct(item.page, &col_types, None)?);
+                    }
+                    PageSelResult::Selected(sel) => {
+                        local_batches.push(pax_page_to_batch_direct(
+                            item.page,
+                            &col_types,
+                            Some(sel),
+                        )?);
                     }
                 }
             }
+            Ok((local_batches, local_pruned))
+        };
 
+        let num_workers = batch_worker_count();
+        if cold_pages.len() >= PARALLEL_SCAN_MIN_PAGES
+            && total_cold_rows >= PARALLEL_SCAN_MIN_ROWS
+            && num_workers > 1
+        {
+            let parts = parallel_map_pages(&cold_pages, num_workers, decode_slice);
+            self.metrics
+                .parallel_batch_scans
+                .fetch_add(1, Ordering::Relaxed);
+            for part in parts {
+                let (part_batches, part_pruned) = part?;
+                batches.extend(part_batches);
+                pruned_pages += part_pruned;
+            }
+        } else if !cold_pages.is_empty() {
+            let (local_batches, local_pruned) = decode_slice(&cold_pages)?;
+            batches.extend(local_batches);
+            pruned_pages += local_pruned;
+        }
+
+        for tablet in target_tablets {
             if tablet.hot_overlay.has_live() {
                 let mut decode_err: Option<ZenonError> = None;
                 tablet.hot_overlay.for_each_live(|_pk, payload| {

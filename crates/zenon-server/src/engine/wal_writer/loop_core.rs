@@ -135,7 +135,7 @@ pub(crate) fn run_writer_core(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_writer_core_typed<E: StorageEnv>(
+fn run_writer_core_typed<E: StorageEnv + Send>(
     env: E,
     open_raft_env: fn(u64) -> Result<E>,
     cfg: ServerConfig,
@@ -162,13 +162,15 @@ fn run_writer_core_typed<E: StorageEnv>(
     backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
     ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
 ) {
-    let mut engine = match ZenonEngine::open_with_namespace_limits(
+    let mut engine = match ZenonEngine::open_with_wal_cluster(
         env,
         &cfg.data_dir,
         cfg.wal_config,
         true,
         cfg.max_namespaces,
         cfg.max_active_namespaces,
+        cfg.cores.max(1),
+        |core_idx| open_raft_env(0x5A45_4E4F_4E10 + core_idx as u64),
     ) {
         Ok(eng) => eng,
         Err(e) => {
