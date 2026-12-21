@@ -325,3 +325,31 @@ Directly measured on the identical Dual-VM KVM testbed (`velda-obs` → `velda-g
 | **`oltp_update` (64c, strict durability)** | — | `19,675 TPS` (P8 L4) | **`25,439 TPS`** (`P50 2.38 ms`, `P99 4.14 ms`) | — | **`+29.3%`** |
 | **`mixed` (16c: 75% pt / 15% upd / 10% agg)** | `8,417 QPS` (`OLTP P99 25.41 ms`) | `26,474 QPS` (`OLTP P99 4.19 ms`) | **`29,527 QPS`** (**`OLTP P99 3.38 ms`**) | **`3.51×`** (**`7.52×` lower OLTP P99**) | **`+11.5%`** |
 | **Memory Footprint (`VmRSS`)** | — | `99.5 MiB` (P8) | **`77.9 MiB`** (`79,752 kB`) | — | **`-21.6 MiB`** |
+
+---
+
+## 17. Phase 15 — Real-World Standalone Microservice Pulse A/B Benchmark (Dual-VM KVM)
+
+Pure microservice topology: **`velda-obs`** (`pulse-sim`) → **`velda-gw`** (`velda-edge` pure HTTP reverse proxy, 4 core-pinned `SO_REUSEPORT` workers on `:8090`, **NO Wasm, NO ETP, NO Redis**) → **4 standalone Go HTTP processes (`:9101..:9104`)** → database:
+- **Arm A (PG17):** `postgres:17-alpine` (`PostgreSQL 17.12`, `synchronous_commit = on`, `max_connections = 300`) + 4 Go `pgxpool` (`PG_MAX_CONNS=32`) services (`/home/phucle/Desktop/pulse-pg-standalone/`).
+- **Arm B (Zenon Phase 15):** `zenond` (`c427f0b`, `--auth identity`, `io[blk=IoUringDirect sock=IoUringSendZc]`, strict `RWF_DSYNC`, 4 least-privilege RBAC users) + 4 Go services pulling **`github.com/phucle996/zenon/sdk/go@v0.2.0`** directly from GitHub (**zero local `replace`**) using **Phase 13 `BIGSERIAL`** + **Phase 14 single-RTT/single-`RWF_DSYNC` `wCTE`** (`/home/phucle/Desktop/pulse-zenon/`).
+- Identical seed dataset (`users=8`, `follows=16`, `posts=24`, `indexed_posts=24`, `post_likes=26`, `comments=10`, `notifications=12`), 15s per tier, **0 error/warn lines** in any server log (`503` ≈ 1% intentional `search?q=boom` probe in `pulse-sim`).
+
+| Tier (15s) | Arm | Total Reqs | Effective RPS | Transport Errs | 2xx | P50 (ms) | P95 (ms) | P99 (ms) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **100 RPS / 16w** | **A (PG17)** | 1,500 | 99.9 | 1 | 1,223 | 0.95 | 1.63 | 27.37 |
+| **100 RPS / 16w** | **B (Zenon)** | 1,499 | 99.9 | **0** | 1,244 | **0.89** | 1.98 | **9.64** (`2.84×` lower) |
+| **500 RPS / 32w** | **A (PG17)** | 7,496 | 499.7 | 1 | 7,272 | 1.16 | 5.89 | 10.12 |
+| **500 RPS / 32w** | **B (Zenon)** | 7,498 | 499.8 | 1 | 7,348 | 1.23 | **1.98** (`2.97×` lower) | **2.81** (`3.60×` lower) |
+| **1000 RPS / 48w** | **A (PG17)** | 14,599 | 950.5 | 342 | 14,118 | 9.65 | 93.68 | 144.18 |
+| **1000 RPS / 48w** | **B (Zenon)** | 14,630 | **974.9** | **6** | **14,464** | **2.89** (`3.34×` lower) | **14.28** (`6.56×` lower) | 148.02 |
+| **2000 RPS / 64w** | **A (PG17)** | 15,077 | 734.2 | 4,064* | 10,905 | 67.76 | 186.80 | 424.89 |
+| **2000 RPS / 64w** | **B (Zenon)** | 18,112 | **936.6** (`+27.6%`) | 4,063* | **13,917** | **43.52** (`-35.8%`) | 194.56 | 497.04 |
+
+*\*At 2000 RPS (saturated 2C/4T VM), `pulse-sim` closes its buffered `chan int` (`cap = 2 * rps = 4,000`) on 15s context expiry without draining queued items, recording `~4,063` client-side `context canceled` errors.*
+
+| Resource Footprint (Post-Bench) | Arm A (PG17) | Arm B (Zenon Phase 15) |
+| :--- | ---: | ---: |
+| **Database Process / Thread / `VmRSS`** | `62` procs / `62` thr, **`1,453.88 MiB`** *(sum of 62 forked procs; double-counts shared buffers)* | **`1` proc / `10` thr, `46.02 MiB`** *(exact unique RSS)* |
+| **4 Go Services Total** | `4` procs / `40` thr, `77.30 MiB` | `4` procs / `123` thr *(CGO blocking threads)*, `78.50 MiB` |
+| **`velda-edge` (HTTP Proxy)** | `1` proc / `10` thr, `35.32 MiB` | `1` proc / `10` thr, `35.61 MiB` |
