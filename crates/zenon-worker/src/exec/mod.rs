@@ -1,6 +1,7 @@
 mod agg;
 mod dml;
 mod scan;
+mod wcte;
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
@@ -216,6 +217,9 @@ pub fn execute_plan<B: QueryBackend>(
             output_cols,
             params,
         ),
+        PhysicalPlan::WriteCtePipeline(pipeline) => {
+            wcte::exec_write_cte_pipeline(backend, pipeline, params)
+        }
         _ => {
             let mut ctx = ExecCtx {
                 ctes: Vec::new(),
@@ -246,7 +250,7 @@ pub(super) fn exec_read_plan<B: QueryBackend>(
             for row_exprs in rows {
                 let mut vals = Vec::with_capacity(row_exprs.len());
                 for e in row_exprs {
-                    vals.push(eval_expr(e, &[], params)?);
+                    vals.push(eval_expr_with_ctes(e, &[], params, &ctx.ctes)?);
                 }
                 out.push(vals);
             }
@@ -371,7 +375,7 @@ pub(super) fn exec_read_plan<B: QueryBackend>(
             let rows = exec_read_plan(backend, input, params, ctx)?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
-                if eval_pred(predicate, &row, params)? {
+                if eval_pred_with_ctes(predicate, &row, params, &ctx.ctes)? {
                     out.push(row);
                 }
             }
@@ -381,7 +385,7 @@ pub(super) fn exec_read_plan<B: QueryBackend>(
             let rows = exec_read_plan(backend, input, params, ctx)?;
             let mut out = Vec::with_capacity(rows.len());
             for row in &rows {
-                out.push(eval_projection(exprs, row, params)?);
+                out.push(eval_projection_with_ctes(exprs, row, params, &ctx.ctes)?);
             }
             Ok(out)
         }
@@ -403,19 +407,50 @@ pub(super) fn eval_projection(
     row: &[Value],
     params: &[Value],
 ) -> Result<Vec<Value>> {
+    eval_projection_with_ctes(exprs, row, params, &[])
+}
+
+pub(super) fn eval_projection_with_ctes(
+    exprs: &[BoundExpr],
+    row: &[Value],
+    params: &[Value],
+    ctes: &[Vec<Vec<Value>>],
+) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(exprs.len());
     for e in exprs {
-        out.push(eval_expr(e, row, params)?);
+        out.push(eval_expr_with_ctes(e, row, params, ctes)?);
     }
     Ok(out)
 }
 
 #[inline]
 pub(super) fn eval_pred(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<bool> {
-    Ok(matches!(eval_expr(expr, row, params)?, Value::Bool(true)))
+    eval_pred_with_ctes(expr, row, params, &[])
+}
+
+#[inline]
+pub(super) fn eval_pred_with_ctes(
+    expr: &BoundExpr,
+    row: &[Value],
+    params: &[Value],
+    ctes: &[Vec<Vec<Value>>],
+) -> Result<bool> {
+    Ok(matches!(
+        eval_expr_with_ctes(expr, row, params, ctes)?,
+        Value::Bool(true)
+    ))
 }
 
 pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Value> {
+    eval_expr_with_ctes(expr, row, params, &[])
+}
+
+pub(super) fn eval_expr_with_ctes(
+    expr: &BoundExpr,
+    row: &[Value],
+    params: &[Value],
+    ctes: &[Vec<Vec<Value>>],
+) -> Result<Value> {
     match expr {
         BoundExpr::Col { idx, .. } => Ok(row[*idx as usize].clone()),
         BoundExpr::Literal(v) => Ok(v.clone()),
@@ -424,7 +459,7 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             .cloned()
             .ok_or_else(|| ZenonError::InvalidArg(format!("missing parameter ${}", idx.0 + 1))),
         BoundExpr::Unary { op, expr } => {
-            let v = eval_expr(expr, row, params)?;
+            let v = eval_expr_with_ctes(expr, row, params, ctes)?;
             if v.is_null() {
                 return Ok(Value::Null);
             }
@@ -447,11 +482,11 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
         }
         BoundExpr::Binary { op, left, right } => {
             if *op == BinOpAst::And {
-                let lv = eval_expr(left, row, params)?;
+                let lv = eval_expr_with_ctes(left, row, params, ctes)?;
                 if matches!(lv, Value::Bool(false)) {
                     return Ok(Value::Bool(false));
                 }
-                let rv = eval_expr(right, row, params)?;
+                let rv = eval_expr_with_ctes(right, row, params, ctes)?;
                 if matches!(rv, Value::Bool(false)) {
                     return Ok(Value::Bool(false));
                 }
@@ -463,11 +498,11 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 ));
             }
             if *op == BinOpAst::Or {
-                let lv = eval_expr(left, row, params)?;
+                let lv = eval_expr_with_ctes(left, row, params, ctes)?;
                 if matches!(lv, Value::Bool(true)) {
                     return Ok(Value::Bool(true));
                 }
-                let rv = eval_expr(right, row, params)?;
+                let rv = eval_expr_with_ctes(right, row, params, ctes)?;
                 if matches!(rv, Value::Bool(true)) {
                     return Ok(Value::Bool(true));
                 }
@@ -476,15 +511,15 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 }
                 return Ok(Value::Bool(false));
             }
-            let lv = eval_expr(left, row, params)?;
-            let rv = eval_expr(right, row, params)?;
+            let lv = eval_expr_with_ctes(left, row, params, ctes)?;
+            let rv = eval_expr_with_ctes(right, row, params, ctes)?;
             if lv.is_null() || rv.is_null() {
                 return Ok(Value::Null);
             }
             eval_binary_non_null(*op, &lv, &rv)
         }
         BoundExpr::IsNull { expr, negated } => {
-            let v = eval_expr(expr, row, params)?;
+            let v = eval_expr_with_ctes(expr, row, params, ctes)?;
             Ok(Value::Bool(if *negated {
                 !v.is_null()
             } else {
@@ -496,13 +531,13 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             list,
             negated,
         } => {
-            let lhs = eval_expr(expr, row, params)?;
+            let lhs = eval_expr_with_ctes(expr, row, params, ctes)?;
             if lhs.is_null() {
                 return Ok(Value::Null);
             }
             let mut saw_null = false;
             for item in list {
-                let iv = eval_expr(item, row, params)?;
+                let iv = eval_expr_with_ctes(item, row, params, ctes)?;
                 if iv.is_null() {
                     saw_null = true;
                 } else if lhs.cmp_sql(&iv) == Ordering::Equal {
@@ -521,9 +556,9 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             hi,
             negated,
         } => {
-            let v = eval_expr(expr, row, params)?;
-            let lv = eval_expr(lo, row, params)?;
-            let hv = eval_expr(hi, row, params)?;
+            let v = eval_expr_with_ctes(expr, row, params, ctes)?;
+            let lv = eval_expr_with_ctes(lo, row, params, ctes)?;
+            let hv = eval_expr_with_ctes(hi, row, params, ctes)?;
             if v.is_null() || lv.is_null() || hv.is_null() {
                 return Ok(Value::Null);
             }
@@ -535,8 +570,8 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             pattern,
             negated,
         } => {
-            let lv = eval_expr(expr, row, params)?;
-            let pv = eval_expr(pattern, row, params)?;
+            let lv = eval_expr_with_ctes(expr, row, params, ctes)?;
+            let pv = eval_expr_with_ctes(pattern, row, params, ctes)?;
             if lv.is_null() || pv.is_null() {
                 return Ok(Value::Null);
             }
@@ -552,35 +587,35 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
             else_expr,
         } => {
             if let Some(op_expr) = operand {
-                let op_val = eval_expr(op_expr, row, params)?;
+                let op_val = eval_expr_with_ctes(op_expr, row, params, ctes)?;
                 if !op_val.is_null() {
                     for (w, t) in when_then {
-                        let wv = eval_expr(w, row, params)?;
+                        let wv = eval_expr_with_ctes(w, row, params, ctes)?;
                         if !wv.is_null() && op_val.cmp_sql(&wv) == Ordering::Equal {
-                            return eval_expr(t, row, params);
+                            return eval_expr_with_ctes(t, row, params, ctes);
                         }
                     }
                 }
             } else {
                 for (w, t) in when_then {
-                    if eval_pred(w, row, params)? {
-                        return eval_expr(t, row, params);
+                    if eval_pred_with_ctes(w, row, params, ctes)? {
+                        return eval_expr_with_ctes(t, row, params, ctes);
                     }
                 }
             }
             match else_expr {
-                Some(e) => eval_expr(e, row, params),
+                Some(e) => eval_expr_with_ctes(e, row, params, ctes),
                 None => Ok(Value::Null),
             }
         }
         BoundExpr::Cast { expr, target } => {
-            let v = eval_expr(expr, row, params)?;
+            let v = eval_expr_with_ctes(expr, row, params, ctes)?;
             cast_value(v, *target)
         }
         BoundExpr::ScalarFunc { kind, args } => match kind {
             ScalarFuncKind::Coalesce => {
                 for a in args {
-                    let v = eval_expr(a, row, params)?;
+                    let v = eval_expr_with_ctes(a, row, params, ctes)?;
                     if !v.is_null() {
                         return Ok(v);
                     }
@@ -588,7 +623,7 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 Ok(Value::Null)
             }
             ScalarFuncKind::Abs => {
-                let v = eval_expr(&args[0], row, params)?;
+                let v = eval_expr_with_ctes(&args[0], row, params, ctes)?;
                 match v {
                     Value::Null => Ok(Value::Null),
                     Value::Int32(n) => Ok(Value::Int32(n.abs())),
@@ -597,17 +632,17 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                     _ => Err(ZenonError::InvalidArg("ABS requires numeric arg".into())),
                 }
             }
-            ScalarFuncKind::Lower => match eval_expr(&args[0], row, params)? {
+            ScalarFuncKind::Lower => match eval_expr_with_ctes(&args[0], row, params, ctes)? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => Ok(Value::Text(s.to_lowercase())),
                 _ => Err(ZenonError::InvalidArg("LOWER requires text arg".into())),
             },
-            ScalarFuncKind::Upper => match eval_expr(&args[0], row, params)? {
+            ScalarFuncKind::Upper => match eval_expr_with_ctes(&args[0], row, params, ctes)? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => Ok(Value::Text(s.to_uppercase())),
                 _ => Err(ZenonError::InvalidArg("UPPER requires text arg".into())),
             },
-            ScalarFuncKind::Length => match eval_expr(&args[0], row, params)? {
+            ScalarFuncKind::Length => match eval_expr_with_ctes(&args[0], row, params, ctes)? {
                 Value::Null => Ok(Value::Null),
                 Value::Text(s) => Ok(Value::Int64(s.chars().count() as i64)),
                 Value::Bytes(b) => Ok(Value::Int64(b.len() as i64)),
@@ -631,6 +666,66 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
                 "BIGSERIAL auto-ID requires table insert context".into(),
             )),
         },
+        BoundExpr::CteExists {
+            cte_idx,
+            filter,
+            negated,
+        } => {
+            let rows = ctes
+                .get(*cte_idx as usize)
+                .ok_or_else(|| ZenonError::InvalidArg("invalid CTE reference".into()))?;
+            let exists = match filter {
+                None => !rows.is_empty(),
+                Some(pred) => {
+                    let mut hit = false;
+                    for r in rows {
+                        if eval_pred_with_ctes(pred, r, params, ctes)? {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    hit
+                }
+            };
+            Ok(Value::Bool(if *negated { !exists } else { exists }))
+        }
+        BoundExpr::CteScalarCount { cte_idx, filter } => {
+            let rows = ctes
+                .get(*cte_idx as usize)
+                .ok_or_else(|| ZenonError::InvalidArg("invalid CTE reference".into()))?;
+            let count = match filter {
+                None => rows.len() as i64,
+                Some(pred) => {
+                    let mut n = 0i64;
+                    for r in rows {
+                        if eval_pred_with_ctes(pred, r, params, ctes)? {
+                            n += 1;
+                        }
+                    }
+                    n
+                }
+            };
+            Ok(Value::Int64(count))
+        }
+        BoundExpr::CteScalarSubquery {
+            cte_idx,
+            filter,
+            proj,
+            ..
+        } => {
+            let rows = ctes
+                .get(*cte_idx as usize)
+                .ok_or_else(|| ZenonError::InvalidArg("invalid CTE reference".into()))?;
+            for r in rows {
+                if let Some(pred) = filter
+                    && !eval_pred_with_ctes(pred, r, params, ctes)?
+                {
+                    continue;
+                }
+                return eval_expr_with_ctes(proj, r, params, ctes);
+            }
+            Ok(Value::Null)
+        }
         BoundExpr::Aggregate { .. } => Err(ZenonError::InvalidArg(
             "unbound aggregate encountered in scalar evaluator".into(),
         )),

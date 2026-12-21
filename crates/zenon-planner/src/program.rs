@@ -4,7 +4,7 @@ use zenon_core::{
 };
 
 use crate::ast::JoinType;
-use crate::ir::{BoundExpr, PhysicalPlan, ZoneOp, sql_fingerprint_hash};
+use crate::ir::{BoundExpr, PhysicalPlan, WriteCteStepKind, ZoneOp, sql_fingerprint_hash};
 use crate::planner::{CatalogProvider, plan_sql};
 use crate::scatter::CHUNK_MAX_BYTES;
 
@@ -157,6 +157,19 @@ pub fn primary_table_id(plan: &PhysicalPlan) -> Option<TableId> {
             primary_table_id(left)
         }
         PhysicalPlan::WithCte { main, .. } => primary_table_id(main),
+        PhysicalPlan::WriteCtePipeline(pipe) => pipe
+            .steps
+            .iter()
+            .find_map(|s| match &s.kind {
+                WriteCteStepKind::InsertValues { table_id, .. }
+                | WriteCteStepKind::InsertFromCte { table_id, .. }
+                | WriteCteStepKind::InsertSelectConst { table_id, .. }
+                | WriteCteStepKind::InsertFromQuery { table_id, .. }
+                | WriteCteStepKind::Update { table_id, .. }
+                | WriteCteStepKind::Delete { table_id, .. } => Some(*table_id),
+                WriteCteStepKind::SelectCte { plan } => primary_table_id(plan),
+            })
+            .or_else(|| primary_table_id(&pipe.final_query.plan)),
         PhysicalPlan::Explain { inner, .. } => primary_table_id(inner),
         PhysicalPlan::Values { .. }
         | PhysicalPlan::CteScan { .. }
@@ -268,6 +281,20 @@ fn classify_tx_kind(plan: &PhysicalPlan, schema: Option<&TableSchema>) -> TxPlan
                 bucket_hint,
             }
         }
+        PhysicalPlan::WriteCtePipeline(pipe) => {
+            let mut tables: Vec<TableId> =
+                pipe.required_perms.iter().map(|(tid, _)| *tid).collect();
+            tables.sort_by_key(|t| t.0);
+            tables.dedup();
+            if tables.is_empty() {
+                TxPlanKind::ReadOnly
+            } else {
+                TxPlanKind::ParallelCommits2Pc {
+                    tables,
+                    global_indexes: Vec::new(),
+                }
+            }
+        }
         _ => TxPlanKind::ReadOnly,
     }
 }
@@ -293,6 +320,7 @@ fn plan_can_stream(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::DmlInsert { .. }
         | PhysicalPlan::DmlUpdate { .. }
         | PhysicalPlan::DmlDelete { .. }
+        | PhysicalPlan::WriteCtePipeline(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => false,
     }
@@ -395,6 +423,40 @@ fn emit_plan_ops(plan: &PhysicalPlan, tx_kind: &TxPlanKind, ops: &mut Vec<OpCode
                     max_bytes: CHUNK_MAX_BYTES as u32,
                 });
             }
+            emit_commit_op(tx_kind, ops);
+        }
+        PhysicalPlan::WriteCtePipeline(pipe) => {
+            ops.push(OpCode::BeginImplicitTx);
+            for step in &pipe.steps {
+                match &step.kind {
+                    WriteCteStepKind::InsertValues { table_id, .. }
+                    | WriteCteStepKind::InsertFromCte { table_id, .. }
+                    | WriteCteStepKind::InsertSelectConst { table_id, .. }
+                    | WriteCteStepKind::InsertFromQuery { table_id, .. } => {
+                        ops.push(OpCode::DmlWrite {
+                            table_id: *table_id,
+                            kind: DmlWriteKind::Insert,
+                        });
+                    }
+                    WriteCteStepKind::Update { table_id, .. } => {
+                        ops.push(OpCode::DmlWrite {
+                            table_id: *table_id,
+                            kind: DmlWriteKind::Update,
+                        });
+                    }
+                    WriteCteStepKind::Delete { table_id, .. } => {
+                        ops.push(OpCode::DmlWrite {
+                            table_id: *table_id,
+                            kind: DmlWriteKind::Delete,
+                        });
+                    }
+                    WriteCteStepKind::SelectCte { plan } => emit_query_ops(plan, ops),
+                }
+            }
+            emit_query_ops(&pipe.final_query.plan, ops);
+            ops.push(OpCode::EmitChunk {
+                max_bytes: CHUNK_MAX_BYTES as u32,
+            });
             emit_commit_op(tx_kind, ops);
         }
         _ => {
@@ -629,6 +691,7 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
         | PhysicalPlan::DmlInsert { .. }
         | PhysicalPlan::DmlUpdate { .. }
         | PhysicalPlan::DmlDelete { .. }
+        | PhysicalPlan::WriteCtePipeline(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => {}
     }

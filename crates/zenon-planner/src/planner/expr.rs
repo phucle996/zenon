@@ -1,7 +1,13 @@
 use zenon_core::{ColType, Result, TableSchema, Value, ZenonError, parse_ulid_str, parse_uuid_str};
 
-use crate::ast::{BinOpAst, Expr, LiteralAst, SelectItem};
+use crate::ast::{AggFuncAst, BinOpAst, Expr, LiteralAst, SelectItem};
 use crate::ir::{AggSpec, BoundExpr, OutputCol, ParamIdx, ScalarFuncKind, ZoneOp, ZonePredicate};
+
+#[derive(Debug, Clone)]
+pub(super) struct CteScopeMeta {
+    pub(super) name: String,
+    pub(super) output_cols: Vec<OutputCol>,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct ScopeCol {
@@ -129,6 +135,14 @@ pub(super) fn coerce_bound_for_type(expr: &mut BoundExpr, target: ColType) -> Re
 }
 
 pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
+    bind_expr_with_ctes(expr, scope, &[])
+}
+
+pub(super) fn bind_expr_with_ctes(
+    expr: &Expr,
+    scope: &Scope,
+    ctes: &[CteScopeMeta],
+) -> Result<BoundExpr> {
     match expr {
         Expr::Literal(lit) => Ok(BoundExpr::Literal(match lit {
             LiteralAst::Null => Value::Null,
@@ -146,8 +160,8 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             Ok(BoundExpr::Col { idx, col_type })
         }
         Expr::Binary { op, left, right } => {
-            let mut l = bind_expr(left, scope)?;
-            let mut r = bind_expr(right, scope)?;
+            let mut l = bind_expr_with_ctes(left, scope, ctes)?;
+            let mut r = bind_expr_with_ctes(right, scope, ctes)?;
             if matches!(
                 op,
                 BinOpAst::Eq
@@ -181,10 +195,10 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
         }
         Expr::Unary { op, expr } => Ok(BoundExpr::Unary {
             op: *op,
-            expr: Box::new(bind_expr(expr, scope)?),
+            expr: Box::new(bind_expr_with_ctes(expr, scope, ctes)?),
         }),
         Expr::IsNull { expr, negated } => Ok(BoundExpr::IsNull {
-            expr: Box::new(bind_expr(expr, scope)?),
+            expr: Box::new(bind_expr_with_ctes(expr, scope, ctes)?),
             negated: *negated,
         }),
         Expr::InList {
@@ -192,11 +206,11 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             list,
             negated,
         } => {
-            let bound = bind_expr(expr, scope)?;
+            let bound = bind_expr_with_ctes(expr, scope, ctes)?;
             let lhs_ty = bound.inferred_type();
             let mut items = Vec::with_capacity(list.len());
             for item in list {
-                let mut bi = bind_expr(item, scope)?;
+                let mut bi = bind_expr_with_ctes(item, scope, ctes)?;
                 if matches!(lhs_ty, ColType::Uuid | ColType::Ulid) {
                     coerce_bound_for_type(&mut bi, lhs_ty)?;
                 }
@@ -214,10 +228,10 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             hi,
             negated,
         } => {
-            let bound = bind_expr(expr, scope)?;
+            let bound = bind_expr_with_ctes(expr, scope, ctes)?;
             let lhs_ty = bound.inferred_type();
-            let mut blo = bind_expr(lo, scope)?;
-            let mut bhi = bind_expr(hi, scope)?;
+            let mut blo = bind_expr_with_ctes(lo, scope, ctes)?;
+            let mut bhi = bind_expr_with_ctes(hi, scope, ctes)?;
             if matches!(lhs_ty, ColType::Uuid | ColType::Ulid) {
                 coerce_bound_for_type(&mut blo, lhs_ty)?;
                 coerce_bound_for_type(&mut bhi, lhs_ty)?;
@@ -234,8 +248,8 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             pattern,
             negated,
         } => Ok(BoundExpr::Like {
-            expr: Box::new(bind_expr(expr, scope)?),
-            pattern: Box::new(bind_expr(pattern, scope)?),
+            expr: Box::new(bind_expr_with_ctes(expr, scope, ctes)?),
+            pattern: Box::new(bind_expr_with_ctes(pattern, scope, ctes)?),
             negated: *negated,
         }),
         Expr::Case {
@@ -244,15 +258,18 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             else_expr,
         } => {
             let op = match operand {
-                Some(e) => Some(Box::new(bind_expr(e, scope)?)),
+                Some(e) => Some(Box::new(bind_expr_with_ctes(e, scope, ctes)?)),
                 None => None,
             };
             let mut branches = Vec::with_capacity(when_then.len());
             for (w, t) in when_then {
-                branches.push((bind_expr(w, scope)?, bind_expr(t, scope)?));
+                branches.push((
+                    bind_expr_with_ctes(w, scope, ctes)?,
+                    bind_expr_with_ctes(t, scope, ctes)?,
+                ));
             }
             let el = match else_expr {
-                Some(e) => Some(Box::new(bind_expr(e, scope)?)),
+                Some(e) => Some(Box::new(bind_expr_with_ctes(e, scope, ctes)?)),
                 None => None,
             };
             Ok(BoundExpr::Case {
@@ -262,7 +279,7 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             })
         }
         Expr::Cast { expr, target } => Ok(BoundExpr::Cast {
-            expr: Box::new(bind_expr(expr, scope)?),
+            expr: Box::new(bind_expr_with_ctes(expr, scope, ctes)?),
             target: *target,
         }),
         Expr::Aggregate {
@@ -271,7 +288,7 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             distinct,
         } => {
             let b_arg = match arg {
-                Some(a) => Some(Box::new(bind_expr(a, scope)?)),
+                Some(a) => Some(Box::new(bind_expr_with_ctes(a, scope, ctes)?)),
                 None => None,
             };
             Ok(BoundExpr::Aggregate {
@@ -321,9 +338,89 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
             };
             let mut b_args = Vec::with_capacity(args.len());
             for a in args {
-                b_args.push(bind_expr(a, scope)?);
+                b_args.push(bind_expr_with_ctes(a, scope, ctes)?);
             }
             Ok(BoundExpr::ScalarFunc { kind, args: b_args })
+        }
+        Expr::Exists { query, negated } => {
+            let Some(from_ref) = &query.from else {
+                return Err(ZenonError::InvalidSql(
+                    "EXISTS subquery requires a FROM clause".into(),
+                ));
+            };
+            let Some(cte_idx) = ctes
+                .iter()
+                .rposition(|c| c.name.eq_ignore_ascii_case(&from_ref.name))
+            else {
+                return Err(ZenonError::InvalidSql(format!(
+                    "EXISTS subquery target '{}' must reference a preceding CTE",
+                    from_ref.name
+                )));
+            };
+            let qual = from_ref.alias.as_deref().unwrap_or(&from_ref.name);
+            let cte_scope = Scope::from_outputs(&ctes[cte_idx].output_cols, qual);
+            let filter = match &query.filter {
+                Some(f) => Some(Box::new(bind_expr_with_ctes(f, &cte_scope, ctes)?)),
+                None => None,
+            };
+            Ok(BoundExpr::CteExists {
+                cte_idx: cte_idx as u16,
+                filter,
+                negated: *negated,
+            })
+        }
+        Expr::ScalarSubquery(query) => {
+            let Some(from_ref) = &query.from else {
+                return Err(ZenonError::InvalidSql(
+                    "scalar subquery requires a FROM clause".into(),
+                ));
+            };
+            let Some(cte_idx) = ctes
+                .iter()
+                .rposition(|c| c.name.eq_ignore_ascii_case(&from_ref.name))
+            else {
+                return Err(ZenonError::InvalidSql(format!(
+                    "scalar subquery target '{}' must reference a preceding CTE",
+                    from_ref.name
+                )));
+            };
+            if query.projection.len() != 1 {
+                return Err(ZenonError::InvalidSql(
+                    "scalar subquery must select exactly 1 column".into(),
+                ));
+            }
+            let qual = from_ref.alias.as_deref().unwrap_or(&from_ref.name);
+            let cte_scope = Scope::from_outputs(&ctes[cte_idx].output_cols, qual);
+            let filter = match &query.filter {
+                Some(f) => Some(Box::new(bind_expr_with_ctes(f, &cte_scope, ctes)?)),
+                None => None,
+            };
+            let SelectItem::Expr { expr: proj_ast, .. } = &query.projection[0] else {
+                return Err(ZenonError::InvalidSql(
+                    "scalar subquery does not support wildcard projection".into(),
+                ));
+            };
+            if matches!(
+                proj_ast,
+                Expr::Aggregate {
+                    func: AggFuncAst::Count,
+                    arg: None,
+                    distinct: false,
+                }
+            ) {
+                return Ok(BoundExpr::CteScalarCount {
+                    cte_idx: cte_idx as u16,
+                    filter,
+                });
+            }
+            let proj = bind_expr_with_ctes(proj_ast, &cte_scope, ctes)?;
+            let col_type = proj.inferred_type();
+            Ok(BoundExpr::CteScalarSubquery {
+                cte_idx: cte_idx as u16,
+                filter,
+                proj: Box::new(proj),
+                col_type,
+            })
         }
     }
 }
@@ -331,7 +428,12 @@ pub(super) fn bind_expr(expr: &Expr, scope: &Scope) -> Result<BoundExpr> {
 pub(super) fn contains_col(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::Col { .. } => true,
-        BoundExpr::Literal(_) | BoundExpr::Param { .. } | BoundExpr::AutoId(_) => false,
+        BoundExpr::Literal(_)
+        | BoundExpr::Param { .. }
+        | BoundExpr::AutoId(_)
+        | BoundExpr::CteExists { .. }
+        | BoundExpr::CteScalarCount { .. }
+        | BoundExpr::CteScalarSubquery { .. } => false,
         BoundExpr::Binary { left, right, .. } => contains_col(left) || contains_col(right),
         BoundExpr::Unary { expr, .. }
         | BoundExpr::IsNull { expr, .. }
@@ -360,7 +462,11 @@ pub(super) fn contains_col(expr: &BoundExpr) -> bool {
 pub(super) fn contains_agg_ast(expr: &Expr) -> bool {
     match expr {
         Expr::Aggregate { .. } => true,
-        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => false,
+        Expr::Literal(_)
+        | Expr::Param(_)
+        | Expr::Column { .. }
+        | Expr::Exists { .. }
+        | Expr::ScalarSubquery(_) => false,
         Expr::Binary { left, right, .. } => contains_agg_ast(left) || contains_agg_ast(right),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
             contains_agg_ast(expr)
@@ -601,7 +707,12 @@ pub(super) fn default_col_name(expr: &Expr, idx: usize) -> String {
 pub(super) fn col_indices_used(expr: &BoundExpr, out: &mut Vec<u16>) {
     match expr {
         BoundExpr::Col { idx, .. } => out.push(*idx),
-        BoundExpr::Literal(_) | BoundExpr::Param { .. } | BoundExpr::AutoId(_) => {}
+        BoundExpr::Literal(_)
+        | BoundExpr::Param { .. }
+        | BoundExpr::AutoId(_)
+        | BoundExpr::CteExists { .. }
+        | BoundExpr::CteScalarCount { .. }
+        | BoundExpr::CteScalarSubquery { .. } => {}
         BoundExpr::Binary { left, right, .. } => {
             col_indices_used(left, out);
             col_indices_used(right, out);
@@ -736,6 +847,9 @@ pub(super) fn shift_cols(expr: &BoundExpr, delta: u16) -> BoundExpr {
             args: args.iter().map(|e| shift_cols(e, delta)).collect(),
         },
         BoundExpr::AutoId(kind) => BoundExpr::AutoId(*kind),
+        BoundExpr::CteExists { .. }
+        | BoundExpr::CteScalarCount { .. }
+        | BoundExpr::CteScalarSubquery { .. } => expr.clone(),
     }
 }
 
@@ -899,6 +1013,9 @@ pub(super) fn rewrite_agg_expr(
             })
         }
         BoundExpr::AutoId(kind) => Ok(BoundExpr::AutoId(*kind)),
+        BoundExpr::CteExists { .. }
+        | BoundExpr::CteScalarCount { .. }
+        | BoundExpr::CteScalarSubquery { .. } => Ok(expr.clone()),
         BoundExpr::Col { idx, .. } => Err(ZenonError::InvalidSql(format!(
             "column index {idx} must appear in GROUP BY or aggregate function"
         ))),

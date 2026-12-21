@@ -1,44 +1,193 @@
 use zenon_identity::PermMask;
 
-use crate::ast::{OnConflictAction, QueryStmt, Statement};
+use crate::ast::{
+    CteBody, Expr, InsertSource, InsertStmt, OnConflictAction, QueryStmt, SelectItem, Statement,
+};
 
-fn query_primary_table(q: &QueryStmt) -> Option<&str> {
-    if let Some(from) = &q.from {
-        if let Some(cte) = q
-            .ctes
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(&from.name))
-        {
-            if let Some(inner) = query_primary_table(&cte.query) {
-                return Some(inner);
+fn insert_perm_mask(ins: &InsertStmt) -> PermMask {
+    match &ins.on_conflict {
+        Some(c) if matches!(c.action, OnConflictAction::DoUpdate { .. }) => {
+            PermMask::INSERT | PermMask::UPDATE
+        }
+        _ => PermMask::INSERT,
+    }
+}
+
+fn push_perm<'a>(
+    out: &mut Vec<(PermMask, Option<&'a str>)>,
+    mask: PermMask,
+    table: Option<&'a str>,
+) {
+    if mask == PermMask::NONE {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|(_, t)| match (*t, table) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }) {
+        existing.0 |= mask;
+    } else {
+        out.push((mask, table));
+    }
+}
+
+fn collect_expr_perms<'a>(
+    expr: &'a Expr,
+    cte_names: &[&'a str],
+    out: &mut Vec<(PermMask, Option<&'a str>)>,
+) {
+    match expr {
+        Expr::Exists { query, .. } | Expr::ScalarSubquery(query) => {
+            collect_query_perms(query, cte_names, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_perms(left, cte_names, out);
+            collect_expr_perms(right, cte_names, out);
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            collect_expr_perms(expr, cte_names, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_expr_perms(expr, cte_names, out);
+            for item in list {
+                collect_expr_perms(item, cte_names, out);
             }
-        } else {
-            return Some(from.name.as_str());
         }
+        Expr::Between { expr, lo, hi, .. } => {
+            collect_expr_perms(expr, cte_names, out);
+            collect_expr_perms(lo, cte_names, out);
+            collect_expr_perms(hi, cte_names, out);
+        }
+        Expr::Like { expr, pattern, .. } => {
+            collect_expr_perms(expr, cte_names, out);
+            collect_expr_perms(pattern, cte_names, out);
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(o) = operand {
+                collect_expr_perms(o, cte_names, out);
+            }
+            for (w, t) in when_then {
+                collect_expr_perms(w, cte_names, out);
+                collect_expr_perms(t, cte_names, out);
+            }
+            if let Some(e) = else_expr {
+                collect_expr_perms(e, cte_names, out);
+            }
+        }
+        Expr::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                collect_expr_perms(a, cte_names, out);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_expr_perms(a, cte_names, out);
+            }
+        }
+        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => {}
     }
+}
+
+fn collect_query_perms<'a>(
+    q: &'a QueryStmt,
+    outer_ctes: &[&'a str],
+    out: &mut Vec<(PermMask, Option<&'a str>)>,
+) {
+    let mut visible: Vec<&'a str> = outer_ctes.to_vec();
     for cte in &q.ctes {
-        if let Some(inner) = query_primary_table(&cte.query) {
-            return Some(inner);
+        match &cte.body {
+            CteBody::Query(subq) => collect_query_perms(subq, &visible, out),
+            CteBody::Insert(ins) => {
+                push_perm(out, insert_perm_mask(ins), Some(ins.table.as_str()));
+                if let InsertSource::Query(subq) = &ins.source {
+                    collect_query_perms(subq, &visible, out);
+                }
+            }
+            CteBody::Update(upd) => {
+                push_perm(out, PermMask::UPDATE, Some(upd.table.as_str()));
+                if let Some(from) = &upd.from
+                    && !visible.iter().any(|c| c.eq_ignore_ascii_case(&from.name))
+                {
+                    push_perm(out, PermMask::SELECT, Some(from.name.as_str()));
+                }
+                if let Some(f) = &upd.filter {
+                    collect_expr_perms(f, &visible, out);
+                }
+            }
+            CteBody::Delete(del) => {
+                push_perm(out, PermMask::DELETE, Some(del.table.as_str()));
+                if let Some(f) = &del.filter {
+                    collect_expr_perms(f, &visible, out);
+                }
+            }
+        }
+        visible.push(cte.name.as_str());
+    }
+
+    if let Some(from) = &q.from
+        && !visible.iter().any(|c| c.eq_ignore_ascii_case(&from.name))
+    {
+        push_perm(out, PermMask::SELECT, Some(from.name.as_str()));
+    }
+    for j in &q.joins {
+        if !visible
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&j.table.name))
+        {
+            push_perm(out, PermMask::SELECT, Some(j.table.name.as_str()));
         }
     }
-    None
+    for item in &q.projection {
+        if let SelectItem::Expr { expr, .. } = item {
+            collect_expr_perms(expr, &visible, out);
+        }
+    }
+    if let Some(f) = &q.filter {
+        collect_expr_perms(f, &visible, out);
+    }
+}
+
+pub fn required_permissions(stmt: &Statement) -> Vec<(PermMask, Option<&str>)> {
+    let mut out = Vec::new();
+    match stmt {
+        Statement::Query(q) => collect_query_perms(q, &[], &mut out),
+        Statement::Insert(ins) => {
+            push_perm(&mut out, insert_perm_mask(ins), Some(ins.table.as_str()));
+            if let InsertSource::Query(subq) = &ins.source {
+                collect_query_perms(subq, &[], &mut out);
+            }
+        }
+        Statement::Explain { stmt, .. } => {
+            out = required_permissions(stmt);
+            if let Some(first) = out.first_mut() {
+                first.0 |= PermMask::EXPLAIN;
+            } else {
+                out.push((PermMask::EXPLAIN, None));
+            }
+        }
+        _ => {
+            let (mask, table) = required_permission(stmt);
+            if mask != PermMask::NONE {
+                out.push((mask, table));
+            }
+        }
+    }
+    out
 }
 
 pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
     match stmt {
-        Statement::Query(q) => match query_primary_table(q) {
-            Some(table) => (PermMask::SELECT, Some(table)),
-            None => (PermMask::NONE, None),
-        },
-        Statement::Insert(s) => {
-            let mask = match &s.on_conflict {
-                Some(c) if matches!(c.action, OnConflictAction::DoUpdate { .. }) => {
-                    PermMask::INSERT | PermMask::UPDATE
-                }
-                _ => PermMask::INSERT,
-            };
-            (mask, Some(s.table.as_str()))
+        Statement::Query(q) => {
+            let mut perms = Vec::new();
+            collect_query_perms(q, &[], &mut perms);
+            perms.into_iter().next().unwrap_or((PermMask::NONE, None))
         }
+        Statement::Insert(s) => (insert_perm_mask(s), Some(s.table.as_str())),
         Statement::Update(s) => (PermMask::UPDATE, Some(s.table.as_str())),
         Statement::Delete(s) => (PermMask::DELETE, Some(s.table.as_str())),
         Statement::CreateTable(s) => (PermMask::CREATE_TABLE, Some(s.name.as_str())),

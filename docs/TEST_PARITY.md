@@ -228,3 +228,15 @@ Testing and formal verification surfaced four concrete gaps documented transpare
 | **`zenon-sim` Theorem 20 (`phase13_auto_id_dst`)** | `+2` | **200-seed clock-rollback & multi-thread DST** (`49,497` Snowflakes, `7,700` UUID7, `3,200` UUID4, `3,200` ULID), **500 UUID/ULID codec fuzz cases** (`0` panics), **100-seed `Fixed16` Cold-PAX ZoneMap & BloomFilter64 DST** (`9,423` probes, **`0` false negatives**) | **2/2 PASS** (`0.04s`) |
 | **Standalone `/sdk` (`sdk/rust`, `sdk/ffi`, `sdk/go`, `sdk/python`)** | `+2` | `ZENON_TYPE_UUID = 7` / `ZENON_TYPE_ULID = 8`, zero-copy 16B raw chunks + cached canonical 36B/26B string getters across C/Go/Python/Rust | **4/4 PASS** |
 | **Combined Total (15 Server Crates + 2 SDK Crates)** | **`173`** | **4,480+ DST/security/fuzz cases** + **360 Hot-vs-Cold checks** + **20 Formal Theorems** | **173/173 PASS**, **0 warnings** |
+
+---
+
+## Phase 14 Verification Addendum (Core SQL Vocab LUT, Zero-`div` Fast Hashing & Semantic Micro-Query `wCTE`)
+
+| Suite | Tests | Highlights | Status |
+| :--- | ---: | :--- | :--- |
+| **`zenon-core` (`vocab.rs`)** | `+2` | 1-byte `KeywordId(u8)` (`117` keywords, `128 B` L1 LUTs), `lookup_keyword_lut_asm` (**`47` insns, `0 B` stack, `0` GOT, `0` panic, `0` `div`**), `fast_range_asm` (**`3` insns BMI2 `mulxq`, `0` `divq`**), `fast_hash_u64_asm` (`14` insns), `fast_hash_bytes_asm` (`54` insns dual-lane SSE4.2 `crc32q`) | **16/16 PASS** |
+| **`zenon-planner` (`vocab` lexer + `wcte.rs` + `MicroPlanCache`)** | `+2` | Unified `Keyword = KeywordId` (-209 LOC), flat linear `WriteCtePipeline`, semantic `ExistenceGuard` (`RequiresNonEmpty`/`RequiresEmpty`), alpha-renaming power-of-2 bitmasked `MicroPlanCache` (`0` `div`), pre-computed `required_perms` union | **11/11 PASS** |
+| **`zenon-server` E2E (`e2e_wcte`)** | `+5` | Real Pulse 3-table atomic `InsertPost` wCTE (`BIGSERIAL` + verified `wal_sync_barriers` delta `== 1`), `ToggleLike` `ExistenceGuard` short-circuit (`liked = true -> false -> true`, `0` wasted writes), step-2 PK conflict rollback + fail-fast `42501` RBAC before step 0, cross-alias `MicroPlanCache` hits, `UPDATE ... FROM cte` + scalar subqueries | **5/5 PASS** (`0.06s`) |
+| **`zenon-sim` Theorem 21 (`phase14_vocab_wcte_dst`)** | `+4` | `117`-keyword case-permutation bijection + `500` fuzz probes (`0` panics), `10,000` Lemire `fast_range_asm` & hash uniformity/sensitivity checks, `150`-seed cross-alias `MicroPlanCache` DST (`hits=1195`, `0` schema/constant leaks), `150`-seed `wCTE` atomicity/short-circuit/rollback/power-loss crash recovery (`6` crashes, `0` leaked rows) & fail-fast RBAC DST | **4/4 PASS** (`0.18s`) |
+| **Combined Total (15 Server Crates + 2 SDK Crates)** | **`186`** | **15,280+ DST/security/fuzz/FastRange cases** + **360 Hot-vs-Cold checks** + **21 Formal Theorems** | **186/186 PASS**, **0 warnings** |

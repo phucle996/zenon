@@ -13,7 +13,7 @@ use zenon_identity::{
     PermMask, SCRAM_MECHANISM, ScramCredentials, ScramServer, SessionIdentityCache, UserId,
     check_base_perm_fast, check_perm_fast, verify_password_direct,
 };
-use zenon_planner::{Statement, parse_sql, required_permission};
+use zenon_planner::{Statement, parse_sql, required_permissions};
 use zenon_tls::{
     ClientAuthMode, KtlsUpgrade, TlsHandshakeLimiter, TlsSessionMeta, TlsStream,
     parse_peer_cert_der, try_upgrade_server_to_ktls,
@@ -2896,8 +2896,8 @@ fn check_native_stmt_perm(
     if !ctx.cfg.auth.is_identity() {
         return true;
     }
-    let (req_mask, table_name) = required_permission(stmt);
-    if req_mask == PermMask::NONE {
+    let perms = required_permissions(stmt);
+    if perms.is_empty() {
         return true;
     }
     let id_snap = ctx.identity.snapshot_guard();
@@ -2917,24 +2917,30 @@ fn check_native_stmt_perm(
             | Statement::DropSnapshot { .. }
     );
     if is_backup_profile {
-        target_ns.is_system()
+        return target_ns.is_system()
             && (check_base_perm_fast(identity, id_snap.epoch, PermMask::BACKUP_ADMIN)
-                || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN))
-    } else if is_snap_ddl {
-        check_base_perm_fast(identity, id_snap.epoch, PermMask::CREATE_TABLE)
-            || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN)
-    } else if is_ns_bind {
-        check_base_perm_fast(identity, id_snap.epoch, PermMask::USER_ADMIN)
-            || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN)
-    } else if check_base_perm_fast(identity, id_snap.epoch, req_mask) {
-        true
-    } else {
-        let table_id = table_name.and_then(|t| {
-            let rsnap = ctx.read_snapshot.load();
-            rsnap.table_id_by_name_in_ns(target_ns, t).map(|id| id.0)
-        });
-        check_perm_fast(identity, &id_snap, req_mask, table_id).is_ok()
+                || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN));
     }
+    if is_snap_ddl {
+        return check_base_perm_fast(identity, id_snap.epoch, PermMask::CREATE_TABLE)
+            || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN);
+    }
+    if is_ns_bind {
+        return check_base_perm_fast(identity, id_snap.epoch, PermMask::USER_ADMIN)
+            || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN);
+    }
+    let rsnap = ctx.read_snapshot.load();
+    for (req_mask, table_name) in perms {
+        if req_mask == PermMask::NONE || check_base_perm_fast(identity, id_snap.epoch, req_mask) {
+            continue;
+        }
+        let table_id =
+            table_name.and_then(|t| rsnap.table_id_by_name_in_ns(target_ns, t).map(|id| id.0));
+        if check_perm_fast(identity, &id_snap, req_mask, table_id).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline(always)]

@@ -1,14 +1,15 @@
 use zenon_core::{ColType, IndexKind, Result, TableSchema, ZenonError};
 
-use crate::ast::{AggFuncAst, BinOpAst, Expr, QueryStmt, SelectItem};
+use crate::ast::{AggFuncAst, BinOpAst, CteBody, Expr, QueryStmt, SelectItem};
 use crate::ir::{BoundExpr, CtePlan, OutputCol, PhysicalPlan, PreAggSpec, SortKey, ZonePredicate};
 
 use super::CatalogProvider;
 use super::expr::{
-    Scope, bind_expr, col_indices_used, combine_conjuncts, contains_agg_ast, default_col_name,
-    expand_select_items, extract_zone_predicate, is_colocated, match_key_columns, rewrite_agg_expr,
-    shift_cols, split_conjuncts,
+    CteScopeMeta, Scope, bind_expr_with_ctes, col_indices_used, combine_conjuncts,
+    contains_agg_ast, default_col_name, expand_select_items, extract_zone_predicate, is_colocated,
+    match_key_columns, rewrite_agg_expr, shift_cols, split_conjuncts,
 };
+use super::wcte::{MicroPlanCache, plan_write_cte_pipeline, query_uses_wcte_pipeline};
 
 fn plan_base_table_access(
     schema: &TableSchema,
@@ -184,12 +185,29 @@ pub(super) fn plan_query<C: CatalogProvider>(
     catalog: &C,
     q: &QueryStmt,
     outer_ctes: &[CtePlan],
+    micro_cache: Option<&mut MicroPlanCache>,
 ) -> Result<PhysicalPlan> {
+    if outer_ctes.is_empty() && query_uses_wcte_pipeline(q) {
+        return plan_write_cte_pipeline(catalog, q, micro_cache);
+    }
+
     let mut visible_ctes: Vec<CtePlan> = outer_ctes.to_vec();
+    let mut visible_meta: Vec<CteScopeMeta> = outer_ctes
+        .iter()
+        .map(|c| CteScopeMeta {
+            name: c.name.clone(),
+            output_cols: c.output_cols.clone(),
+        })
+        .collect();
     let mut own_ctes: Vec<CtePlan> = Vec::with_capacity(q.ctes.len());
 
     for cte in &q.ctes {
-        let mut cte_plan = plan_query(catalog, &cte.query, &visible_ctes)?;
+        let CteBody::Query(subq) = &cte.body else {
+            return Err(ZenonError::InvalidSql(
+                "data-modifying CTEs must appear at top-level WITH".into(),
+            ));
+        };
+        let mut cte_plan = plan_query(catalog, subq, &visible_ctes, None)?;
         let mut out_cols = cte_plan.output_cols().to_vec();
         if !cte.col_aliases.is_empty() {
             if cte.col_aliases.len() != out_cols.len() {
@@ -218,13 +236,17 @@ pub(super) fn plan_query<C: CatalogProvider>(
         let cp = CtePlan {
             name: cte.name.clone(),
             plan: cte_plan,
-            output_cols: out_cols,
+            output_cols: out_cols.clone(),
         };
+        visible_meta.push(CteScopeMeta {
+            name: cte.name.clone(),
+            output_cols: out_cols,
+        });
         visible_ctes.push(cp.clone());
         own_ctes.push(cp);
     }
 
-    let main_plan = plan_query_body(catalog, q, &visible_ctes)?;
+    let main_plan = plan_query_body(catalog, q, &visible_ctes, &visible_meta)?;
 
     if own_ctes.is_empty() {
         Ok(main_plan)
@@ -238,10 +260,23 @@ pub(super) fn plan_query<C: CatalogProvider>(
     }
 }
 
+pub(super) fn plan_query_with_ctes<C: CatalogProvider>(
+    catalog: &C,
+    q: &QueryStmt,
+    visible_ctes: &[CtePlan],
+    visible_meta: &[CteScopeMeta],
+) -> Result<PhysicalPlan> {
+    if !q.ctes.is_empty() {
+        return plan_query(catalog, q, visible_ctes, None);
+    }
+    plan_query_body(catalog, q, visible_ctes, visible_meta)
+}
+
 fn plan_query_body<C: CatalogProvider>(
     catalog: &C,
     q: &QueryStmt,
     visible_ctes: &[CtePlan],
+    visible_meta: &[CteScopeMeta],
 ) -> Result<PhysicalPlan> {
     let Some(from_ref) = &q.from else {
         let scope = Scope::default();
@@ -249,7 +284,7 @@ fn plan_query_body<C: CatalogProvider>(
         let mut row = Vec::with_capacity(expanded.len());
         let mut out_cols = Vec::with_capacity(expanded.len());
         for (i, (expr, alias)) in expanded.iter().enumerate() {
-            let b = bind_expr(expr, &scope)?;
+            let b = bind_expr_with_ctes(expr, &scope, visible_meta)?;
             let name = alias.clone().unwrap_or_else(|| default_col_name(expr, i));
             out_cols.push(OutputCol {
                 name,
@@ -262,7 +297,7 @@ fn plan_query_body<C: CatalogProvider>(
             output_cols: out_cols,
         };
         if let Some(f) = &q.filter {
-            let pred = bind_expr(f, &scope)?;
+            let pred = bind_expr_with_ctes(f, &scope, visible_meta)?;
             plan = PhysicalPlan::Filter {
                 input: Box::new(plan),
                 predicate: pred,
@@ -316,7 +351,7 @@ fn plan_query_body<C: CatalogProvider>(
         let (proj, out) = sc.identity_projection();
         let scan = if q.joins.is_empty() {
             let bound_filter = match &q.filter {
-                Some(f) => Some(bind_expr(f, &sc)?),
+                Some(f) => Some(bind_expr_with_ctes(f, &sc, visible_meta)?),
                 None => None,
             };
             plan_base_table_access(schema, bound_filter, proj, out)
@@ -365,7 +400,7 @@ fn plan_query_body<C: CatalogProvider>(
         let mut combined_scope = scope.clone();
         combined_scope.extend(&right_scope);
 
-        let bound_on = bind_expr(&join.on, &combined_scope)?;
+        let bound_on = bind_expr_with_ctes(&join.on, &combined_scope, visible_meta)?;
         let mut on_conjuncts = Vec::new();
         split_conjuncts(bound_on, &mut on_conjuncts);
 
@@ -431,7 +466,7 @@ fn plan_query_body<C: CatalogProvider>(
     }
 
     if !pushed_filter_into_scan && let Some(f) = &q.filter {
-        let pred = bind_expr(f, &scope)?;
+        let pred = bind_expr_with_ctes(f, &scope, visible_meta)?;
         if let PhysicalPlan::CteScan {
             cte_idx,
             filter: None,
@@ -461,12 +496,12 @@ fn plan_query_body<C: CatalogProvider>(
     let mut plan = if is_agg {
         let mut group_exprs = Vec::with_capacity(q.group_by.len());
         for g in &q.group_by {
-            group_exprs.push(bind_expr(g, &scope)?);
+            group_exprs.push(bind_expr_with_ctes(g, &scope, visible_meta)?);
         }
         let mut aggs = Vec::new();
         let having = match &q.having {
             Some(h) => {
-                let bh = bind_expr(h, &scope)?;
+                let bh = bind_expr_with_ctes(h, &scope, visible_meta)?;
                 Some(rewrite_agg_expr(&bh, &group_exprs, &mut aggs)?)
             }
             None => None,
@@ -474,7 +509,7 @@ fn plan_query_body<C: CatalogProvider>(
         let mut post_proj = Vec::with_capacity(expanded.len());
         let mut out_cols = Vec::with_capacity(expanded.len());
         for (i, (expr, alias)) in expanded.iter().enumerate() {
-            let b = bind_expr(expr, &scope)?;
+            let b = bind_expr_with_ctes(expr, &scope, visible_meta)?;
             let rw = rewrite_agg_expr(&b, &group_exprs, &mut aggs)?;
             let name = alias.clone().unwrap_or_else(|| default_col_name(expr, i));
             out_cols.push(OutputCol {
@@ -495,7 +530,7 @@ fn plan_query_body<C: CatalogProvider>(
         let mut proj_exprs = Vec::with_capacity(expanded.len());
         let mut out_cols = Vec::with_capacity(expanded.len());
         for (i, (expr, alias)) in expanded.iter().enumerate() {
-            let b = bind_expr(expr, &scope)?;
+            let b = bind_expr_with_ctes(expr, &scope, visible_meta)?;
             let name = alias.clone().unwrap_or_else(|| default_col_name(expr, i));
             out_cols.push(OutputCol {
                 name,
@@ -576,7 +611,7 @@ fn plan_query_body<C: CatalogProvider>(
         let mut keys = Vec::with_capacity(q.order_by.len());
         let mut all_in_output = true;
         for ob in &q.order_by {
-            if let Ok(b) = bind_expr(&ob.expr, &out_scope) {
+            if let Ok(b) = bind_expr_with_ctes(&ob.expr, &out_scope, visible_meta) {
                 keys.push(SortKey {
                     expr: b,
                     desc: ob.desc,
@@ -601,7 +636,7 @@ fn plan_query_body<C: CatalogProvider>(
             let mut pre_keys = Vec::with_capacity(q.order_by.len());
             for ob in &q.order_by {
                 pre_keys.push(SortKey {
-                    expr: bind_expr(&ob.expr, &scope)?,
+                    expr: bind_expr_with_ctes(&ob.expr, &scope, visible_meta)?,
                     desc: ob.desc,
                     nulls_first: ob.nulls_first,
                 });

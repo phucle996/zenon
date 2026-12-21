@@ -1,9 +1,14 @@
 use zenon_core::{AutoIdKind, Result, TableSchema, ZenonError};
+use zenon_identity::PermMask;
 
-use crate::ast::{DeleteStmt, InsertStmt, OnConflictAction, SelectItem, UpdateStmt};
-use crate::ir::{BoundExpr, BoundOnConflict, OutputCol, PhysicalPlan};
+use crate::ast::{DeleteStmt, InsertSource, InsertStmt, OnConflictAction, SelectItem, UpdateStmt};
+use crate::ir::{
+    BoundExpr, BoundOnConflict, CteGuard, OutputCol, PhysicalPlan, WriteCteFinal, WriteCtePipeline,
+    WriteCteStep, WriteCteStepKind,
+};
 
 use super::CatalogProvider;
+use super::compile::plan_query_with_ctes;
 use super::expr::{
     Scope, bind_expr, coerce_bound_for_type, default_col_name, expand_select_items,
     match_key_columns, split_conjuncts,
@@ -38,29 +43,6 @@ pub(super) fn plan_insert<C: CatalogProvider>(
         }
     }
 
-    let empty_scope = Scope::default();
-    let mut rows = Vec::with_capacity(ins.values.len());
-    for raw_row in &ins.values {
-        if raw_row.len() != explicit_len {
-            return Err(ZenonError::InvalidSql(format!(
-                "INSERT value count {} does not match column count {}",
-                raw_row.len(),
-                explicit_len
-            )));
-        }
-        let mut b_row = Vec::with_capacity(col_indices.len());
-        for (i, expr) in raw_row.iter().enumerate() {
-            let mut b = bind_expr(expr, &empty_scope)?;
-            let target_ty = schema.cols[col_indices[i] as usize].col_type;
-            coerce_bound_for_type(&mut b, target_ty)?;
-            b_row.push(b);
-        }
-        for &(_, kind) in &auto_cols {
-            b_row.push(BoundExpr::AutoId(kind));
-        }
-        rows.push(b_row);
-    }
-
     let table_scope = Scope::from_table(schema, None);
     let on_conflict = match &ins.on_conflict {
         None => None,
@@ -85,17 +67,96 @@ pub(super) fn plan_insert<C: CatalogProvider>(
             }
         },
     };
-
     let (returning, output_cols) = bind_returning(&ins.returning, &table_scope)?;
 
-    Ok(PhysicalPlan::DmlInsert {
-        table_id: schema.id,
-        col_indices,
-        rows,
-        on_conflict,
-        returning,
-        output_cols,
-    })
+    match &ins.source {
+        InsertSource::Values(raw_rows) => {
+            let empty_scope = Scope::default();
+            let mut rows = Vec::with_capacity(raw_rows.len());
+            for raw_row in raw_rows {
+                if raw_row.len() != explicit_len {
+                    return Err(ZenonError::InvalidSql(format!(
+                        "INSERT value count {} does not match column count {}",
+                        raw_row.len(),
+                        explicit_len
+                    )));
+                }
+                let mut b_row = Vec::with_capacity(col_indices.len());
+                for (i, expr) in raw_row.iter().enumerate() {
+                    let mut b = bind_expr(expr, &empty_scope)?;
+                    let target_ty = schema.cols[col_indices[i] as usize].col_type;
+                    coerce_bound_for_type(&mut b, target_ty)?;
+                    b_row.push(b);
+                }
+                for &(_, kind) in &auto_cols {
+                    b_row.push(BoundExpr::AutoId(kind));
+                }
+                rows.push(b_row);
+            }
+
+            Ok(PhysicalPlan::DmlInsert {
+                table_id: schema.id,
+                col_indices,
+                rows,
+                on_conflict,
+                returning,
+                output_cols,
+            })
+        }
+        InsertSource::Query(subq) => {
+            let input_plan = plan_query_with_ctes(catalog, subq, &[], &[])?;
+            if input_plan.output_cols().len() != explicit_len {
+                return Err(ZenonError::InvalidSql(format!(
+                    "INSERT SELECT column count {} does not match target column count {}",
+                    input_plan.output_cols().len(),
+                    explicit_len
+                )));
+            }
+            let mask = if matches!(on_conflict, Some(BoundOnConflict::DoUpdate { .. })) {
+                PermMask::INSERT | PermMask::UPDATE
+            } else {
+                PermMask::INSERT
+            };
+            let proj: Vec<BoundExpr> = output_cols
+                .iter()
+                .enumerate()
+                .map(|(i, c)| BoundExpr::Col {
+                    idx: i as u16,
+                    col_type: c.col_type,
+                })
+                .collect();
+            let final_plan = PhysicalPlan::CteScan {
+                cte_idx: 0,
+                filter: None,
+                projection: proj,
+                output_cols: output_cols.clone(),
+            };
+            Ok(PhysicalPlan::WriteCtePipeline(WriteCtePipeline {
+                steps: vec![WriteCteStep {
+                    cte_idx: 0,
+                    cte_name: "__insert_select".into(),
+                    guard: CteGuard::Always,
+                    micro_hash: 0,
+                    kind: WriteCteStepKind::InsertFromQuery {
+                        table_id: schema.id,
+                        col_indices: col_indices[..explicit_len].to_vec(),
+                        auto_cols,
+                        input: Box::new(input_plan),
+                        on_conflict,
+                        returning,
+                    },
+                    output_cols: output_cols.clone(),
+                }],
+                final_query: WriteCteFinal {
+                    plan: Box::new(final_plan),
+                    output_cols: output_cols.clone(),
+                },
+                required_perms: vec![(schema.id, mask)],
+                output_cols,
+                micro_cache_hits: 0,
+            }))
+        }
+    }
 }
 
 pub(super) fn plan_update<C: CatalogProvider>(
@@ -156,7 +217,7 @@ pub(super) fn plan_delete<C: CatalogProvider>(
     })
 }
 
-fn extract_exact_pk_lookup(
+pub(super) fn extract_exact_pk_lookup(
     schema: &TableSchema,
     filter: Option<&BoundExpr>,
 ) -> Option<Vec<BoundExpr>> {
@@ -171,7 +232,7 @@ fn extract_exact_pk_lookup(
     }
 }
 
-fn bind_returning(
+pub(super) fn bind_returning(
     returning: &[SelectItem],
     scope: &Scope,
 ) -> Result<(Vec<BoundExpr>, Vec<OutputCol>)> {

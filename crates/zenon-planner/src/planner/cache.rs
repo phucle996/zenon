@@ -3,12 +3,14 @@ use std::fmt::Write as _;
 use ahash::RandomState;
 use hashbrown::HashMap;
 use zenon_core::Result;
+use zenon_core::vocab::keyword_str;
 
 use crate::ir::{CompiledPlan, PhysicalPlan, normalize_sql_fingerprint};
 use crate::lexer::{TokenKind, tokenize};
 use crate::parser::parse_sql;
 
-use super::{CatalogProvider, plan_statement};
+use super::wcte::{DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats};
+use super::{CatalogProvider, plan_statement_with_micro_cache};
 
 fn canonical_cache_key(sql: &str) -> String {
     let Ok(tokens) = tokenize(sql) else {
@@ -23,9 +25,7 @@ fn canonical_cache_key(sql: &str) -> String {
             out.push(' ');
         }
         match &tok.kind {
-            TokenKind::Keyword(kw) => {
-                let _ = write!(out, "{kw:?}");
-            }
+            TokenKind::Keyword(kw) => out.push_str(keyword_str(*kw)),
             TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => out.push_str(s),
             TokenKind::IntLit(v) => {
                 let _ = write!(out, "i:{v}");
@@ -76,6 +76,7 @@ pub struct PlanCache {
     entries: HashMap<String, CacheEntry, RandomState>,
     hits: u64,
     misses: u64,
+    micro_cache: MicroPlanCache,
 }
 
 impl PlanCache {
@@ -88,11 +89,13 @@ impl PlanCache {
             entries: HashMap::with_capacity_and_hasher(cap, RandomState::default()),
             hits: 0,
             misses: 0,
+            micro_cache: MicroPlanCache::new(DEFAULT_MICRO_CACHE_CAP),
         }
     }
 
     pub fn invalidate(&mut self, new_epoch: u64) {
         self.entries.clear();
+        self.micro_cache.invalidate(new_epoch);
         self.schema_epoch = new_epoch;
     }
 
@@ -155,6 +158,21 @@ impl PlanCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    #[inline]
+    pub fn micro_cache(&self) -> &MicroPlanCache {
+        &self.micro_cache
+    }
+
+    #[inline]
+    pub fn micro_cache_mut(&mut self) -> &mut MicroPlanCache {
+        &mut self.micro_cache
+    }
+
+    #[inline]
+    pub fn micro_cache_stats(&self) -> MicroPlanCacheStats {
+        self.micro_cache.stats()
+    }
 }
 
 pub fn plan_sql_cached<C: CatalogProvider>(
@@ -174,7 +192,7 @@ pub fn plan_sql_cached<C: CatalogProvider>(
         return Ok(hit.clone());
     }
     let stmt = parse_sql(sql)?;
-    let plan = plan_statement(catalog, &stmt)?;
+    let plan = plan_statement_with_micro_cache(catalog, &stmt, &mut cache.micro_cache)?;
     let output_cols = plan.output_cols().to_vec();
     let compiled = CompiledPlan {
         fingerprint: normalize_sql_fingerprint(sql),

@@ -1527,3 +1527,196 @@ fn parse_and_plan_auto_ids() {
     assert_eq!(cols[3].col_type, ColType::Ulid);
     assert!(plan_sql(&cat, "SELECT UUID7(1)").is_err());
 }
+
+#[test]
+fn vocab_lut_lexer_and_contextual_keywords() {
+    use zenon_core::vocab::KeywordId;
+
+    assert_eq!(lookup_keyword("select"), Some(KeywordId::Select));
+    assert_eq!(lookup_keyword("RETURNING"), Some(KeywordId::Returning));
+    assert_eq!(lookup_keyword("With"), Some(KeywordId::With));
+    assert_eq!(lookup_keyword("max_ram_mb"), Some(KeywordId::MaxRamMb));
+
+    for contextual in [
+        "COUNT",
+        "SUM",
+        "MIN",
+        "MAX",
+        "AVG",
+        "BIGSERIAL",
+        "SERIAL",
+        "SNOWFLAKE",
+        "UUID",
+        "UUID7",
+        "UUID4",
+        "ULID",
+    ] {
+        assert_eq!(
+            lookup_keyword(contextual),
+            None,
+            "{contextual} must lex as Ident"
+        );
+    }
+
+    let toks =
+        tokenize("WITH ins AS (INSERT INTO t VALUES (1) RETURNING id) SELECT COUNT(*) FROM ins")
+            .unwrap();
+    assert!(matches!(toks[0].kind, TokenKind::Keyword(KeywordId::With)));
+    assert!(matches!(toks[1].kind, TokenKind::Ident(ref s) if s == "ins"));
+    assert!(
+        toks.iter()
+            .any(|t| matches!(t.kind, TokenKind::Ident(ref s) if s == "count"))
+    );
+}
+
+#[test]
+fn plan_wcte_guards_perms_and_alpha_micro_cache() {
+    use zenon_core::AutoIdKind;
+    use zenon_identity::PermMask;
+
+    let mut cat = TestCatalog::new();
+    cat.add_table(TableSchema::new(
+        TableId(101),
+        TenantId(1),
+        DbId(1),
+        "posts".into(),
+        vec![
+            ColDef::new("id", ColType::Int64, false).with_auto_id(AutoIdKind::BigSerial),
+            ColDef::new("author_id", ColType::Int64, false),
+            ColDef::new("body", ColType::Text, false),
+            ColDef::new("created_at", ColType::Int64, false),
+        ],
+        vec![0],
+        vec![0],
+        4,
+        false,
+    ));
+    cat.add_table(TableSchema::new(
+        TableId(102),
+        TenantId(1),
+        DbId(1),
+        "indexed_posts".into(),
+        vec![
+            ColDef::new("post_id", ColType::Int64, false),
+            ColDef::new("author_id", ColType::Int64, false),
+            ColDef::new("body", ColType::Text, false),
+        ],
+        vec![0],
+        vec![0],
+        4,
+        false,
+    ));
+    cat.add_table(TableSchema::new(
+        TableId(103),
+        TenantId(1),
+        DbId(1),
+        "notifications".into(),
+        vec![
+            ColDef::new("id", ColType::Int64, false).with_auto_id(AutoIdKind::BigSerial),
+            ColDef::new("user_id", ColType::Int64, false),
+            ColDef::new("post_id", ColType::Int64, false),
+            ColDef::new("kind", ColType::Text, false),
+        ],
+        vec![0],
+        vec![0],
+        4,
+        false,
+    ));
+    cat.add_table(TableSchema::new(
+        TableId(104),
+        TenantId(1),
+        DbId(1),
+        "likes".into(),
+        vec![
+            ColDef::new("post_id", ColType::Int64, false),
+            ColDef::new("user_id", ColType::Int64, false),
+        ],
+        vec![0, 1],
+        vec![0],
+        4,
+        false,
+    ));
+
+    let toggle_sql = "\
+        WITH del AS (\
+          DELETE FROM likes WHERE post_id = $1 AND user_id = $2 RETURNING post_id\
+        ), ins AS (\
+          INSERT INTO likes (post_id, user_id) SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM del) RETURNING post_id\
+        ), notif AS (\
+          INSERT INTO notifications (user_id, post_id, kind) SELECT $3, post_id, 'like' FROM ins RETURNING id\
+        ) \
+        SELECT EXISTS (SELECT 1 FROM ins) AS liked";
+
+    let stmt = parse_sql(toggle_sql).unwrap();
+    let stmt_perms = required_permissions(&stmt);
+    assert_eq!(stmt_perms.len(), 2);
+    assert!(
+        stmt_perms
+            .iter()
+            .any(|(m, t)| *t == Some("likes") && *m == (PermMask::DELETE | PermMask::INSERT))
+    );
+    assert!(
+        stmt_perms
+            .iter()
+            .any(|(m, t)| *t == Some("notifications") && *m == PermMask::INSERT)
+    );
+
+    let mut cache = PlanCache::new(32);
+    let compiled = plan_sql_cached(&cat, &mut cache, toggle_sql).unwrap();
+    let PhysicalPlan::WriteCtePipeline(pipe) = &compiled.plan else {
+        panic!("expected WriteCtePipeline");
+    };
+    assert_eq!(pipe.steps.len(), 3);
+    assert_eq!(pipe.steps[0].guard, CteGuard::Always);
+    assert_eq!(pipe.steps[1].guard, CteGuard::RequiresEmpty(0));
+    assert_eq!(pipe.steps[2].guard, CteGuard::RequiresNonEmpty(1));
+    assert_eq!(
+        pipe.required_perms,
+        vec![
+            (TableId(103), PermMask::INSERT),
+            (TableId(104), PermMask::DELETE | PermMask::INSERT),
+        ]
+    );
+    assert_eq!(pipe.output_cols.len(), 1);
+    assert_eq!(pipe.output_cols[0].name, "liked");
+    assert_eq!(pipe.output_cols[0].col_type, ColType::Bool);
+
+    let insert_a = "\
+        WITH a AS (\
+          INSERT INTO posts (author_id, body, created_at) VALUES ($1, $2, $3) RETURNING id, author_id, body, created_at\
+        ), b AS (\
+          INSERT INTO indexed_posts (post_id, author_id, body) SELECT id, author_id, body FROM a RETURNING post_id\
+        ), c AS (\
+          INSERT INTO notifications (user_id, post_id, kind) SELECT author_id, id, 'post' FROM a RETURNING id\
+        ) \
+        SELECT id, author_id, body, created_at FROM a";
+    let insert_b = "\
+        WITH ins AS (\
+          INSERT INTO posts (author_id, body, created_at) VALUES ($1, $2, $3) RETURNING id, author_id, body, created_at\
+        ), idx AS (\
+          INSERT INTO indexed_posts (post_id, author_id, body) SELECT id, author_id, body FROM ins RETURNING post_id\
+        ), notif AS (\
+          INSERT INTO notifications (user_id, post_id, kind) SELECT author_id, id, 'alert' FROM ins RETURNING id\
+        ) \
+        SELECT id, author_id, body, created_at FROM ins";
+
+    let p_a = plan_sql_cached(&cat, &mut cache, insert_a).unwrap();
+    let p_b = plan_sql_cached(&cat, &mut cache, insert_b).unwrap();
+    let (PhysicalPlan::WriteCtePipeline(pa), PhysicalPlan::WriteCtePipeline(pb)) =
+        (&p_a.plan, &p_b.plan)
+    else {
+        panic!("expected WriteCtePipeline");
+    };
+    for i in 0..3 {
+        assert_eq!(pa.steps[i].micro_hash, pb.steps[i].micro_hash);
+    }
+    assert_eq!(pb.micro_cache_hits, 3);
+    assert!(cache.micro_cache_stats().hits >= 3);
+    let WriteCteStepKind::InsertFromCte { select_exprs, .. } = &pb.steps[2].kind else {
+        panic!("expected InsertFromCte");
+    };
+    assert_eq!(
+        select_exprs[2],
+        BoundExpr::Literal(Value::Text("alert".into()))
+    );
+}

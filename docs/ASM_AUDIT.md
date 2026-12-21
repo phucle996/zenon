@@ -1263,3 +1263,71 @@ _RNvNtCsVLv66h0YYr_10zenon_core7auto_id18encode_ulid_26_asm:
 
 ### Phase 13 Post-Audit Optimization Resolved (`crates/zenon-core/src/auto_id.rs`)
 - **P13-1 & P13-2 Fixed & Re-Verified (`audit_asm.py`):** Fixed hyphen slots in `format_uuid_36_asm` eliminated all 3 `panic_bounds_check` stubs, all inner branches, and the stack push (**0 B stack, 0 branches, 0 spills**); accumulating `err |= d` in `decode_ulid_26_asm` collapsed 26 branches to 1 single check and removed the 14 red-zone byte spills.
+
+---
+
+## Phase 14 — Unified SQL Keyword Vocabulary LUT & Division-Free Hashing (`vocab.rs`) x86-64-v3 ASM Audit
+
+### Reproduction Command
+```bash
+cd /home/phucle/Desktop/zenon
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo rustc -p zenon-core --release --lib -- --emit asm
+```
+Audited target artifact: `target/release/deps/zenon_core-*.s` (`rustc 1.98.0 (88d9e12ae 2026-08-18)`, `-C target-cpu=x86-64-v3`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+
+### Directly Measured `audit_asm.py` Table
+
+Each row matched **exactly 1 function symbol** in `audit_asm.py --json`.
+
+| Crate | Symbol | Insns | Stack Bytes | Heap Allocs | `div` / `idiv` | Clock Calls | Stack Probes | Spills (W / R) | Vector Ops (Aligned / Unaligned) | Indirect (`jmp*` / `call*`) | `lock` Atomics | GOT / Panic Stubs | Verified Hardware Ops | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: | :---: | :--- | :--- |
+| `zenon-core` | `vocab::fast_range_asm` | 3 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 | BMI2 **`mulxq %rdi, %rax, %rax`** | **PASS** (3 insns, 0B stack, 0 `div`, 0 alloc) |
+| `zenon-core` | `vocab::fast_hash_u64_asm` | 14 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 | **2× `imulq`** + `shrq`/`xorq` (splitmix64) | **PASS** (14-insn branchless leaf fn, 0B stack, 0 `div`, 0 alloc) |
+| `zenon-core` | `vocab::fast_hash_bytes_asm` | 54 | 8 B *(1 push)* | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 | Dual-lane **`2× crc32q`** + **`2× crc32b`** + **`5× imulq`** + `movzbl` | **PASS** (inline SSE4.2 dual-lane CRC32C, 0 GOT, 0 `div`, 0 alloc) |
+| `zenon-core` | `vocab::lookup_keyword_lut_asm` *(post P14-1/P14-2)* | 47 | 0 B | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 | 0 / 0 | `movzbl` 26-letter LUT + `btq` empty-letter bitmask + single-side fold | **PASS** (47-insn leaf fn, 0B stack, 0 GOT, 0 panics, 0 `div`, 0 alloc) |
+
+*Note:* `audit_asm.py` reported `0` cold deallocs/drops, `0` explicit `syscall` instructions, and **`0` `div`/`idiv`/`divq`/`idivq`** instructions across all 4 symbols.
+
+### Key Verified x86-64-v3 Instruction Excerpts
+
+#### `vocab::fast_range_asm` (3 insns, 0B stack — single BMI2 `mulxq` Lemire fast-range)
+```asm
+_RNvNtCsVLv66h0YYr_10zenon_core5vocab14fast_range_asm:
+	movq	%rsi, %rdx
+	mulxq	%rdi, %rax, %rax           # (hash * buckets) >> 64 in 1 BMI2 insn, 0 divq
+	retq
+```
+
+#### `vocab::fast_hash_u64_asm` (14 insns, 0B stack — branchless splitmix64 `imulq`)
+```asm
+_RNvNtCsVLv66h0YYr_10zenon_core5vocab17fast_hash_u64_asm:
+	movq	%rdi, %rax
+	shrq	$30, %rax
+	xorq	%rdi, %rax
+	movabsq	$-4658895280553007687, %rcx
+	imulq	%rax, %rcx
+	movq	%rcx, %rax
+	shrq	$27, %rax
+	xorq	%rcx, %rax
+	movabsq	$-7723592293110705685, %rcx
+	imulq	%rax, %rcx
+	movq	%rcx, %rax
+	shrq	$31, %rax
+	xorq	%rcx, %rax
+	retq
+```
+
+#### `vocab::fast_hash_bytes_asm` (54 insns — dual-lane inline SSE4.2 `crc32q` + golden-ratio `imulq`)
+```asm
+.LBB73_2:
+	movq	(%rdi,%r11), %rbx          # 8B word load
+	crc32q	%rbx, %rdx                 # lane 1 hardware CRC32C
+	imulq	%rcx, %rbx                 # word * GOLDEN
+	crc32q	%rbx, %r8                  # lane 2 independent hardware CRC32C
+	addq	$8, %r11
+	cmpq	%r11, %r10
+	jne	.LBB73_2
+```
+
+### Phase 14 Post-Audit Optimizations Resolved (`crates/zenon-core/src/vocab.rs:403-408`)
+- **P14-1 & P14-2 Fixed & Re-Verified (`audit_asm.py`):** Replacing `&KEYWORD_ENTRIES[start..start+count]` with `KEYWORD_ENTRIES.get(...)` and switching `eq_ignore_ascii_case` to single-side `a.to_ascii_uppercase() == b` reduced `lookup_keyword_lut_asm` from **61 → 47 insns (-23%)**, **8 B → 0 B stack** (`0` pushes, pure leaf function), **1 → 0 GOT calls**, **1 → 0 panic stubs** (`0` allocs, `0` spills, `0` `div`, `0` `lock`), folding the inner byte compare directly against memory (`cmpb (%r8,%r9), %r11b`).

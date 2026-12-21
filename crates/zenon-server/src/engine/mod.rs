@@ -21,6 +21,7 @@ use zenon_core::{
 };
 use zenon_planner::{
     BoundExpr, BoundOnConflict, CatalogProvider, OutputCol, PhysicalPlan, PlanCache,
+    WriteCteStepKind,
 };
 use zenon_storage::{
     NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, SYSTEM_NS_ID, TableStore,
@@ -107,6 +108,14 @@ pub struct EngineStats {
     pub tables: usize,
     pub rollups: usize,
     pub active_txs: usize,
+    #[serde(default)]
+    pub wal_sync_barriers: u64,
+    #[serde(default)]
+    pub micro_plan_cache_hits: u64,
+    #[serde(default)]
+    pub micro_plan_cache_misses: u64,
+    #[serde(default)]
+    pub micro_plan_cache_entries: usize,
 }
 
 #[repr(align(64))]
@@ -117,6 +126,9 @@ pub(crate) struct WorkerReadMetrics {
     pub(crate) plan_cache_hits: AtomicU64,
     pub(crate) plan_cache_misses: AtomicU64,
     pub(crate) plan_cache_entries: AtomicUsize,
+    pub(crate) micro_plan_cache_hits: AtomicU64,
+    pub(crate) micro_plan_cache_misses: AtomicU64,
+    pub(crate) micro_plan_cache_entries: AtomicUsize,
     pub(crate) pre_agg_hits: AtomicU64,
     pub(crate) pages_pruned: AtomicU64,
     pub(crate) batches_yielded: AtomicU64,
@@ -280,6 +292,7 @@ pub struct ZenonEngine<E: StorageEnv> {
     tx_dirty_keys: HashMap<TxId, Vec<(TableId, Vec<u8>)>>,
     session_vars: HashMap<String, String>,
     queries_executed: u64,
+    wal_sync_barriers: u64,
     pre_agg_hits: Cell<u64>,
     pages_pruned: Cell<u64>,
     batches_yielded: Cell<u64>,
@@ -495,6 +508,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             tx_dirty_keys: HashMap::new(),
             session_vars,
             queries_executed: 0,
+            wal_sync_barriers: 0,
             pre_agg_hits: Cell::new(0),
             pages_pruned: Cell::new(0),
             batches_yielded: Cell::new(0),
@@ -576,6 +590,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 
     pub fn stats(&self) -> EngineStats {
+        let micro = self.plan_cache.micro_cache_stats();
         EngineStats {
             queries_executed: self.queries_executed,
             single_tablet_commits: self.tx_mgr.single_tablet_commits(),
@@ -589,6 +604,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
             tables: self.catalog.by_id.len(),
             rollups: self.catalog.rollups.len(),
             active_txs: self.tx_mgr.tx_table().active_count(),
+            wal_sync_barriers: self.wal_sync_barriers,
+            micro_plan_cache_hits: micro.hits,
+            micro_plan_cache_misses: micro.misses,
+            micro_plan_cache_entries: micro.entries,
         }
     }
 
@@ -994,6 +1013,17 @@ fn collect_expr_params(expr: &BoundExpr, out: &mut Vec<Option<ColType>>) {
                 collect_expr_params(a, out);
             }
         }
+        BoundExpr::CteExists { filter, .. } | BoundExpr::CteScalarCount { filter, .. } => {
+            if let Some(f) = filter {
+                collect_expr_params(f, out);
+            }
+        }
+        BoundExpr::CteScalarSubquery { filter, proj, .. } => {
+            if let Some(f) = filter {
+                collect_expr_params(f, out);
+            }
+            collect_expr_params(proj, out);
+        }
     }
 }
 
@@ -1218,6 +1248,136 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
             for e in returning {
                 collect_expr_params(e, out);
             }
+        }
+        PhysicalPlan::WriteCtePipeline(pipe) => {
+            for step in &pipe.steps {
+                match &step.kind {
+                    WriteCteStepKind::InsertValues {
+                        rows,
+                        on_conflict,
+                        returning,
+                        ..
+                    } => {
+                        for r in rows {
+                            for e in r {
+                                collect_expr_params(e, out);
+                            }
+                        }
+                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
+                            for (_, e) in assignments {
+                                collect_expr_params(e, out);
+                            }
+                        }
+                        for e in returning {
+                            collect_expr_params(e, out);
+                        }
+                    }
+                    WriteCteStepKind::InsertFromCte {
+                        select_exprs,
+                        filter,
+                        on_conflict,
+                        returning,
+                        ..
+                    } => {
+                        for e in select_exprs {
+                            collect_expr_params(e, out);
+                        }
+                        if let Some(f) = filter {
+                            collect_expr_params(f, out);
+                        }
+                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
+                            for (_, e) in assignments {
+                                collect_expr_params(e, out);
+                            }
+                        }
+                        for e in returning {
+                            collect_expr_params(e, out);
+                        }
+                    }
+                    WriteCteStepKind::InsertSelectConst {
+                        row_exprs,
+                        filter,
+                        on_conflict,
+                        returning,
+                        ..
+                    } => {
+                        for e in row_exprs {
+                            collect_expr_params(e, out);
+                        }
+                        if let Some(f) = filter {
+                            collect_expr_params(f, out);
+                        }
+                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
+                            for (_, e) in assignments {
+                                collect_expr_params(e, out);
+                            }
+                        }
+                        for e in returning {
+                            collect_expr_params(e, out);
+                        }
+                    }
+                    WriteCteStepKind::InsertFromQuery {
+                        input,
+                        on_conflict,
+                        returning,
+                        ..
+                    } => {
+                        collect_plan_params(input, out);
+                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
+                            for (_, e) in assignments {
+                                collect_expr_params(e, out);
+                            }
+                        }
+                        for e in returning {
+                            collect_expr_params(e, out);
+                        }
+                    }
+                    WriteCteStepKind::Update {
+                        assignments,
+                        filter,
+                        pk_lookup,
+                        returning,
+                        ..
+                    } => {
+                        for (_, e) in assignments {
+                            collect_expr_params(e, out);
+                        }
+                        if let Some(f) = filter {
+                            collect_expr_params(f, out);
+                        }
+                        if let Some(pks) = pk_lookup {
+                            for e in pks {
+                                collect_expr_params(e, out);
+                            }
+                        }
+                        for e in returning {
+                            collect_expr_params(e, out);
+                        }
+                    }
+                    WriteCteStepKind::Delete {
+                        filter,
+                        pk_lookup,
+                        returning,
+                        ..
+                    } => {
+                        if let Some(f) = filter {
+                            collect_expr_params(f, out);
+                        }
+                        if let Some(pks) = pk_lookup {
+                            for e in pks {
+                                collect_expr_params(e, out);
+                            }
+                        }
+                        for e in returning {
+                            collect_expr_params(e, out);
+                        }
+                    }
+                    WriteCteStepKind::SelectCte { plan } => {
+                        collect_plan_params(plan, out);
+                    }
+                }
+            }
+            collect_plan_params(&pipe.final_query.plan, out);
         }
         PhysicalPlan::Explain { inner, .. } => {
             collect_plan_params(inner, out);

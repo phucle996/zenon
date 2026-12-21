@@ -2,6 +2,7 @@ mod ddl_admin;
 mod ddl_table;
 mod query;
 
+use zenon_core::vocab::keyword_str;
 use zenon_core::{Result, ZenonError};
 
 use crate::ast::*;
@@ -160,10 +161,10 @@ impl Parser {
                 | Keyword::Snapshots
                 | Keyword::Clone
                 | Keyword::Backup
-                | Keyword::Profile => Ok(format!("{kw:?}").to_ascii_lowercase()),
-                Keyword::MaxRamMb => Ok("max_ram_mb".into()),
-                Keyword::MaxDiskMb => Ok("max_disk_mb".into()),
-                Keyword::MaxConns => Ok("max_conns".into()),
+                | Keyword::Profile
+                | Keyword::MaxRamMb
+                | Keyword::MaxDiskMb
+                | Keyword::MaxConns => Ok(keyword_str(kw).to_ascii_lowercase()),
                 _ => Err(ZenonError::InvalidSql(format!(
                     "expected identifier, got keyword {:?} at offset {}",
                     kw, tok.pos

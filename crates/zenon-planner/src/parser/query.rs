@@ -133,23 +133,31 @@ impl Parser {
         } else {
             Vec::new()
         };
-        self.expect_kw(Keyword::Values)?;
-        let mut values = Vec::new();
-        loop {
-            self.expect_kind(TokenKind::LParen)?;
-            let mut row = Vec::new();
+        let source = if self.consume_kw(Keyword::Values) {
+            let mut values = Vec::new();
             loop {
-                row.push(self.parse_expr()?);
+                self.expect_kind(TokenKind::LParen)?;
+                let mut row = Vec::new();
+                loop {
+                    row.push(self.parse_expr()?);
+                    if !self.consume_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect_kind(TokenKind::RParen)?;
+                values.push(row);
                 if !self.consume_kind(&TokenKind::Comma) {
                     break;
                 }
             }
-            self.expect_kind(TokenKind::RParen)?;
-            values.push(row);
-            if !self.consume_kind(&TokenKind::Comma) {
-                break;
-            }
-        }
+            InsertSource::Values(values)
+        } else if self.is_kw(Keyword::Select) || self.is_kw(Keyword::With) {
+            InsertSource::Query(Box::new(self.parse_query()?))
+        } else {
+            return Err(ZenonError::InvalidSql(
+                "INSERT requires VALUES or SELECT".into(),
+            ));
+        };
         let on_conflict = if self.consume_kw(Keyword::On) {
             self.expect_kw(Keyword::Conflict)?;
             let target_cols = if self.consume_kind(&TokenKind::LParen) {
@@ -186,7 +194,7 @@ impl Parser {
         Ok(InsertStmt {
             table,
             columns,
-            values,
+            source,
             on_conflict,
             returning,
         })
@@ -197,6 +205,11 @@ impl Parser {
         let table = self.expect_ident()?;
         self.expect_kw(Keyword::Set)?;
         let assignments = self.parse_assignments()?;
+        let from = if self.consume_kw(Keyword::From) {
+            Some(self.parse_table_ref()?)
+        } else {
+            None
+        };
         let filter = if self.consume_kw(Keyword::Where) {
             Some(self.parse_expr()?)
         } else {
@@ -210,6 +223,7 @@ impl Parser {
         Ok(UpdateStmt {
             table,
             assignments,
+            from,
             filter,
             returning,
         })
@@ -264,12 +278,17 @@ impl Parser {
                 };
                 self.expect_kw(Keyword::As)?;
                 self.expect_kind(TokenKind::LParen)?;
-                let query = self.parse_query()?;
+                let body = match self.peek_kind() {
+                    TokenKind::Keyword(Keyword::Insert) => CteBody::Insert(self.parse_insert()?),
+                    TokenKind::Keyword(Keyword::Update) => CteBody::Update(self.parse_update()?),
+                    TokenKind::Keyword(Keyword::Delete) => CteBody::Delete(self.parse_delete()?),
+                    _ => CteBody::Query(Box::new(self.parse_query()?)),
+                };
                 self.expect_kind(TokenKind::RParen)?;
                 ctes.push(CteDef {
                     name,
                     col_aliases,
-                    query: Box::new(query),
+                    body,
                 });
                 if !self.consume_kind(&TokenKind::Comma) {
                     break;
@@ -480,6 +499,15 @@ impl Parser {
 
     fn parse_not(&mut self) -> Result<Expr> {
         if self.consume_kw(Keyword::Not) {
+            if self.consume_kw(Keyword::Exists) {
+                self.expect_kind(TokenKind::LParen)?;
+                let query = self.parse_query()?;
+                self.expect_kind(TokenKind::RParen)?;
+                return Ok(Expr::Exists {
+                    query: Box::new(query),
+                    negated: true,
+                });
+            }
             let expr = self.parse_not()?;
             return Ok(Expr::Unary {
                 op: UnaryOpAst::Not,
@@ -670,11 +698,27 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Param(idx))
             }
+            TokenKind::Keyword(Keyword::Exists) => {
+                self.advance();
+                self.expect_kind(TokenKind::LParen)?;
+                let query = self.parse_query()?;
+                self.expect_kind(TokenKind::RParen)?;
+                Ok(Expr::Exists {
+                    query: Box::new(query),
+                    negated: false,
+                })
+            }
             TokenKind::LParen => {
                 self.advance();
-                let inner = self.parse_expr()?;
-                self.expect_kind(TokenKind::RParen)?;
-                Ok(inner)
+                if self.is_kw(Keyword::Select) || self.is_kw(Keyword::With) {
+                    let query = self.parse_query()?;
+                    self.expect_kind(TokenKind::RParen)?;
+                    Ok(Expr::ScalarSubquery(Box::new(query)))
+                } else {
+                    let inner = self.parse_expr()?;
+                    self.expect_kind(TokenKind::RParen)?;
+                    Ok(inner)
+                }
             }
             TokenKind::Keyword(Keyword::Cast) => {
                 self.advance();

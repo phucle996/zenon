@@ -488,6 +488,12 @@ pub(crate) fn run_writer_core(
                         es.plan_cache_hits += wm.plan_cache_hits.load(Ordering::Relaxed);
                         es.plan_cache_misses += wm.plan_cache_misses.load(Ordering::Relaxed);
                         es.plan_cache_entries += wm.plan_cache_entries.load(Ordering::Relaxed);
+                        es.micro_plan_cache_hits +=
+                            wm.micro_plan_cache_hits.load(Ordering::Relaxed);
+                        es.micro_plan_cache_misses +=
+                            wm.micro_plan_cache_misses.load(Ordering::Relaxed);
+                        es.micro_plan_cache_entries +=
+                            wm.micro_plan_cache_entries.load(Ordering::Relaxed);
                         es.pre_agg_hits += wm.pre_agg_hits.load(Ordering::Relaxed);
                         es.pages_pruned += wm.pages_pruned.load(Ordering::Relaxed);
                         es.batches_yielded += wm.batches_yielded.load(Ordering::Relaxed);

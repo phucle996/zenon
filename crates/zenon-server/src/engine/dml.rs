@@ -54,6 +54,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
     pub(crate) fn flush_wal_group_commit(&mut self) -> Result<()> {
         self.tx_mgr.wal_mut().flush_group_commit(true)?;
+        self.wal_sync_barriers += 1;
         Ok(())
     }
 
@@ -224,6 +225,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
                         dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
                         if sync_wal {
                             self.tx_mgr.commit_tx(tx_id)?;
+                            if !dirty_keys.is_empty() {
+                                self.wal_sync_barriers += 1;
+                            }
                         } else {
                             self.tx_mgr.commit_tx_deferred(tx_id)?;
                             wal_dirty = !dirty_keys.is_empty();
@@ -303,6 +307,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
                         Ok(res) => {
                             let wal_dirty = if sync_wal {
                                 self.tx_mgr.commit_tx(tx_id)?;
+                                if !dirty_keys.is_empty() {
+                                    self.wal_sync_barriers += 1;
+                                }
                                 false
                             } else {
                                 self.tx_mgr.commit_tx_deferred(tx_id)?;
@@ -321,12 +328,23 @@ impl<E: StorageEnv> ZenonEngine<E> {
                         }
                     }
                 } else {
-                    Ok(DeferredExecOutcome {
-                        result: exec_res?,
-                        wal_dirty: false,
-                        full_snapshot_rebuild: false,
-                        dirty_keys: Vec::new(),
-                    })
+                    match exec_res {
+                        Ok(result) => Ok(DeferredExecOutcome {
+                            result,
+                            wal_dirty: false,
+                            full_snapshot_rebuild: false,
+                            dirty_keys: Vec::new(),
+                        }),
+                        Err(e) => {
+                            if matches!(compiled.plan, PhysicalPlan::WriteCtePipeline(_)) {
+                                self.tx_dirty_tables.remove(&tx_id);
+                                self.tx_dirty_keys.remove(&tx_id);
+                                let _ = self.tx_mgr.abort_tx(tx_id);
+                                *conn_tx = None;
+                            }
+                            Err(e)
+                        }
+                    }
                 }
             }
         }
@@ -1335,6 +1353,10 @@ fn looks_like_write_sql(sql: &str) -> bool {
         .next()
         .unwrap_or("")
         .trim_end_matches(';');
+    if first.eq_ignore_ascii_case("with") {
+        let lower = sql.to_ascii_lowercase();
+        return lower.contains("insert ") || lower.contains("update ") || lower.contains("delete ");
+    }
     first.eq_ignore_ascii_case("insert")
         || first.eq_ignore_ascii_case("update")
         || first.eq_ignore_ascii_case("delete")
@@ -1347,6 +1369,7 @@ fn looks_like_write_sql(sql: &str) -> bool {
 
 #[inline]
 fn sync_plan_cache_metrics(plan_cache: &PlanCache, metrics: &WorkerReadMetrics) {
+    let micro = plan_cache.micro_cache_stats();
     metrics
         .plan_cache_hits
         .store(plan_cache.hits(), Ordering::Relaxed);
@@ -1356,6 +1379,15 @@ fn sync_plan_cache_metrics(plan_cache: &PlanCache, metrics: &WorkerReadMetrics) 
     metrics
         .plan_cache_entries
         .store(plan_cache.len(), Ordering::Relaxed);
+    metrics
+        .micro_plan_cache_hits
+        .store(micro.hits, Ordering::Relaxed);
+    metrics
+        .micro_plan_cache_misses
+        .store(micro.misses, Ordering::Relaxed);
+    metrics
+        .micro_plan_cache_entries
+        .store(micro.entries, Ordering::Relaxed);
 }
 
 fn is_read_only_plan(plan: &PhysicalPlan) -> bool {
@@ -1383,6 +1415,7 @@ fn is_read_only_plan(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::DmlInsert { .. }
         | PhysicalPlan::DmlUpdate { .. }
         | PhysicalPlan::DmlDelete { .. }
+        | PhysicalPlan::WriteCtePipeline(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => false,
     }

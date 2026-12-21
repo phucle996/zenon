@@ -245,10 +245,16 @@ pub struct OnConflictClause {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    Values(Vec<Vec<Expr>>),
+    Query(Box<QueryStmt>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct InsertStmt {
     pub table: String,
     pub columns: Vec<String>,
-    pub values: Vec<Vec<Expr>>,
+    pub source: InsertSource,
     pub on_conflict: Option<OnConflictClause>,
     pub returning: Vec<SelectItem>,
 }
@@ -257,6 +263,7 @@ pub struct InsertStmt {
 pub struct UpdateStmt {
     pub table: String,
     pub assignments: Vec<(String, Expr)>,
+    pub from: Option<TableRef>,
     pub filter: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }
@@ -269,10 +276,18 @@ pub struct DeleteStmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum CteBody {
+    Query(Box<QueryStmt>),
+    Insert(InsertStmt),
+    Update(UpdateStmt),
+    Delete(DeleteStmt),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CteDef {
     pub name: String,
     pub col_aliases: Vec<String>,
-    pub query: Box<QueryStmt>,
+    pub body: CteBody,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,4 +435,9 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    Exists {
+        query: Box<QueryStmt>,
+        negated: bool,
+    },
+    ScalarSubquery(Box<QueryStmt>),
 }

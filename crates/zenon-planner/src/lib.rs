@@ -9,20 +9,23 @@ pub mod scatter;
 pub use ast::{
     AggFuncAst, BinOpAst, ColumnDefAst, CopyDirection, CopyStmt, CreateIndexStmt,
     CreateNamespaceStmt, CreateRoleStmt, CreateRollupStmt, CreateSnapshotStmt, CreateTableStmt,
-    CreateUserStmt, CteDef, DeleteStmt, DropIndexStmt, DropRoleStmt, DropTableStmt, Expr,
-    GrantRevokeStmt, InsertStmt, IsolationLevel, JoinClause, JoinType, LiteralAst,
+    CreateUserStmt, CteBody, CteDef, DeleteStmt, DropIndexStmt, DropRoleStmt, DropTableStmt, Expr,
+    GrantRevokeStmt, InsertSource, InsertStmt, IsolationLevel, JoinClause, JoinType, LiteralAst,
     OnConflictAction, OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst,
     SelectItem, Statement, TableRef, UnaryOpAst, UpdateStmt,
 };
 pub use ir::{
-    AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CtePlan, DdlPlan, OutputCol, ParamIdx,
-    PhysicalPlan, PlanCache, PreAggSpec, ScalarFuncKind, SortKey, TxControlPlan, ZoneOp,
-    ZonePredicate, format_explain, normalize_sql_fingerprint, sql_fingerprint_hash, value_col_type,
+    AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CteGuard, CtePlan, DdlPlan, OutputCol,
+    ParamIdx, PhysicalPlan, PlanCache, PreAggSpec, ScalarFuncKind, SortKey, TxControlPlan,
+    WriteCteFinal, WriteCtePipeline, WriteCteStep, WriteCteStepKind, ZoneOp, ZonePredicate,
+    format_explain, normalize_sql_fingerprint, sql_fingerprint_hash, value_col_type,
 };
 pub use lexer::{Keyword, Token, TokenKind, lookup_keyword, tokenize};
 pub use parser::{parse_multi, parse_sql};
 pub use planner::{
-    CatalogProvider, plan_sql, plan_sql_cached, plan_statement, required_permission,
+    CatalogProvider, DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats,
+    compute_micro_query_hash, plan_sql, plan_sql_cached, plan_statement,
+    plan_statement_with_micro_cache, required_permission, required_permissions,
 };
 pub use program::{
     CompiledProgram, DmlWriteKind, OpCode, TxPlanKind, compile_plan, compile_sql, primary_table_id,

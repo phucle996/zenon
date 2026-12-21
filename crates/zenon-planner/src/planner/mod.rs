@@ -3,6 +3,7 @@ mod compile;
 mod dml;
 mod expr;
 mod perm;
+mod wcte;
 
 use zenon_core::{ColType, Result, TableSchema, ZenonError};
 
@@ -11,7 +12,10 @@ use crate::ir::{DdlPlan, OutputCol, PhysicalPlan, TxControlPlan};
 use crate::parser::parse_sql;
 
 pub use cache::{PlanCache, plan_sql_cached};
-pub use perm::required_permission;
+pub use perm::{required_permission, required_permissions};
+pub use wcte::{
+    DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats, compute_micro_query_hash,
+};
 
 pub trait CatalogProvider {
     fn table_by_name(&self, name: &str) -> Option<&TableSchema>;
@@ -30,8 +34,24 @@ pub fn plan_sql<C: CatalogProvider>(catalog: &C, sql: &str) -> Result<PhysicalPl
 }
 
 pub fn plan_statement<C: CatalogProvider>(catalog: &C, stmt: &Statement) -> Result<PhysicalPlan> {
+    plan_statement_inner(catalog, stmt, None)
+}
+
+pub fn plan_statement_with_micro_cache<C: CatalogProvider>(
+    catalog: &C,
+    stmt: &Statement,
+    micro_cache: &mut MicroPlanCache,
+) -> Result<PhysicalPlan> {
+    plan_statement_inner(catalog, stmt, Some(micro_cache))
+}
+
+fn plan_statement_inner<C: CatalogProvider>(
+    catalog: &C,
+    stmt: &Statement,
+    micro_cache: Option<&mut MicroPlanCache>,
+) -> Result<PhysicalPlan> {
     match stmt {
-        Statement::Query(q) => compile::plan_query(catalog, q, &[]),
+        Statement::Query(q) => compile::plan_query(catalog, q, &[], micro_cache),
         Statement::CreateTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateTable(s.clone()))),
         Statement::DropTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::DropTable(s.clone()))),
         Statement::CreateIndex(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateIndex(s.clone()))),
@@ -55,7 +75,7 @@ pub fn plan_statement<C: CatalogProvider>(catalog: &C, stmt: &Statement) -> Resu
         Statement::Update(upd) => dml::plan_update(catalog, upd),
         Statement::Delete(del) => dml::plan_delete(catalog, del),
         Statement::Explain { analyze, stmt } => {
-            let inner = plan_statement(catalog, stmt)?;
+            let inner = plan_statement_inner(catalog, stmt, micro_cache)?;
             Ok(PhysicalPlan::Explain {
                 analyze: *analyze,
                 inner: Box::new(inner),

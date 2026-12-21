@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 
+use zenon_core::vocab::{fast_hash_bytes_asm, keyword_str};
 use zenon_core::{AutoIdKind, ColType, IndexId, TableId, Value};
+use zenon_identity::PermMask;
 
 use crate::ast::{
     AggFuncAst, BinOpAst, CopyStmt, CreateIndexStmt, CreateRollupStmt, CreateSnapshotStmt,
@@ -83,6 +85,21 @@ pub enum BoundExpr {
         args: Vec<BoundExpr>,
     },
     AutoId(AutoIdKind),
+    CteExists {
+        cte_idx: u16,
+        filter: Option<Box<BoundExpr>>,
+        negated: bool,
+    },
+    CteScalarCount {
+        cte_idx: u16,
+        filter: Option<Box<BoundExpr>>,
+    },
+    CteScalarSubquery {
+        cte_idx: u16,
+        filter: Option<Box<BoundExpr>>,
+        proj: Box<BoundExpr>,
+        col_type: ColType,
+    },
 }
 
 impl BoundExpr {
@@ -160,6 +177,9 @@ impl BoundExpr {
                 AutoIdKind::Uuid7 | AutoIdKind::Uuid4 => ColType::Uuid,
                 AutoIdKind::Ulid => ColType::Ulid,
             },
+            Self::CteExists { .. } => ColType::Bool,
+            Self::CteScalarCount { .. } => ColType::Int64,
+            Self::CteScalarSubquery { col_type, .. } => *col_type,
         }
     }
 }
@@ -231,6 +251,92 @@ pub struct CtePlan {
     pub name: String,
     pub plan: PhysicalPlan,
     pub output_cols: Vec<OutputCol>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CteGuard {
+    Always,
+    RequiresNonEmpty(u16),
+    RequiresEmpty(u16),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WriteCteStepKind {
+    InsertValues {
+        table_id: TableId,
+        col_indices: Vec<u16>,
+        rows: Vec<Vec<BoundExpr>>,
+        on_conflict: Option<BoundOnConflict>,
+        returning: Vec<BoundExpr>,
+    },
+    InsertFromCte {
+        table_id: TableId,
+        src_cte_idx: u16,
+        col_indices: Vec<u16>,
+        select_exprs: Vec<BoundExpr>,
+        filter: Option<BoundExpr>,
+        auto_cols: Vec<(u16, AutoIdKind)>,
+        on_conflict: Option<BoundOnConflict>,
+        returning: Vec<BoundExpr>,
+    },
+    InsertSelectConst {
+        table_id: TableId,
+        col_indices: Vec<u16>,
+        row_exprs: Vec<BoundExpr>,
+        filter: Option<BoundExpr>,
+        on_conflict: Option<BoundOnConflict>,
+        returning: Vec<BoundExpr>,
+    },
+    InsertFromQuery {
+        table_id: TableId,
+        col_indices: Vec<u16>,
+        auto_cols: Vec<(u16, AutoIdKind)>,
+        input: Box<PhysicalPlan>,
+        on_conflict: Option<BoundOnConflict>,
+        returning: Vec<BoundExpr>,
+    },
+    Update {
+        table_id: TableId,
+        from_cte_idx: Option<u16>,
+        assignments: Vec<(u16, BoundExpr)>,
+        filter: Option<BoundExpr>,
+        pk_lookup: Option<Vec<BoundExpr>>,
+        returning: Vec<BoundExpr>,
+    },
+    Delete {
+        table_id: TableId,
+        filter: Option<BoundExpr>,
+        pk_lookup: Option<Vec<BoundExpr>>,
+        returning: Vec<BoundExpr>,
+    },
+    SelectCte {
+        plan: Box<PhysicalPlan>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteCteStep {
+    pub cte_idx: u16,
+    pub cte_name: String,
+    pub guard: CteGuard,
+    pub micro_hash: u64,
+    pub kind: WriteCteStepKind,
+    pub output_cols: Vec<OutputCol>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteCteFinal {
+    pub plan: Box<PhysicalPlan>,
+    pub output_cols: Vec<OutputCol>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteCtePipeline {
+    pub steps: Vec<WriteCteStep>,
+    pub final_query: WriteCteFinal,
+    pub required_perms: Vec<(TableId, PermMask)>,
+    pub output_cols: Vec<OutputCol>,
+    pub micro_cache_hits: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -376,6 +482,7 @@ pub enum PhysicalPlan {
         returning: Vec<BoundExpr>,
         output_cols: Vec<OutputCol>,
     },
+    WriteCtePipeline(WriteCtePipeline),
     Ddl(DdlPlan),
     TxControl(TxControlPlan),
     Explain {
@@ -403,6 +510,7 @@ impl PhysicalPlan {
             | Self::DmlUpdate { output_cols, .. }
             | Self::DmlDelete { output_cols, .. }
             | Self::Explain { output_cols, .. } => output_cols,
+            Self::WriteCtePipeline(pipe) => &pipe.output_cols,
             Self::Filter { input, .. }
             | Self::Distinct { input }
             | Self::Sort { input, .. }
@@ -593,6 +701,21 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
                 pk_lookup.is_some()
             ));
         }
+        PhysicalPlan::WriteCtePipeline(pipe) => {
+            out.push(format!(
+                "{indent}WriteCtePipeline (steps={}, perms={}, micro_cache_hits={})",
+                pipe.steps.len(),
+                pipe.required_perms.len(),
+                pipe.micro_cache_hits
+            ));
+            for step in &pipe.steps {
+                out.push(format!(
+                    "{indent}  Step[{}] {} guard={:?} hash={:#018x}",
+                    step.cte_idx, step.cte_name, step.guard, step.micro_hash
+                ));
+            }
+            fmt_plan_node(&pipe.final_query.plan, depth + 1, out);
+        }
         PhysicalPlan::Ddl(d) => out.push(format!("{indent}Ddl ({d:?})")),
         PhysicalPlan::TxControl(t) => out.push(format!("{indent}TxControl ({t:?})")),
         PhysicalPlan::Explain { analyze, inner, .. } => {
@@ -615,9 +738,7 @@ pub fn normalize_sql_fingerprint(sql: &str) -> String {
             out.push(' ');
         }
         match &tok.kind {
-            TokenKind::Keyword(kw) => {
-                let _ = write!(out, "{kw:?}");
-            }
+            TokenKind::Keyword(kw) => out.push_str(keyword_str(*kw)),
             TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => out.push_str(s),
             TokenKind::IntLit(_) | TokenKind::FloatLit(_) | TokenKind::StringLit(_) => {
                 out.push('?');
@@ -650,14 +771,7 @@ pub fn normalize_sql_fingerprint(sql: &str) -> String {
 
 pub fn sql_fingerprint_hash(sql: &str) -> u64 {
     let fp = normalize_sql_fingerprint(sql);
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in fp.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^ (h >> 33)
+    fast_hash_bytes_asm(fp.as_bytes())
 }
 
 #[derive(Debug, Clone)]

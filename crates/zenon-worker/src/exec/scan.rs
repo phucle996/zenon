@@ -218,16 +218,17 @@ pub(super) fn exec_cte_scan(
     let rows = ctx
         .ctes
         .get(cte_idx as usize)
-        .ok_or_else(|| ZenonError::InvalidArg("invalid CTE reference".into()))?
-        .clone();
+        .ok_or_else(|| ZenonError::InvalidArg("invalid CTE reference".into()))?;
     let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for row in rows {
         if let Some(pred) = filter
-            && !eval_pred(pred, row, params)?
+            && !super::eval_pred_with_ctes(pred, row, params, &ctx.ctes)?
         {
             continue;
         }
-        out.push(eval_projection(projection, row, params)?);
+        out.push(super::eval_projection_with_ctes(
+            projection, row, params, &ctx.ctes,
+        )?);
     }
     Ok(out)
 }
