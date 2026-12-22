@@ -80,31 +80,31 @@ fn peer_and_cross_ns_invisibility() {
         | PermMask::SELECT;
 
     let (sys_a, _) = eng
-        .create_role(&root, "sys_a", Some(100), admin_perms)
+        .create_role(&root, "sys_a", Some(50), admin_perms)
         .unwrap();
     let (sys_b, _) = eng
-        .create_role(&root, "sys_b", Some(100), admin_perms)
+        .create_role(&root, "sys_b", Some(50), admin_perms)
         .unwrap();
     let (sys_sub, _) = eng
-        .create_role(&root, "sys_sub", Some(50), PermMask::SELECT)
+        .create_role(&root, "sys_sub", Some(100), PermMask::SELECT)
         .unwrap();
     let (u_sa, _) = eng.create_user(&root, "u_sa", "pw1", sys_a).unwrap();
     let (u_sb, _) = eng.create_user(&root, "u_sb", "pw2", sys_b).unwrap();
 
-    let (_, _, owner1) = spawn_ns_owner(&eng, "owner1", "o1", 200, admin_perms, 1);
-    let (_, _, owner2) = spawn_ns_owner(&eng, "owner2", "o2", 200, admin_perms, 2);
+    let (_, _, owner1) = spawn_ns_owner(&eng, "owner1", "o1", 10, admin_perms, 1);
+    let (_, _, owner2) = spawn_ns_owner(&eng, "owner2", "o2", 10, admin_perms, 2);
 
     let (t1_peer_a, _) = eng
-        .create_role(&owner1, "t1_a", Some(100), admin_perms)
+        .create_role(&owner1, "t1_a", Some(50), admin_perms)
         .unwrap();
     let (t1_peer_b, _) = eng
-        .create_role(&owner1, "t1_b", Some(100), admin_perms)
+        .create_role(&owner1, "t1_b", Some(50), admin_perms)
         .unwrap();
     let (t1_sub, _) = eng
-        .create_role(&owner1, "t1_sub", Some(50), PermMask::SELECT)
+        .create_role(&owner1, "t1_sub", Some(100), PermMask::SELECT)
         .unwrap();
     let (t2_sub, _) = eng
-        .create_role(&owner2, "t2_sub", Some(50), PermMask::SELECT)
+        .create_role(&owner2, "t2_sub", Some(100), PermMask::SELECT)
         .unwrap();
 
     let (u_t1a, _) = eng.create_user(&owner1, "u_t1a", "pw3", t1_peer_a).unwrap();
@@ -226,14 +226,14 @@ fn subordinate_hierarchy() {
         .unwrap();
     assert_eq!(
         eng.snapshot().role_slot(mgr_role, 0).unwrap().role_level,
-        ROOT_LEVEL - 1
+        ROOT_LEVEL + 1
     );
 
     let (mgr_uid, _) = eng.create_user(&root, "mgr_u", "pw", mgr_role).unwrap();
     let mgr_actor = eng.snapshot().refresh_session(mgr_uid).unwrap().to_actor();
 
     assert!(matches!(
-        eng.create_role(&mgr_actor, "eq_mgr", Some(ROOT_LEVEL - 1), PermMask::SELECT),
+        eng.create_role(&mgr_actor, "eq_mgr", Some(ROOT_LEVEL + 1), PermMask::SELECT),
         Err(ZenonError::AuthFailed(_))
     ));
     assert!(matches!(
@@ -249,7 +249,7 @@ fn subordinate_hierarchy() {
         .create_role(
             &mgr_actor,
             "leaf",
-            Some(0),
+            Some(u16::MAX),
             PermMask::CREATE_ROLE | PermMask::SELECT,
         )
         .unwrap();
@@ -280,13 +280,13 @@ fn bitmask_subset_conservation() {
         | PermMask::GRANT_PERM
         | PermMask::SELECT
         | PermMask::INSERT;
-    let (_, _, owner) = spawn_ns_owner(&eng, "owner7", "owner7_r", 100, owner_mask, 7);
+    let (_, _, owner) = spawn_ns_owner(&eng, "owner7", "owner7_r", 10, owner_mask, 7);
 
     let (mgr_role, _) = eng
         .create_role(
             &owner,
             "mgr",
-            Some(10),
+            Some(50),
             PermMask::CREATE_ROLE | PermMask::CREATE_USER | PermMask::GRANT_PERM | PermMask::SELECT,
         )
         .unwrap();
@@ -379,9 +379,9 @@ fn binary_persistence_and_tamper() {
             | PermMask::GRANT_PERM
             | PermMask::SELECT
             | PermMask::EXPLAIN;
-        let (_, _, owner) = spawn_ns_owner(&eng, "owner3", "o3", 100, owner_mask, 3);
+        let (_, _, owner) = spawn_ns_owner(&eng, "owner3", "o3", 10, owner_mask, 3);
         let (rid, _) = eng
-            .create_role(&owner, "analyst", Some(20), PermMask::SELECT)
+            .create_role(&owner, "analyst", Some(50), PermMask::SELECT)
             .unwrap();
         eng.grant_perm(&owner, rid, Some(100), PermMask::EXPLAIN)
             .unwrap();
@@ -401,7 +401,7 @@ fn binary_persistence_and_tamper() {
     let (uid, tid, rid, lvl, mask, scram) = snap.authenticate_user_in_ns(3, "bob").unwrap();
     assert_eq!(
         (uid, tid, rid, lvl, mask),
-        (user_id, 3, role_id, 20, PermMask::SELECT)
+        (user_id, 3, role_id, 50, PermMask::SELECT)
     );
     assert!(verify_password_direct(user_pw, scram));
     assert_eq!(
@@ -547,8 +547,8 @@ fn owner_transfer_moves_role_and_purge() {
         | PermMask::CREATE_ROLE
         | PermMask::CREATE_USER
         | PermMask::RESET_PASSWORD;
-    let (u_a, r_a, actor_a) = spawn_ns_owner(&eng, "owner_a", "ns_owner_a", 500, owner_mask, 2);
-    let (_, _, actor_b) = spawn_ns_owner(&eng, "owner_b", "ns_owner_b", 500, owner_mask, 3);
+    let (u_a, r_a, actor_a) = spawn_ns_owner(&eng, "owner_a", "ns_owner_a", 10, owner_mask, 2);
+    let (_, _, actor_b) = spawn_ns_owner(&eng, "owner_b", "ns_owner_b", 10, owner_mask, 3);
 
     let snap1 = eng.snapshot();
     assert!(snap1.resolve_role_id(0, "ns_owner_a").is_none());
@@ -561,7 +561,7 @@ fn owner_transfer_moves_role_and_purge() {
     let ca = snap1.resolve_session_for_namespace(u_a, 2).unwrap();
     assert_eq!(
         (ca.role_id, ca.role_level, ca.base_mask),
-        (r_a, 500, owner_mask)
+        (r_a, 10, owner_mask)
     );
     assert!(matches!(
         eng.transfer_namespace_owner(&root, "owner_a", 4),
@@ -569,10 +569,10 @@ fn owner_transfer_moves_role_and_purge() {
     ));
 
     let (app_r2, _) = eng
-        .create_role(&actor_a, "app", Some(100), PermMask::SELECT)
+        .create_role(&actor_a, "app", Some(50), PermMask::SELECT)
         .unwrap();
     let (app_r3, _) = eng
-        .create_role(&actor_b, "app", Some(100), PermMask::SELECT)
+        .create_role(&actor_b, "app", Some(50), PermMask::SELECT)
         .unwrap();
     let (app_u2, _) = eng.create_user(&actor_a, "app", "pw2", app_r2).unwrap();
     let (app_u3, _) = eng.create_user(&actor_b, "app", "pw3", app_r3).unwrap();
@@ -637,7 +637,7 @@ fn feudal_governance_clamp_and_reassign() {
         .create_role(
             &root,
             "min_lo",
-            Some(400),
+            Some(100),
             PermMask::SYSTEM_ADMIN
                 | PermMask::GRANT_PERM
                 | PermMask::REVOKE_PERM
@@ -651,7 +651,7 @@ fn feudal_governance_clamp_and_reassign() {
         .create_role(
             &root,
             "min_hi",
-            Some(900),
+            Some(10),
             PermMask::SYSTEM_ADMIN
                 | PermMask::GRANT_PERM
                 | PermMask::REVOKE_PERM
@@ -670,10 +670,10 @@ fn feudal_governance_clamp_and_reassign() {
         | PermMask::CREATE_ROLE
         | PermMask::CREATE_USER
         | PermMask::GRANT_PERM;
-    let (u_o1, r_o1, actor_o1) = spawn_ns_owner(&eng, "owner1", "r_o1", 500, owner_mask, 10);
+    let (u_o1, r_o1, actor_o1) = spawn_ns_owner(&eng, "owner1", "r_o1", 50, owner_mask, 10);
 
     let (dup_r, _) = eng
-        .create_role(&root, "r_dup", Some(500), PermMask::SELECT)
+        .create_role(&root, "r_dup", Some(50), PermMask::SELECT)
         .unwrap();
     eng.create_user(&root, "owner_dup", "pw", dup_r).unwrap();
     assert!(matches!(
@@ -771,7 +771,7 @@ fn feudal_governance_clamp_and_reassign() {
     ));
 
     let (o2_r, _) = eng
-        .create_role(&root, "r_o2", Some(600), PermMask::SELECT)
+        .create_role(&root, "r_o2", Some(30), PermMask::SELECT)
         .unwrap();
     let (u_o2, _) = eng.create_user(&root, "owner2", "pw2", o2_r).unwrap();
     assert!(matches!(

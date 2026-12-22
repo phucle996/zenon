@@ -521,7 +521,7 @@ fn wcte_atomicity_dst() {
         .create_role(
             &root,
             "ns1_owner",
-            Some(200),
+            Some(10),
             PermMask::CREATE_ROLE
                 | PermMask::CREATE_USER
                 | PermMask::GRANT_PERM

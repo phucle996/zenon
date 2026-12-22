@@ -101,21 +101,21 @@ impl IdentityEngine {
         }
         validate_identifier(role_name, "role_name")?;
 
-        if live.role_level == 0 {
+        if live.role_level == u16::MAX {
             return Err(ZenonError::AuthFailed(
                 "cannot create subordinate role".into(),
             ));
         }
         let new_level = match requested_level {
             Some(lvl) => {
-                if lvl >= live.role_level {
+                if lvl <= live.role_level {
                     return Err(ZenonError::AuthFailed(
                         "requested role rank exceeds authority".into(),
                     ));
                 }
                 lvl
             }
-            None => live.role_level - 1,
+            None => live.role_level + 1,
         };
 
         if !base_mask.is_subset_of(live.base_mask) {

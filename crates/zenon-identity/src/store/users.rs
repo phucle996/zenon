@@ -233,9 +233,9 @@ impl IdentityEngine {
         let owner_role = snap
             .role_slot(owner_user.role_id, 0)
             .ok_or_else(|| ZenonError::NotFound("owner role not found".into()))?;
-        if owner_role.role_level >= live.role_level {
+        if owner_role.role_level <= live.role_level {
             return Err(ZenonError::AuthFailed(
-                "owner role level must be strictly lower than actor".into(),
+                "owner role rank must be strictly subordinate to actor".into(),
             ));
         }
         if (owner_role.base_mask & PermMask::SYSTEM_ONLY).0 != 0 {
@@ -297,10 +297,10 @@ impl IdentityEngine {
         }
         let owner = snap.ns_owner(target_ns_id);
         if let Some(entry) = owner
-            && live.role_level <= entry.owner_level
+            && live.role_level >= entry.owner_level
         {
             return Err(ZenonError::AuthFailed(
-                "actor level must be strictly higher than namespace owner".into(),
+                "actor rank must be strictly higher than namespace owner".into(),
             ));
         }
         Ok((live, owner))
@@ -342,9 +342,9 @@ impl IdentityEngine {
         let new_owner_role = snap
             .role_slot(new_owner_user.role_id, 0)
             .ok_or_else(|| ZenonError::NotFound("new owner role not found".into()))?;
-        if new_owner_role.role_level >= live.role_level {
+        if new_owner_role.role_level <= live.role_level {
             return Err(ZenonError::AuthFailed(
-                "new owner role level must be strictly lower than actor".into(),
+                "new owner role rank must be strictly subordinate to actor".into(),
             ));
         }
         if (new_owner_role.base_mask & PermMask::SYSTEM_ONLY).0 != 0 {
@@ -356,10 +356,10 @@ impl IdentityEngine {
             for slot in slots.iter().flatten() {
                 if slot.active != 0
                     && slot.role_id != current_owner.owner_role_id
-                    && new_owner_role.role_level <= slot.role_level
+                    && new_owner_role.role_level >= slot.role_level
                 {
                     return Err(ZenonError::AuthFailed(
-                        "new owner role level must exceed all existing roles in namespace".into(),
+                        "new owner rank must exceed all existing roles in namespace".into(),
                     ));
                 }
             }

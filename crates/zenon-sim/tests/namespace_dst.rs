@@ -373,9 +373,9 @@ fn namespace_dst_200() {
         let ns_a_id_scope = 10_000 + (seed as u32) * 2;
         let ns_b_id_scope = ns_a_id_scope + 1;
 
-        let high_lvl = 100 + (rng.next_u64() % 400) as u16;
-        let low_lvl = 1 + (rng.next_u64() % u64::from(high_lvl - 1)) as u16;
-        let b_lvl = 10 + (rng.next_u64() % 400) as u16;
+        let high_lvl = 20 + (rng.next_u64() % 400) as u16;
+        let low_lvl = high_lvl + 1 + (rng.next_u64() % 400) as u16;
+        let b_lvl = 20 + (rng.next_u64() % 400) as u16;
 
         let owner_mask = PermMask::CREATE_ROLE
             | PermMask::CREATE_USER
@@ -387,7 +387,7 @@ fn namespace_dst_200() {
             .create_role(
                 &root,
                 &format!("oa_r_{seed}"),
-                Some(high_lvl + 10),
+                Some(high_lvl - 10),
                 owner_mask,
             )
             .unwrap();
@@ -404,7 +404,7 @@ fn namespace_dst_200() {
             .to_actor();
 
         let (ob_r, _) = id_engine
-            .create_role(&root, &format!("ob_r_{seed}"), Some(b_lvl + 10), owner_mask)
+            .create_role(&root, &format!("ob_r_{seed}"), Some(b_lvl - 10), owner_mask)
             .unwrap();
         let (u_b_owner, _) = id_engine
             .create_user(&root, &format!("ob_{seed}"), "pw", ob_r)

@@ -133,7 +133,7 @@ fn rbac_analyze_and_perf_permissions() {
         Znw1Client::connect_plain(server.listen_addr(), "root", "root_pw", "system").unwrap();
     assert!(
         root.query(
-            "CREATE ROLE obs_owner_role LEVEL 500 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM, EXPLAIN, ANALYZE, PERF"
+            "CREATE ROLE obs_owner_role LEVEL 10 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM, EXPLAIN, ANALYZE, PERF"
         )
         .is_ok()
     );
@@ -160,7 +160,7 @@ fn rbac_analyze_and_perf_permissions() {
     );
     assert!(
         owner
-            .query("CREATE ROLE analyst LEVEL 10 WITH PERMISSIONS select, explain")
+            .query("CREATE ROLE analyst LEVEL 50 WITH PERMISSIONS select, explain")
             .is_ok()
     );
     assert!(

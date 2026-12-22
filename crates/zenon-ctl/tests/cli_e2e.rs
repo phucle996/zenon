@@ -253,7 +253,7 @@ fn zenonctl_connect_sql_and_stream() {
     let owner_perms =
         "SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE, DROP_TABLE, WATCH, LISTEN, NOTIFY";
     for sql in [
-        format!("CREATE ROLE demo_owner_role LEVEL 500 WITH PERMISSIONS {owner_perms}"),
+        format!("CREATE ROLE demo_owner_role LEVEL 10 WITH PERMISSIONS {owner_perms}"),
         "CREATE USER demo_owner PASSWORD 'demo_pw' ROLE demo_owner_role".into(),
         "CREATE NAMESPACE demo OWNER demo_owner".into(),
     ] {

@@ -243,7 +243,7 @@ fn tls_der_mtls_fuzz() {
         .create_role(
             &root,
             "ns5_owner",
-            Some(200),
+            Some(10),
             PermMask::CREATE_ROLE
                 | PermMask::CREATE_USER
                 | PermMask::REVOKE_PERM
@@ -327,7 +327,7 @@ fn tls_der_mtls_fuzz() {
         let snap = id_eng_ref.snapshot();
         let (uid, tid, rid, lvl, mask, _) = snap.authenticate_user_in_ns(5, uname).unwrap();
         assert_eq!((uid, tid, rid), (alice_uid, 5, viewer_rid));
-        assert!(lvl < ROOT_LEVEL);
+        assert!(lvl > ROOT_LEVEL);
         assert_eq!(mask, PermMask::SELECT);
         let cache = snap.refresh_session(uid).unwrap();
         assert!(check_perm_fast(&cache, &snap, PermMask::SELECT, None).is_ok());

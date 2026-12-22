@@ -178,10 +178,10 @@ fn ns_user_isolation_and_owner_transfer() {
     let owner_perms =
         "SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, DROP_ROLE, CREATE_USER, DROP_USER, GRANT_PERM";
     for sql in [
-        format!("CREATE ROLE alpha_owner_r LEVEL 200 WITH PERMISSIONS {owner_perms}"),
+        format!("CREATE ROLE alpha_owner_r LEVEL 10 WITH PERMISSIONS {owner_perms}"),
         "CREATE USER owner_a PASSWORD 'alpha_pw' ROLE alpha_owner_r".into(),
         "CREATE NAMESPACE ns_alpha OWNER owner_a".into(),
-        format!("CREATE ROLE beta_owner_r LEVEL 200 WITH PERMISSIONS {owner_perms}"),
+        format!("CREATE ROLE beta_owner_r LEVEL 10 WITH PERMISSIONS {owner_perms}"),
         "CREATE USER owner_b PASSWORD 'beta_pw' ROLE beta_owner_r".into(),
         "CREATE NAMESPACE ns_beta OWNER owner_b".into(),
         "CREATE ROLE sys_auditor LEVEL 100 WITH PERMISSIONS SELECT".into(),
@@ -461,11 +461,11 @@ fn feudal_ns_governance_e2e() {
     let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
 
     for sql in [
-        "CREATE ROLE min_lo LEVEL 400 WITH PERMISSIONS SYSTEM_ADMIN, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD, MANAGE_QUOTA, SELECT, INSERT",
+        "CREATE ROLE min_lo LEVEL 100 WITH PERMISSIONS SYSTEM_ADMIN, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD, MANAGE_QUOTA, SELECT, INSERT",
         "CREATE USER minister_lo PASSWORD 'mlo' ROLE min_lo",
-        "CREATE ROLE min_hi LEVEL 900 WITH PERMISSIONS SYSTEM_ADMIN, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD, MANAGE_QUOTA, SELECT, INSERT, DELETE",
+        "CREATE ROLE min_hi LEVEL 10 WITH PERMISSIONS SYSTEM_ADMIN, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD, MANAGE_QUOTA, SELECT, INSERT, DELETE",
         "CREATE USER minister_hi PASSWORD 'mhi' ROLE min_hi",
-        "CREATE ROLE o1_role LEVEL 500 WITH PERMISSIONS SELECT, INSERT, DELETE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM",
+        "CREATE ROLE o1_role LEVEL 50 WITH PERMISSIONS SELECT, INSERT, DELETE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM",
         "CREATE USER owner1 PASSWORD 'o1pw' ROLE o1_role",
         "CREATE NAMESPACE ns_feudal OWNER owner1",
     ] {
@@ -477,7 +477,7 @@ fn feudal_ns_governance_e2e() {
     for sql in [
         "CREATE TABLE ledger (id BIGINT PRIMARY KEY, note TEXT)",
         "INSERT INTO ledger (id, note) VALUES (1, 'init')",
-        "CREATE ROLE app_rw LEVEL 100 WITH PERMISSIONS SELECT, INSERT",
+        "CREATE ROLE app_rw LEVEL 200 WITH PERMISSIONS SELECT, INSERT",
         "CREATE USER app PASSWORD 'apppw' ROLE app_rw",
     ] {
         let r = owner1.query(sql);
@@ -564,7 +564,7 @@ fn feudal_ns_governance_e2e() {
     );
 
     for sql in [
-        "CREATE ROLE o2_role LEVEL 600 WITH PERMISSIONS SELECT",
+        "CREATE ROLE o2_role LEVEL 30 WITH PERMISSIONS SELECT",
         "CREATE USER owner2 PASSWORD 'o2pw' ROLE o2_role",
     ] {
         let r = root.query(sql);

@@ -62,7 +62,7 @@ with zenon.Pool(zenon.Config(
     password="${ROOT_PASS}",
     max_conns=2,
 )) as pool:
-    pool.query("CREATE ROLE sdk_owner_role LEVEL 500 WITH PERMISSIONS ${OWNER_PERMS}").close()
+    pool.query("CREATE ROLE sdk_owner_role LEVEL 10 WITH PERMISSIONS ${OWNER_PERMS}").close()
     pool.query("CREATE USER sdk_owner PASSWORD 'SdkOwnerPassword1!' ROLE sdk_owner_role").close()
     pool.query("CREATE NAMESPACE ${ZENON_NS} OWNER sdk_owner").close()
 
@@ -73,7 +73,7 @@ with zenon.Pool(zenon.Config(
     password="SdkOwnerPassword1!",
     max_conns=2,
 )) as pool:
-    pool.query("CREATE ROLE sdk_rw_role LEVEL 200 WITH PERMISSIONS ${RW_PERMS}").close()
+    pool.query("CREATE ROLE sdk_rw_role LEVEL 50 WITH PERMISSIONS ${RW_PERMS}").close()
     pool.query("CREATE USER ${ZENON_USER} PASSWORD '${ZENON_PASSWORD}' ROLE sdk_rw_role").close()
     pool.query("CREATE ROLE sdk_ro_role LEVEL 100 WITH PERMISSIONS SELECT").close()
     pool.query("CREATE USER ${ZENON_RO_USER} PASSWORD '${ZENON_RO_PASSWORD}' ROLE sdk_ro_role").close()

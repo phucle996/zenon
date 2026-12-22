@@ -216,7 +216,7 @@ fn wcte_rollback_and_rbac() {
     let mut sys = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
     assert!(
         sys.query(
-            "CREATE ROLE wcte_owner_role LEVEL 500 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM"
+            "CREATE ROLE wcte_owner_role LEVEL 10 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM"
         )
         .is_ok()
     );

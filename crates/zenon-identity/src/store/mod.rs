@@ -93,7 +93,7 @@ pub struct IdentitySnapshot {
 fn is_target_role_visible(actor: &ActorContext, target: &RoleSlot) -> bool {
     target.active != 0
         && target.tenant_id == actor.tenant_id
-        && target.role_level < actor.role_level
+        && target.role_level > actor.role_level
 }
 
 fn validate_identifier(name: &str, kind: &str) -> Result<()> {

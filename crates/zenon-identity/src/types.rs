@@ -3,7 +3,7 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 use zenon_core::{NamespaceId, Result, ZenonError};
 
 pub const ROOT_ROLE_ID: RoleId = RoleId(0);
-pub const ROOT_LEVEL: u16 = u16::MAX;
+pub const ROOT_LEVEL: u16 = 0;
 pub const ROOT_USER_ID: UserId = UserId(0);
 
 #[repr(transparent)]

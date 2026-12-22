@@ -47,7 +47,7 @@ fn scram_rbac_revoke() {
     assert!(
         sys_root
             .query(&format!(
-                "CREATE ROLE app_owner_r LEVEL 50000 WITH PERMISSIONS {owner_perms}"
+                "CREATE ROLE app_owner_r LEVEL 10 WITH PERMISSIONS {owner_perms}"
             ))
             .is_ok()
     );
@@ -128,7 +128,7 @@ fn scram_rbac_revoke() {
 
     for rank_sql in [
         "CREATE ROLE cloned LEVEL 1000 WITH PERMISSIONS SELECT",
-        "CREATE ROLE super_clone LEVEL 65535 WITH PERMISSIONS SELECT",
+        "CREATE ROLE super_clone LEVEL 0 WITH PERMISSIONS SELECT",
     ] {
         let res = alice.query(rank_sql);
         assert_eq!(
@@ -261,7 +261,7 @@ fn password_auth_revoke() {
     let mut sys = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
     assert!(
         sys.query(
-            "CREATE ROLE pw_owner_r LEVEL 500 WITH PERMISSIONS SELECT, INSERT, UPDATE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, DROP_USER"
+            "CREATE ROLE pw_owner_r LEVEL 10 WITH PERMISSIONS SELECT, INSERT, UPDATE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, DROP_USER"
         )
         .is_ok()
     );
@@ -437,7 +437,7 @@ fn cluster_meta_raft_identity() {
             .unwrap();
     assert!(
         sys.query(
-            "CREATE ROLE edge_owner_r LEVEL 500 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, CREATE_USER, DROP_USER"
+            "CREATE ROLE edge_owner_r LEVEL 10 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, CREATE_USER, DROP_USER"
         )
         .is_ok()
     );

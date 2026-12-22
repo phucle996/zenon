@@ -116,7 +116,7 @@ fn pick_target_role(roles: &[TrackedRole], actor: &ActorContext, rng: &mut SimRn
         let sub_ns: Vec<TrackedRole> = roles
             .iter()
             .copied()
-            .filter(|r| r.active && r.tenant_id == actor.tenant_id && r.level < actor.role_level)
+            .filter(|r| r.active && r.tenant_id == actor.tenant_id && r.level > actor.role_level)
             .collect();
         if !sub_ns.is_empty() {
             return sub_ns[rng.range(sub_ns.len())];
@@ -135,7 +135,7 @@ fn rand_perm_mask(rng: &mut SimRng) -> PermMask {
 }
 
 fn expected_visible(actor: &ActorContext, target: &TrackedRole) -> bool {
-    target.active && target.tenant_id == actor.tenant_id && target.level < actor.role_level
+    target.active && target.tenant_id == actor.tenant_id && target.level > actor.role_level
 }
 
 fn assert_root_indestructible(eng: &IdentityEngine, actors: &[ActorContext]) {
@@ -206,7 +206,7 @@ fn assert_visibility_invariants(
         let cache = snap.refresh_session(u.user_id).unwrap();
         let actor = cache.to_actor();
         if !(actor.tenant_id == 0 && actor.role_id == ROOT_ROLE_ID) {
-            assert!(actor.role_level < ROOT_LEVEL);
+            assert!(actor.role_level > ROOT_LEVEL);
         }
         active_actors.push(actor);
     }
@@ -261,7 +261,7 @@ fn assert_visibility_invariants(
 
     for r in roles.iter().filter(|r| r.active) {
         if !(r.tenant_id == 0 && r.role_id == ROOT_ROLE_ID) {
-            assert!(r.level < ROOT_LEVEL);
+            assert!(r.level > ROOT_LEVEL);
         }
     }
 }
@@ -361,7 +361,7 @@ fn identity_rbac_dst() {
                 .create_role(
                     &root_actor,
                     &format!("owner_r_{ns}"),
-                    Some(500),
+                    Some(10),
                     ns_owner_mask,
                 )
                 .unwrap();
@@ -425,7 +425,7 @@ fn identity_rbac_dst() {
                     0 => None,
                     1 => Some(actor.role_level),
                     2 => Some(ROOT_LEVEL),
-                    3 => Some(actor.role_level.saturating_sub(1)),
+                    3 => Some(actor.role_level.saturating_add(1)),
                     _ => Some(rng.range(128) as u16),
                 };
                 let want_mask = if rng.range(100) < 65 {
@@ -436,8 +436,8 @@ fn identity_rbac_dst() {
                 let name = format!("r_{seed}_{seq}");
 
                 let res = eng.create_role(&actor, &name, req_level, want_mask);
-                let rank_ok =
-                    actor.role_level > 0 && req_level.is_none_or(|lvl| lvl < actor.role_level);
+                let rank_ok = actor.role_level < u16::MAX
+                    && req_level.is_none_or(|lvl| lvl > actor.role_level);
                 let mask_ok = want_mask.is_subset_of(actor.base_mask);
                 let perm_ok = actor.base_mask.contains_all(PermMask::CREATE_ROLE);
 
@@ -447,8 +447,8 @@ fn identity_rbac_dst() {
                         assert_eq!(new_ep, epoch_before + 1);
                         let new_snap = eng.snapshot();
                         let slot = new_snap.role_slot(rid, actor.tenant_id).unwrap();
-                        assert!(slot.role_level < actor.role_level);
-                        assert!(slot.role_level < ROOT_LEVEL);
+                        assert!(slot.role_level > actor.role_level);
+                        assert!(slot.role_level > ROOT_LEVEL);
                         assert!(slot.base_mask.is_subset_of(actor.base_mask));
                         roles.push(TrackedRole {
                             role_id: rid,
@@ -686,7 +686,7 @@ fn identity_rbac_dst() {
                     base_mask: PermMask::ALL,
                 };
                 assert!(matches!(
-                    eng.create_role(&forged, "forged_esc", Some(ROOT_LEVEL - 1), PermMask::ALL),
+                    eng.create_role(&forged, "forged_esc", Some(ROOT_LEVEL + 1), PermMask::ALL),
                     Err(ZenonError::AuthFailed(_))
                 ));
                 assert!(matches!(
