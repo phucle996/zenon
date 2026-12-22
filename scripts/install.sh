@@ -4,9 +4,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${HOME}/.local/bin"
 DO_BUILD=1
+TARGET="ctl"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        ctl|server|all)
+            TARGET="$1"
+            shift
+            ;;
         --prefix)
             PREFIX="$2"
             shift 2
@@ -20,7 +25,10 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: $0 [--prefix <dir>] [--system] [--no-build]"
+            echo "Usage: $0 [ctl|server|all] [--prefix <dir>] [--system] [--no-build]"
+            echo "  ctl     Build and install only zenonctl + zctl symlink (default)"
+            echo "  server  Build and install only zenond"
+            echo "  all     Build and install both zenond and zenonctl + zctl"
             exit 0
             ;;
         *)
@@ -30,16 +38,30 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+BINS=()
+case "${TARGET}" in
+    ctl)    BINS=(--bin zenonctl) ;;
+    server) BINS=(--bin zenond) ;;
+    all)    BINS=(--bin zenond --bin zenonctl) ;;
+esac
+
 if [[ "${DO_BUILD}" -eq 1 ]]; then
-    (cd "${ROOT_DIR}" && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond --bin zenonctl)
+    (cd "${ROOT_DIR}" && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release "${BINS[@]}")
 fi
 
 mkdir -p "${PREFIX}"
-install -m 0755 "${ROOT_DIR}/target/release/zenond" "${PREFIX}/zenond"
-install -m 0755 "${ROOT_DIR}/target/release/zenonctl" "${PREFIX}/zenonctl"
-ln -sfn "${PREFIX}/zenonctl" "${PREFIX}/zctl"
+INSTALLED=()
+if [[ "${TARGET}" == "server" || "${TARGET}" == "all" ]]; then
+    install -m 0755 "${ROOT_DIR}/target/release/zenond" "${PREFIX}/zenond"
+    INSTALLED+=("${PREFIX}/zenond")
+fi
+if [[ "${TARGET}" == "ctl" || "${TARGET}" == "all" ]]; then
+    install -m 0755 "${ROOT_DIR}/target/release/zenonctl" "${PREFIX}/zenonctl"
+    ln -sfn "${PREFIX}/zenonctl" "${PREFIX}/zctl"
+    INSTALLED+=("${PREFIX}/zenonctl" "${PREFIX}/zctl -> zenonctl")
+fi
 
-echo "Installed: ${PREFIX}/zenond, ${PREFIX}/zenonctl, ${PREFIX}/zctl -> zenonctl"
+echo "Installed (${TARGET}): ${INSTALLED[*]}"
 case ":${PATH}:" in
     *":${PREFIX}:"*) ;;
     *) echo "Add to PATH: export PATH=\"${PREFIX}:\$PATH\"" ;;
