@@ -38,6 +38,39 @@ const (
 	StatusNotFound         Status = 5
 	StatusCorruption       Status = 6
 	StatusInternal         Status = 7
+	StatusDuplicateKey     Status = 8
+	StatusTxConflict       Status = 9
+	StatusTxAborted        Status = 10
+	StatusQuotaExceeded    Status = 11
+	StatusTimeout          Status = 12
+)
+
+const (
+	CodeUniqueViolation       = "23505"
+	CodeSerializationFailure  = "40001"
+	CodeInFailedTransaction   = "25P02"
+	CodeInsufficientPrivilege = "42501"
+	CodeInvalidPassword       = "28P01"
+	CodeInvalidAuthSpec       = "28000"
+	CodeUndefinedTable        = "42P01"
+	CodeSyntaxError           = "42601"
+	CodeDataException         = "22000"
+	CodeInvalidParameter      = "22023"
+	CodeTooManyConnections    = "53300"
+	CodeProtocolViolation     = "08P01"
+	CodeQueryCanceled         = "57014"
+	CodeInternalError         = "XX000"
+)
+
+var (
+	ErrUniqueViolation      = errors.New("zenon: duplicate key value violates unique constraint")
+	ErrSerializationFailure = errors.New("zenon: could not serialize access due to concurrent update")
+	ErrTxAborted            = errors.New("zenon: current transaction is aborted")
+	ErrPermissionDenied     = errors.New("zenon: permission denied")
+	ErrAuthFailed           = errors.New("zenon: authentication failed")
+	ErrNotFound             = errors.New("zenon: resource not found")
+	ErrQuotaExceeded        = errors.New("zenon: quota or connection limit exceeded")
+	ErrTimeout              = errors.New("zenon: query timed out")
 )
 
 type ColType uint8
@@ -55,12 +88,51 @@ const (
 )
 
 type Error struct {
-	Status  Status
-	Message string
+	Status     Status
+	Code       string
+	ServerCode uint16
+	Message    string
 }
 
 func (e *Error) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("zenon error [%s]: %s", e.Code, e.Message)
+	}
 	return fmt.Sprintf("zenon error (%d): %s", e.Status, e.Message)
+}
+
+func (e *Error) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	switch target {
+	case ErrUniqueViolation:
+		return e.Code == CodeUniqueViolation || e.Status == StatusDuplicateKey
+	case ErrSerializationFailure:
+		return e.Code == CodeSerializationFailure || e.Status == StatusTxConflict
+	case ErrTxAborted:
+		return e.Code == CodeInFailedTransaction || e.Status == StatusTxAborted
+	case ErrPermissionDenied:
+		return e.Code == CodeInsufficientPrivilege || e.Status == StatusPermissionDenied
+	case ErrAuthFailed:
+		return e.Code == CodeInvalidPassword || e.Code == CodeInvalidAuthSpec || e.Status == StatusAuthFailed
+	case ErrNotFound:
+		return e.Code == CodeUndefinedTable || e.Status == StatusNotFound
+	case ErrQuotaExceeded:
+		return e.Code == CodeTooManyConnections || e.Status == StatusQuotaExceeded
+	case ErrTimeout:
+		return e.Code == CodeQueryCanceled || e.Status == StatusTimeout
+	default:
+		return false
+	}
+}
+
+func ErrorCode(err error) string {
+	var zerr *Error
+	if errors.As(err, &zerr) {
+		return zerr.Code
+	}
+	return ""
 }
 
 func Version() string {

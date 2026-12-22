@@ -102,6 +102,13 @@ func (r *Result) RowsAffected() uint64 {
 	return r.rowsAffected
 }
 
+func (r *Result) Tag() string {
+	if r == nil || r.closed {
+		return ""
+	}
+	return r.tag
+}
+
 func (r *Result) RowCount() int {
 	if r == nil || r.closed {
 		return 0

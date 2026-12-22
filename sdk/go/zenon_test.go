@@ -107,11 +107,39 @@ func TestABI(t *testing.T) {
 	if nilRes.RowCount() != 0 || nilRes.ColCount() != 0 || nilRes.RowsAffected() != 0 || nilRes.ChunkCount() != 0 {
 		t.Fatal("expected zero counts for nil Result")
 	}
-	if nilRes.ColName(0) != "" || nilRes.ColType(0) != ColNull || !nilRes.IsNull(0, 0) {
+	if nilRes.ColName(0) != "" || nilRes.ColType(0) != ColNull || !nilRes.IsNull(0, 0) || nilRes.Tag() != "" {
 		t.Fatal("unexpected metadata for nil Result")
 	}
 	if _, _, err := nilRes.RawChunk(0); err == nil {
 		t.Fatal("expected error from nil Result.RawChunk")
+	}
+
+	makeErrPayload := func(sqlstate string, code uint16, msg string) []byte {
+		b := make([]byte, 0, 9+len(msg))
+		b = append(b, sqlstate...)
+		b = append(b, byte(code), byte(code>>8), byte(len(msg)), byte(len(msg)>>8))
+		return append(b, msg...)
+	}
+	for _, tc := range []struct {
+		sqlstate string
+		code     uint16
+		sentinel error
+		status   Status
+	}{
+		{CodeUniqueViolation, 409, ErrUniqueViolation, StatusDuplicateKey},
+		{CodeSerializationFailure, 409, ErrSerializationFailure, StatusTxConflict},
+		{CodeInFailedTransaction, 400, ErrTxAborted, StatusTxAborted},
+		{CodeInsufficientPrivilege, 403, ErrPermissionDenied, StatusPermissionDenied},
+		{CodeInvalidPassword, 401, ErrAuthFailed, StatusAuthFailed},
+		{CodeUndefinedTable, 404, ErrNotFound, StatusNotFound},
+		{CodeTooManyConnections, 429, ErrQuotaExceeded, StatusQuotaExceeded},
+		{CodeQueryCanceled, 408, ErrTimeout, StatusTimeout},
+	} {
+		err := decodeServerError(makeErrPayload(tc.sqlstate, tc.code, "boom"))
+		var zerr *Error
+		if !errors.As(err, &zerr) || zerr.Code != tc.sqlstate || zerr.Status != tc.status || ErrorCode(err) != tc.sqlstate || !errors.Is(err, tc.sentinel) {
+			t.Fatalf("decodeServerError(%s) = %#v, want status=%d sentinel=%v", tc.sqlstate, err, tc.status, tc.sentinel)
+		}
 	}
 }
 
@@ -366,6 +394,22 @@ func TestLiveE2E(t *testing.T) {
 		t.Fatalf("committed count = %d, want 1", got)
 	}
 
+	if _, err := pool.ExecParams("INSERT INTO sdk_go_likes (item_id, username) VALUES ($1, $2)", wcteID, "dup_user"); err != nil {
+		t.Fatalf("insert dup_user 1: %v", err)
+	}
+	_, dupErr := pool.ExecParams("INSERT INTO sdk_go_likes (item_id, username) VALUES ($1, $2)", wcteID, "dup_user")
+	if ErrorCode(dupErr) != CodeUniqueViolation || !errors.Is(dupErr, ErrUniqueViolation) {
+		t.Fatalf("expected 23505/ErrUniqueViolation, got %v", dupErr)
+	}
+	updRows, err := pool.ExecParams("UPDATE sdk_go_items SET label = $1 WHERE id = $2", "alpha", itemID)
+	if err != nil || updRows != 1 {
+		t.Fatalf("UPDATE RowsAffected = %d, err = %v", updRows, err)
+	}
+	delRows, err := pool.ExecParams("DELETE FROM sdk_go_likes WHERE item_id = $1 AND username = $2", wcteID, "dup_user")
+	if err != nil || delRows != 1 {
+		t.Fatalf("DELETE RowsAffected = %d, err = %v", delRows, err)
+	}
+
 	roUser := os.Getenv("ZENON_RO_USER")
 	roPass := os.Getenv("ZENON_RO_PASSWORD")
 	if roUser != "" && roPass != "" {
@@ -382,8 +426,8 @@ func TestLiveE2E(t *testing.T) {
 		defer roPool.Close()
 		_, err = roPool.Query("INSERT INTO sdk_go_audit (item_id, kind) VALUES (1, 'deny')")
 		var zerr *Error
-		if !errors.As(err, &zerr) || zerr.Status != StatusPermissionDenied {
-			t.Fatalf("expected StatusPermissionDenied, got %v", err)
+		if !errors.As(err, &zerr) || zerr.Status != StatusPermissionDenied || zerr.Code != CodeInsufficientPrivilege || !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("expected 42501/StatusPermissionDenied, got %v", err)
 		}
 	}
 

@@ -215,9 +215,9 @@ pub(crate) fn map_server_error(payload: &[u8]) -> ZenonError {
             ZenonError::AuthFailed(format!("42501 permission denied: {}", err.message))
         }
         ("42P01", _) | (_, 404) => ZenonError::NotFound(err.message),
+        ("23505", _) => ZenonError::DuplicateKey(err.message),
         ("40001", _) | (_, 409) => ZenonError::TxConflict(err.message),
         ("25P02", _) => ZenonError::TxAborted(err.message),
-        ("23505", _) => ZenonError::DuplicateKey(err.message),
         ("42601" | "22023", _) | (_, 400) => ZenonError::InvalidSql(err.message),
         ("53300", _) | (_, 429) => ZenonError::QuotaExceeded(err.message),
         _ => ZenonError::WireProtocol(format!(

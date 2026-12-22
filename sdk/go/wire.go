@@ -275,17 +275,36 @@ func decodeServerError(buf []byte) error {
 	if err != nil {
 		return err
 	}
+	var status Status
 	switch {
-	case sqlstate == "42501" || code == 403:
-		return &Error{Status: StatusPermissionDenied, Message: "42501 permission denied: " + msg}
-	case sqlstate == "28P01" || sqlstate == "28000" || code == 401:
-		return &Error{Status: StatusAuthFailed, Message: msg}
-	case sqlstate == "42P01" || code == 404:
-		return &Error{Status: StatusNotFound, Message: msg}
-	case sqlstate == "42601" || sqlstate == "22023" || code == 400:
-		return &Error{Status: StatusInvalidArg, Message: msg}
+	case sqlstate == CodeUniqueViolation:
+		status = StatusDuplicateKey
+	case sqlstate == CodeSerializationFailure:
+		status = StatusTxConflict
+	case sqlstate == CodeInFailedTransaction:
+		status = StatusTxAborted
+	case sqlstate == CodeInsufficientPrivilege || code == 403:
+		status = StatusPermissionDenied
+	case sqlstate == CodeInvalidPassword || sqlstate == CodeInvalidAuthSpec || code == 401:
+		status = StatusAuthFailed
+	case sqlstate == CodeUndefinedTable || code == 404:
+		status = StatusNotFound
+	case sqlstate == CodeTooManyConnections || code == 429:
+		status = StatusQuotaExceeded
+	case sqlstate == CodeQueryCanceled || code == 408:
+		status = StatusTimeout
+	case sqlstate == CodeSyntaxError || sqlstate == CodeDataException || sqlstate == CodeInvalidParameter || code == 400:
+		status = StatusInvalidArg
+	case sqlstate == CodeProtocolViolation:
+		status = StatusCorruption
 	default:
-		return &Error{Status: StatusInternal, Message: fmt.Sprintf("server error [%s/%d]: %s", sqlstate, code, msg)}
+		status = StatusInternal
+	}
+	return &Error{
+		Status:     status,
+		Code:       sqlstate,
+		ServerCode: code,
+		Message:    msg,
 	}
 }
 
