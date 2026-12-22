@@ -2,12 +2,17 @@ pub mod config;
 pub mod conn;
 pub mod pool;
 pub mod result;
+pub mod stream;
 
 pub use config::ClientConfig;
 pub use conn::{NativeStream, PreparedStmtInfo, ZenonConn};
 pub use pool::{PreparedStmt, ZenonPool, ZenonTx};
 pub use result::{QueryResult, RawChunk, decode_raw_chunk, decode_raw_chunks};
+pub use stream::{
+    ListenStream, NotifyFrame, WatchFrame, WatchOpenOptions, WatchOpenOutcome, WatchStream,
+};
 pub use zenon_core::{Result, ZenonError};
+pub use zenon_stream::{CommitOpKind, WireNotifyPush, WireWatchEvent, WireWatchGap};
 pub use zenon_transport::{WireColDesc, WireColType, WireValue};
 
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");

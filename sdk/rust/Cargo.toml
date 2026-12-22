@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 zenon-core = { path = "../../crates/zenon-core" }
 zenon-transport = { path = "../../crates/zenon-transport" }
+zenon-stream = { path = "../../crates/zenon-stream" }
 zenon-pool = { path = "../../crates/zenon-pool" }
 zenon-tls = { path = "../../crates/zenon-tls" }
 zenon-identity = { path = "../../crates/zenon-identity" }

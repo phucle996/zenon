@@ -1,8 +1,12 @@
 use std::env;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
-use zenon_client::{ClientConfig, SDK_VERSION, WireValue, ZenonError, ZenonPool};
+use zenon_client::{
+    ClientConfig, NotifyFrame, SDK_VERSION, WatchFrame, WatchOpenOptions, WatchOpenOutcome,
+    WireValue, ZenonError, ZenonPool,
+};
 use zenon_core::{UlidGen, Uuid7Gen};
 
 #[test]
@@ -249,6 +253,52 @@ fn live_e2e() {
     for h in handles {
         h.join().unwrap();
     }
+
+    let mut listener = pool.open_listen("rust_sdk_ch", None).unwrap();
+    {
+        let mut tx = pool.begin_tx().unwrap();
+        tx.notify("rust_sdk_ch", b"aborted").unwrap();
+        tx.rollback().unwrap();
+    }
+    {
+        let mut tx = pool.begin_tx().unwrap();
+        tx.notify("rust_sdk_ch", b"committed_rust").unwrap();
+        tx.commit().unwrap();
+    }
+    let frame = listener
+        .next_notify(Some(Duration::from_secs(2)))
+        .unwrap()
+        .expect("notify event");
+    match frame {
+        NotifyFrame::Push(p) => {
+            assert_eq!(p.payload, b"committed_rust");
+            assert_eq!(p.producer.as_str(), pool.producer_id());
+        }
+        other => panic!("unexpected notify frame: {other:?}"),
+    }
+    listener.close();
+
+    let mut watch = pool.open_watch(WatchOpenOptions::broadcast(1)).unwrap();
+    assert_eq!(watch.outcome(), WatchOpenOutcome::Fresh);
+    pool.query_params(
+        "INSERT INTO sdk_rust_items (sf, u7, u4, ul, active, score, label, raw)
+         VALUES (SNOWFLAKE(), UUID7(), UUID4(), ULID(), TRUE, 7.0, $1, NULL)",
+        &[WireValue::Text("watch_ev1".into())],
+    )
+    .unwrap();
+    let lsn1 = match watch
+        .next_event(Some(Duration::from_secs(2)))
+        .unwrap()
+        .expect("watch event 1")
+    {
+        WatchFrame::Event(e) => {
+            assert_eq!(e.producer.as_str(), pool.producer_id());
+            e.lsn.0
+        }
+        other => panic!("unexpected watch frame: {other:?}"),
+    };
+    watch.ack(lsn1).unwrap();
+    watch.close();
     let conc_cnt = pool
         .query("SELECT COUNT(*) FROM sdk_rust_audit WHERE kind = 'conc'")
         .unwrap();

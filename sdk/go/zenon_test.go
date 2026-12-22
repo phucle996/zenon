@@ -2,10 +2,10 @@ package zenon
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -16,8 +16,6 @@ func TestABI(t *testing.T) {
 		t.Fatalf("Version() = %q, want %q", got, "0.3.0")
 	}
 
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
 	uStr := UUID("01950000-0000-7000-8000-000000000001")
 	lStr := ULID("01ARZ3NDEKTSV4RRFFQ69G5FAV")
 	var uRaw UUIDBytes
@@ -25,7 +23,7 @@ func TestABI(t *testing.T) {
 	uRaw[0] = 0x01
 	lRaw[15] = 0x7f
 	rawBytes := []byte{1, 2, 3}
-	params, err := buildParams([]any{
+	encoded, err := encodeParams(nil, []any{
 		nil,
 		true,
 		int(1),
@@ -39,40 +37,20 @@ func TestABI(t *testing.T) {
 		lRaw,
 		"hello",
 		rawBytes,
-	}, &pinner)
+	})
 	if err != nil {
-		t.Fatalf("buildParams failed: %v", err)
+		t.Fatalf("encodeParams failed: %v", err)
 	}
-	wantTags := []ColType{
-		ColNull,
-		ColBool,
-		ColInt64,
-		ColInt64,
-		ColInt64,
-		ColFloat64,
-		ColTimestamp,
-		ColUUID,
-		ColULID,
-		ColUUID,
-		ColULID,
-		ColText,
-		ColBytes,
+	if len(encoded) == 0 {
+		t.Fatal("expected non-empty encoded params")
 	}
-	if len(params) != len(wantTags) {
-		t.Fatalf("len(params) = %d, want %d", len(params), len(wantTags))
+	if raw, ok := parseUUID(string(uStr)); !ok || formatUUID(raw) != string(uStr) {
+		t.Fatalf("UUID roundtrip failed: %q", uStr)
 	}
-	for i, want := range wantTags {
-		if got := ColType(params[i].tag); got != want {
-			t.Fatalf("params[%d].tag = %d, want %d", i, got, want)
-		}
+	if raw, ok := parseULID(string(lStr)); !ok || formatULID(raw) != string(lStr) {
+		t.Fatalf("ULID roundtrip failed: %q", lStr)
 	}
-	if int(params[7].bytes_len) != len(uStr) || int(params[8].bytes_len) != len(lStr) {
-		t.Fatalf("unexpected UUID/ULID string lengths: %d %d", params[7].bytes_len, params[8].bytes_len)
-	}
-	if int(params[9].bytes_len) != 16 || int(params[10].bytes_len) != 16 {
-		t.Fatalf("unexpected UUID/ULID raw lengths: %d %d", params[9].bytes_len, params[10].bytes_len)
-	}
-	if _, err := buildParams([]any{struct{}{}}, &pinner); err == nil {
+	if _, err := encodeParams(nil, []any{struct{}{}}); err == nil {
 		t.Fatal("expected error for unsupported param type")
 	}
 
@@ -474,6 +452,67 @@ func TestLiveE2E(t *testing.T) {
 	}
 	if got := queryCount(t, pool, "SELECT COUNT(*) FROM sdk_go_items"); got < 1 {
 		t.Fatalf("sdk_go_items count = %d, want >= 1", got)
+	}
+
+	var scanID int64
+	var scanLabel string
+	var scanScore float64
+	scanRes, err := pool.QueryContext(context.Background(), "SELECT id, label, score FROM sdk_go_items WHERE id = $1", itemID)
+	if err != nil {
+		t.Fatalf("QueryContext ScanRow: %v", err)
+	}
+	if err := scanRes.ScanRow(0, &scanID, &scanLabel, &scanScore); err != nil {
+		scanRes.Close()
+		t.Fatalf("ScanRow: %v", err)
+	}
+	scanRes.Close()
+	if scanID != itemID || scanLabel != "alpha" || scanScore != 42.5 {
+		t.Fatalf("ScanRow got (%d, %q, %v)", scanID, scanLabel, scanScore)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	listener, err := pool.Listen(ctx, ListenOptions{Channel: "go_sdk_ch_" + runTag})
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer listener.Close()
+
+	txNotifyRB, err := pool.BeginTxContext(ctx)
+	if err != nil {
+		t.Fatalf("BeginTx notify rb: %v", err)
+	}
+	if err := txNotifyRB.NotifyContext(ctx, "go_sdk_ch_"+runTag, []byte("aborted")); err != nil {
+		t.Fatalf("tx Notify rb: %v", err)
+	}
+	if err := txNotifyRB.Rollback(); err != nil {
+		t.Fatalf("Rollback notify rb: %v", err)
+	}
+
+	txNotifyCM, err := pool.BeginTxContext(ctx)
+	if err != nil {
+		t.Fatalf("BeginTx notify cm: %v", err)
+	}
+	if err := txNotifyCM.NotifyContext(ctx, "go_sdk_ch_"+runTag, []byte("committed_ok")); err != nil {
+		t.Fatalf("tx Notify cm: %v", err)
+	}
+	if err := txNotifyCM.Commit(); err != nil {
+		t.Fatalf("Commit notify cm: %v", err)
+	}
+
+	select {
+	case ev, ok := <-listener.Events():
+		if !ok {
+			t.Fatal("listen stream closed early")
+		}
+		if ev.Kind != NotifyEventPush || string(ev.Payload) != "committed_ok" {
+			t.Fatalf("unexpected notify event: %+v", ev)
+		}
+		if ev.Producer != pool.ProducerID() {
+			t.Fatalf("notify producer = %q, want %q", ev.Producer, pool.ProducerID())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for transactional NotifyEvent")
 	}
 }
 

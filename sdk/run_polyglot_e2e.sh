@@ -89,7 +89,7 @@ run_lang() {
 run_lang "Rust"     bash -c "cd '${SDK_DIR}' && cargo test -p zenon-client --test live_e2e -- --nocapture"
 run_lang "C11"      bash -c "'${SDK_DIR}/c/test_zenon_c'"
 run_lang "C++20"    bash -c "'${SDK_DIR}/cpp/test_zenon_cpp'"
-run_lang "Go"       bash -c "cd '${SDK_DIR}/go' && go test -v -count=1 ./..."
+run_lang "Go"       bash -c "cd '${SDK_DIR}/go' && CGO_ENABLED=0 go test -v -count=1 ./..."
 run_lang "Python"   bash -c "cd '${SDK_DIR}/python' && python3 -m unittest discover -s tests -v"
 run_lang "Node.js"  bash -c "node '${SDK_DIR}/node/test/test_zenon.mjs'"
 run_lang "Java"     bash -c "java -Djava.library.path='${SDK_DIR}/java/build' -cp '${SDK_DIR}/java/build/classes:${SDK_DIR}/java/build/test-classes' ZenonE2ETest"

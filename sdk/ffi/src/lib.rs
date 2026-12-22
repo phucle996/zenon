@@ -1,6 +1,7 @@
 mod conn;
 mod query;
 mod result;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -12,7 +13,8 @@ use std::sync::Arc;
 use zenon_client::{PreparedStmt, QueryResult, ZenonConn, ZenonError};
 
 pub use conn::{
-    zenon_pool_connect, zenon_pool_ping, zenon_tx_begin, zenon_tx_commit, zenon_tx_rollback,
+    zenon_pool_connect, zenon_pool_connect_with_producer, zenon_pool_ping, zenon_pool_producer_id,
+    zenon_tx_begin, zenon_tx_commit, zenon_tx_rollback,
 };
 pub use query::{
     zenon_exec_prepared, zenon_prepare, zenon_query, zenon_query_params, zenon_tx_exec_prepared,
@@ -23,6 +25,11 @@ pub use result::{
     zenon_result_col_name, zenon_result_col_type, zenon_result_get_bool, zenon_result_get_bytes,
     zenon_result_get_f64, zenon_result_get_i64, zenon_result_is_null, zenon_result_row_count,
     zenon_result_rows_affected,
+};
+pub use stream::{
+    ZenonListen, ZenonNotifyEvent, ZenonWatch, ZenonWatchEvent, zenon_listen_close,
+    zenon_listen_next, zenon_listen_open, zenon_notify, zenon_tx_notify, zenon_watch_ack,
+    zenon_watch_close, zenon_watch_next, zenon_watch_open,
 };
 
 thread_local! {
@@ -71,6 +78,7 @@ const _: () = assert!(std::mem::size_of::<ZenonParam>() == 40);
 
 pub struct ZenonPool {
     pub(crate) inner: Arc<zenon_client::ZenonPool>,
+    pub(crate) producer_cstr: CString,
 }
 
 pub struct ZenonStmt {

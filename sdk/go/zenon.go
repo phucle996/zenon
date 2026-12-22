@@ -1,45 +1,57 @@
 package zenon
 
-/*
-#cgo CFLAGS: -I${SRCDIR}
-#cgo LDFLAGS: -L${SRCDIR}/../target/release -L/usr/local/lib -lzenon -Wl,-rpath,${SRCDIR}/../target/release -Wl,-rpath,/usr/local/lib
-#include <stdlib.h>
-#include "zenon.h"
-*/
-import "C"
-
 import (
+	"context"
 	"errors"
 	"fmt"
-	"runtime"
-	"unsafe"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
+
+const (
+	sdkVersion       = "0.3.0"
+	idleTimeout      = 300 * time.Second
+	maxConnLifetime  = 3600 * time.Second
+	defaultPoolConns = 8
+)
+
+var poolProducerSeq atomic.Uint64
+
+func generateProducerID(prefix string) string {
+	pid := os.Getpid()
+	seq := poolProducerSeq.Add(1)
+	mix := uint64(time.Now().UnixNano()) ^ (uint64(pid) << 32) ^ (seq * 0x9E3779B97F4A7C15)
+	return fmt.Sprintf("%s-%x-%x-%08x", prefix, pid, seq, uint32(mix))
+}
 
 type Status int32
 
 const (
-	StatusOK               Status = C.ZENON_OK
-	StatusInvalidArg       Status = C.ZENON_INVALID_ARG
-	StatusIO               Status = C.ZENON_IO
-	StatusAuthFailed       Status = C.ZENON_AUTH_FAILED
-	StatusPermissionDenied Status = C.ZENON_PERMISSION_DENIED
-	StatusNotFound         Status = C.ZENON_NOT_FOUND
-	StatusCorruption       Status = C.ZENON_CORRUPTION
-	StatusInternal         Status = C.ZENON_INTERNAL
+	StatusOK               Status = 0
+	StatusInvalidArg       Status = 1
+	StatusIO               Status = 2
+	StatusAuthFailed       Status = 3
+	StatusPermissionDenied Status = 4
+	StatusNotFound         Status = 5
+	StatusCorruption       Status = 6
+	StatusInternal         Status = 7
 )
 
 type ColType uint8
 
 const (
-	ColNull      ColType = C.ZENON_COL_NULL
-	ColBool      ColType = C.ZENON_COL_BOOL
-	ColInt64     ColType = C.ZENON_COL_INT64
-	ColFloat64   ColType = C.ZENON_COL_FLOAT64
-	ColText      ColType = C.ZENON_COL_TEXT
-	ColBytes     ColType = C.ZENON_COL_BYTES
-	ColTimestamp ColType = C.ZENON_COL_TIMESTAMP
-	ColUUID      ColType = C.ZENON_COL_UUID
-	ColULID      ColType = C.ZENON_COL_ULID
+	ColNull      ColType = 0
+	ColBool      ColType = 1
+	ColInt64     ColType = 2
+	ColFloat64   ColType = 3
+	ColText      ColType = 4
+	ColBytes     ColType = 5
+	ColTimestamp ColType = 6
+	ColUUID      ColType = 7
+	ColULID      ColType = 8
 )
 
 type Error struct {
@@ -52,175 +64,7 @@ func (e *Error) Error() string {
 }
 
 func Version() string {
-	return C.GoString(C.zenon_sdk_version())
-}
-
-func statusErr(st C.ZenonStatus) error {
-	if st == C.ZENON_OK {
-		return nil
-	}
-	msg := C.GoString(C.zenon_last_error())
-	return &Error{Status: Status(st), Message: msg}
-}
-
-type Config struct {
-	Addr       string
-	NsName     string
-	User       string
-	Password   string
-	TLSCaPEM   string
-	TLSCertPEM string
-	TLSKeyPEM  string
-	ServerName string
-	MaxConns   uint32
-}
-
-type Pool struct {
-	ptr *C.ZenonPool
-}
-
-type Stmt struct {
-	pool *Pool
-	ptr  *C.ZenonStmt
-}
-
-type Tx struct {
-	ptr *C.ZenonTx
-}
-
-type Result struct {
-	ptr *C.ZenonResult
-}
-
-func optCString(s string, cleanup *[]unsafe.Pointer) *C.char {
-	if s == "" {
-		return nil
-	}
-	cs := C.CString(s)
-	*cleanup = append(*cleanup, unsafe.Pointer(cs))
-	return cs
-}
-
-func Open(cfg Config) (*Pool, error) {
-	var cleanup []unsafe.Pointer
-	defer func() {
-		for _, p := range cleanup {
-			C.free(p)
-		}
-	}()
-
-	var cCfg C.ZenonConfig
-	cCfg.addr = optCString(cfg.Addr, &cleanup)
-	cCfg.ns_name = optCString(cfg.NsName, &cleanup)
-	cCfg.user = optCString(cfg.User, &cleanup)
-	cCfg.password = optCString(cfg.Password, &cleanup)
-	cCfg.tls_ca_pem = optCString(cfg.TLSCaPEM, &cleanup)
-	cCfg.tls_cert_pem = optCString(cfg.TLSCertPEM, &cleanup)
-	cCfg.tls_key_pem = optCString(cfg.TLSKeyPEM, &cleanup)
-	cCfg.server_name = optCString(cfg.ServerName, &cleanup)
-	cCfg.max_conns = C.uint32_t(cfg.MaxConns)
-
-	var out *C.ZenonPool
-	if err := statusErr(C.zenon_pool_connect(&cCfg, &out)); err != nil {
-		return nil, err
-	}
-	return &Pool{ptr: out}, nil
-}
-
-func (p *Pool) Close() {
-	if p == nil || p.ptr == nil {
-		return
-	}
-	C.zenon_pool_close(p.ptr)
-	p.ptr = nil
-}
-
-func (p *Pool) Ping() error {
-	if p == nil || p.ptr == nil {
-		return errors.New("zenon: pool is closed")
-	}
-	return statusErr(C.zenon_pool_ping(p.ptr))
-}
-
-func (p *Pool) Query(sql string) (*Result, error) {
-	if p == nil || p.ptr == nil {
-		return nil, errors.New("zenon: pool is closed")
-	}
-	cs := C.CString(sql)
-	defer C.free(unsafe.Pointer(cs))
-
-	var out *C.ZenonResult
-	if err := statusErr(C.zenon_query(p.ptr, cs, &out)); err != nil {
-		return nil, err
-	}
-	return &Result{ptr: out}, nil
-}
-
-func (p *Pool) Exec(sql string) (uint64, error) {
-	res, err := p.Query(sql)
-	if err != nil {
-		return 0, err
-	}
-	defer res.Close()
-	return res.RowsAffected(), nil
-}
-
-func (p *Pool) QueryParams(sql string, args ...any) (*Result, error) {
-	if p == nil || p.ptr == nil {
-		return nil, errors.New("zenon: pool is closed")
-	}
-	cs := C.CString(sql)
-	defer C.free(unsafe.Pointer(cs))
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	params, err := buildParams(args, &pinner)
-	if err != nil {
-		return nil, err
-	}
-	var paramPtr *C.ZenonParam
-	if len(params) > 0 {
-		paramPtr = &params[0]
-	}
-	var out *C.ZenonResult
-	if err := statusErr(C.zenon_query_params(p.ptr, cs, paramPtr, C.size_t(len(params)), &out)); err != nil {
-		return nil, err
-	}
-	return &Result{ptr: out}, nil
-}
-
-func (p *Pool) ExecParams(sql string, args ...any) (uint64, error) {
-	res, err := p.QueryParams(sql, args...)
-	if err != nil {
-		return 0, err
-	}
-	defer res.Close()
-	return res.RowsAffected(), nil
-}
-
-func (p *Pool) Prepare(sql string) (*Stmt, error) {
-	if p == nil || p.ptr == nil {
-		return nil, errors.New("zenon: pool is closed")
-	}
-	cs := C.CString(sql)
-	defer C.free(unsafe.Pointer(cs))
-
-	var out *C.ZenonStmt
-	if err := statusErr(C.zenon_prepare(p.ptr, cs, &out)); err != nil {
-		return nil, err
-	}
-	return &Stmt{pool: p, ptr: out}, nil
-}
-
-func (p *Pool) BeginTx() (*Tx, error) {
-	if p == nil || p.ptr == nil {
-		return nil, errors.New("zenon: pool is closed")
-	}
-	var out *C.ZenonTx
-	if err := statusErr(C.zenon_tx_begin(p.ptr, &out)); err != nil {
-		return nil, err
-	}
-	return &Tx{ptr: out}, nil
+	return sdkVersion
 }
 
 type Timestamp int64
@@ -229,118 +73,413 @@ type ULID string
 type UUIDBytes [16]byte
 type ULIDBytes [16]byte
 
-func buildParams(args []any, pinner *runtime.Pinner) ([]C.ZenonParam, error) {
-	if len(args) == 0 {
-		return nil, nil
-	}
-	params := make([]C.ZenonParam, len(args))
-	for i, arg := range args {
-		switch v := arg.(type) {
-		case nil:
-			params[i].tag = C.uint8_t(ColNull)
-		case bool:
-			params[i].tag = C.uint8_t(ColBool)
-			if v {
-				params[i].i64_val = 1
-			}
-		case int:
-			params[i].tag = C.uint8_t(ColInt64)
-			params[i].i64_val = C.int64_t(v)
-		case int32:
-			params[i].tag = C.uint8_t(ColInt64)
-			params[i].i64_val = C.int64_t(v)
-		case int64:
-			params[i].tag = C.uint8_t(ColInt64)
-			params[i].i64_val = C.int64_t(v)
-		case float64:
-			params[i].tag = C.uint8_t(ColFloat64)
-			params[i].f64_val = C.double(v)
-		case Timestamp:
-			params[i].tag = C.uint8_t(ColTimestamp)
-			params[i].i64_val = C.int64_t(v)
-		case UUID:
-			params[i].tag = C.uint8_t(ColUUID)
-			if len(v) > 0 {
-				b := []byte(v)
-				pinner.Pin(&b[0])
-				params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
-				params[i].bytes_len = C.size_t(len(b))
-			}
-		case ULID:
-			params[i].tag = C.uint8_t(ColULID)
-			if len(v) > 0 {
-				b := []byte(v)
-				pinner.Pin(&b[0])
-				params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
-				params[i].bytes_len = C.size_t(len(b))
-			}
-		case UUIDBytes:
-			params[i].tag = C.uint8_t(ColUUID)
-			b := make([]byte, 16)
-			copy(b, v[:])
-			pinner.Pin(&b[0])
-			params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
-			params[i].bytes_len = C.size_t(16)
-		case ULIDBytes:
-			params[i].tag = C.uint8_t(ColULID)
-			b := make([]byte, 16)
-			copy(b, v[:])
-			pinner.Pin(&b[0])
-			params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
-			params[i].bytes_len = C.size_t(16)
-		case string:
-			params[i].tag = C.uint8_t(ColText)
-			if len(v) > 0 {
-				b := []byte(v)
-				pinner.Pin(&b[0])
-				params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&b[0]))
-				params[i].bytes_len = C.size_t(len(b))
-			}
-		case []byte:
-			params[i].tag = C.uint8_t(ColBytes)
-			if len(v) > 0 {
-				pinner.Pin(&v[0])
-				params[i].bytes_ptr = (*C.uint8_t)(unsafe.Pointer(&v[0]))
-				params[i].bytes_len = C.size_t(len(v))
-			}
-		default:
-			return nil, fmt.Errorf("zenon: unsupported param type %T at index %d", arg, i)
-		}
-	}
-	return params, nil
+type Config struct {
+	Addr       string
+	NsName     string
+	User       string
+	Password   string
+	ProducerID string
+	TLSCaPEM   string
+	TLSCertPEM string
+	TLSKeyPEM  string
+	ServerName string
+	MaxConns   uint32
 }
 
-func (s *Stmt) Close() {
-	if s == nil || s.ptr == nil {
-		return
-	}
-	C.zenon_stmt_close(s.ptr)
-	s.ptr = nil
+type Pool struct {
+	baseCfg    Config
+	producerID string
+	maxConns   int
+	idle       chan *wireConn
+
+	closed        atomic.Bool
+	topologyEpoch atomic.Uint64
+	identityEpoch atomic.Uint64
+
+	mu         sync.RWMutex
+	activeAddr string
+	nsID       uint32
 }
 
-func (s *Stmt) Query(args ...any) (*Result, error) {
-	if s == nil || s.ptr == nil || s.pool == nil || s.pool.ptr == nil {
-		return nil, errors.New("zenon: statement or pool is closed")
+type Stmt struct {
+	pool *Pool
+	sql  string
+	info preparedInfo
+}
+
+type Tx struct {
+	pool     *Pool
+	conn     *wireConn
+	txID     uint64
+	finished bool
+}
+
+func Open(cfg Config) (*Pool, error) {
+	return OpenContext(context.Background(), cfg)
+}
+
+func OpenContext(ctx context.Context, cfg Config) (*Pool, error) {
+	maxConns := int(cfg.MaxConns)
+	if maxConns <= 0 {
+		maxConns = defaultPoolConns
 	}
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	params, err := buildParams(args, &pinner)
+	producerID := cfg.ProducerID
+	if producerID == "" {
+		producerID = generateProducerID("zpool")
+	}
+	if len(producerID) > 32 {
+		return nil, &Error{Status: StatusInvalidArg, Message: "producer_id exceeds 32 bytes"}
+	}
+
+	initial, err := dialWireConn(ctx, &cfg, producerID)
 	if err != nil {
 		return nil, err
 	}
-	var paramPtr *C.ZenonParam
-	if len(params) > 0 {
-		paramPtr = &params[0]
+	activeAddr := cfg.Addr
+	if initial.leaderHint != "" {
+		activeAddr = initial.leaderHint
 	}
-	var out *C.ZenonResult
-	if err := statusErr(C.zenon_exec_prepared(s.pool.ptr, s.ptr, paramPtr, C.size_t(len(params)), &out)); err != nil {
+
+	p := &Pool{
+		baseCfg:    cfg,
+		producerID: producerID,
+		maxConns:   maxConns,
+		idle:       make(chan *wireConn, maxConns),
+		activeAddr: activeAddr,
+		nsID:       initial.nsID,
+	}
+	p.topologyEpoch.Store(initial.topologyEpoch)
+	p.identityEpoch.Store(initial.identityEpoch)
+	if activeAddr == cfg.Addr {
+		p.idle <- initial
+	} else {
+		initial.close()
+	}
+	return p, nil
+}
+
+func (p *Pool) ProducerID() string {
+	if p == nil {
+		return ""
+	}
+	return p.producerID
+}
+
+func (p *Pool) snapshotCfg() (Config, uint64, uint64, error) {
+	if p.closed.Load() {
+		return Config{}, 0, 0, errors.New("zenon: pool is closed")
+	}
+	p.mu.RLock()
+	addr := p.activeAddr
+	p.mu.RUnlock()
+	cfg := p.baseCfg
+	cfg.Addr = addr
+	return cfg, p.topologyEpoch.Load(), p.identityEpoch.Load(), nil
+}
+
+func (p *Pool) acquire(ctx context.Context) (*wireConn, error) {
+	if p == nil || p.closed.Load() {
+		return nil, errors.New("zenon: pool is closed")
+	}
+	topo := p.topologyEpoch.Load()
+	ident := p.identityEpoch.Load()
+	for {
+		select {
+		case c := <-p.idle:
+			if !c.healthy || c.closed || c.activeTxID != 0 ||
+				c.topologyEpoch < topo || c.identityEpoch < ident {
+				c.close()
+				continue
+			}
+			return c, nil
+		default:
+			cfg, _, _, err := p.snapshotCfg()
+			if err != nil {
+				return nil, err
+			}
+			return dialWireConn(ctx, &cfg, p.producerID)
+		}
+	}
+}
+
+func (p *Pool) release(c *wireConn) {
+	if c == nil {
+		return
+	}
+	if p.closed.Load() || !c.healthy || c.closed || c.activeTxID != 0 {
+		c.close()
+		return
+	}
+	topo := p.topologyEpoch.Load()
+	ident := p.identityEpoch.Load()
+	if c.leaderHint == "" && c.topologyEpoch <= topo && c.identityEpoch <= ident {
+		select {
+		case p.idle <- c:
+		default:
+			c.close()
+		}
+		return
+	}
+
+	p.mu.Lock()
+	leaderChanged := false
+	if !p.closed.Load() {
+		curTopo := p.topologyEpoch.Load()
+		if c.leaderHint != "" && c.leaderHint != p.activeAddr && c.topologyEpoch >= curTopo {
+			p.activeAddr = c.leaderHint
+			if c.topologyEpoch > curTopo {
+				p.topologyEpoch.Store(c.topologyEpoch)
+			} else {
+				p.topologyEpoch.Store(curTopo + 1)
+			}
+			leaderChanged = true
+		} else if c.topologyEpoch > curTopo {
+			p.topologyEpoch.Store(c.topologyEpoch)
+		}
+		if c.identityEpoch > p.identityEpoch.Load() {
+			p.identityEpoch.Store(c.identityEpoch)
+		}
+		if c.nsID != 0 {
+			p.nsID = c.nsID
+		}
+	}
+	p.mu.Unlock()
+
+	if p.closed.Load() || leaderChanged {
+		c.close()
+		return
+	}
+	select {
+	case p.idle <- c:
+	default:
+		c.close()
+	}
+}
+
+func (p *Pool) Close() {
+	if p == nil {
+		return
+	}
+	if p.closed.Swap(true) {
+		return
+	}
+	for {
+		select {
+		case c := <-p.idle:
+			c.close()
+		default:
+			return
+		}
+	}
+}
+
+func (p *Pool) Ping() error {
+	return p.PingContext(context.Background())
+}
+
+func (p *Pool) PingContext(ctx context.Context) error {
+	c, err := p.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	err = c.ping(ctx)
+	p.release(c)
+	return err
+}
+
+func (p *Pool) Query(sql string) (*Result, error) {
+	return p.QueryContext(context.Background(), sql)
+}
+
+func (p *Pool) QueryContext(ctx context.Context, sql string, args ...any) (*Result, error) {
+	if len(args) > 0 {
+		return p.QueryParamsContext(ctx, sql, args...)
+	}
+	c, err := p.acquire(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return &Result{ptr: out}, nil
+	res, err := c.query(ctx, 0, sql)
+	p.release(c)
+	return res, err
+}
+
+func (p *Pool) Exec(sql string) (uint64, error) {
+	return p.ExecContext(context.Background(), sql)
+}
+
+func (p *Pool) ExecContext(ctx context.Context, sql string, args ...any) (uint64, error) {
+	res, err := p.QueryContext(ctx, sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Close()
+	return res.RowsAffected(), nil
+}
+
+func isStaleStmtErr(err error) bool {
+	var ze *Error
+	if !errors.As(err, &ze) {
+		return false
+	}
+	if ze.Status != StatusNotFound && ze.Status != StatusCorruption {
+		return false
+	}
+	low := strings.ToLower(ze.Message)
+	return strings.Contains(low, "statement") || strings.Contains(low, "stmt")
+}
+
+func (p *Pool) QueryParams(sql string, args ...any) (*Result, error) {
+	return p.QueryParamsContext(context.Background(), sql, args...)
+}
+
+func (p *Pool) QueryParamsContext(ctx context.Context, sql string, args ...any) (*Result, error) {
+	c, err := p.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	info, err := c.prepare(ctx, sql)
+	if err != nil {
+		p.release(c)
+		return nil, err
+	}
+	res, err := c.execPrepared(ctx, 0, info.stmtID, args)
+	if err != nil && isStaleStmtErr(err) {
+		delete(c.stmtCache, sql)
+		if info, err = c.prepare(ctx, sql); err == nil {
+			res, err = c.execPrepared(ctx, 0, info.stmtID, args)
+		}
+	}
+	p.release(c)
+	return res, err
+}
+
+func (p *Pool) ExecParams(sql string, args ...any) (uint64, error) {
+	return p.ExecParamsContext(context.Background(), sql, args...)
+}
+
+func (p *Pool) ExecParamsContext(ctx context.Context, sql string, args ...any) (uint64, error) {
+	res, err := p.QueryParamsContext(ctx, sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Close()
+	return res.RowsAffected(), nil
+}
+
+func (p *Pool) Prepare(sql string) (*Stmt, error) {
+	return p.PrepareContext(context.Background(), sql)
+}
+
+func (p *Pool) PrepareContext(ctx context.Context, sql string) (*Stmt, error) {
+	c, err := p.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	info, err := c.prepare(ctx, sql)
+	p.release(c)
+	if err != nil {
+		return nil, err
+	}
+	return &Stmt{pool: p, sql: sql, info: info}, nil
+}
+
+func (p *Pool) BeginTx() (*Tx, error) {
+	return p.BeginTxContext(context.Background())
+}
+
+func (p *Pool) BeginTxContext(ctx context.Context) (*Tx, error) {
+	c, err := p.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	txID, err := c.beginTx(ctx)
+	if err != nil {
+		p.release(c)
+		return nil, err
+	}
+	return &Tx{pool: p, conn: c, txID: txID}, nil
+}
+
+func (p *Pool) Notify(channel string, payload []byte) (uint64, error) {
+	return p.NotifyContext(context.Background(), channel, payload)
+}
+
+func (p *Pool) NotifyContext(ctx context.Context, channel string, payload []byte) (uint64, error) {
+	c, err := p.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n, err := c.notify(ctx, 0, channel, payload)
+	p.release(c)
+	return n, err
+}
+
+func (p *Pool) Watch(ctx context.Context, opts WatchOptions) (*WatchStream, error) {
+	if p == nil {
+		return nil, errors.New("zenon: pool is closed")
+	}
+	cfg, _, _, err := p.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dialWireConn(ctx, &cfg, p.producerID)
+	if err != nil {
+		return nil, err
+	}
+	ws, err := openWatchStream(ctx, conn, opts)
+	if err != nil {
+		conn.close()
+		return nil, err
+	}
+	return ws, nil
+}
+
+func (p *Pool) Listen(ctx context.Context, opts ListenOptions) (*ListenStream, error) {
+	if p == nil {
+		return nil, errors.New("zenon: pool is closed")
+	}
+	cfg, _, _, err := p.snapshotCfg()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dialWireConn(ctx, &cfg, p.producerID)
+	if err != nil {
+		return nil, err
+	}
+	ls, err := openListenStream(ctx, conn, opts)
+	if err != nil {
+		conn.close()
+		return nil, err
+	}
+	return ls, nil
+}
+
+func (s *Stmt) Close() {
+	if s == nil {
+		return
+	}
+	s.pool = nil
+	s.sql = ""
+}
+
+func (s *Stmt) Query(args ...any) (*Result, error) {
+	return s.QueryContext(context.Background(), args...)
+}
+
+func (s *Stmt) QueryContext(ctx context.Context, args ...any) (*Result, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("zenon: statement is closed")
+	}
+	return s.pool.QueryParamsContext(ctx, s.sql, args...)
 }
 
 func (s *Stmt) Exec(args ...any) (uint64, error) {
-	res, err := s.Query(args...)
+	return s.ExecContext(context.Background(), args...)
+}
+
+func (s *Stmt) ExecContext(ctx context.Context, args ...any) (uint64, error) {
+	res, err := s.QueryContext(ctx, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -349,20 +488,25 @@ func (s *Stmt) Exec(args ...any) (uint64, error) {
 }
 
 func (t *Tx) Query(sql string) (*Result, error) {
-	if t == nil || t.ptr == nil {
-		return nil, errors.New("zenon: tx is closed")
+	return t.QueryContext(context.Background(), sql)
+}
+
+func (t *Tx) QueryContext(ctx context.Context, sql string, args ...any) (*Result, error) {
+	if t == nil || t.conn == nil || t.finished {
+		return nil, errors.New("zenon: transaction is closed")
 	}
-	cs := C.CString(sql)
-	defer C.free(unsafe.Pointer(cs))
-	var out *C.ZenonResult
-	if err := statusErr(C.zenon_tx_query(t.ptr, cs, &out)); err != nil {
-		return nil, err
+	if len(args) > 0 {
+		return t.QueryParamsContext(ctx, sql, args...)
 	}
-	return &Result{ptr: out}, nil
+	return t.conn.query(ctx, t.txID, sql)
 }
 
 func (t *Tx) Exec(sql string) (uint64, error) {
-	res, err := t.Query(sql)
+	return t.ExecContext(context.Background(), sql)
+}
+
+func (t *Tx) ExecContext(ctx context.Context, sql string, args ...any) (uint64, error) {
+	res, err := t.QueryContext(ctx, sql, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -371,31 +515,33 @@ func (t *Tx) Exec(sql string) (uint64, error) {
 }
 
 func (t *Tx) QueryParams(sql string, args ...any) (*Result, error) {
-	if t == nil || t.ptr == nil {
-		return nil, errors.New("zenon: tx is closed")
-	}
-	cs := C.CString(sql)
-	defer C.free(unsafe.Pointer(cs))
+	return t.QueryParamsContext(context.Background(), sql, args...)
+}
 
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	params, err := buildParams(args, &pinner)
+func (t *Tx) QueryParamsContext(ctx context.Context, sql string, args ...any) (*Result, error) {
+	if t == nil || t.conn == nil || t.finished {
+		return nil, errors.New("zenon: transaction is closed")
+	}
+	info, err := t.conn.prepare(ctx, sql)
 	if err != nil {
 		return nil, err
 	}
-	var paramPtr *C.ZenonParam
-	if len(params) > 0 {
-		paramPtr = &params[0]
+	res, err := t.conn.execPrepared(ctx, t.txID, info.stmtID, args)
+	if err != nil && isStaleStmtErr(err) {
+		delete(t.conn.stmtCache, sql)
+		if info, err = t.conn.prepare(ctx, sql); err == nil {
+			res, err = t.conn.execPrepared(ctx, t.txID, info.stmtID, args)
+		}
 	}
-	var out *C.ZenonResult
-	if err := statusErr(C.zenon_tx_query_params(t.ptr, cs, paramPtr, C.size_t(len(params)), &out)); err != nil {
-		return nil, err
-	}
-	return &Result{ptr: out}, nil
+	return res, err
 }
 
 func (t *Tx) ExecParams(sql string, args ...any) (uint64, error) {
-	res, err := t.QueryParams(sql, args...)
+	return t.ExecParamsContext(context.Background(), sql, args...)
+}
+
+func (t *Tx) ExecParamsContext(ctx context.Context, sql string, args ...any) (uint64, error) {
+	res, err := t.QueryParamsContext(ctx, sql, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -404,178 +550,59 @@ func (t *Tx) ExecParams(sql string, args ...any) (uint64, error) {
 }
 
 func (t *Tx) ExecPrepared(stmt *Stmt, args ...any) (*Result, error) {
-	if t == nil || t.ptr == nil {
-		return nil, errors.New("zenon: tx is closed")
+	return t.ExecPreparedContext(context.Background(), stmt, args...)
+}
+
+func (t *Tx) ExecPreparedContext(ctx context.Context, stmt *Stmt, args ...any) (*Result, error) {
+	if t == nil || t.conn == nil || t.finished {
+		return nil, errors.New("zenon: transaction is closed")
 	}
-	if stmt == nil || stmt.ptr == nil {
+	if stmt == nil || stmt.sql == "" {
 		return nil, errors.New("zenon: statement is closed")
 	}
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	params, err := buildParams(args, &pinner)
-	if err != nil {
-		return nil, err
+	return t.QueryParamsContext(ctx, stmt.sql, args...)
+}
+
+func (t *Tx) Notify(channel string, payload []byte) error {
+	return t.NotifyContext(context.Background(), channel, payload)
+}
+
+func (t *Tx) NotifyContext(ctx context.Context, channel string, payload []byte) error {
+	if t == nil || t.conn == nil || t.finished {
+		return errors.New("zenon: transaction is closed")
 	}
-	var paramPtr *C.ZenonParam
-	if len(params) > 0 {
-		paramPtr = &params[0]
-	}
-	var out *C.ZenonResult
-	if err := statusErr(C.zenon_tx_exec_prepared(t.ptr, stmt.ptr, paramPtr, C.size_t(len(params)), &out)); err != nil {
-		return nil, err
-	}
-	return &Result{ptr: out}, nil
+	_, err := t.conn.notify(ctx, t.txID, channel, payload)
+	return err
 }
 
 func (t *Tx) Commit() error {
-	if t == nil || t.ptr == nil {
-		return errors.New("zenon: tx is closed")
+	return t.CommitContext(context.Background())
+}
+
+func (t *Tx) CommitContext(ctx context.Context) error {
+	if t == nil || t.conn == nil || t.finished {
+		return errors.New("zenon: transaction is closed")
 	}
-	ptr := t.ptr
-	t.ptr = nil
-	return statusErr(C.zenon_tx_commit(ptr))
+	t.finished = true
+	conn := t.conn
+	t.conn = nil
+	err := conn.commitTx(ctx, t.txID)
+	t.pool.release(conn)
+	return err
 }
 
 func (t *Tx) Rollback() error {
-	if t == nil || t.ptr == nil {
+	return t.RollbackContext(context.Background())
+}
+
+func (t *Tx) RollbackContext(ctx context.Context) error {
+	if t == nil || t.conn == nil || t.finished {
 		return nil
 	}
-	ptr := t.ptr
-	t.ptr = nil
-	return statusErr(C.zenon_tx_rollback(ptr))
-}
-
-func (r *Result) Close() {
-	if r == nil || r.ptr == nil {
-		return
-	}
-	C.zenon_result_free(r.ptr)
-	r.ptr = nil
-}
-
-func (r *Result) RowsAffected() uint64 {
-	if r == nil || r.ptr == nil {
-		return 0
-	}
-	return uint64(C.zenon_result_rows_affected(r.ptr))
-}
-
-func (r *Result) RowCount() int {
-	if r == nil || r.ptr == nil {
-		return 0
-	}
-	return int(C.zenon_result_row_count(r.ptr))
-}
-
-func (r *Result) ColCount() int {
-	if r == nil || r.ptr == nil {
-		return 0
-	}
-	return int(C.zenon_result_col_count(r.ptr))
-}
-
-func (r *Result) ColName(col int) string {
-	if r == nil || r.ptr == nil || col < 0 {
-		return ""
-	}
-	cs := C.zenon_result_col_name(r.ptr, C.size_t(col))
-	if cs == nil {
-		return ""
-	}
-	return C.GoString(cs)
-}
-
-func (r *Result) ColType(col int) ColType {
-	if r == nil || r.ptr == nil || col < 0 {
-		return ColNull
-	}
-	return ColType(C.zenon_result_col_type(r.ptr, C.size_t(col)))
-}
-
-func (r *Result) IsNull(row, col int) bool {
-	if r == nil || r.ptr == nil || row < 0 || col < 0 {
-		return true
-	}
-	return C.zenon_result_is_null(r.ptr, C.size_t(row), C.size_t(col)) == 1
-}
-
-func (r *Result) GetInt64(row, col int) (int64, error) {
-	if r == nil || r.ptr == nil {
-		return 0, errors.New("zenon: result is closed")
-	}
-	var out C.int64_t
-	if err := statusErr(C.zenon_result_get_i64(r.ptr, C.size_t(row), C.size_t(col), &out)); err != nil {
-		return 0, err
-	}
-	return int64(out), nil
-}
-
-func (r *Result) GetFloat64(row, col int) (float64, error) {
-	if r == nil || r.ptr == nil {
-		return 0, errors.New("zenon: result is closed")
-	}
-	var out C.double
-	if err := statusErr(C.zenon_result_get_f64(r.ptr, C.size_t(row), C.size_t(col), &out)); err != nil {
-		return 0, err
-	}
-	return float64(out), nil
-}
-
-func (r *Result) GetBool(row, col int) (bool, error) {
-	if r == nil || r.ptr == nil {
-		return false, errors.New("zenon: result is closed")
-	}
-	var out C.uint8_t
-	if err := statusErr(C.zenon_result_get_bool(r.ptr, C.size_t(row), C.size_t(col), &out)); err != nil {
-		return false, err
-	}
-	return out != 0, nil
-}
-
-func (r *Result) GetBytes(row, col int) ([]byte, error) {
-	if r == nil || r.ptr == nil {
-		return nil, errors.New("zenon: result is closed")
-	}
-	var ptr *C.uint8_t
-	var n C.size_t
-	if err := statusErr(C.zenon_result_get_bytes(r.ptr, C.size_t(row), C.size_t(col), &ptr, &n)); err != nil {
-		return nil, err
-	}
-	if n == 0 || ptr == nil {
-		return []byte{}, nil
-	}
-	return C.GoBytes(unsafe.Pointer(ptr), C.int(n)), nil
-}
-
-func (r *Result) GetString(row, col int) (string, error) {
-	b, err := r.GetBytes(row, col)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
-}
-
-func (r *Result) ChunkCount() int {
-	if r == nil || r.ptr == nil {
-		return 0
-	}
-	return int(C.zenon_result_chunk_count(r.ptr))
-}
-
-func (r *Result) RawChunk(chunkIdx int) ([]byte, bool, error) {
-	if r == nil || r.ptr == nil {
-		return nil, false, errors.New("zenon: result is closed")
-	}
-	var ptr *C.uint8_t
-	var n C.size_t
-	var colFlag C.uint8_t
-	if err := statusErr(C.zenon_result_chunk_raw(r.ptr, C.size_t(chunkIdx), &ptr, &n, &colFlag)); err != nil {
-		return nil, false, err
-	}
-	if n == 0 || ptr == nil {
-		return nil, colFlag != 0, nil
-	}
-	// SAFETY: `ptr` points into `ZenonResult`'s owned raw chunk valid until `r.Close()`.
-	view := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
-	return view, colFlag != 0, nil
+	t.finished = true
+	conn := t.conn
+	t.conn = nil
+	err := conn.rollbackTx(ctx, t.txID)
+	t.pool.release(conn)
+	return err
 }

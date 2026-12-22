@@ -8,6 +8,7 @@ use zenon_transport::{WireColDesc, WireValue};
 use crate::config::{ClientConfig, generate_producer_id};
 use crate::conn::{ZenonConn, now_ms};
 use crate::result::QueryResult;
+use crate::stream::{ListenStream, WatchOpenOptions, WatchStream};
 
 const IDLE_TIMEOUT_MS: u64 = 300_000;
 const MAX_LIFETIME_MS: u64 = 3_600_000;
@@ -210,6 +211,25 @@ impl ZenonPool {
         self.base_cfg.producer_id.as_deref().unwrap_or("")
     }
 
+    pub fn open_watch(&self, opts: WatchOpenOptions) -> Result<WatchStream> {
+        let (_, cfg) = self.current_key_and_cfg()?;
+        let conn = ZenonConn::connect(&cfg)?;
+        WatchStream::open(conn, opts)
+    }
+
+    pub fn open_listen(&self, channel: &str, group: Option<&str>) -> Result<ListenStream> {
+        let (_, cfg) = self.current_key_and_cfg()?;
+        let conn = ZenonConn::connect(&cfg)?;
+        ListenStream::open(conn, channel, group)
+    }
+
+    pub fn notify(&self, channel: &str, payload: &[u8]) -> Result<u64> {
+        let mut conn = self.acquire()?;
+        let res = conn.notify(channel, payload);
+        self.release(conn);
+        res
+    }
+
     pub fn ping(&self) -> Result<()> {
         let mut conn = self.acquire()?;
         let res = conn.ping();
@@ -408,6 +428,14 @@ impl<'a> ZenonTx<'a> {
             .ok_or_else(|| ZenonError::TxAborted("transaction already closed".into()))?;
         let stmt_id = self.pool.resolve_stmt_id(conn, stmt)?;
         conn.exec_prepared_tx(self.tx_id, stmt_id, params)
+    }
+
+    pub fn notify(&mut self, channel: &str, payload: &[u8]) -> Result<()> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or_else(|| ZenonError::TxAborted("transaction already closed".into()))?;
+        conn.notify_tx(self.tx_id, channel, payload)
     }
 
     pub fn commit(mut self) -> Result<()> {

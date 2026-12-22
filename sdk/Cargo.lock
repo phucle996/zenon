@@ -541,6 +541,7 @@ dependencies = [
  "zenon-core",
  "zenon-identity",
  "zenon-pool",
+ "zenon-stream",
  "zenon-tls",
  "zenon-transport",
 ]
@@ -560,6 +561,7 @@ dependencies = [
  "libc",
  "zenon-client",
  "zenon-core",
+ "zenon-stream",
  "zenon-transport",
 ]
 
@@ -616,6 +618,14 @@ dependencies = [
  "serde_json",
  "zenon-core",
  "zenon-wal",
+]
+
+[[package]]
+name = "zenon-stream"
+version = "0.1.0"
+dependencies = [
+ "zenon-core",
+ "zenon-identity",
 ]
 
 [[package]]

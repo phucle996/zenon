@@ -1,3 +1,4 @@
+use std::ffi::c_char;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
@@ -6,14 +7,12 @@ use zenon_client::ClientConfig;
 
 use crate::{
     ZenonConfig, ZenonPool, ZenonStatus, ZenonTx, clear_last_error, fail, guard_status, map_error,
-    read_opt_cstr, read_req_cstr,
+    read_opt_cstr, read_req_cstr, sanitize_cstring,
 };
 
-/// # Safety
-/// `cfg` (with valid NUL-terminated string fields) and `out_pool` must be null or valid pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn zenon_pool_connect(
+fn pool_connect_inner(
     cfg: *const ZenonConfig,
+    producer_override: *const c_char,
     out_pool: *mut *mut ZenonPool,
 ) -> ZenonStatus {
     guard_status(|| {
@@ -46,6 +45,10 @@ pub unsafe extern "C" fn zenon_pool_connect(
             Ok(v) => v,
             Err(st) => return st,
         };
+        let producer_id = match read_opt_cstr(producer_override, "producer_id") {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
         let tls_ca_pem = match read_opt_cstr(raw.tls_ca_pem, "tls_ca_pem") {
             Ok(v) => v.map(PathBuf::from),
             Err(st) => return st,
@@ -68,7 +71,7 @@ pub unsafe extern "C" fn zenon_pool_connect(
             ns_name,
             user,
             password,
-            producer_id: None,
+            producer_id,
             tls_ca_pem,
             tls_cert_pem,
             tls_key_pem,
@@ -84,8 +87,10 @@ pub unsafe extern "C" fn zenon_pool_connect(
         match zenon_client::ZenonPool::connect(client_cfg) {
             Ok(pool) => {
                 clear_last_error();
+                let producer_cstr = sanitize_cstring(pool.producer_id());
                 let handle = Box::new(ZenonPool {
                     inner: Arc::new(pool),
+                    producer_cstr,
                 });
                 // SAFETY: `out_pool` was verified non-null above.
                 unsafe {
@@ -96,6 +101,38 @@ pub unsafe extern "C" fn zenon_pool_connect(
             Err(e) => map_error(&e),
         }
     })
+}
+
+/// # Safety
+/// `cfg` (with valid NUL-terminated string fields) and `out_pool` must be null or valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zenon_pool_connect(
+    cfg: *const ZenonConfig,
+    out_pool: *mut *mut ZenonPool,
+) -> ZenonStatus {
+    pool_connect_inner(cfg, ptr::null(), out_pool)
+}
+
+/// # Safety
+/// `cfg`, `producer_id`, and `out_pool` must be null or valid pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zenon_pool_connect_with_producer(
+    cfg: *const ZenonConfig,
+    producer_id: *const c_char,
+    out_pool: *mut *mut ZenonPool,
+) -> ZenonStatus {
+    pool_connect_inner(cfg, producer_id, out_pool)
+}
+
+/// # Safety
+/// `pool` must be null or a live `ZenonPool` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zenon_pool_producer_id(pool: *const ZenonPool) -> *const c_char {
+    if pool.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: `pool` was verified non-null above; returned pointer lives for pool lifetime.
+    unsafe { (*pool).producer_cstr.as_ptr() }
 }
 
 /// # Safety

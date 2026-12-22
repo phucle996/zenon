@@ -3,13 +3,14 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::{ClientConnection, StreamOwned};
 use rustls_pki_types::ServerName;
 use zenon_core::{Result, ZenonError};
 use zenon_identity::ScramClient;
 use zenon_pool::PoolableResource;
+use zenon_stream::WireNotifySend;
 use zenon_tls::{
     ALPN_ZENON_NATIVE, KtlsUpgrade, TlsStream, build_client_config, try_upgrade_client_to_ktls,
 };
@@ -62,6 +63,13 @@ impl NativeStream {
     #[inline]
     pub fn is_ktls(&self) -> bool {
         matches!(self, Self::Tls(s) if s.is_ktls())
+    }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(dur),
+            Self::Tls(s) => s.set_read_timeout(dur),
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -175,7 +183,7 @@ pub struct ZenonConn {
     last_used_ms: u64,
     tx_buf: Box<[u8; ZNW1_MAX_FRAME_BYTES]>,
     rx_buf: Box<[u8; ZNW1_MAX_FRAME_BYTES]>,
-    payload_scratch: Vec<u8>,
+    pub(crate) payload_scratch: Vec<u8>,
     pub stmt_cache: HashMap<String, PreparedStmtInfo>,
 }
 
@@ -195,7 +203,7 @@ impl fmt::Debug for ZenonConn {
     }
 }
 
-fn map_server_error(payload: &[u8]) -> ZenonError {
+pub(crate) fn map_server_error(payload: &[u8]) -> ZenonError {
     let err = match ErrorRespPayload::decode(payload) {
         Ok(e) => e,
         Err(dec_err) => return dec_err,
@@ -278,13 +286,13 @@ impl ZenonConn {
     }
 
     #[inline]
-    fn alloc_stream_id(&mut self) -> u32 {
+    pub(crate) fn alloc_stream_id(&mut self) -> u32 {
         let id = self.next_stream_id;
         self.next_stream_id = if id == u32::MAX { 1 } else { id + 1 };
         id
     }
 
-    fn send_frame(
+    pub(crate) fn send_frame(
         &mut self,
         stream_id: u32,
         ns_id: u32,
@@ -316,7 +324,7 @@ impl ZenonConn {
         Ok(())
     }
 
-    fn send_scratch(
+    pub(crate) fn send_scratch(
         &mut self,
         stream_id: u32,
         ns_id: u32,
@@ -383,7 +391,101 @@ impl ZenonConn {
         Ok((validated_hdr, frame_len))
     }
 
-    fn recv_frame(&mut self) -> Result<(NativeFrameHeader, usize)> {
+    pub(crate) fn rx_payload(&self, frame_len: usize) -> &[u8] {
+        &self.rx_buf[ZNW1_HEADER_SIZE..frame_len]
+    }
+
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        Ok(())
+    }
+
+    pub(crate) fn try_recv_frame(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(NativeFrameHeader, usize)>> {
+        self.stream.set_read_timeout(timeout)?;
+        loop {
+            let mut got = 0usize;
+            while got < ZNW1_HEADER_SIZE {
+                match self.stream.read(&mut self.rx_buf[got..ZNW1_HEADER_SIZE]) {
+                    Ok(0) => {
+                        self.healthy = false;
+                        return Ok(None);
+                    }
+                    Ok(n) => {
+                        got += n;
+                        if got < ZNW1_HEADER_SIZE && timeout.is_some() {
+                            let _ = self.stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        }
+                    }
+                    Err(e)
+                        if got == 0
+                            && matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        self.healthy = false;
+                        return Err(ZenonError::Io(e));
+                    }
+                }
+            }
+            let hdr_bytes: &[u8; ZNW1_HEADER_SIZE] = (&self.rx_buf[..ZNW1_HEADER_SIZE])
+                .try_into()
+                .expect("header slice matches ZNW1_HEADER_SIZE");
+            let hdr = match decode_znw1_header_asm(hdr_bytes) {
+                Some(h) => h,
+                None => {
+                    self.healthy = false;
+                    return Err(ZenonError::Corruption(
+                        "invalid ZNW1 response header".into(),
+                    ));
+                }
+            };
+            let frame_len = ZNW1_HEADER_SIZE + (hdr.payload_len as usize);
+            if hdr.payload_len > 0 {
+                if timeout.is_some() {
+                    let _ = self.stream.set_read_timeout(Some(Duration::from_secs(5)));
+                }
+                if let Err(e) = self
+                    .stream
+                    .read_exact(&mut self.rx_buf[ZNW1_HEADER_SIZE..frame_len])
+                {
+                    self.healthy = false;
+                    return Err(ZenonError::Io(e));
+                }
+            }
+            let (validated_hdr, _) = match decode_znw1_frame(&self.rx_buf[..frame_len]) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.healthy = false;
+                    return Err(e);
+                }
+            };
+            if validated_hdr.op == NativeOp::TopologyHint as u8 && validated_hdr.stream_id == 0 {
+                let hint = TopologyHintPayload::decode(&self.rx_buf[ZNW1_HEADER_SIZE..frame_len])?;
+                if hint.topology_epoch >= self.topology_epoch {
+                    self.topology_epoch = hint.topology_epoch;
+                }
+                if hint.identity_epoch >= self.identity_epoch {
+                    self.identity_epoch = hint.identity_epoch;
+                }
+                if !hint.leader_native_addr.is_empty() {
+                    self.leader_hint = Some(hint.leader_native_addr);
+                }
+                self.stream.set_read_timeout(timeout)?;
+                continue;
+            }
+            return Ok(Some((validated_hdr, frame_len)));
+        }
+    }
+
+    pub(crate) fn recv_frame(&mut self) -> Result<(NativeFrameHeader, usize)> {
         loop {
             let (hdr, frame_len) = self.recv_raw_frame()?;
             if hdr.op == NativeOp::TopologyHint as u8 && hdr.stream_id == 0 {
@@ -804,6 +906,63 @@ impl ZenonConn {
         }
         self.last_used_ms = now_ms();
         Ok(())
+    }
+
+    pub fn notify(&mut self, channel: &str, payload: &[u8]) -> Result<u64> {
+        self.notify_inner(0, channel, payload)
+    }
+
+    pub fn notify_tx(&mut self, tx_id: u64, channel: &str, payload: &[u8]) -> Result<()> {
+        if tx_id == 0 {
+            return Err(ZenonError::InvalidArg(
+                "tx_id must be non-zero for transactional notify".into(),
+            ));
+        }
+        let _ = self.notify_inner(tx_id, channel, payload)?;
+        Ok(())
+    }
+
+    fn notify_inner(&mut self, tx_id: u64, channel: &str, payload: &[u8]) -> Result<u64> {
+        if channel.is_empty() || channel.len() > u16::MAX as usize {
+            return Err(ZenonError::InvalidArg("invalid notify channel".into()));
+        }
+        if payload.len() > u16::MAX as usize {
+            return Err(ZenonError::InvalidArg(
+                "notify payload exceeds u16::MAX".into(),
+            ));
+        }
+        let req = WireNotifySend {
+            channel: channel.to_owned(),
+            payload: payload.to_vec(),
+        };
+        self.payload_scratch.clear();
+        req.encode_into(&mut self.payload_scratch);
+        let stream_id = self.alloc_stream_id();
+        self.send_scratch(
+            stream_id,
+            self.ns_id,
+            NativeOp::NotifySend,
+            NativeFlags::EOS,
+            tx_id,
+        )?;
+        let (hdr, frame_len) = self.recv_frame()?;
+        let body = &self.rx_buf[ZNW1_HEADER_SIZE..frame_len];
+        if hdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_server_error(body));
+        }
+        if hdr.op != NativeOp::OkAck as u8 {
+            return Err(ZenonError::WireProtocol(format!(
+                "expected OkAck for NotifySend, got op {}",
+                hdr.op
+            )));
+        }
+        let delivered = if body.is_empty() {
+            0
+        } else {
+            OkAckPayload::decode(body)?.rows_affected
+        };
+        self.last_used_ms = now_ms();
+        Ok(delivered)
     }
 
     pub fn close(&mut self) {

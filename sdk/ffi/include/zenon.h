@@ -59,11 +59,51 @@ typedef struct ZenonPool ZenonPool;
 typedef struct ZenonStmt ZenonStmt;
 typedef struct ZenonTx ZenonTx;
 typedef struct ZenonResult ZenonResult;
+typedef struct ZenonWatch ZenonWatch;
+typedef struct ZenonListen ZenonListen;
+
+#define ZENON_WATCH_KIND_EVENT 0
+#define ZENON_WATCH_KIND_GAP 1
+#define ZENON_WATCH_KIND_REVOKED 2
+#define ZENON_WATCH_KIND_CLOSED 3
+
+#define ZENON_NOTIFY_KIND_PUSH 0
+#define ZENON_NOTIFY_KIND_REVOKED 1
+#define ZENON_NOTIFY_KIND_CLOSED 2
+
+typedef struct ZenonWatchEvent {
+    uint32_t table_id;
+    uint16_t bucket_id;
+    uint8_t op;
+    uint8_t kind;
+    uint64_t lsn;
+    uint64_t hlc_ts;
+    uint32_t coalesced_count;
+    uint32_t _pad;
+    uint64_t missed_from_lsn;
+    uint64_t resume_lsn;
+    char producer[33];
+} ZenonWatchEvent;
+
+typedef struct ZenonNotifyEvent {
+    uint64_t channel_hash;
+    uint64_t lsn;
+    uint64_t hlc_ts;
+    uint8_t kind;
+    uint8_t _pad[7];
+    char producer[33];
+} ZenonNotifyEvent;
 
 const char *zenon_sdk_version(void);
 const char *zenon_last_error(void);
 
 ZenonStatus zenon_pool_connect(const ZenonConfig *cfg, ZenonPool **out_pool);
+ZenonStatus zenon_pool_connect_with_producer(
+    const ZenonConfig *cfg,
+    const char *producer_id,
+    ZenonPool **out_pool
+);
+const char *zenon_pool_producer_id(const ZenonPool *pool);
 void zenon_pool_close(ZenonPool *pool);
 ZenonStatus zenon_pool_ping(ZenonPool *pool);
 
@@ -146,6 +186,52 @@ ZenonStatus zenon_result_get_bytes(
     size_t *out_len
 );
 void zenon_result_free(ZenonResult *res);
+
+ZenonStatus zenon_watch_open(
+    ZenonPool *pool,
+    uint32_t table_id,
+    const char *group,
+    uint8_t coalesced,
+    uint8_t has_resume_lsn,
+    uint64_t resume_lsn,
+    ZenonWatch **out_watch
+);
+ZenonStatus zenon_watch_next(
+    ZenonWatch *watch,
+    uint32_t timeout_ms,
+    ZenonWatchEvent *out_event
+);
+ZenonStatus zenon_watch_ack(ZenonWatch *watch, uint64_t lsn);
+void zenon_watch_close(ZenonWatch *watch);
+
+ZenonStatus zenon_listen_open(
+    ZenonPool *pool,
+    const char *channel,
+    const char *group,
+    ZenonListen **out_listen
+);
+ZenonStatus zenon_listen_next(
+    ZenonListen *listen,
+    uint32_t timeout_ms,
+    ZenonNotifyEvent *out_event,
+    const uint8_t **out_payload_ptr,
+    size_t *out_payload_len
+);
+void zenon_listen_close(ZenonListen *listen);
+
+ZenonStatus zenon_notify(
+    ZenonPool *pool,
+    const char *channel,
+    const uint8_t *payload,
+    size_t payload_len,
+    uint64_t *out_delivered
+);
+ZenonStatus zenon_tx_notify(
+    ZenonTx *tx,
+    const char *channel,
+    const uint8_t *payload,
+    size_t payload_len
+);
 
 #ifdef __cplusplus
 }

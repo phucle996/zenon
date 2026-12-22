@@ -12,5 +12,6 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 zenon-client = { path = "../rust" }
 zenon-core = { path = "../../crates/zenon-core" }
+zenon-stream = { path = "../../crates/zenon-stream" }
 zenon-transport = { path = "../../crates/zenon-transport" }
 libc = "0.2"
