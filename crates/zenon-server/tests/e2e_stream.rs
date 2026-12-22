@@ -10,7 +10,7 @@ use zenon_config::{StreamConfig, StreamSinkConfig};
 use zenon_core::{NamespaceId, TableId};
 use zenon_server::{AuthMode, NodeId, ServerConfig, ZenonServer};
 use zenon_stream::{
-    ClientNodeId, NotifyDeliveryMode, WatchDeliveryMode, WatchGranularity, WireListenOpen,
+    NotifyDeliveryMode, ProducerId, WatchDeliveryMode, WatchGranularity, WireListenOpen,
     WireNotifyPush, WireNotifySend, WireWatchAck, WireWatchEvent, WireWatchOpen,
 };
 use zenon_transport::{
@@ -317,7 +317,7 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
     let (bad_hdr, _) = pod_a1.recv_non_hint();
     assert_eq!(bad_hdr.op, NativeOp::ErrorResp as u8);
 
-    let grp = ClientNodeId::new("billing").unwrap();
+    let grp = ProducerId::new("billing").unwrap();
     let mut w_grp = Vec::new();
     WireWatchOpen {
         table_name: "orders".into(),

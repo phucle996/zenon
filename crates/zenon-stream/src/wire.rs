@@ -1,6 +1,6 @@
 use zenon_core::{BucketId, Lsn, Result, TableId, ZenonError};
 
-use crate::identity::ClientNodeId;
+use crate::identity::ProducerId;
 use crate::notify::NotifyDeliveryMode;
 use crate::tap::CommitOpKind;
 use crate::watch::{WatchDeliveryMode, WatchGranularity};
@@ -68,7 +68,7 @@ impl WireWatchOpen {
             1 => {
                 let s = std::str::from_utf8(&buf[16 + tlen..16 + tlen + glen])
                     .map_err(|_| ZenonError::WireProtocol("invalid utf8 watch group".into()))?;
-                WatchDeliveryMode::Group(ClientNodeId::new(s)?)
+                WatchDeliveryMode::Group(ProducerId::new(s)?)
             }
             other => {
                 return Err(ZenonError::WireProtocol(format!(
@@ -126,7 +126,7 @@ impl WireWatchAck {
             1 => {
                 let s = std::str::from_utf8(&buf[16..16 + glen])
                     .map_err(|_| ZenonError::WireProtocol("invalid utf8 watch group".into()))?;
-                WatchDeliveryMode::Group(ClientNodeId::new(s)?)
+                WatchDeliveryMode::Group(ProducerId::new(s)?)
             }
             other => {
                 return Err(ZenonError::WireProtocol(format!(
@@ -150,7 +150,7 @@ pub struct WireWatchEvent {
     pub hlc_ts: u64,
     pub op: CommitOpKind,
     pub coalesced_count: u32,
-    pub producer: ClientNodeId,
+    pub producer: ProducerId,
 }
 
 impl WireWatchEvent {
@@ -200,7 +200,7 @@ impl WireWatchEvent {
         let coalesced_count = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]);
         let p_str = std::str::from_utf8(&buf[28..28 + plen])
             .map_err(|_| ZenonError::WireProtocol("invalid utf8 producer id".into()))?;
-        let producer = ClientNodeId::new(p_str)?;
+        let producer = ProducerId::new(p_str)?;
         Ok(Self {
             table_id,
             bucket_id,
@@ -276,7 +276,7 @@ impl WireListenOpen {
             1 => {
                 let s = std::str::from_utf8(&buf[4 + clen..4 + clen + glen])
                     .map_err(|_| ZenonError::WireProtocol("invalid utf8 notify group".into()))?;
-                NotifyDeliveryMode::Group(ClientNodeId::new(s)?)
+                NotifyDeliveryMode::Group(ProducerId::new(s)?)
             }
             other => {
                 return Err(ZenonError::WireProtocol(format!(
@@ -324,7 +324,7 @@ pub struct WireNotifyPush {
     pub channel_hash: u64,
     pub lsn: Lsn,
     pub hlc_ts: u64,
-    pub producer: ClientNodeId,
+    pub producer: ProducerId,
     pub payload: Vec<u8>,
 }
 
@@ -356,7 +356,7 @@ impl WireNotifyPush {
         }
         let p_str = std::str::from_utf8(&buf[28..28 + prod_len])
             .map_err(|_| ZenonError::WireProtocol("invalid utf8 producer".into()))?;
-        let producer = ClientNodeId::new(p_str)?;
+        let producer = ProducerId::new(p_str)?;
         let payload = buf[28 + prod_len..28 + prod_len + pay_len].to_vec();
         Ok(Self {
             channel_hash,

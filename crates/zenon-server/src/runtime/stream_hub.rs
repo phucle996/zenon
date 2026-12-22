@@ -7,9 +7,9 @@ use zenon_config::StreamConfig;
 use zenon_core::{Lsn, NamespaceId, Result, TableId, TxId};
 use zenon_identity::{IdentitySnapshot, UserId};
 use zenon_stream::{
-    ClientNodeId, ClientSessionKey, CommitTapEvent, ConnStreamTarget, ListenOpenReq, NotifyEngine,
-    NotifyOutbound, StageNotifyReq, WatchConfig, WatchDeliveryMode, WatchEngine, WatchOpenReq,
-    WatchOpenStatus, WatchOutbound, WireNotifyPush, WireWatchEvent, WireWatchGap,
+    ClientSessionKey, CommitTapEvent, ConnStreamTarget, ListenOpenReq, NotifyEngine,
+    NotifyOutbound, ProducerId, StageNotifyReq, WatchConfig, WatchDeliveryMode, WatchEngine,
+    WatchOpenReq, WatchOpenStatus, WatchOutbound, WireNotifyPush, WireWatchEvent, WireWatchGap,
 };
 use zenon_transport::{NativeFlags, NativeOp};
 use zenon_wal::{
@@ -460,20 +460,20 @@ impl StreamHub {
 }
 
 #[inline]
-pub(crate) fn fallback_producer_id(session_id: u64) -> ClientNodeId {
-    ClientNodeId::new(&format!("conn-{session_id}"))
-        .unwrap_or_else(|_| ClientNodeId::new("conn-0").unwrap())
+pub(crate) fn fallback_producer_id(session_id: u64) -> ProducerId {
+    ProducerId::new(&format!("conn-{session_id}"))
+        .unwrap_or_else(|_| ProducerId::new("conn-0").unwrap())
 }
 
 #[inline]
 pub(crate) fn session_key_for_conn(
     ns_id: NamespaceId,
     user_id: UserId,
-    producer_id: ClientNodeId,
+    producer_id: ProducerId,
 ) -> ClientSessionKey {
     ClientSessionKey {
         ns_id,
         user_id,
-        node_id: producer_id,
+        producer_id,
     }
 }

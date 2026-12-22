@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Result, TxId, ZenonError};
 use zenon_identity::{ScramServer, SessionIdentityCache, UserId};
-use zenon_stream::ClientNodeId;
+use zenon_stream::ProducerId;
 use zenon_tls::{
     ClientAuthMode, KtlsUpgrade, TlsHandshakeLimiter, TlsSessionMeta, TlsStream,
     parse_peer_cert_der, try_upgrade_server_to_ktls,
@@ -91,7 +91,7 @@ pub(in crate::ingress) struct NativeConn {
     tls_cert_user: Option<String>,
     generation: u32,
     pub(in crate::ingress) session_id: u64,
-    pub(in crate::ingress) producer_id: ClientNodeId,
+    pub(in crate::ingress) producer_id: ProducerId,
     peer_ip: IpAddr,
     ns_id: NamespaceId,
     hello_user: String,

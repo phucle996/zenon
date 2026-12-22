@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use zenon_core::{TableId, crc32c};
 use zenon_identity::ScramClient;
 use zenon_stream::{
-    ClientNodeId, NotifyDeliveryMode, WatchDeliveryMode, WatchGranularity, WireListenOpen,
+    NotifyDeliveryMode, ProducerId, WatchDeliveryMode, WatchGranularity, WireListenOpen,
     WireNotifyPush, WireNotifySend, WireWatchAck, WireWatchEvent, WireWatchOpen,
 };
 use zenon_transport::{
@@ -402,7 +402,7 @@ fn main() {
         NativeOp::ErrorResp as u8
     );
 
-    let grp = ClientNodeId::new("billing").unwrap();
+    let grp = ProducerId::new("billing").unwrap();
     let mut w_grp = Vec::new();
     WireWatchOpen {
         table_name: "orders".into(),

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zenon_core::{BucketId, Lsn, NamespaceId, SpscRing, TableId};
 use zenon_wal::{WalChangeOp, WalChangeRecord};
 
-use crate::identity::ClientNodeId;
+use crate::identity::ProducerId;
 
 pub const MAX_PK_HINT_LEN: usize = 32;
 
@@ -25,7 +25,7 @@ pub struct CommitTapEvent {
     pub lsn: Lsn,
     pub hlc_ts: u64,
     pub op: CommitOpKind,
-    pub producer: ClientNodeId,
+    pub producer: ProducerId,
     pub pk_len: u8,
     pub pk_hint: [u8; MAX_PK_HINT_LEN],
 }
@@ -39,7 +39,7 @@ impl CommitTapEvent {
         lsn: Lsn,
         hlc_ts: u64,
         op: CommitOpKind,
-        producer: ClientNodeId,
+        producer: ProducerId,
     ) -> Self {
         Self {
             ns_id,
@@ -74,8 +74,8 @@ impl CommitTapEvent {
             WalChangeOp::Update => CommitOpKind::Update,
             WalChangeOp::Delete => CommitOpKind::Delete,
         };
-        let producer = ClientNodeId::new(rec.producer_str())
-            .unwrap_or_else(|_| ClientNodeId::new("zenon").unwrap());
+        let producer = ProducerId::new(rec.producer_str())
+            .unwrap_or_else(|_| ProducerId::new("zenon").unwrap());
         Self::new(
             rec.ns_id,
             rec.table_id,

@@ -1,24 +1,24 @@
 use zenon_core::{NamespaceId, Result, ZenonError};
 use zenon_identity::UserId;
 
-pub const MAX_NODE_ID_LEN: usize = 32;
+pub const MAX_PRODUCER_ID_LEN: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ClientNodeId {
+pub struct ProducerId {
     len: u8,
-    bytes: [u8; MAX_NODE_ID_LEN],
+    bytes: [u8; MAX_PRODUCER_ID_LEN],
     hash: u64,
 }
 
-impl ClientNodeId {
+impl ProducerId {
     pub fn new(raw: &str) -> Result<Self> {
         let b = raw.as_bytes();
-        if b.is_empty() || b.len() > MAX_NODE_ID_LEN {
+        if b.is_empty() || b.len() > MAX_PRODUCER_ID_LEN {
             return Err(ZenonError::InvalidArg(format!(
-                "client node id length must be 1..={MAX_NODE_ID_LEN}"
+                "producer_id length must be 1..={MAX_PRODUCER_ID_LEN}"
             )));
         }
-        let mut bytes = [0u8; MAX_NODE_ID_LEN];
+        let mut bytes = [0u8; MAX_PRODUCER_ID_LEN];
         bytes[..b.len()].copy_from_slice(b);
         Ok(Self {
             len: b.len() as u8,
@@ -34,7 +34,7 @@ impl ClientNodeId {
 
     #[inline(always)]
     pub fn as_str(&self) -> &str {
-        // SAFETY: `ClientNodeId::new` only initializes `bytes[..len]` from a valid `&str`.
+        // SAFETY: `ProducerId::new` only initializes `bytes[..len]` from a valid `&str`.
         unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
@@ -48,7 +48,7 @@ impl ClientNodeId {
 pub struct ClientSessionKey {
     pub ns_id: NamespaceId,
     pub user_id: UserId,
-    pub node_id: ClientNodeId,
+    pub producer_id: ProducerId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

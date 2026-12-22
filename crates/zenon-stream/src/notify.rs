@@ -3,21 +3,21 @@ use std::collections::HashMap;
 use zenon_core::{Lsn, NamespaceId, Result, TxId, ZenonError};
 use zenon_identity::{IdentitySnapshot, PermMask, UserId, check_perm_fast};
 
-use crate::identity::{AttachState, ClientNodeId, ClientSessionKey, ConnStreamTarget, fnv1a_64};
+use crate::identity::{AttachState, ClientSessionKey, ConnStreamTarget, ProducerId, fnv1a_64};
 
 pub const MAX_NOTIFY_PAYLOAD_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotifyDeliveryMode {
     Broadcast,
-    Group(ClientNodeId),
+    Group(ProducerId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListenOpenReq<'a> {
     pub ns_id: NamespaceId,
     pub user_id: UserId,
-    pub client_node: ClientNodeId,
+    pub producer_id: ProducerId,
     pub target: ConnStreamTarget,
     pub channel: &'a str,
     pub mode: NotifyDeliveryMode,
@@ -28,7 +28,7 @@ pub struct StageNotifyReq<'a> {
     pub tx_id: TxId,
     pub ns_id: NamespaceId,
     pub user_id: UserId,
-    pub producer: ClientNodeId,
+    pub producer: ProducerId,
     pub channel: &'a str,
     pub payload: &'a [u8],
 }
@@ -41,7 +41,7 @@ pub enum NotifyOutbound {
         channel_hash: u64,
         lsn: Lsn,
         hlc_ts: u64,
-        producer: ClientNodeId,
+        producer: ProducerId,
         payload: Vec<u8>,
     },
     Revoked {
@@ -55,7 +55,7 @@ pub enum NotifyOutbound {
 struct StagedNotify {
     ns_id: NamespaceId,
     channel_hash: u64,
-    producer: ClientNodeId,
+    producer: ProducerId,
     payload: Vec<u8>,
 }
 
@@ -77,7 +77,7 @@ struct ListenSubKey {
 #[derive(Debug, Default)]
 struct ChannelSpace {
     broadcast_keys: Vec<ListenSubKey>,
-    groups: HashMap<ClientNodeId, NotifyGroup>,
+    groups: HashMap<ProducerId, NotifyGroup>,
 }
 
 #[derive(Debug, Default)]
@@ -126,7 +126,7 @@ impl NotifyEngine {
         let session = ClientSessionKey {
             ns_id: req.ns_id,
             user_id: req.user_id,
-            node_id: req.client_node,
+            producer_id: req.producer_id,
         };
         let key = ListenSubKey {
             session,

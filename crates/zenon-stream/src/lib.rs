@@ -5,7 +5,7 @@ pub mod tap;
 pub mod watch;
 pub mod wire;
 
-pub use identity::{AttachState, ClientNodeId, ClientSessionKey, ConnStreamTarget, fnv1a_64};
+pub use identity::{AttachState, ClientSessionKey, ConnStreamTarget, ProducerId, fnv1a_64};
 pub use notify::{
     ListenOpenReq, MAX_NOTIFY_PAYLOAD_BYTES, NotifyDeliveryMode, NotifyEngine, NotifyOutbound,
     StageNotifyReq,
@@ -69,14 +69,14 @@ mod tests {
 
         let mut watch = WatchEngine::new(WatchConfig::default());
         let mut out = Vec::new();
-        let node_a = ClientNodeId::new("node-a").unwrap();
-        let node_b = ClientNodeId::new("node-b").unwrap();
+        let node_a = ProducerId::new("node-a").unwrap();
+        let node_b = ProducerId::new("node-b").unwrap();
 
         let denied = watch.open_or_resume(
             WatchOpenReq {
                 ns_id: NamespaceId(2),
                 user_id: u_a,
-                client_node: node_a,
+                producer_id: node_a,
                 target: ConnStreamTarget {
                     conn_id: 1,
                     stream_id: 1,
@@ -96,7 +96,7 @@ mod tests {
                 WatchOpenReq {
                     ns_id: NamespaceId(1),
                     user_id: u_a,
-                    client_node: node_a,
+                    producer_id: node_a,
                     target: ConnStreamTarget {
                         conn_id: 10,
                         stream_id: 1,
@@ -115,7 +115,7 @@ mod tests {
                 WatchOpenReq {
                     ns_id: NamespaceId(2),
                     user_id: u_b,
-                    client_node: node_b,
+                    producer_id: node_b,
                     target: ConnStreamTarget {
                         conn_id: 20,
                         stream_id: 1,
@@ -156,7 +156,7 @@ mod tests {
                 ListenOpenReq {
                     ns_id: NamespaceId(1),
                     user_id: u_a,
-                    client_node: node_a,
+                    producer_id: node_a,
                     target: ConnStreamTarget {
                         conn_id: 10,
                         stream_id: 2,
@@ -172,7 +172,7 @@ mod tests {
                 ListenOpenReq {
                     ns_id: NamespaceId(2),
                     user_id: u_b,
-                    client_node: node_b,
+                    producer_id: node_b,
                     target: ConnStreamTarget {
                         conn_id: 20,
                         stream_id: 2,
@@ -260,9 +260,9 @@ mod tests {
             replay_max_events_per_ns: 16,
             resume_ttl_ns: 60_000_000_000,
         });
-        let node_a = ClientNodeId::new("worker-a").unwrap();
-        let node_b = ClientNodeId::new("worker-b").unwrap();
-        let group = ClientNodeId::new("billing-grp").unwrap();
+        let node_a = ProducerId::new("worker-a").unwrap();
+        let node_b = ProducerId::new("worker-b").unwrap();
+        let group = ProducerId::new("billing-grp").unwrap();
         let mut out = Vec::new();
 
         watch
@@ -270,7 +270,7 @@ mod tests {
                 WatchOpenReq {
                     ns_id: NamespaceId(1),
                     user_id: u_a,
-                    client_node: node_a,
+                    producer_id: node_a,
                     target: ConnStreamTarget {
                         conn_id: 100,
                         stream_id: 1,
@@ -289,7 +289,7 @@ mod tests {
                 WatchOpenReq {
                     ns_id: NamespaceId(1),
                     user_id: u_a,
-                    client_node: node_b,
+                    producer_id: node_b,
                     target: ConnStreamTarget {
                         conn_id: 200,
                         stream_id: 1,
@@ -326,7 +326,7 @@ mod tests {
             ClientSessionKey {
                 ns_id: NamespaceId(1),
                 user_id: u_a,
-                node_id: node_a,
+                producer_id: node_a,
             },
             TableId(7),
             WatchDeliveryMode::Group(group),
@@ -360,7 +360,7 @@ mod tests {
                 WatchOpenReq {
                     ns_id: NamespaceId(1),
                     user_id: u_a,
-                    client_node: node_a,
+                    producer_id: node_a,
                     target: ConnStreamTarget {
                         conn_id: 300,
                         stream_id: 9,
@@ -398,7 +398,7 @@ mod tests {
                 WatchOpenReq {
                     ns_id: NamespaceId(1),
                     user_id: u_a,
-                    client_node: node_a,
+                    producer_id: node_a,
                     target: ConnStreamTarget {
                         conn_id: 400,
                         stream_id: 1,
@@ -422,14 +422,14 @@ mod tests {
         let snap1 = id_eng.snapshot();
         let mut watch = WatchEngine::new(WatchConfig::default());
         let mut out = Vec::new();
-        let node_a = ClientNodeId::new("edge-pod-1").unwrap();
+        let node_a = ProducerId::new("edge-pod-1").unwrap();
 
         watch
             .open_or_resume(
                 WatchOpenReq {
                     ns_id: NamespaceId(1),
                     user_id: u_a,
-                    client_node: node_a,
+                    producer_id: node_a,
                     target: ConnStreamTarget {
                         conn_id: 77,
                         stream_id: 3,

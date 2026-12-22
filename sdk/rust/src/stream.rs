@@ -4,7 +4,7 @@ use std::time::Duration;
 use zenon_core::{Result, TableId, ZenonError};
 use zenon_pool::PoolableResource;
 use zenon_stream::{
-    ClientNodeId, NotifyDeliveryMode, WatchDeliveryMode, WatchGranularity, WireListenOpen,
+    NotifyDeliveryMode, ProducerId, WatchDeliveryMode, WatchGranularity, WireListenOpen,
     WireNotifyPush, WireWatchAck, WireWatchEvent, WireWatchGap, WireWatchOpen,
 };
 use zenon_transport::{NativeFlags, NativeOp, OkAckPayload};
@@ -74,7 +74,7 @@ pub struct WatchStream {
 impl WatchStream {
     pub(crate) fn open(mut conn: ZenonConn, opts: WatchOpenOptions) -> Result<Self> {
         let mode = match opts.group {
-            Some(g) if !g.is_empty() => WatchDeliveryMode::Group(ClientNodeId::new(&g)?),
+            Some(g) if !g.is_empty() => WatchDeliveryMode::Group(ProducerId::new(&g)?),
             _ => WatchDeliveryMode::Broadcast,
         };
         let granularity = if opts.coalesced {
@@ -251,7 +251,7 @@ impl ListenStream {
             return Err(ZenonError::InvalidArg("invalid listen channel".into()));
         }
         let mode = match group {
-            Some(g) if !g.is_empty() => NotifyDeliveryMode::Group(ClientNodeId::new(g)?),
+            Some(g) if !g.is_empty() => NotifyDeliveryMode::Group(ProducerId::new(g)?),
             _ => NotifyDeliveryMode::Broadcast,
         };
         let req = WireListenOpen {

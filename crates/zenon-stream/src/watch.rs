@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use zenon_core::{BucketId, Lsn, NamespaceId, Result, TableId, ZenonError};
 use zenon_identity::{IdentitySnapshot, PermMask, UserId, check_perm_fast};
 
-use crate::identity::{AttachState, ClientNodeId, ClientSessionKey, ConnStreamTarget};
+use crate::identity::{AttachState, ClientSessionKey, ConnStreamTarget, ProducerId};
 use crate::tap::{CommitOpKind, CommitTapEvent, NsReplayRing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WatchDeliveryMode {
     Broadcast,
-    Group(ClientNodeId),
+    Group(ProducerId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum WatchGranularity {
 pub struct WatchOpenReq {
     pub ns_id: NamespaceId,
     pub user_id: UserId,
-    pub client_node: ClientNodeId,
+    pub producer_id: ProducerId,
     pub target: ConnStreamTarget,
     pub table_id: TableId,
     pub mode: WatchDeliveryMode,
@@ -52,7 +52,7 @@ pub enum WatchOutbound {
         lsn: Lsn,
         hlc_ts: u64,
         op: CommitOpKind,
-        producer: ClientNodeId,
+        producer: ProducerId,
         coalesced_count: u32,
     },
     GapDetected {
@@ -90,7 +90,7 @@ struct PendingCoalesce {
     latest_hlc: u64,
     last_op: CommitOpKind,
     last_bucket: BucketId,
-    last_producer: ClientNodeId,
+    last_producer: ProducerId,
     count: u32,
 }
 
@@ -116,7 +116,7 @@ struct WatchSubKey {
 #[derive(Debug, Default)]
 struct TableWatchSpace {
     broadcast_keys: Vec<WatchSubKey>,
-    groups: HashMap<ClientNodeId, GroupBucket>,
+    groups: HashMap<ProducerId, GroupBucket>,
 }
 
 #[derive(Debug, Default)]
@@ -163,7 +163,7 @@ impl WatchEngine {
         let session = ClientSessionKey {
             ns_id: req.ns_id,
             user_id: req.user_id,
-            node_id: req.client_node,
+            producer_id: req.producer_id,
         };
         let key = WatchSubKey {
             session,

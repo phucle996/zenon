@@ -738,7 +738,7 @@ fn handle_single_frame(
                     let open_req = WatchOpenReq {
                         ns_id: target_ns,
                         user_id: req_identity.user_id,
-                        client_node: conn.producer_id,
+                        producer_id: conn.producer_id,
                         target: ConnStreamTarget {
                             conn_id: conn.session_id,
                             stream_id: hdr.stream_id,
@@ -810,7 +810,7 @@ fn handle_single_frame(
                     let open_req = ListenOpenReq {
                         ns_id: target_ns,
                         user_id: req_identity.user_id,
-                        client_node: conn.producer_id,
+                        producer_id: conn.producer_id,
                         target: ConnStreamTarget {
                             conn_id: conn.session_id,
                             stream_id: hdr.stream_id,

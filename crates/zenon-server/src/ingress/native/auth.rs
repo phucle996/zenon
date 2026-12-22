@@ -3,7 +3,7 @@ use zenon_identity::{
     SCRAM_MECHANISM, ScramCredentials, ScramServer, SessionIdentityCache, UserId,
     verify_password_direct,
 };
-use zenon_stream::ClientNodeId;
+use zenon_stream::ProducerId;
 use zenon_tls::ClientAuthMode;
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
@@ -60,7 +60,7 @@ pub(super) fn handle_hello(
         Some(req.ns_name.trim().to_owned())
     };
     if !req.producer_id.trim().is_empty() {
-        match ClientNodeId::new(req.producer_id.trim()) {
+        match ProducerId::new(req.producer_id.trim()) {
             Ok(pid) => conn.producer_id = pid,
             Err(e) => {
                 conn.closing = true;
