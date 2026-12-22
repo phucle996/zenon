@@ -232,6 +232,7 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
                 endpoint: sink_addr.to_string(),
                 topic: "zenon.alpha.orders".into(),
                 outbound_only: true,
+                ..StreamSinkConfig::default()
             }],
         },
         ..ServerConfig::default()
@@ -532,9 +533,233 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
     let sink_payload = sink_handle.join().unwrap();
     assert!(
         sink_payload.contains("PUB zenon.alpha.orders")
-            && sink_payload.contains("\"producer\":\"pod-a-1\""),
+            && sink_payload.contains("\"producer\":\"pod-a-1\"")
+            && sink_payload.contains("\"op\":\"insert\"")
+            && sink_payload.contains("\"before\":null")
+            && sink_payload.contains("\"after\":{\"id\":1,\"amt\":500}"),
         "sink received: {sink_payload}"
     );
 
     server.shutdown();
+}
+
+#[test]
+fn cdc_wal_ring_before_after_and_ack() {
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zenon_wal::WalRingBroker;
+
+    let hook_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let stop_hook = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_hook);
+
+    let hook_handle = std::thread::spawn(move || {
+        hook_listener.set_nonblocking(true).unwrap();
+        let mut bodies: Vec<String> = Vec::new();
+        let mut rejected_once = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !stop_flag.load(Ordering::Acquire) {
+            let Ok((mut s, _)) = hook_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while Instant::now() < deadline && !stop_flag.load(Ordering::Acquire) {
+                match s.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                            let content_len = hdr_str
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("Content-Length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            let total = hdr_end + 4 + content_len;
+                            if buf.len() < total {
+                                break;
+                            }
+                            let body =
+                                String::from_utf8_lossy(&buf[hdr_end + 4..total]).into_owned();
+                            buf.drain(..total);
+                            if !rejected_once {
+                                rejected_once = true;
+                                let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                break;
+                            }
+                            bodies.push(body);
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+                        }
+                        if bodies.len() >= 3 {
+                            return bodies;
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        if bodies.len() >= 3 {
+                            return bodies;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if bodies.len() >= 3 {
+                break;
+            }
+        }
+        bodies
+    });
+
+    let dir = temp_data_dir("cdc_before_after");
+    let ckpt_path = dir.join("wal_readers.ckpt");
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir,
+        cores: 1,
+        auth: AuthMode::Identity {
+            root_password: "root_secret".into(),
+        },
+        wal_config: test_wal_config(),
+        node_id: NodeId(1),
+        seal_threshold: 1_000_000,
+        shadow_interval: Duration::from_secs(60),
+        stream: StreamConfig {
+            enabled: true,
+            replay_max_events_per_ns: 256,
+            resume_ttl_ms: 30_000,
+            coalesce_interval_ms: 5,
+            sinks: vec![StreamSinkConfig {
+                name: "alpha-hook".into(),
+                kind: "webhook".into(),
+                ns_id: 0,
+                namespace: "ns_alpha".into(),
+                endpoint: hook_addr.to_string(),
+                topic: "/cdc".into(),
+                outbound_only: true,
+                max_lag_entries: 1024,
+                ack_protocol: true,
+            }],
+        },
+        ..ServerConfig::default()
+    };
+
+    let server = ZenonServer::start(cfg).expect("server start");
+    let addr = server.listen_addr();
+
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
+    assert!(
+        root.query(
+            "CREATE ROLE r_a LEVEL 10 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE"
+        )
+        .is_ok()
+    );
+    assert!(root.query("CREATE USER ua PASSWORD 'pa' ROLE r_a").is_ok());
+    assert!(root.query("CREATE NAMESPACE ns_alpha OWNER ua").is_ok());
+    root.close();
+
+    let mut alpha = RawStreamClient::connect_scram(addr, "ua", "pa", "ns_alpha", "cdc-app-1");
+    let ns_a = alpha.ns_id;
+    alpha.send(
+        1,
+        ns_a,
+        0,
+        NativeOp::Query,
+        NativeFlags::EOS,
+        b"CREATE TABLE items (id BIGINT PRIMARY KEY, amt BIGINT)",
+    );
+    assert_eq!(alpha.recv_non_hint().0.op, NativeOp::OkAck as u8);
+
+    alpha.send(
+        2,
+        ns_a,
+        0,
+        NativeOp::Query,
+        NativeFlags::EOS,
+        b"INSERT INTO items (id, amt) VALUES (1, 100)",
+    );
+    assert_eq!(alpha.recv_non_hint().0.op, NativeOp::OkAck as u8);
+
+    alpha.send(3, ns_a, 0, NativeOp::BeginTx, NativeFlags::EOS, &[]);
+    let tx_rb = alpha.recv_non_hint().0.tx_id;
+    alpha.send(
+        3,
+        ns_a,
+        tx_rb,
+        NativeOp::Query,
+        NativeFlags::EOS,
+        b"INSERT INTO items (id, amt) VALUES (999, 999)",
+    );
+    assert_eq!(alpha.recv_non_hint().0.op, NativeOp::OkAck as u8);
+    alpha.send(3, ns_a, tx_rb, NativeOp::RollbackTx, NativeFlags::EOS, &[]);
+    assert_eq!(alpha.recv_non_hint().0.op, NativeOp::OkAck as u8);
+
+    alpha.send(4, ns_a, 0, NativeOp::BeginTx, NativeFlags::EOS, &[]);
+    let tx_cm = alpha.recv_non_hint().0.tx_id;
+    alpha.send(
+        4,
+        ns_a,
+        tx_cm,
+        NativeOp::Query,
+        NativeFlags::EOS,
+        b"UPDATE items SET amt = 250 WHERE id = 1",
+    );
+    assert_eq!(alpha.recv_non_hint().0.op, NativeOp::OkAck as u8);
+    alpha.send(
+        4,
+        ns_a,
+        tx_cm,
+        NativeOp::Query,
+        NativeFlags::EOS,
+        b"DELETE FROM items WHERE id = 1",
+    );
+    assert_eq!(alpha.recv_non_hint().0.op, NativeOp::OkAck as u8);
+    alpha.send(4, ns_a, tx_cm, NativeOp::CommitTx, NativeFlags::EOS, &[]);
+    assert_eq!(alpha.recv_non_hint().0.op, NativeOp::OkAck as u8);
+    drop(alpha);
+
+    let bodies = hook_handle.join().unwrap();
+    stop_hook.store(true, Ordering::Release);
+    server.shutdown();
+
+    assert_eq!(bodies.len(), 3, "expected 3 CDC events, got: {bodies:?}");
+    assert!(
+        bodies[0].contains("\"table_name\":\"items\"")
+            && bodies[0].contains("\"producer\":\"cdc-app-1\"")
+            && bodies[0].contains("\"op\":\"insert\"")
+            && bodies[0].contains("\"before\":null")
+            && bodies[0].contains("\"after\":{\"id\":1,\"amt\":100}"),
+        "event 0: {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains("\"op\":\"update\"")
+            && bodies[1].contains("\"before\":{\"id\":1,\"amt\":100}")
+            && bodies[1].contains("\"after\":{\"id\":1,\"amt\":250}"),
+        "event 1: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[2].contains("\"op\":\"delete\"")
+            && bodies[2].contains("\"before\":{\"id\":1,\"amt\":250}")
+            && bodies[2].contains("\"after\":null"),
+        "event 2: {}",
+        bodies[2]
+    );
+
+    let saved = WalRingBroker::load_checkpoints(&ckpt_path).unwrap();
+    assert!(
+        saved
+            .iter()
+            .any(|c| c.name == "cdc:alpha-hook" && c.acked_lsn >= 3),
+        "saved checkpoints: {saved:?}"
+    );
 }

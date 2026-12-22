@@ -24,9 +24,10 @@ use super::pax_scan::{
     PageSelResult, extract_key_bytes, pax_page_live_sel, pax_page_to_batch_direct,
 };
 use super::{
-    DeferredExecOutcome, SqlClusterKind, ZenonEngine, ZenonScanCursor, estimate_row_ram,
-    strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
+    DeferredExecOutcome, PendingRowChange, SqlClusterKind, ZenonEngine, ZenonScanCursor,
+    estimate_row_ram, strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
 };
+use zenon_wal::WalChangeOp;
 
 impl<E: StorageEnv> ZenonEngine<E> {
     pub(crate) fn flush_wal_group_commit(&mut self) -> Result<()> {
@@ -226,18 +227,16 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
     ) -> Result<DeferredExecOutcome> {
         let trimmed = strip_trailing_semis(sql);
         if trimmed.is_empty() {
-            return Ok(DeferredExecOutcome {
-                result: ExecResult {
+            return Ok(DeferredExecOutcome::clean(
+                ExecResult {
                     columns: Vec::new(),
                     rows: Vec::new(),
                     rows_affected: 0,
                     command_tag: String::new(),
                     batches_yielded: 0,
                 },
-                wal_dirty: false,
-                full_snapshot_rebuild: false,
-                dirty_keys: Vec::new(),
-            });
+                false,
+            ));
         }
 
         self.queries_executed += 1;
@@ -245,12 +244,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         if let Some(probe_res) =
             try_probe_query_common(trimmed, *conn_tx, self.tx_mgr.hlc().current())
         {
-            return Ok(DeferredExecOutcome {
-                result: probe_res,
-                wal_dirty: false,
-                full_snapshot_rebuild: false,
-                dirty_keys: Vec::new(),
-            });
+            return Ok(DeferredExecOutcome::clean(probe_res, false));
         }
 
         let reactivated = if !ns_id.is_system() {
@@ -266,32 +260,23 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         {
             match parse_sql(trimmed) {
                 Ok(Statement::ShowTables) => {
-                    return Ok(DeferredExecOutcome {
-                        result: self.exec_show_tables_catalog(ns_id),
-                        wal_dirty: false,
-                        full_snapshot_rebuild: reactivated,
-                        dirty_keys: Vec::new(),
-                    });
+                    return Ok(DeferredExecOutcome::clean(
+                        self.exec_show_tables_catalog(ns_id),
+                        reactivated,
+                    ));
                 }
                 Ok(Statement::DescribeTable { name }) => {
-                    return Ok(DeferredExecOutcome {
-                        result: self.exec_describe_table_catalog(ns_id, &name)?,
-                        wal_dirty: false,
-                        full_snapshot_rebuild: reactivated,
-                        dirty_keys: Vec::new(),
-                    });
+                    return Ok(DeferredExecOutcome::clean(
+                        self.exec_describe_table_catalog(ns_id, &name)?,
+                        reactivated,
+                    ));
                 }
                 _ => {}
             }
         }
 
         if let Some(rollup_res) = self.try_select_rollup(ns_id, trimmed) {
-            return Ok(DeferredExecOutcome {
-                result: rollup_res?,
-                wal_dirty: false,
-                full_snapshot_rebuild: reactivated,
-                dirty_keys: Vec::new(),
-            });
+            return Ok(DeferredExecOutcome::clean(rollup_res?, reactivated));
         }
 
         let view = NsCatalogView {
@@ -302,12 +287,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             Ok(c) => c,
             Err(e) => {
                 if let Some(set_res) = try_lenient_set_map(&mut self.session_vars, trimmed) {
-                    return Ok(DeferredExecOutcome {
-                        result: set_res,
-                        wal_dirty: false,
-                        full_snapshot_rebuild: reactivated,
-                        dirty_keys: Vec::new(),
-                    });
+                    return Ok(DeferredExecOutcome::clean(set_res, reactivated));
                 }
                 return Err(e);
             }
@@ -336,25 +316,25 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     if conn_tx.is_none() {
                         *conn_tx = Some(self.tx_mgr.begin_tx());
                     }
-                    Ok(DeferredExecOutcome {
-                        result: ExecResult {
+                    Ok(DeferredExecOutcome::clean(
+                        ExecResult {
                             columns: Vec::new(),
                             rows: Vec::new(),
                             rows_affected: 0,
                             command_tag: "BEGIN".into(),
                             batches_yielded: 0,
                         },
-                        wal_dirty: false,
-                        full_snapshot_rebuild: false,
-                        dirty_keys: Vec::new(),
-                    })
+                        false,
+                    ))
                 }
                 TxControlPlan::Commit => {
                     let mut wal_dirty = false;
                     let mut dirty_keys = Vec::new();
+                    let mut committed_changes = Vec::new();
                     if let Some(tx_id) = conn_tx.take() {
                         self.tx_dirty_tables.remove(&tx_id);
                         dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
+                        committed_changes = self.tx_row_changes.remove(&tx_id).unwrap_or_default();
                         let use_part = self.tx_use_partitioned_wal.remove(&tx_id);
                         if use_part && !dirty_keys.is_empty() && self.wal_cluster.is_some() {
                             let mut cluster = self.wal_cluster.take().unwrap();
@@ -384,53 +364,46 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         wal_dirty,
                         full_snapshot_rebuild: false,
                         dirty_keys,
+                        committed_changes,
                     })
                 }
                 TxControlPlan::Rollback => {
                     if let Some(tx_id) = conn_tx.take() {
                         self.tx_dirty_tables.remove(&tx_id);
                         self.tx_dirty_keys.remove(&tx_id);
+                        self.tx_row_changes.remove(&tx_id);
                         self.tx_use_partitioned_wal.remove(&tx_id);
                         let _ = self.tx_mgr.abort_tx(tx_id);
                     }
-                    Ok(DeferredExecOutcome {
-                        result: ExecResult {
+                    Ok(DeferredExecOutcome::clean(
+                        ExecResult {
                             columns: Vec::new(),
                             rows: Vec::new(),
                             rows_affected: 0,
                             command_tag: "ROLLBACK".into(),
                             batches_yielded: 0,
                         },
-                        wal_dirty: false,
-                        full_snapshot_rebuild: false,
-                        dirty_keys: Vec::new(),
-                    })
+                        false,
+                    ))
                 }
                 _ => {
                     let r = self.exec_tx(tx_ctrl)?;
                     let count = r.rows.len() as u64;
-                    Ok(DeferredExecOutcome {
-                        result: ExecResult {
+                    Ok(DeferredExecOutcome::clean(
+                        ExecResult {
                             columns: r.columns,
                             rows: r.rows,
                             rows_affected: count,
                             command_tag: r.command_tag,
                             batches_yielded: 0,
                         },
-                        wal_dirty: false,
-                        full_snapshot_rebuild: false,
-                        dirty_keys: Vec::new(),
-                    })
+                        false,
+                    ))
                 }
             },
             PhysicalPlan::Ddl(_) => {
                 let result = execute_plan(self, &compiled.plan, params)?;
-                Ok(DeferredExecOutcome {
-                    result,
-                    wal_dirty: false,
-                    full_snapshot_rebuild: true,
-                    dirty_keys: Vec::new(),
-                })
+                Ok(DeferredExecOutcome::clean(result, true))
             }
             _ => {
                 let (tx_id, auto_commit) = match *conn_tx {
@@ -463,6 +436,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                 if auto_commit {
                     self.tx_dirty_tables.remove(&tx_id);
                     let dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
+                    let committed_changes = self.tx_row_changes.remove(&tx_id).unwrap_or_default();
                     let use_part = self.tx_use_partitioned_wal.remove(&tx_id)
                         || matches!(compiled.plan, PhysicalPlan::WriteCtePipeline(_));
                     match exec_res {
@@ -493,6 +467,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                                 wal_dirty,
                                 full_snapshot_rebuild: false,
                                 dirty_keys,
+                                committed_changes,
                             })
                         }
                         Err(e) => {
@@ -508,17 +483,13 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             {
                                 self.tx_use_partitioned_wal.insert(tx_id);
                             }
-                            Ok(DeferredExecOutcome {
-                                result,
-                                wal_dirty: false,
-                                full_snapshot_rebuild: false,
-                                dirty_keys: Vec::new(),
-                            })
+                            Ok(DeferredExecOutcome::clean(result, false))
                         }
                         Err(e) => {
                             if matches!(compiled.plan, PhysicalPlan::WriteCtePipeline(_)) {
                                 self.tx_dirty_tables.remove(&tx_id);
                                 self.tx_dirty_keys.remove(&tx_id);
+                                self.tx_row_changes.remove(&tx_id);
                                 self.tx_use_partitioned_wal.remove(&tx_id);
                                 let _ = self.tx_mgr.abort_tx(tx_id);
                                 *conn_tx = None;
@@ -681,10 +652,32 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             r
         };
 
+        let capture_changes = self.should_capture_wal_changes();
+        let mut staged_changes: Vec<PendingRowChange> = if capture_changes {
+            Vec::with_capacity(eval_rows.len())
+        } else {
+            Vec::new()
+        };
         let mut row_slots: Vec<Option<Vec<Value>>> = eval_rows.into_iter().map(Some).collect();
         for shard_rows in encoded_shards {
             for (row_idx, part_bytes, pk_bytes, tuple_bytes) in shard_rows {
                 let row = row_slots[row_idx].take().unwrap();
+                if capture_changes {
+                    let bucket_id = if pk_bytes.is_empty() {
+                        BucketId(0)
+                    } else {
+                        BucketId(hash_partition_bucket(&pk_bytes, 16).0)
+                    };
+                    staged_changes.push(PendingRowChange {
+                        ns_id: schema.tenant_id,
+                        table_id,
+                        bucket_id,
+                        op: WalChangeOp::Insert,
+                        pk: pk_bytes.clone(),
+                        before: None,
+                        after: Some(tuple_bytes.clone()),
+                    });
+                }
                 preencoded.push(PreEncodedPutRow {
                     part_bytes,
                     pk_bytes,
@@ -711,6 +704,9 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         self.add_ns_ram_usage(schema.tenant_id, total_ram);
         for pk_bytes in encoded_pks {
             self.mark_tx_dirty(tx_id, table_id, pk_bytes);
+        }
+        for ch in staged_changes {
+            self.record_tx_change(tx_id, ch);
         }
         self.tx_use_partitioned_wal.insert(tx_id);
         self.parallel_batch_writes += 1;
@@ -995,6 +991,28 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 self.add_ns_ram_usage(schema.tenant_id, row_ram);
                 let mut pk_bytes = Vec::with_capacity(32);
                 encode_key_into(&pk_vals, &mut pk_bytes);
+                if self.should_capture_wal_changes() {
+                    let mut after = Vec::with_capacity(64);
+                    if encode_tuple_into(&schema, &row, &mut after).is_ok() {
+                        let bucket_id = if pk_bytes.is_empty() {
+                            BucketId(0)
+                        } else {
+                            BucketId(hash_partition_bucket(&pk_bytes, 16).0)
+                        };
+                        self.record_tx_change(
+                            tx_id,
+                            PendingRowChange {
+                                ns_id: schema.tenant_id,
+                                table_id,
+                                bucket_id,
+                                op: WalChangeOp::Insert,
+                                pk: pk_bytes.clone(),
+                                before: None,
+                                after: Some(after),
+                            },
+                        );
+                    }
+                }
                 self.mark_tx_dirty(tx_id, table_id, pk_bytes);
                 Ok(InsertOutcome::Inserted(row))
             }
@@ -1042,7 +1060,8 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         let schema = self
             .catalog
             .table_by_id(table_id)
-            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?
+            .clone();
         let ns_id = schema.tenant_id;
         let pk_cols = schema.layout.pk_cols.clone();
         let bigserial_cols: Vec<u16> = schema
@@ -1055,15 +1074,30 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         let row_ram = estimate_row_ram(&new_row);
         self.check_ns_write_quota(ns_id, row_ram)?;
 
+        let capture_changes = self.should_capture_wal_changes();
+        let before_bytes = if capture_changes {
+            self.tx_mgr
+                .tx_get(tx_id, table_id, old_pk)?
+                .and_then(|old_row| {
+                    let mut buf = Vec::with_capacity(64);
+                    encode_tuple_into(&schema, &old_row, &mut buf)
+                        .ok()
+                        .map(|()| buf)
+                })
+        } else {
+            None
+        };
+
         let new_pk: Vec<Value> = pk_cols
             .iter()
             .map(|&c| new_row[c as usize].clone())
             .collect();
+        let mut old_pk_bytes = Vec::new();
         if new_pk != old_pk {
             self.tx_mgr.tx_delete(tx_id, table_id, old_pk)?;
-            let mut old_pk_bytes = Vec::with_capacity(32);
+            old_pk_bytes.reserve(32);
             encode_key_into(old_pk, &mut old_pk_bytes);
-            self.mark_tx_dirty(tx_id, table_id, old_pk_bytes);
+            self.mark_tx_dirty(tx_id, table_id, old_pk_bytes.clone());
         }
         self.tx_mgr.tx_put(tx_id, table_id, new_row.clone())?;
         for col_idx in bigserial_cols {
@@ -1074,6 +1108,66 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         self.add_ns_ram_usage(ns_id, row_ram);
         let mut new_pk_bytes = Vec::with_capacity(32);
         encode_key_into(&new_pk, &mut new_pk_bytes);
+        if capture_changes {
+            let mut after = Vec::with_capacity(64);
+            let after_opt = encode_tuple_into(&schema, &new_row, &mut after)
+                .ok()
+                .map(|()| after);
+            if new_pk != old_pk {
+                let old_bucket = if old_pk_bytes.is_empty() {
+                    BucketId(0)
+                } else {
+                    BucketId(hash_partition_bucket(&old_pk_bytes, 16).0)
+                };
+                self.record_tx_change(
+                    tx_id,
+                    PendingRowChange {
+                        ns_id,
+                        table_id,
+                        bucket_id: old_bucket,
+                        op: WalChangeOp::Delete,
+                        pk: old_pk_bytes,
+                        before: before_bytes,
+                        after: None,
+                    },
+                );
+                let new_bucket = if new_pk_bytes.is_empty() {
+                    BucketId(0)
+                } else {
+                    BucketId(hash_partition_bucket(&new_pk_bytes, 16).0)
+                };
+                self.record_tx_change(
+                    tx_id,
+                    PendingRowChange {
+                        ns_id,
+                        table_id,
+                        bucket_id: new_bucket,
+                        op: WalChangeOp::Insert,
+                        pk: new_pk_bytes.clone(),
+                        before: None,
+                        after: after_opt,
+                    },
+                );
+            } else {
+                let bucket_id = if new_pk_bytes.is_empty() {
+                    BucketId(0)
+                } else {
+                    BucketId(hash_partition_bucket(&new_pk_bytes, 16).0)
+                };
+                self.record_tx_change(
+                    tx_id,
+                    PendingRowChange {
+                        ns_id,
+                        table_id,
+                        bucket_id,
+                        op: WalChangeOp::Update,
+                        pk: new_pk_bytes.clone(),
+                        before: before_bytes,
+                        after: after_opt,
+                    },
+                );
+            }
+        }
         self.mark_tx_dirty(tx_id, table_id, new_pk_bytes);
         Ok(new_row)
     }
@@ -1082,16 +1176,52 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         let tx_id = self
             .active_tx
             .ok_or_else(|| ZenonError::InvalidArg("no active tx for delete_row".into()))?;
-        let ns_id = self
-            .catalog
-            .table_by_id(table_id)
+        let schema_opt = self.catalog.table_by_id(table_id).cloned();
+        let ns_id = schema_opt
+            .as_ref()
             .map(|s| s.tenant_id)
             .unwrap_or(self.active_ns);
+        let capture_changes = self.should_capture_wal_changes();
+        let before_bytes = if capture_changes {
+            schema_opt.as_ref().and_then(|schema| {
+                self.tx_mgr
+                    .tx_get(tx_id, table_id, pk)
+                    .ok()
+                    .flatten()
+                    .and_then(|old_row| {
+                        let mut buf = Vec::with_capacity(64);
+                        encode_tuple_into(schema, &old_row, &mut buf)
+                            .ok()
+                            .map(|()| buf)
+                    })
+            })
+        } else {
+            None
+        };
         let deleted = self.tx_mgr.tx_delete(tx_id, table_id, pk)?;
         if deleted {
             self.sub_ns_ram_usage(ns_id, 64);
             let mut pk_bytes = Vec::with_capacity(32);
             encode_key_into(pk, &mut pk_bytes);
+            if capture_changes {
+                let bucket_id = if pk_bytes.is_empty() {
+                    BucketId(0)
+                } else {
+                    BucketId(hash_partition_bucket(&pk_bytes, 16).0)
+                };
+                self.record_tx_change(
+                    tx_id,
+                    PendingRowChange {
+                        ns_id,
+                        table_id,
+                        bucket_id,
+                        op: WalChangeOp::Delete,
+                        pk: pk_bytes.clone(),
+                        before: before_bytes,
+                        after: None,
+                    },
+                );
+            }
             self.mark_tx_dirty(tx_id, table_id, pk_bytes);
         }
         Ok(deleted)

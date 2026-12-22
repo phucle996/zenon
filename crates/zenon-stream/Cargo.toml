@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 zenon-core = { workspace = true }
 zenon-identity = { workspace = true }
+zenon-wal = { workspace = true }

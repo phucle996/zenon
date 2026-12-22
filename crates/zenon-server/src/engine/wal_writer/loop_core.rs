@@ -13,9 +13,11 @@ use zenon_core::{
 };
 use zenon_identity::IdentityEngine;
 use zenon_pool::ZenonPoolManager;
-use zenon_stream::{CommitTapEvent, CommitTapProducer};
 use zenon_topology::{TopologyMode, TopologyWatch};
-use zenon_wal::{LinuxIoUringEnv, LinuxPosixEnv, TX_FLAG_ABORTED, TX_FLAG_DURABLE};
+use zenon_wal::{
+    LinuxIoUringEnv, LinuxPosixEnv, TX_FLAG_ABORTED, TX_FLAG_DURABLE, WalChangeRecord,
+    WalRingBroker,
+};
 
 use crate::config::ServerConfig;
 use crate::engine::{EngineOpenOptions, ReadSnapshot, WorkerReadMetrics, ZenonEngine};
@@ -62,7 +64,7 @@ pub(crate) struct WriterCoreArgs {
     pub(crate) pitr_archive_gaps: Arc<AtomicU64>,
     pub(crate) backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
     pub(crate) backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
-    pub(crate) commit_tap: CommitTapProducer,
+    pub(crate) wal_broker: Arc<WalRingBroker>,
     pub(crate) ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
 }
 
@@ -118,7 +120,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         pitr_archive_gaps,
         backup_profiles,
         backup_profiles_redacted,
-        commit_tap,
+        wal_broker,
         ready_tx,
     } = args;
     let mut engine = match ZenonEngine::open_with_wal_cluster(
@@ -139,6 +141,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             return;
         }
     };
+    engine.set_wal_broker(Arc::clone(&wal_broker));
 
     let mut cluster = if cfg.topology_mode != TopologyMode::Standalone {
         match ClusterRuntime::open(
@@ -177,8 +180,8 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
     let mut pending_replies: Vec<PendingReply> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
     let mut batch_dirty_keys: Vec<(TableId, Vec<u8>)> = Vec::with_capacity(256);
-    let mut batch_tap_events: Vec<CommitTapEvent> = Vec::with_capacity(256);
-    let mut tap_lsn_seq = engine.wal_checkpoint_lsn().0;
+    let mut batch_wal_changes: Vec<WalChangeRecord> = Vec::with_capacity(256);
+    let mut wal_lsn_seq = engine.wal_checkpoint_lsn().0;
     let mut notify_workers = vec![false; worker_count];
     let mut pending_proposals: VecDeque<PendingProposal> = VecDeque::new();
     let mut pending_meta_proposals: Vec<PendingMetaProposal> = Vec::new();
@@ -323,6 +326,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                     &mut pending_proposals,
                     &mut pending_replies,
                     &mut batch_dirty_keys,
+                    &mut batch_wal_changes,
                 );
                 let mut snap = SnapshotSlot {
                     current: &mut current_snap,
@@ -337,9 +341,9 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                     wal_dirty,
                     full_snapshot_rebuild,
                     dirty_keys: &batch_dirty_keys,
-                    tap_events: &mut batch_tap_events,
-                    commit_tap: &commit_tap,
-                    tap_lsn_seq: &mut tap_lsn_seq,
+                    wal_changes: &mut batch_wal_changes,
+                    wal_broker: &wal_broker,
+                    wal_lsn_seq: &mut wal_lsn_seq,
                     snap: &mut snap,
                     logistics: LogisticsHandle {
                         tx: &logistics_tx,
@@ -391,7 +395,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 batch: &mut batch,
                 pending_replies: &mut pending_replies,
                 dirty_keys: &mut batch_dirty_keys,
-                tap_events: &mut batch_tap_events,
+                wal_changes: &mut batch_wal_changes,
             };
             let (wal_dirty, full_snapshot_rebuild) =
                 apply_standalone_batch(&mut engine, &svc, &mut bufs);
@@ -408,9 +412,9 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 wal_dirty,
                 full_snapshot_rebuild,
                 dirty_keys: &batch_dirty_keys,
-                tap_events: &mut batch_tap_events,
-                commit_tap: &commit_tap,
-                tap_lsn_seq: &mut tap_lsn_seq,
+                wal_changes: &mut batch_wal_changes,
+                wal_broker: &wal_broker,
+                wal_lsn_seq: &mut wal_lsn_seq,
                 snap: &mut snap,
                 logistics: LogisticsHandle {
                     tx: &logistics_tx,
@@ -443,9 +447,9 @@ struct FlushCtx<'a> {
     wal_dirty: bool,
     full_snapshot_rebuild: bool,
     dirty_keys: &'a [(TableId, Vec<u8>)],
-    tap_events: &'a mut Vec<CommitTapEvent>,
-    commit_tap: &'a CommitTapProducer,
-    tap_lsn_seq: &'a mut u64,
+    wal_changes: &'a mut Vec<WalChangeRecord>,
+    wal_broker: &'a WalRingBroker,
+    wal_lsn_seq: &'a mut u64,
     snap: &'a mut SnapshotSlot<'a>,
     logistics: LogisticsHandle<'a>,
     last_preconvert_path: &'a mut Option<PathBuf>,
@@ -457,9 +461,9 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
     let wal_dirty = ctx.wal_dirty;
     let full_snapshot_rebuild = ctx.full_snapshot_rebuild;
     let batch_dirty_keys = ctx.dirty_keys;
-    let tap_events = &mut *ctx.tap_events;
-    let commit_tap = ctx.commit_tap;
-    let tap_lsn_seq = &mut *ctx.tap_lsn_seq;
+    let wal_changes = &mut *ctx.wal_changes;
+    let wal_broker = ctx.wal_broker;
+    let wal_lsn_seq = &mut *ctx.wal_lsn_seq;
     let current_snap = &mut *ctx.snap.current;
     let read_snapshot = ctx.snap.published;
     let logistics_tx = ctx.logistics.tx;
@@ -500,23 +504,18 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
         }
     }
 
-    if wal_committed_ok && !tap_events.is_empty() {
+    if wal_committed_ok && !wal_changes.is_empty() {
         let now_ns = CoreClock::now_ns();
         let base_lsn = engine.wal_checkpoint_lsn().0;
-        let mut pushed_any = false;
-        for mut ev in tap_events.drain(..) {
-            *tap_lsn_seq = (*tap_lsn_seq).max(base_lsn).saturating_add(1);
-            ev.lsn = Lsn(*tap_lsn_seq);
-            ev.hlc_ts = now_ns;
-            if commit_tap.try_publish(ev) {
-                pushed_any = true;
-            }
+        for rec in wal_changes.iter_mut() {
+            *wal_lsn_seq = (*wal_lsn_seq).max(base_lsn).saturating_add(1);
+            rec.lsn = Lsn(*wal_lsn_seq);
+            rec.hlc_ts = now_ns;
         }
-        if pushed_any {
-            logistics_wake.signal();
-        }
+        wal_broker.publish_batch(wal_changes.drain(..));
+        logistics_wake.signal();
     } else {
-        tap_events.clear();
+        wal_changes.clear();
     }
 
     if full_snapshot_rebuild {

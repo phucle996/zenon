@@ -1,4 +1,5 @@
 pub mod barrier;
+pub mod broker;
 pub mod cluster;
 pub mod io_ring;
 pub mod recovery;
@@ -7,6 +8,10 @@ pub mod sector;
 use zenon_core::SECTOR_SIZE;
 
 pub use barrier::{InOrderCommitBarrier, PendingTxHandle, RingSlotPool, RingWalSlotState};
+pub use broker::{
+    MAX_WAL_READERS, SavedWalReaderCheckpoint, WalChangeOp, WalChangeRecord, WalPollOutcome,
+    WalReaderId, WalReaderKind, WalReaderPolicy, WalReaderSpec, WalRingBroker,
+};
 pub use cluster::{
     PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE, PART_WAL_TAG_SINGLE,
     PartitionedWalCluster, PreparedMultiShardBatch, RecoveredPartitionedRecord, ShardWriteItem,

@@ -12,17 +12,18 @@ pub use linux_io::{BlockIoPath, LinuxCoreRing, LinuxIoUringEnv, LinuxKernelEnv, 
 pub use ring as ring_wal;
 pub use ring::{
     CHUNK_FLAG_CONT, CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES,
-    PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE, PART_WAL_TAG_SINGLE,
-    PartitionedWalCluster, PendingTxHandle, PerCoreRingWal, PerCoreRingWalConfig,
-    PreparedMultiShardBatch, RING_FIXED_SLOTS, RING_SECTOR_HEADER_SIZE, RING_SECTOR_MAGIC,
-    RING_SECTOR_PAYLOAD_CAP, RING_SLOT_BUF_BYTES, RecoveredCoreWal, RecoveredPartitionedRecord,
-    RecoveredSlot, RingRecordKind, RingSlotPool, RingWalSlotState, SEC_FLAG_BATCH_END,
-    SEC_FLAG_BATCH_START, SEC_FLAG_HAS_CHUNK, SEC_FLAG_HAS_TRUNCATE, ShardWriteItem,
-    TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits, batch_encoded_sectors,
-    encode_batch_into_sectors, encode_oversized_as_chunks, nt_sfence,
-    recover_multi_core_hlc_ordered, recover_partitioned_hlc, recover_ring_slot_bytes,
-    recover_ring_slots, recover_ring_wal_dir, recover_ring_wal_multi_core, stream_sector_nt,
-    stream_sector_regular,
+    MAX_WAL_READERS, PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE,
+    PART_WAL_TAG_SINGLE, PartitionedWalCluster, PendingTxHandle, PerCoreRingWal,
+    PerCoreRingWalConfig, PreparedMultiShardBatch, RING_FIXED_SLOTS, RING_SECTOR_HEADER_SIZE,
+    RING_SECTOR_MAGIC, RING_SECTOR_PAYLOAD_CAP, RING_SLOT_BUF_BYTES, RecoveredCoreWal,
+    RecoveredPartitionedRecord, RecoveredSlot, RingRecordKind, RingSlotPool, RingWalSlotState,
+    SEC_FLAG_BATCH_END, SEC_FLAG_BATCH_START, SEC_FLAG_HAS_CHUNK, SEC_FLAG_HAS_TRUNCATE,
+    SavedWalReaderCheckpoint, ShardWriteItem, TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits,
+    WalChangeOp, WalChangeRecord, WalPollOutcome, WalReaderId, WalReaderKind, WalReaderPolicy,
+    WalReaderSpec, WalRingBroker, batch_encoded_sectors, encode_batch_into_sectors,
+    encode_oversized_as_chunks, nt_sfence, recover_multi_core_hlc_ordered, recover_partitioned_hlc,
+    recover_ring_slot_bytes, recover_ring_slots, recover_ring_wal_dir, recover_ring_wal_multi_core,
+    stream_sector_nt, stream_sector_regular,
 };
 pub use wal::{CoreWal, WalConfig, WalLocation};
 
@@ -221,5 +222,110 @@ mod tests {
 
         let _ = wal2.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_ring_broker_pins() {
+        use zenon_core::{BucketId, NamespaceId, TableId};
+
+        let broker = WalRingBroker::new(64, 0);
+        let crit = broker
+            .register_reader(WalReaderSpec {
+                name: "replica-1".into(),
+                kind: WalReaderKind::Replication,
+                policy: WalReaderPolicy::Critical,
+                ns_filter: None,
+                start_after_lsn: 0,
+                durable: true,
+            })
+            .unwrap();
+        let cdc_ns2 = broker
+            .register_reader(WalReaderSpec {
+                name: "cdc:ns2".into(),
+                kind: WalReaderKind::CdcSink,
+                policy: WalReaderPolicy::Evictable {
+                    max_lag_entries: 16,
+                },
+                ns_filter: Some(NamespaceId(2)),
+                start_after_lsn: 0,
+                durable: true,
+            })
+            .unwrap();
+
+        let make_rec = |lsn: u64, ns: u32, op: WalChangeOp| {
+            let mut r = WalChangeRecord {
+                lsn: Lsn(lsn),
+                hlc_ts: lsn * 100,
+                ns_id: NamespaceId(ns),
+                table_id: TableId(7),
+                bucket_id: BucketId(1),
+                op,
+                producer_len: 0,
+                producer: [0u8; 32],
+                pk: lsn.to_le_bytes().to_vec(),
+                before: (op != WalChangeOp::Insert).then(|| vec![0xAA]),
+                after: (op != WalChangeOp::Delete).then(|| vec![0xBB]),
+            };
+            r.set_producer(b"api-1");
+            r
+        };
+
+        broker.publish_batch([
+            make_rec(1, 2, WalChangeOp::Insert),
+            make_rec(2, 3, WalChangeOp::Update),
+            make_rec(3, 2, WalChangeOp::Delete),
+        ]);
+        assert_eq!(broker.pin_mask_for_lsn(3), crit.bit() | cdc_ns2.bit());
+        assert_eq!(broker.reclaimable_lsn(10), 0);
+
+        let mut pool = RingSlotPool::new(4).unwrap();
+        pool.record_active_progress(1, 3);
+        let _ = pool.acquire_next_slot().unwrap();
+        assert_eq!(
+            pool.reclaim_with_pins(10, |lsn| broker.pin_mask_for_lsn(lsn)),
+            0
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            broker.poll_batch(cdc_ns2, 16, &mut out),
+            WalPollOutcome::Records {
+                count: 2,
+                last_lsn: 3
+            }
+        );
+        assert_eq!(out[0].op, WalChangeOp::Insert);
+        assert_eq!(out[0].before, None);
+        assert_eq!(out[0].after.as_deref(), Some(&[0xBB][..]));
+        assert_eq!(out[1].op, WalChangeOp::Delete);
+        assert_eq!(out[1].before.as_deref(), Some(&[0xAA][..]));
+        assert_eq!(out[1].after, None);
+        broker.ack(cdc_ns2, 3);
+        assert_eq!(broker.pin_mask_for_lsn(3), crit.bit());
+
+        broker.ack(crit, 3);
+        assert_eq!(broker.pin_mask_for_lsn(3), 0);
+        assert_eq!(
+            pool.reclaim_with_pins(10, |lsn| broker.pin_mask_for_lsn(lsn)),
+            1
+        );
+
+        broker.publish_batch((4..=40).map(|i| make_rec(i, 2, WalChangeOp::Insert)));
+        assert!(broker.reader_evictions(cdc_ns2) >= 1);
+        assert_eq!(broker.reader_evictions(crit), 0);
+        assert!(matches!(
+            broker.poll_batch(cdc_ns2, 8, &mut out),
+            WalPollOutcome::GapDetected {
+                missed_from_lsn: 4,
+                ..
+            }
+        ));
+
+        let ckpt_path =
+            std::env::temp_dir().join(format!("zenon_wal_broker_ckpt_{}.ckpt", std::process::id()));
+        broker.save_checkpoints(&ckpt_path).unwrap();
+        let loaded = WalRingBroker::load_checkpoints(&ckpt_path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        let _ = std::fs::remove_file(&ckpt_path);
     }
 }

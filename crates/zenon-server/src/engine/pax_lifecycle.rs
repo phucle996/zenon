@@ -184,7 +184,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
         if manifest.manifest_gen == 0 || manifest.entries.is_empty() {
             return Ok(0);
         }
-        let effective_lsn = requested_lsn.min(manifest.checkpoint_lsn);
+        let mut effective_lsn = requested_lsn.min(manifest.checkpoint_lsn);
+        if let Some(broker) = self.wal_broker.as_ref() {
+            effective_lsn = Lsn(broker.reclaimable_critical_lsn(effective_lsn.0));
+        }
         if effective_lsn.0 == 0 {
             return Ok(0);
         }

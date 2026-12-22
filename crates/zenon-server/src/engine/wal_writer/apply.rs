@@ -2,14 +2,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use zenon_core::{
-    BucketId, CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError,
-};
-use zenon_stream::{CommitOpKind, CommitTapEvent};
+use zenon_core::{CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError};
 use zenon_topology::{EntryPayload, LogEntry};
-use zenon_wal::TX_FLAG_DURABLE;
+use zenon_wal::{TX_FLAG_DURABLE, WalChangeRecord};
 
-use crate::engine::ZenonEngine;
+use crate::engine::{PendingRowChange, ZenonEngine};
 use crate::server::{AdminStats, PoolStatsSnapshot};
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::exec_rbac_ddl_standalone;
@@ -290,17 +287,30 @@ pub(super) struct StandaloneBatchBufs<'a> {
     pub(super) batch: &'a mut Vec<WriteReq>,
     pub(super) pending_replies: &'a mut Vec<PendingReply>,
     pub(super) dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
-    pub(super) tap_events: &'a mut Vec<CommitTapEvent>,
+    pub(super) wal_changes: &'a mut Vec<WalChangeRecord>,
 }
 
-fn infer_commit_op(sql: &str) -> CommitOpKind {
-    let head = sql.trim_start();
-    if head.len() >= 6 && head[..6].eq_ignore_ascii_case("DELETE") {
-        CommitOpKind::Delete
-    } else if head.len() >= 6 && head[..6].eq_ignore_ascii_case("UPDATE") {
-        CommitOpKind::Update
-    } else {
-        CommitOpKind::Insert
+fn push_committed_changes(
+    changes: Vec<PendingRowChange>,
+    producer_bytes: &[u8],
+    out: &mut Vec<WalChangeRecord>,
+) {
+    for ch in changes {
+        let mut rec = WalChangeRecord {
+            lsn: Lsn(0),
+            hlc_ts: 0,
+            ns_id: ch.ns_id,
+            table_id: ch.table_id,
+            bucket_id: ch.bucket_id,
+            op: ch.op,
+            producer_len: 0,
+            producer: [0u8; 32],
+            pk: ch.pk,
+            before: ch.before,
+            after: ch.after,
+        };
+        rec.set_producer(producer_bytes);
+        out.push(rec);
     }
 }
 
@@ -313,11 +323,11 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
         batch,
         pending_replies,
         dirty_keys: batch_dirty_keys,
-        tap_events,
+        wal_changes,
     } = bufs;
     pending_replies.clear();
     batch_dirty_keys.clear();
-    tap_events.clear();
+    wal_changes.clear();
     let mut wal_dirty = false;
     let mut full_snapshot_rebuild = false;
 
@@ -402,27 +412,12 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                     };
                     wal_dirty |= outcome.wal_dirty;
                     full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                    if outcome.wal_dirty && !outcome.dirty_keys.is_empty() {
-                        let op_kind = infer_commit_op(&sql);
-                        for (tid, pk) in &outcome.dirty_keys {
-                            let bucket = if pk.is_empty() {
-                                BucketId(0)
-                            } else {
-                                BucketId(zenon_core::hash_partition_bucket(pk, 16).0)
-                            };
-                            tap_events.push(
-                                CommitTapEvent::new(
-                                    ns_id,
-                                    *tid,
-                                    bucket,
-                                    Lsn(0),
-                                    0,
-                                    op_kind,
-                                    producer,
-                                )
-                                .with_pk_hint(pk),
-                            );
-                        }
+                    if !outcome.committed_changes.is_empty() {
+                        push_committed_changes(
+                            outcome.committed_changes,
+                            producer.as_bytes(),
+                            wal_changes,
+                        );
                     }
                     batch_dirty_keys.extend(outcome.dirty_keys);
                     pending_replies.push(PendingReply {
@@ -465,9 +460,11 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
     pending_proposals: &mut VecDeque<PendingProposal>,
     pending_replies: &mut Vec<PendingReply>,
     batch_dirty_keys: &mut Vec<(TableId, Vec<u8>)>,
+    wal_changes: &mut Vec<WalChangeRecord>,
 ) -> (bool, bool) {
     pending_replies.clear();
     batch_dirty_keys.clear();
+    wal_changes.clear();
     let mut wal_dirty = false;
     let mut full_snapshot_rebuild = false;
 
@@ -536,6 +533,13 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                             };
                             wal_dirty |= outcome.wal_dirty;
                             full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                            if !outcome.committed_changes.is_empty() {
+                                push_committed_changes(
+                                    outcome.committed_changes,
+                                    b"cluster",
+                                    wal_changes,
+                                );
+                            }
                             batch_dirty_keys.extend(outcome.dirty_keys);
                             pending_replies.push(PendingReply {
                                 worker_id,
@@ -587,6 +591,13 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                                 };
                                 wal_dirty |= outcome.wal_dirty;
                                 full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                if !outcome.committed_changes.is_empty() {
+                                    push_committed_changes(
+                                        outcome.committed_changes,
+                                        b"cluster",
+                                        wal_changes,
+                                    );
+                                }
                                 batch_dirty_keys.extend(outcome.dirty_keys);
                                 pending_replies.push(PendingReply {
                                     worker_id,
@@ -666,6 +677,13 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                         ) {
                             wal_dirty |= outcome.wal_dirty;
                             full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                            if !outcome.committed_changes.is_empty() {
+                                push_committed_changes(
+                                    outcome.committed_changes,
+                                    b"cluster",
+                                    wal_changes,
+                                );
+                            }
                             batch_dirty_keys.extend(outcome.dirty_keys);
                         }
                     } else if op.stmts.len() > 1 {
@@ -700,6 +718,13 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                             ) {
                                 wal_dirty |= outcome.wal_dirty;
                                 full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                                if !outcome.committed_changes.is_empty() {
+                                    push_committed_changes(
+                                        outcome.committed_changes,
+                                        b"cluster",
+                                        wal_changes,
+                                    );
+                                }
                                 batch_dirty_keys.extend(outcome.dirty_keys);
                             }
                         } else if let Some(tid) = local_tx {

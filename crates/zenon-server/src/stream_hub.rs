@@ -7,12 +7,15 @@ use zenon_config::StreamConfig;
 use zenon_core::{Lsn, NamespaceId, Result, TableId, TxId};
 use zenon_identity::{IdentitySnapshot, UserId};
 use zenon_stream::{
-    ClientNodeId, ClientSessionKey, CommitTapConsumer, CommitTapEvent, ConnStreamTarget,
-    ListenOpenReq, NotifyEngine, NotifyOutbound, OneWaySinkDispatcher, OutboundSinkSpec, SinkKind,
-    StageNotifyReq, WatchConfig, WatchDeliveryMode, WatchEngine, WatchOpenReq, WatchOpenStatus,
-    WatchOutbound, WireNotifyPush, WireWatchEvent, WireWatchGap,
+    ClientNodeId, ClientSessionKey, CommitTapEvent, ConnStreamTarget, ListenOpenReq, NotifyEngine,
+    NotifyOutbound, StageNotifyReq, WatchConfig, WatchDeliveryMode, WatchEngine, WatchOpenReq,
+    WatchOpenStatus, WatchOutbound, WireNotifyPush, WireWatchEvent, WireWatchGap,
 };
 use zenon_transport::{NativeFlags, NativeOp};
+use zenon_wal::{
+    WalChangeRecord, WalPollOutcome, WalReaderId, WalReaderKind, WalReaderPolicy, WalReaderSpec,
+    WalRingBroker,
+};
 
 use crate::ingress::ConnHandle;
 use crate::server::EventFd;
@@ -36,41 +39,46 @@ struct WorkerPushSlot {
 struct StreamHubInner {
     watch: WatchEngine,
     notify: NotifyEngine,
-    sinks: OneWaySinkDispatcher,
     conn_routes: HashMap<u64, (usize, ConnHandle)>,
     coalesce_interval_ns: u64,
     last_flush_ns: u64,
     watch_out_scratch: Vec<WatchOutbound>,
     notify_out_scratch: Vec<NotifyOutbound>,
-    tap_scratch: Vec<CommitTapEvent>,
+    wal_scratch: Vec<Arc<WalChangeRecord>>,
 }
 
 pub(crate) struct StreamHub {
     enabled: bool,
+    watch_reader: Option<WalReaderId>,
     inner: Mutex<StreamHubInner>,
     worker_slots: Vec<WorkerPushSlot>,
 }
 
 impl StreamHub {
-    pub(crate) fn new(cfg: &StreamConfig, worker_efds: Vec<Arc<EventFd>>) -> Self {
-        let mut sink_specs = Vec::with_capacity(cfg.sinks.len());
-        for s in &cfg.sinks {
-            if !s.outbound_only {
-                continue;
-            }
-            if let (Ok(kind), Ok(endpoint)) = (SinkKind::parse(&s.kind), s.endpoint.parse()) {
-                sink_specs.push(OutboundSinkSpec {
-                    name: s.name.clone(),
-                    kind,
-                    ns_id: NamespaceId(s.ns_id),
-                    endpoint,
-                    topic: s.topic.clone(),
-                });
-            }
-        }
+    pub(crate) fn new(
+        cfg: &StreamConfig,
+        wal_broker: &WalRingBroker,
+        worker_efds: Vec<Arc<EventFd>>,
+    ) -> Self {
         let watch_cfg = WatchConfig {
             replay_max_events_per_ns: cfg.replay_max_events_per_ns.max(1),
             resume_ttl_ns: cfg.resume_ttl_ms.saturating_mul(1_000_000),
+        };
+        let watch_reader = if cfg.enabled {
+            wal_broker
+                .register_reader(WalReaderSpec {
+                    name: "watch-hub".into(),
+                    kind: WalReaderKind::Watch,
+                    policy: WalReaderPolicy::Evictable {
+                        max_lag_entries: (cfg.replay_max_events_per_ns.max(256)) as u64,
+                    },
+                    ns_filter: None,
+                    start_after_lsn: 0,
+                    durable: false,
+                })
+                .ok()
+        } else {
+            None
         };
         let worker_slots = worker_efds
             .into_iter()
@@ -82,16 +90,16 @@ impl StreamHub {
             .collect();
         Self {
             enabled: cfg.enabled,
+            watch_reader,
             inner: Mutex::new(StreamHubInner {
                 watch: WatchEngine::new(watch_cfg),
                 notify: NotifyEngine::new(watch_cfg.resume_ttl_ns),
-                sinks: OneWaySinkDispatcher::new(sink_specs),
                 conn_routes: HashMap::new(),
                 coalesce_interval_ns: cfg.coalesce_interval_ms.saturating_mul(1_000_000),
                 last_flush_ns: 0,
                 watch_out_scratch: Vec::with_capacity(32),
                 notify_out_scratch: Vec::with_capacity(32),
-                tap_scratch: Vec::with_capacity(64),
+                wal_scratch: Vec::with_capacity(64),
             }),
             worker_slots,
         }
@@ -220,9 +228,9 @@ impl StreamHub {
         g.conn_routes.remove(&conn_id);
     }
 
-    pub(crate) fn drain_commit_tap_and_tick(
+    pub(crate) fn drain_wal_and_tick(
         &self,
-        tap_rx: &CommitTapConsumer,
+        wal_broker: &WalRingBroker,
         snap: &IdentitySnapshot,
         now_ns: u64,
     ) {
@@ -231,17 +239,20 @@ impl StreamHub {
         }
         let mut g = self.inner.lock().unwrap();
         let inner = &mut *g;
-        inner.tap_scratch.clear();
-        tap_rx.drain_into(&mut inner.tap_scratch, 64);
-
         inner.watch_out_scratch.clear();
         inner.notify_out_scratch.clear();
 
-        for ev in &inner.tap_scratch {
-            inner
-                .watch
-                .ingest_commit(ev, snap, &mut inner.watch_out_scratch);
-            inner.sinks.dispatch_event(ev);
+        if let Some(reader_id) = self.watch_reader
+            && let WalPollOutcome::Records { last_lsn, .. } =
+                wal_broker.poll_batch(reader_id, 64, &mut inner.wal_scratch)
+        {
+            for rec in &inner.wal_scratch {
+                let ev = CommitTapEvent::from_wal_change(rec);
+                inner
+                    .watch
+                    .ingest_commit(&ev, snap, &mut inner.watch_out_scratch);
+            }
+            wal_broker.ack(reader_id, last_lsn);
         }
 
         if inner.coalesce_interval_ns == 0

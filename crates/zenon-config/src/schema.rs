@@ -195,9 +195,19 @@ pub struct StreamSinkConfig {
     pub name: String,
     pub kind: String,
     pub ns_id: u32,
+    #[serde(default)]
+    pub namespace: String,
     pub endpoint: String,
     pub topic: String,
     pub outbound_only: bool,
+    #[serde(default = "default_sink_max_lag")]
+    pub max_lag_entries: u64,
+    #[serde(default)]
+    pub ack_protocol: bool,
+}
+
+fn default_sink_max_lag() -> u64 {
+    4096
 }
 
 impl Default for StreamSinkConfig {
@@ -206,9 +216,12 @@ impl Default for StreamSinkConfig {
             name: String::new(),
             kind: String::from("kafka"),
             ns_id: 0,
+            namespace: String::new(),
             endpoint: String::new(),
             topic: String::new(),
             outbound_only: true,
+            max_lag_entries: default_sink_max_lag(),
+            ack_protocol: false,
         }
     }
 }
@@ -566,9 +579,12 @@ impl ZenonConfig {
                             "name" => sink.name = expect_str(entry)?,
                             "kind" => sink.kind = expect_str(entry)?,
                             "ns_id" => sink.ns_id = expect_u32(entry)?,
+                            "namespace" => sink.namespace = expect_str(entry)?,
                             "endpoint" => sink.endpoint = expect_str(entry)?,
                             "topic" => sink.topic = expect_str(entry)?,
                             "outbound_only" => sink.outbound_only = expect_bool(entry)?,
+                            "max_lag_entries" => sink.max_lag_entries = expect_u64(entry)?,
+                            "ack_protocol" => sink.ack_protocol = expect_bool(entry)?,
                             unknown => {
                                 return Err(ZenonError::InvalidArg(format!(
                                     "zenon.toml:{}: unknown key '{}' in [[stream.sinks]]",

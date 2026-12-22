@@ -11,8 +11,9 @@ pub use notify::{
     StageNotifyReq,
 };
 pub use sink::{
-    OneWaySinkDispatcher, OutboundSinkSpec, SinkKind, encode_http_webhook, encode_kafka_produce_v3,
-    encode_nats_pub,
+    CdcSinkConfigSpec, CdcSinkTransport, OneWaySinkDispatcher, OutboundSinkSpec, SinkKind,
+    encode_http_webhook, encode_kafka_produce_v3, encode_kafka_produce_v3_batch, encode_nats_pub,
+    encode_wal_change_json_into, encode_wal_http_webhook_into, encode_wal_nats_pub_into,
 };
 pub use tap::{
     CommitOpKind, CommitTapConsumer, CommitTapEvent, CommitTapProducer, MAX_PK_HINT_LEN,
@@ -490,5 +491,46 @@ mod tests {
         let mut buf = Vec::new();
         w.encode_into(&mut buf);
         assert_eq!(WireWatchEvent::decode(&buf).unwrap(), w);
+    }
+
+    #[test]
+    fn kafka_record_batch_v2() {
+        use zenon_core::crc32c;
+        use zenon_wal::{WalChangeOp, WalChangeRecord};
+
+        let mut rec = WalChangeRecord {
+            lsn: Lsn(42),
+            hlc_ts: 1_700_000_000_000_000,
+            ns_id: NamespaceId(2),
+            table_id: TableId(5),
+            bucket_id: BucketId(3),
+            op: WalChangeOp::Update,
+            producer_len: 0,
+            producer: [0u8; 32],
+            pk: vec![0x01, 0x02],
+            before: Some(vec![0xAA]),
+            after: Some(vec![0xBB]),
+        };
+        rec.set_producer(b"svc-1");
+
+        let mut body = Vec::new();
+        let mut frame = Vec::new();
+        encode_kafka_produce_v3_batch("orders", &rec, None, true, &mut body, &mut frame);
+
+        let frame_len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
+        assert_eq!(frame_len, frame.len() - 4);
+        assert_eq!(i16::from_be_bytes([frame[4], frame[5]]), 0);
+        assert_eq!(i16::from_be_bytes([frame[6], frame[7]]), 3);
+        assert_eq!(i32::from_be_bytes(frame[8..12].try_into().unwrap()), 42);
+
+        let rb_off = 4 + 2 + 2 + 4 + (2 + 5) + 2 + 2 + 4 + 4 + (2 + 6) + 4 + 4 + 4;
+        assert_eq!(frame[rb_off + 16], 2u8);
+        let stored_crc = u32::from_be_bytes(frame[rb_off + 17..rb_off + 21].try_into().unwrap());
+        assert_eq!(crc32c(&frame[rb_off + 21..]), stored_crc);
+        let json = std::str::from_utf8(&body).unwrap();
+        assert!(json.contains("\"op\":\"update\""));
+        assert!(json.contains("\"pk\":\"0102\""));
+        assert!(json.contains("\"before\":\"aa\""));
+        assert!(json.contains("\"after\":\"bb\""));
     }
 }

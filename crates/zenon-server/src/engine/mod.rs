@@ -21,11 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    ColType, Lsn, NamespaceId, PreAggregates, Result, StorageEnv, TableId, TxId, Value,
+    BucketId, ColType, Lsn, NamespaceId, PreAggregates, Result, StorageEnv, TableId, TxId, Value,
 };
 use zenon_planner::{CatalogProvider, OutputCol, PlanCache};
 use zenon_storage::{NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, TableStore};
-use zenon_wal::PartitionedWalCluster;
+use zenon_wal::{PartitionedWalCluster, WalChangeOp, WalRingBroker};
 use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
 use crate::topology_runtime::LocalRaftView;
@@ -123,11 +123,36 @@ pub(crate) struct WorkerReadMetrics {
     pub(crate) guard_pages_active: AtomicBool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingRowChange {
+    pub(crate) ns_id: NamespaceId,
+    pub(crate) table_id: TableId,
+    pub(crate) bucket_id: BucketId,
+    pub(crate) op: WalChangeOp,
+    pub(crate) pk: Vec<u8>,
+    pub(crate) before: Option<Vec<u8>>,
+    pub(crate) after: Option<Vec<u8>>,
+}
+
 pub(crate) struct DeferredExecOutcome {
     pub(crate) result: ExecResult,
     pub(crate) wal_dirty: bool,
     pub(crate) full_snapshot_rebuild: bool,
     pub(crate) dirty_keys: Vec<(TableId, Vec<u8>)>,
+    pub(crate) committed_changes: Vec<PendingRowChange>,
+}
+
+impl DeferredExecOutcome {
+    #[inline]
+    pub(crate) fn clean(result: ExecResult, full_snapshot_rebuild: bool) -> Self {
+        Self {
+            result,
+            wal_dirty: false,
+            full_snapshot_rebuild,
+            dirty_keys: Vec::new(),
+            committed_changes: Vec::new(),
+        }
+    }
 }
 
 pub(crate) enum LocalTryResult {
@@ -191,7 +216,9 @@ pub struct ZenonEngine<E: StorageEnv> {
     active_tx: Option<TxId>,
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
     tx_dirty_keys: HashMap<TxId, Vec<(TableId, Vec<u8>)>>,
+    tx_row_changes: HashMap<TxId, Vec<PendingRowChange>>,
     tx_use_partitioned_wal: HashSet<TxId>,
+    wal_broker: Option<Arc<WalRingBroker>>,
     session_vars: HashMap<String, String>,
     queries_executed: u64,
     wal_sync_barriers: u64,
@@ -248,9 +275,22 @@ impl<E: StorageEnv> ZenonEngine<E> {
         &mut self.tx_mgr
     }
 
+    #[inline(always)]
+    pub(crate) fn set_wal_broker(&mut self, broker: Arc<WalRingBroker>) {
+        self.wal_broker = Some(broker);
+    }
+
+    #[inline(always)]
+    pub(super) fn should_capture_wal_changes(&self) -> bool {
+        self.wal_broker
+            .as_ref()
+            .is_some_and(|b| b.active_reader_mask() != 0)
+    }
+
     pub fn abort_tx(&mut self, tx_id: TxId) {
         self.tx_dirty_tables.remove(&tx_id);
         self.tx_dirty_keys.remove(&tx_id);
+        self.tx_row_changes.remove(&tx_id);
         self.tx_use_partitioned_wal.remove(&tx_id);
         let _ = self.tx_mgr.abort_tx(tx_id);
     }
@@ -312,6 +352,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .entry(tx_id)
             .or_default()
             .push((table_id, pk_bytes));
+    }
+
+    #[inline]
+    pub(super) fn record_tx_change(&mut self, tx_id: TxId, change: PendingRowChange) {
+        self.tx_row_changes.entry(tx_id).or_default().push(change);
     }
 
     fn tx_has_pending_writes(&self, tx_id: TxId, table_id: TableId) -> bool {

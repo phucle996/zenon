@@ -153,12 +153,20 @@ impl RingSlotPool {
     }
 
     pub fn reclaim_checkpointed(&mut self, checkpoint_lsn: u64) -> usize {
+        self.reclaim_with_pins(checkpoint_lsn, |_| 0)
+    }
+
+    pub fn reclaim_with_pins<F>(&mut self, checkpoint_lsn: u64, pin_mask_fn: F) -> usize
+    where
+        F: Fn(u64) -> u64,
+    {
         let mut reclaimed = 0usize;
         for s in 0..self.num_slots {
             if s == self.active_slot || (self.slot_free_mask & (1u64 << s)) != 0 {
                 continue;
             }
-            if self.states[s].max_lsn > 0 && self.states[s].max_lsn <= checkpoint_lsn {
+            let max_lsn = self.states[s].max_lsn;
+            if max_lsn > 0 && max_lsn <= checkpoint_lsn && pin_mask_fn(max_lsn) == 0 {
                 self.slot_free_mask |= 1u64 << s;
                 reclaimed += 1;
             }

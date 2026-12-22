@@ -20,12 +20,13 @@ use zenon_observability::{
 };
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager};
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
-use zenon_stream::commit_tap_channel;
 use zenon_tls::{TlsEngine, TlsHandshakeLimiter, install_sighup_flag};
 use zenon_topology::{NodeId, TopologyMode, TopologySnapshot, TopologyWatch};
 use zenon_transport::{SockListener, UdsListener};
+use zenon_wal::WalRingBroker;
 use zenon_worker::IsolatedWorkerArena;
 
+use crate::cdc_egress::spawn_cdc_egress_thread;
 use crate::config::{AuthMode, ServerConfig};
 use crate::control::{AdminHttpCtx, UdsCtlServer, run_admin_http};
 use crate::engine::wal_writer::{EngineCmd, WriterCoreArgs, WriterWake, run_writer_core};
@@ -153,6 +154,7 @@ pub struct ZenonServer {
     peer_tls: Option<Arc<TlsEngine>>,
     hardware: &'static BootstrapHardwareProfile,
     topology_watch: TopologyWatch,
+    wal_broker: Arc<WalRingBroker>,
     shutdown_flag: Arc<AtomicBool>,
     joined: bool,
     cmd_tx: mpsc::Sender<EngineCmd>,
@@ -163,6 +165,7 @@ pub struct ZenonServer {
     logistics_handles: Vec<JoinHandle<()>>,
     writer_handle: Option<JoinHandle<()>>,
     forwarder_handle: Option<JoinHandle<()>>,
+    cdc_egress_handle: Option<JoinHandle<()>>,
     admin_handle: Option<JoinHandle<()>>,
     metrics_handle: Option<JoinHandle<()>>,
 }
@@ -259,9 +262,14 @@ impl ZenonServer {
         }
         let (writer_logistics_tx, writer_logistics_inbox) =
             create_lane_pair(lane_bindings[0], DEFAULT_LOGISTICS_RING_CAP);
-        let (commit_tap_tx, commit_tap_rx) = commit_tap_channel(4096);
-        let stream_hub = Arc::new(StreamHub::new(&cfg.stream, worker_reply_efds.clone()));
-        let mut commit_tap_rx_opt = Some(commit_tap_rx);
+        let wal_ring_cap = cfg.stream.replay_max_events_per_ns.max(4096);
+        let wal_broker = Arc::new(WalRingBroker::new(wal_ring_cap, 0));
+        let stream_hub = Arc::new(StreamHub::new(
+            &cfg.stream,
+            &wal_broker,
+            worker_reply_efds.clone(),
+        ));
+        let mut lg_wal_broker_opt = Some(Arc::clone(&wal_broker));
         let wal_preconverted_slots = Arc::new(AtomicU64::new(0));
         let pitr_archived_segments = Arc::new(AtomicU64::new(0));
         let pitr_archive_gaps = Arc::new(AtomicU64::new(0));
@@ -388,6 +396,7 @@ impl ZenonServer {
         let wr_pitr_gaps = Arc::clone(&pitr_archive_gaps);
         let wr_backup_profiles = Arc::clone(&backup_profiles);
         let wr_backup_redacted = Arc::clone(&backup_profiles_redacted);
+        let wr_wal_broker = Arc::clone(&wal_broker);
 
         let writer_handle =
             thread::Builder::new()
@@ -417,7 +426,7 @@ impl ZenonServer {
                         pitr_archive_gaps: wr_pitr_gaps,
                         backup_profiles: wr_backup_profiles,
                         backup_profiles_redacted: wr_backup_redacted,
-                        commit_tap: commit_tap_tx,
+                        wal_broker: wr_wal_broker,
                         ready_tx,
                     });
                 })?;
@@ -573,8 +582,8 @@ impl ZenonServer {
             let lg_log_consumer = log_consumers.remove(0);
             let lg_identity = Arc::clone(&identity);
             let lg_stream_hub = Arc::clone(&stream_hub);
-            let lg_commit_tap_rx = if lane_id == 0 {
-                commit_tap_rx_opt.take()
+            let lg_wal_broker = if lane_id == 0 {
+                lg_wal_broker_opt.take()
             } else {
                 None
             };
@@ -602,7 +611,7 @@ impl ZenonServer {
                         log_consumer: lg_log_consumer,
                         identity: lg_identity,
                         stream_hub: lg_stream_hub,
-                        commit_tap_rx: lg_commit_tap_rx,
+                        wal_broker: lg_wal_broker,
                     });
                 })?;
             logistics_handles.push(handle);
@@ -650,6 +659,18 @@ impl ZenonServer {
             (None, None)
         };
 
+        let cdc_egress_handle = if cfg.stream.enabled && !cfg.stream.sinks.is_empty() {
+            spawn_cdc_egress_thread(
+                &cfg.stream.sinks,
+                cfg.data_dir.clone(),
+                Arc::clone(&wal_broker),
+                Arc::clone(&read_snapshot),
+                Arc::clone(&shutdown_flag),
+            )?
+        } else {
+            None
+        };
+
         Ok(Self {
             listen_addr,
             peer_listen_addr,
@@ -661,6 +682,7 @@ impl ZenonServer {
             peer_tls: peer_tls_ref,
             hardware,
             topology_watch,
+            wal_broker,
             shutdown_flag,
             joined: false,
             cmd_tx,
@@ -671,6 +693,7 @@ impl ZenonServer {
             logistics_handles,
             writer_handle: Some(writer_handle),
             forwarder_handle,
+            cdc_egress_handle,
             admin_handle,
             metrics_handle,
         })
@@ -734,6 +757,11 @@ impl ZenonServer {
     #[inline]
     pub fn topology_snapshot(&self) -> Arc<TopologySnapshot> {
         self.topology_watch.current()
+    }
+
+    #[inline]
+    pub fn wal_broker(&self) -> &Arc<WalRingBroker> {
+        &self.wal_broker
     }
 
     pub fn transfer_leader(&self, target: Option<NodeId>) -> Result<NodeId> {
@@ -911,6 +939,7 @@ impl ZenonServer {
         }
         self.joined = true;
         self.shutdown_flag.store(true, Ordering::Release);
+        self.wal_broker.wake_all();
         for efd in &self.worker_reply_efds {
             efd.signal();
         }
@@ -938,6 +967,9 @@ impl ZenonServer {
         let _ = self.cmd_tx.send(EngineCmd::Shutdown);
         self.writer_wake.notify_always();
         if let Some(h) = self.writer_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.cdc_egress_handle.take() {
             let _ = h.join();
         }
         if let Some(h) = self.forwarder_handle.take() {

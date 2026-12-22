@@ -1,3 +1,4 @@
+pub(crate) mod cdc_egress;
 pub mod config;
 pub(crate) mod control;
 pub(crate) mod engine;

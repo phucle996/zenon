@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenon_core::{BucketId, Lsn, NamespaceId, SpscRing, TableId};
+use zenon_wal::{WalChangeOp, WalChangeRecord};
 
 use crate::identity::ClientNodeId;
 
@@ -64,6 +65,27 @@ impl CommitTapEvent {
     #[inline(always)]
     pub fn pk_hint(&self) -> &[u8] {
         &self.pk_hint[..self.pk_len as usize]
+    }
+
+    #[inline]
+    pub fn from_wal_change(rec: &WalChangeRecord) -> Self {
+        let op = match rec.op {
+            WalChangeOp::Insert => CommitOpKind::Insert,
+            WalChangeOp::Update => CommitOpKind::Update,
+            WalChangeOp::Delete => CommitOpKind::Delete,
+        };
+        let producer = ClientNodeId::new(rec.producer_str())
+            .unwrap_or_else(|_| ClientNodeId::new("zenon").unwrap());
+        Self::new(
+            rec.ns_id,
+            rec.table_id,
+            rec.bucket_id,
+            rec.lsn,
+            rec.hlc_ts,
+            op,
+            producer,
+        )
+        .with_pk_hint(&rec.pk)
     }
 }
 

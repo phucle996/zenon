@@ -18,9 +18,9 @@ use zenon_core::{
 use zenon_identity::IdentityEngine;
 use zenon_observability::LogConsumer;
 use zenon_pool::ZenonPoolManager;
-use zenon_stream::CommitTapConsumer;
 use zenon_tls::TlsEngine;
 use zenon_transport::{read_ctl_frame, write_ctl_frame};
+use zenon_wal::WalRingBroker;
 
 use crate::control::uds::{UdsCtlServer, handle_uds_ctl_op};
 use crate::engine::wal_writer::{EngineCmd, WriterWake};
@@ -51,7 +51,7 @@ pub(crate) struct LogisticsLaneArgs {
     pub(crate) log_consumer: LogConsumer,
     pub(crate) identity: Arc<IdentityEngine>,
     pub(crate) stream_hub: Arc<StreamHub>,
-    pub(crate) commit_tap_rx: Option<CommitTapConsumer>,
+    pub(crate) wal_broker: Option<Arc<WalRingBroker>>,
 }
 
 pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
@@ -76,7 +76,7 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
         mut log_consumer,
         identity,
         stream_hub,
-        commit_tap_rx,
+        wal_broker,
     } = args;
     let binding = inbox.binding;
     let _ = configure_logistics_thread(binding.logistics_core);
@@ -107,9 +107,9 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
             w_inbox.drain_into(&mut tasks, 64);
         }
         let _ = log_consumer.drain_to_stdio(64);
-        if let Some(tap_rx) = commit_tap_rx.as_ref() {
+        if let Some(broker) = wal_broker.as_ref() {
             let id_snap = identity.snapshot_guard();
-            stream_hub.drain_commit_tap_and_tick(tap_rx, &id_snap, CoreClock::now_ns());
+            stream_hub.drain_wal_and_tick(broker, &id_snap, CoreClock::now_ns());
         }
 
         let mut stop = false;
