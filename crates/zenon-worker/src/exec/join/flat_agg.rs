@@ -4,13 +4,24 @@ use zenon_planner::{BoundExpr, FlatAggOp, FlatGroupAggSpec};
 use super::flat_table::{FlatCol, FlatTableBuffer};
 use crate::exec::{eval_pred, eval_projection};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct FlatAggAccum {
-    count: u64,
     sum_i128: i128,
+    count: u64,
     min_i64: i64,
     max_i64: i64,
-    has_val: bool,
+}
+
+impl Default for FlatAggAccum {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            sum_i128: 0,
+            count: 0,
+            min_i64: i64::MAX,
+            max_i64: i64::MIN,
+        }
+    }
 }
 
 impl FlatAggAccum {
@@ -18,15 +29,8 @@ impl FlatAggAccum {
     fn merge(&mut self, other: &Self) {
         self.count += other.count;
         self.sum_i128 += other.sum_i128;
-        if other.has_val {
-            if !self.has_val || other.min_i64 < self.min_i64 {
-                self.min_i64 = other.min_i64;
-            }
-            if !self.has_val || other.max_i64 > self.max_i64 {
-                self.max_i64 = other.max_i64;
-            }
-            self.has_val = true;
-        }
+        self.min_i64 = self.min_i64.min(other.min_i64);
+        self.max_i64 = self.max_i64.max(other.max_i64);
     }
 }
 
@@ -40,6 +44,7 @@ pub struct FlatGroupAgg {
     key_is_null: Vec<bool>,
     key_hashes: Vec<u64>,
     states: Vec<FlatAggAccum>,
+    group_id_scratch: Vec<u32>,
     null_group_idx: u32,
     group_is_i32: bool,
     group_is_ts: bool,
@@ -55,6 +60,7 @@ impl FlatGroupAgg {
             key_is_null: Vec::with_capacity(cap / 2),
             key_hashes: Vec::with_capacity(cap / 2),
             states: Vec::with_capacity((cap / 2).max(1)),
+            group_id_scratch: Vec::new(),
             null_group_idx: EMPTY_GROUP,
             group_is_i32: false,
             group_is_ts: false,
@@ -106,7 +112,7 @@ impl FlatGroupAgg {
                 return idx;
             }
             let gi = entry as usize;
-            if !self.key_is_null[gi] && self.keys[gi] == key {
+            if self.keys[gi] == key {
                 return gi;
             }
             pos = (pos + 1) & mask;
@@ -139,114 +145,241 @@ impl FlatGroupAgg {
         };
         let n_aggs = self.spec.ops.len();
         let g_has_nulls = gcol.has_nulls();
-        let g_i64 = gcol.as_i64_slice();
-        let g_i32 = gcol.as_i32_slice();
-        if g_i64.is_none() && g_i32.is_none() {
-            return false;
-        }
         if let FlatCol::Int32 { .. } = gcol {
             self.group_is_i32 = true;
         } else if let FlatCol::Timestamp { .. } = gcol {
             self.group_is_ts = true;
         }
 
-        for r in 0..rows {
-            let gi = if g_has_nulls && gcol.is_null(r) {
-                self.find_or_insert_null()
-            } else if let Some(vals) = g_i64 {
-                self.find_or_insert(vals[r])
-            } else if let Some(vals) = g_i32 {
-                self.find_or_insert(vals[r] as i64)
+        let mut gids = std::mem::take(&mut self.group_id_scratch);
+        gids.clear();
+        gids.reserve(rows);
+        if let Some(vals) = gcol.as_i64_slice() {
+            if !g_has_nulls {
+                for &v in &vals[..rows] {
+                    gids.push(self.find_or_insert(v) as u32);
+                }
             } else {
-                return false;
-            };
-            let base = gi * n_aggs;
-            for (ai, op) in self.spec.ops.iter().enumerate() {
-                let st = &mut self.states[base + ai];
-                match op {
-                    FlatAggOp::CountStar => st.count += 1,
-                    FlatAggOp::CountCol { col } => {
-                        if let Some(c) = chunk.cols.get(*col as usize)
-                            && !c.is_null(r)
-                        {
-                            st.count += 1;
+                for (r, &v) in vals[..rows].iter().enumerate() {
+                    let gi = if gcol.is_null(r) {
+                        self.find_or_insert_null()
+                    } else {
+                        self.find_or_insert(v)
+                    };
+                    gids.push(gi as u32);
+                }
+            }
+        } else if let Some(vals) = gcol.as_i32_slice() {
+            if !g_has_nulls {
+                for &v in &vals[..rows] {
+                    gids.push(self.find_or_insert(v as i64) as u32);
+                }
+            } else {
+                for (r, &v) in vals[..rows].iter().enumerate() {
+                    let gi = if gcol.is_null(r) {
+                        self.find_or_insert_null()
+                    } else {
+                        self.find_or_insert(v as i64)
+                    };
+                    gids.push(gi as u32);
+                }
+            }
+        } else {
+            self.group_id_scratch = gids;
+            return false;
+        }
+
+        let mut ok = true;
+        for (ai, op) in self.spec.ops.iter().enumerate() {
+            match op {
+                FlatAggOp::CountStar => {
+                    for &gi in &gids {
+                        self.states[gi as usize * n_aggs + ai].count += 1;
+                    }
+                }
+                FlatAggOp::CountCol { col } => {
+                    if let Some(c) = chunk.cols.get(*col as usize) {
+                        if !c.has_nulls() {
+                            for &gi in &gids {
+                                self.states[gi as usize * n_aggs + ai].count += 1;
+                            }
+                        } else {
+                            for (r, &gi) in gids.iter().enumerate() {
+                                self.states[gi as usize * n_aggs + ai].count +=
+                                    (!c.is_null(r)) as u64;
+                            }
                         }
                     }
-                    FlatAggOp::SumLinearI64 { terms } => {
-                        let mut acc = 0i128;
-                        let mut any_null = false;
-                        for &(ci, sign) in terms {
-                            let c = &chunk.cols[ci as usize];
-                            if c.is_null(r) {
-                                any_null = true;
+                }
+                FlatAggOp::SumLinearI64 { terms } => {
+                    if terms.len() == 1 {
+                        let (ci, sign) = terms[0];
+                        let c = &chunk.cols[ci as usize];
+                        let has_nulls = c.has_nulls();
+                        if let Some(vs) = c.as_i64_slice() {
+                            if !has_nulls && sign >= 0 {
+                                for (&gi, &v) in gids.iter().zip(&vs[..rows]) {
+                                    let st = &mut self.states[gi as usize * n_aggs + ai];
+                                    st.count += 1;
+                                    st.sum_i128 += v as i128;
+                                }
+                            } else {
+                                for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                                    if !has_nulls || !c.is_null(r) {
+                                        let st = &mut self.states[gi as usize * n_aggs + ai];
+                                        st.count += 1;
+                                        let d = v as i128;
+                                        st.sum_i128 += if sign >= 0 { d } else { -d };
+                                    }
+                                }
+                            }
+                        } else if let Some(vs) = c.as_i32_slice() {
+                            for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                                if !has_nulls || !c.is_null(r) {
+                                    let st = &mut self.states[gi as usize * n_aggs + ai];
+                                    st.count += 1;
+                                    let d = v as i128;
+                                    st.sum_i128 += if sign >= 0 { d } else { -d };
+                                }
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        for (r, &gi) in gids.iter().enumerate() {
+                            let mut acc = 0i128;
+                            let mut any_null = false;
+                            for &(ci, sign) in terms {
+                                let c = &chunk.cols[ci as usize];
+                                if c.is_null(r) {
+                                    any_null = true;
+                                    break;
+                                }
+                                let v = if let Some(vs) = c.as_i64_slice() {
+                                    vs[r] as i128
+                                } else if let Some(vs) = c.as_i32_slice() {
+                                    vs[r] as i128
+                                } else {
+                                    ok = false;
+                                    break;
+                                };
+                                acc += if sign >= 0 { v } else { -v };
+                            }
+                            if !ok {
                                 break;
                             }
-                            let v = if let Some(vs) = c.as_i64_slice() {
-                                vs[r] as i128
-                            } else if let Some(vs) = c.as_i32_slice() {
-                                vs[r] as i128
-                            } else {
-                                return false;
-                            };
-                            acc += if sign >= 0 { v } else { -v };
-                        }
-                        if !any_null {
-                            st.count += 1;
-                            st.sum_i128 += acc;
-                        }
-                    }
-                    FlatAggOp::MinCol { col } => {
-                        let c = &chunk.cols[*col as usize];
-                        if !c.is_null(r) {
-                            let v = if let Some(vs) = c.as_i64_slice() {
-                                vs[r]
-                            } else if let Some(vs) = c.as_i32_slice() {
-                                vs[r] as i64
-                            } else {
-                                return false;
-                            };
-                            st.count += 1;
-                            if !st.has_val || v < st.min_i64 {
-                                st.min_i64 = v;
-                                st.has_val = true;
+                            if !any_null {
+                                let st = &mut self.states[gi as usize * n_aggs + ai];
+                                st.count += 1;
+                                st.sum_i128 += acc;
                             }
                         }
+                        if !ok {
+                            break;
+                        }
                     }
-                    FlatAggOp::MaxCol { col } => {
-                        let c = &chunk.cols[*col as usize];
-                        if !c.is_null(r) {
-                            let v = if let Some(vs) = c.as_i64_slice() {
-                                vs[r]
-                            } else if let Some(vs) = c.as_i32_slice() {
-                                vs[r] as i64
-                            } else {
-                                return false;
-                            };
-                            st.count += 1;
-                            if !st.has_val || v > st.max_i64 {
-                                st.max_i64 = v;
-                                st.has_val = true;
+                }
+                FlatAggOp::MinCol { col } => {
+                    let c = &chunk.cols[*col as usize];
+                    let has_nulls = c.has_nulls();
+                    if let Some(vs) = c.as_i64_slice() {
+                        if !has_nulls {
+                            for (&gi, &v) in gids.iter().zip(&vs[..rows]) {
+                                let st = &mut self.states[gi as usize * n_aggs + ai];
+                                st.count += 1;
+                                st.min_i64 = st.min_i64.min(v);
+                            }
+                        } else {
+                            for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                                if !c.is_null(r) {
+                                    let st = &mut self.states[gi as usize * n_aggs + ai];
+                                    st.count += 1;
+                                    st.min_i64 = st.min_i64.min(v);
+                                }
                             }
                         }
-                    }
-                    FlatAggOp::AvgCol { col } => {
-                        let c = &chunk.cols[*col as usize];
-                        if !c.is_null(r) {
-                            let v = if let Some(vs) = c.as_i64_slice() {
-                                vs[r] as i128
-                            } else if let Some(vs) = c.as_i32_slice() {
-                                vs[r] as i128
-                            } else {
-                                return false;
-                            };
-                            st.count += 1;
-                            st.sum_i128 += v;
+                    } else if let Some(vs) = c.as_i32_slice() {
+                        for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                            if !has_nulls || !c.is_null(r) {
+                                let st = &mut self.states[gi as usize * n_aggs + ai];
+                                st.count += 1;
+                                st.min_i64 = st.min_i64.min(v as i64);
+                            }
                         }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                FlatAggOp::MaxCol { col } => {
+                    let c = &chunk.cols[*col as usize];
+                    let has_nulls = c.has_nulls();
+                    if let Some(vs) = c.as_i64_slice() {
+                        if !has_nulls {
+                            for (&gi, &v) in gids.iter().zip(&vs[..rows]) {
+                                let st = &mut self.states[gi as usize * n_aggs + ai];
+                                st.count += 1;
+                                st.max_i64 = st.max_i64.max(v);
+                            }
+                        } else {
+                            for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                                if !c.is_null(r) {
+                                    let st = &mut self.states[gi as usize * n_aggs + ai];
+                                    st.count += 1;
+                                    st.max_i64 = st.max_i64.max(v);
+                                }
+                            }
+                        }
+                    } else if let Some(vs) = c.as_i32_slice() {
+                        for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                            if !has_nulls || !c.is_null(r) {
+                                let st = &mut self.states[gi as usize * n_aggs + ai];
+                                st.count += 1;
+                                st.max_i64 = st.max_i64.max(v as i64);
+                            }
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                FlatAggOp::AvgCol { col } => {
+                    let c = &chunk.cols[*col as usize];
+                    let has_nulls = c.has_nulls();
+                    if let Some(vs) = c.as_i64_slice() {
+                        if !has_nulls {
+                            for (&gi, &v) in gids.iter().zip(&vs[..rows]) {
+                                let st = &mut self.states[gi as usize * n_aggs + ai];
+                                st.count += 1;
+                                st.sum_i128 += v as i128;
+                            }
+                        } else {
+                            for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                                if !c.is_null(r) {
+                                    let st = &mut self.states[gi as usize * n_aggs + ai];
+                                    st.count += 1;
+                                    st.sum_i128 += v as i128;
+                                }
+                            }
+                        }
+                    } else if let Some(vs) = c.as_i32_slice() {
+                        for (r, (&gi, &v)) in gids.iter().zip(&vs[..rows]).enumerate() {
+                            if !has_nulls || !c.is_null(r) {
+                                let st = &mut self.states[gi as usize * n_aggs + ai];
+                                st.count += 1;
+                                st.sum_i128 += v as i128;
+                            }
+                        }
+                    } else {
+                        ok = false;
+                        break;
                     }
                 }
             }
         }
-        true
+        self.group_id_scratch = gids;
+        ok
     }
 
     pub fn push_single_row_cols(
@@ -335,10 +468,7 @@ impl FlatGroupAgg {
                                 return false;
                             };
                             st.count += 1;
-                            if !st.has_val || v < st.min_i64 {
-                                st.min_i64 = v;
-                                st.has_val = true;
-                            }
+                            st.min_i64 = st.min_i64.min(v);
                         }
                     }
                 }
@@ -355,10 +485,7 @@ impl FlatGroupAgg {
                                 return false;
                             };
                             st.count += 1;
-                            if !st.has_val || v > st.max_i64 {
-                                st.max_i64 = v;
-                                st.has_val = true;
-                            }
+                            st.max_i64 = st.max_i64.max(v);
                         }
                     }
                 }
@@ -440,7 +567,7 @@ impl FlatGroupAgg {
                         }
                     }
                     FlatAggOp::MinCol { .. } => {
-                        if st.has_val {
+                        if st.count > 0 {
                             if self.spec.col_types[ai] == ColType::Int32 {
                                 Value::Int32(st.min_i64 as i32)
                             } else {
@@ -451,7 +578,7 @@ impl FlatGroupAgg {
                         }
                     }
                     FlatAggOp::MaxCol { .. } => {
-                        if st.has_val {
+                        if st.count > 0 {
                             if self.spec.col_types[ai] == ColType::Int32 {
                                 Value::Int32(st.max_i64 as i32)
                             } else {

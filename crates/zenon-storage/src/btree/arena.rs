@@ -39,11 +39,29 @@ impl ByteArena {
 
     #[inline(always)]
     pub(crate) fn get(&self, span: ByteSpan) -> &[u8] {
-        if span.len == 0 {
-            return &[];
-        }
         let start = span.off as usize;
         &self.data[start..start + span.len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn alloc_from_span(&mut self, span: ByteSpan) -> Result<ByteSpan> {
+        if span.len == 0 {
+            return Ok(ByteSpan::EMPTY);
+        }
+        let off = u32::try_from(self.data.len())
+            .map_err(|_| ZenonError::Full("hot index byte arena exceeded 4 GiB".into()))?;
+        let _end = off
+            .checked_add(span.len)
+            .ok_or_else(|| ZenonError::Full("hot index byte arena offset overflow".into()))?;
+        let cap = self.data.capacity();
+        let len = span.len as usize;
+        if cap >= COMPACT_MIN_BYTES && self.data.len() + len > cap {
+            let grow = (cap / 4).max(len);
+            self.data.reserve_exact(grow);
+        }
+        let start = span.off as usize;
+        self.data.extend_from_within(start..start + len);
+        Ok(ByteSpan { off, len: span.len })
     }
 
     #[inline]

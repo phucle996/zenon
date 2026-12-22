@@ -15,38 +15,12 @@ impl IdentitySnapshot {
         user_id: UserId,
         target_ns_id: u32,
     ) -> Result<SessionIdentityCache> {
-        let user = self
-            .user_slot(user_id)
-            .ok_or_else(|| ZenonError::NotFound("namespace not found".into()))?;
-        if user.tenant_id != target_ns_id {
-            return Err(ZenonError::NotFound("namespace not found".into()));
-        }
-        if self.is_ns_suspended(target_ns_id) {
-            return Err(ZenonError::AuthFailed("namespace suspended".into()));
-        }
-        let role = self
-            .role_slot(user.role_id, target_ns_id)
-            .ok_or_else(|| ZenonError::NotFound("namespace not found".into()))?;
-        let clamped_mask = role.base_mask & self.ns_owner_ceiling(target_ns_id);
-        Ok(SessionIdentityCache {
-            user_id,
-            tenant_id: target_ns_id,
-            role_id: role.role_id,
-            role_level: role.role_level,
-            _pad: 0,
-            cached_epoch: self.epoch,
-            base_mask: clamped_mask,
-        })
+        self.resolve_session_checked(user_id, Some(target_ns_id), true)
     }
 
     #[inline]
     pub fn can_access_system(&self, user_id: UserId) -> bool {
         self.user_slot(user_id).is_some_and(|u| u.tenant_id == 0)
-    }
-
-    pub fn list_user_namespaces(&self, user_id: UserId) -> Vec<(u32, RoleId)> {
-        self.user_slot(user_id)
-            .map_or_else(Vec::new, |u| vec![(u.tenant_id, u.role_id)])
     }
 
     #[inline]

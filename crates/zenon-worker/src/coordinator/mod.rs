@@ -370,7 +370,7 @@ impl<E: StorageEnv> TxManager<E> {
                     let full_key = concat_bytes(&idx_prefix, pk_bytes);
                     let ref_bytes = encode_index_ref(&part_bytes, pk_bytes);
                     let (tree, undo) = bucket_trees.get_mut(&bucket).unwrap();
-                    tree.put_version(full_key, ref_bytes, backfill_ts, undo)?;
+                    tree.put_version(&full_key, &ref_bytes, backfill_ts, undo)?;
                 }
                 for (b, (tree, undo)) in bucket_trees {
                     self.local_indexes.insert((index.id, b), tree);

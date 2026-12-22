@@ -71,6 +71,7 @@ pub struct WorkerStats {
     pub pinned_ok: bool,
 }
 
+#[repr(align(64))]
 struct WorkerMetrics {
     chunks_emitted: AtomicU64,
     credit_parks: AtomicU64,

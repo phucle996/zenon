@@ -124,11 +124,7 @@ pub(super) fn eval_expr_with_ctes(
         }
         BoundExpr::IsNull { expr, negated } => {
             let v = eval_expr_with_ctes(expr, row, params, ctes)?;
-            Ok(Value::Bool(if *negated {
-                !v.is_null()
-            } else {
-                v.is_null()
-            }))
+            Ok(Value::Bool(v.is_null() ^ *negated))
         }
         BoundExpr::InList {
             expr,
@@ -167,7 +163,7 @@ pub(super) fn eval_expr_with_ctes(
                 return Ok(Value::Null);
             }
             let inside = v.cmp_sql(&lv) != Ordering::Less && v.cmp_sql(&hv) != Ordering::Greater;
-            Ok(Value::Bool(if *negated { !inside } else { inside }))
+            Ok(Value::Bool(inside ^ *negated))
         }
         BoundExpr::Like {
             expr,
@@ -183,7 +179,7 @@ pub(super) fn eval_expr_with_ctes(
                 return Err(ZenonError::InvalidArg("LIKE requires text operands".into()));
             };
             let matched = sql_like_match(&s, &pat);
-            Ok(Value::Bool(if *negated { !matched } else { matched }))
+            Ok(Value::Bool(matched ^ *negated))
         }
         BoundExpr::Case {
             operand,
@@ -291,7 +287,7 @@ pub(super) fn eval_expr_with_ctes(
                     hit
                 }
             };
-            Ok(Value::Bool(if *negated { !exists } else { exists }))
+            Ok(Value::Bool(exists ^ *negated))
         }
         BoundExpr::CteScalarCount { cte_idx, filter } => {
             let rows = ctes
@@ -435,17 +431,25 @@ fn eval_binary_non_null(op: BinOpAst, lv: &Value, rv: &Value) -> Result<Value> {
 }
 
 fn sql_like_match(text: &str, pattern: &str) -> bool {
+    if text.is_ascii() && pattern.is_ascii() {
+        return sql_like_match_slice(text.as_bytes(), pattern.as_bytes(), b'_', b'%');
+    }
     let t: Vec<char> = text.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
+    sql_like_match_slice(&t, &p, '_', '%')
+}
+
+#[inline]
+fn sql_like_match_slice<T: Copy + Eq>(t: &[T], p: &[T], any_one: T, any_many: T) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+        if pi < p.len() && (p[pi] == any_one || p[pi] == t[ti]) {
             ti += 1;
             pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        } else if pi < p.len() && p[pi] == any_many {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
@@ -457,7 +461,7 @@ fn sql_like_match(text: &str, pattern: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '%' {
+    while pi < p.len() && p[pi] == any_many {
         pi += 1;
     }
     pi == p.len()

@@ -205,7 +205,7 @@ impl<E: StorageEnv> TxManager<E> {
                         self.local_indexes.get_mut(&k),
                         self.local_index_undos.get_mut(&k),
                     ) {
-                        tree.put_version(key.clone(), payload.clone(), commit_ts, undo)?;
+                        tree.put_version(key, payload, commit_ts, undo)?;
                     }
                 }
                 LocalIndexOp::Delete {
@@ -273,7 +273,7 @@ impl<E: StorageEnv> TxManager<E> {
                     self.local_indexes.get_mut(&k),
                     self.local_index_undos.get_mut(&k),
                 ) {
-                    tree.put_version(full_key, ref_bytes, ts, undo)?;
+                    tree.put_version(&full_key, &ref_bytes, ts, undo)?;
                 }
             }
         }

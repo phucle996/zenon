@@ -629,11 +629,11 @@ fn write_tablet_intent(
         tablet
             .delta
             .overlay
-            .write_intent(key, value, commit_ts, &mut tablet.undo)
+            .write_intent(&key, value.as_deref(), commit_ts, &mut tablet.undo)
     } else {
         tablet
             .hot
-            .write_intent(key, value, commit_ts, &mut tablet.undo)
+            .write_intent(&key, value.as_deref(), commit_ts, &mut tablet.undo)
     }
 }
 

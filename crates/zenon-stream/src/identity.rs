@@ -34,7 +34,8 @@ impl ClientNodeId {
 
     #[inline(always)]
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(self.as_bytes()).unwrap_or("")
+        // SAFETY: `ClientNodeId::new` only initializes `bytes[..len]` from a valid `&str`.
+        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
     }
 
     #[inline(always)]

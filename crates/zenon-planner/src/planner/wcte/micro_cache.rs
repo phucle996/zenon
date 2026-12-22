@@ -25,7 +25,6 @@ pub struct MicroPlanCacheStats {
 
 #[derive(Clone)]
 struct MicroCacheSlot {
-    occupied: bool,
     hash: u64,
     last_used: u64,
     shape_sig: Vec<u8>,
@@ -35,7 +34,6 @@ struct MicroCacheSlot {
 impl MicroCacheSlot {
     fn empty() -> Self {
         Self {
-            occupied: false,
             hash: 0,
             last_used: 0,
             shape_sig: Vec::new(),
@@ -71,7 +69,6 @@ impl MicroPlanCache {
     pub fn invalidate(&mut self, new_epoch: u64) {
         if self.entries > 0 {
             for slot in &mut self.slots {
-                slot.occupied = false;
                 slot.template = None;
                 slot.shape_sig.clear();
             }
@@ -95,7 +92,7 @@ impl MicroPlanCache {
         for probe in 0..MICRO_CACHE_MAX_PROBES {
             let idx = (base + probe) & self.mask;
             let slot = &mut self.slots[idx];
-            if !slot.occupied {
+            if slot.template.is_none() {
                 break;
             }
             if slot.hash == hash && slot.shape_sig.as_slice() == shape_sig {
@@ -119,7 +116,7 @@ impl MicroPlanCache {
         for probe in 0..MICRO_CACHE_MAX_PROBES {
             let idx = (base + probe) & self.mask;
             let slot = &self.slots[idx];
-            if !slot.occupied {
+            if slot.template.is_none() {
                 target_idx = idx;
                 break;
             }
@@ -134,10 +131,9 @@ impl MicroPlanCache {
         }
         self.clock += 1;
         let slot = &mut self.slots[target_idx];
-        if !slot.occupied {
+        if slot.template.is_none() {
             self.entries += 1;
         }
-        slot.occupied = true;
         slot.hash = hash;
         slot.last_used = self.clock;
         slot.shape_sig = shape_sig;

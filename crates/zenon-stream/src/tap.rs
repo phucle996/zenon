@@ -67,33 +67,37 @@ impl CommitTapEvent {
     }
 }
 
+struct CommitTapInner {
+    ring: SpscRing<CommitTapEvent>,
+    dropped: AtomicU64,
+}
+
 pub struct CommitTapProducer {
-    ring: Arc<SpscRing<CommitTapEvent>>,
-    dropped: Arc<AtomicU64>,
+    inner: Arc<CommitTapInner>,
 }
 
 pub struct CommitTapConsumer {
-    ring: Arc<SpscRing<CommitTapEvent>>,
-    dropped: Arc<AtomicU64>,
+    inner: Arc<CommitTapInner>,
 }
 
 pub fn commit_tap_channel(capacity: usize) -> (CommitTapProducer, CommitTapConsumer) {
-    let ring = Arc::new(SpscRing::with_capacity(capacity));
-    let dropped = Arc::new(AtomicU64::new(0));
+    let inner = Arc::new(CommitTapInner {
+        ring: SpscRing::with_capacity(capacity),
+        dropped: AtomicU64::new(0),
+    });
     (
         CommitTapProducer {
-            ring: Arc::clone(&ring),
-            dropped: Arc::clone(&dropped),
+            inner: Arc::clone(&inner),
         },
-        CommitTapConsumer { ring, dropped },
+        CommitTapConsumer { inner },
     )
 }
 
 impl CommitTapProducer {
     #[inline(always)]
     pub fn try_publish(&self, event: CommitTapEvent) -> bool {
-        if self.ring.try_push(event).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        if self.inner.ring.try_push(event).is_err() {
+            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true
@@ -101,7 +105,7 @@ impl CommitTapProducer {
 
     #[inline(always)]
     pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.inner.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -110,7 +114,7 @@ impl CommitTapConsumer {
     pub fn drain_into(&self, out: &mut Vec<CommitTapEvent>, max: usize) -> usize {
         let mut n = 0;
         while n < max {
-            let Some(ev) = self.ring.try_pop() else {
+            let Some(ev) = self.inner.ring.try_pop() else {
                 break;
             };
             out.push(ev);
@@ -121,7 +125,7 @@ impl CommitTapConsumer {
 
     #[inline(always)]
     pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.inner.dropped.load(Ordering::Relaxed)
     }
 }
 

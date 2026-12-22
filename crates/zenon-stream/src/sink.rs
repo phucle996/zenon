@@ -37,6 +37,7 @@ pub struct OutboundSinkSpec {
 
 struct ActiveOutboundSink {
     spec: OutboundSinkSpec,
+    host_header: String,
     stream: Option<TcpStream>,
     sent_events: u64,
     dropped_events: u64,
@@ -45,6 +46,7 @@ struct ActiveOutboundSink {
 pub struct OneWaySinkDispatcher {
     sinks: Vec<ActiveOutboundSink>,
     scratch: Vec<u8>,
+    body_scratch: Vec<u8>,
     connect_timeout: Duration,
 }
 
@@ -52,16 +54,21 @@ impl OneWaySinkDispatcher {
     pub fn new(specs: Vec<OutboundSinkSpec>) -> Self {
         let sinks = specs
             .into_iter()
-            .map(|spec| ActiveOutboundSink {
-                spec,
-                stream: None,
-                sent_events: 0,
-                dropped_events: 0,
+            .map(|spec| {
+                let host_header = spec.endpoint.to_string();
+                ActiveOutboundSink {
+                    spec,
+                    host_header,
+                    stream: None,
+                    sent_events: 0,
+                    dropped_events: 0,
+                }
             })
             .collect();
         Self {
             sinks,
             scratch: Vec::with_capacity(4096),
+            body_scratch: Vec::with_capacity(256),
             connect_timeout: Duration::from_millis(50),
         }
     }
@@ -82,11 +89,17 @@ impl OneWaySinkDispatcher {
             self.scratch.clear();
             match sink.spec.kind {
                 SinkKind::Kafka => encode_kafka_produce_v3(&sink.spec.topic, ev, &mut self.scratch),
-                SinkKind::Nats => encode_nats_pub(&sink.spec.topic, ev, &mut self.scratch),
-                SinkKind::Webhook => encode_http_webhook(
-                    &sink.spec.endpoint.to_string(),
+                SinkKind::Nats => encode_nats_pub_into(
                     &sink.spec.topic,
                     ev,
+                    &mut self.body_scratch,
+                    &mut self.scratch,
+                ),
+                SinkKind::Webhook => encode_http_webhook_into(
+                    &sink.host_header,
+                    &sink.spec.topic,
+                    ev,
+                    &mut self.body_scratch,
                     &mut self.scratch,
                 ),
             }
@@ -159,27 +172,31 @@ pub fn encode_kafka_produce_v3(topic: &str, ev: &CommitTapEvent, out: &mut Vec<u
     out.extend_from_slice(&1i32.to_be_bytes());
     out.extend_from_slice(&(ev.bucket_id.0 as i32).to_be_bytes());
 
-    let mut rec_body = Vec::with_capacity(64);
-    rec_body.extend_from_slice(&ev.ns_id.0.to_le_bytes());
-    rec_body.extend_from_slice(&ev.table_id.0.to_le_bytes());
-    rec_body.extend_from_slice(&ev.lsn.0.to_le_bytes());
-    rec_body.extend_from_slice(&ev.hlc_ts.to_le_bytes());
-    rec_body.push(ev.op as u8);
-    rec_body.push(ev.pk_len);
-    rec_body.extend_from_slice(ev.pk_hint());
-    let csum = crc32c(&rec_body);
+    let mut rec_body = [0u8; 58];
+    rec_body[0..4].copy_from_slice(&ev.ns_id.0.to_le_bytes());
+    rec_body[4..8].copy_from_slice(&ev.table_id.0.to_le_bytes());
+    rec_body[8..16].copy_from_slice(&ev.lsn.0.to_le_bytes());
+    rec_body[16..24].copy_from_slice(&ev.hlc_ts.to_le_bytes());
+    rec_body[24] = ev.op as u8;
+    rec_body[25] = ev.pk_len;
+    let pk = ev.pk_hint();
+    rec_body[26..26 + pk.len()].copy_from_slice(pk);
+    let body = &rec_body[..26 + pk.len()];
+    let csum = crc32c(body);
 
-    let batch_len = (4 + rec_body.len()) as i32;
+    let batch_len = (4 + body.len()) as i32;
     out.extend_from_slice(&batch_len.to_be_bytes());
     out.extend_from_slice(&csum.to_be_bytes());
-    out.extend_from_slice(&rec_body);
+    out.extend_from_slice(body);
 
     let frame_len = (out.len() - start - 4) as u32;
     out[start..start + 4].copy_from_slice(&frame_len.to_be_bytes());
 }
 
-pub fn encode_nats_pub(subject: &str, ev: &CommitTapEvent, out: &mut Vec<u8>) {
-    let body = format!(
+fn encode_event_json_into(ev: &CommitTapEvent, body: &mut Vec<u8>) {
+    body.clear();
+    let _ = write!(
+        body,
         "{{\"ns\":{},\"table\":{},\"bucket\":{},\"lsn\":{},\"hlc\":{},\"op\":{},\"producer\":\"{}\"}}",
         ev.ns_id.0,
         ev.table_id.0,
@@ -189,29 +206,40 @@ pub fn encode_nats_pub(subject: &str, ev: &CommitTapEvent, out: &mut Vec<u8>) {
         ev.op as u8,
         ev.producer.as_str()
     );
-    let header = format!("PUB {subject} {}\r\n", body.len());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(body.as_bytes());
+}
+
+fn encode_nats_pub_into(subject: &str, ev: &CommitTapEvent, body: &mut Vec<u8>, out: &mut Vec<u8>) {
+    encode_event_json_into(ev, body);
+    let _ = write!(out, "PUB {subject} {}\r\n", body.len());
+    out.extend_from_slice(body);
     out.extend_from_slice(b"\r\n");
 }
 
-pub fn encode_http_webhook(host: &str, path: &str, ev: &CommitTapEvent, out: &mut Vec<u8>) {
-    let body = format!(
-        "{{\"ns\":{},\"table\":{},\"bucket\":{},\"lsn\":{},\"hlc\":{},\"op\":{},\"producer\":\"{}\"}}",
-        ev.ns_id.0,
-        ev.table_id.0,
-        ev.bucket_id.0,
-        ev.lsn.0,
-        ev.hlc_ts,
-        ev.op as u8,
-        ev.producer.as_str()
-    );
+fn encode_http_webhook_into(
+    host: &str,
+    path: &str,
+    ev: &CommitTapEvent,
+    body: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
+    encode_event_json_into(ev, body);
     let clean_path = if path.starts_with('/') { path } else { "/" };
-    let req = format!(
-        "POST {clean_path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nX-Zenon-NS: {}\r\nX-Zenon-Producer: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+    let _ = write!(
+        out,
+        "POST {clean_path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nX-Zenon-NS: {}\r\nX-Zenon-Producer: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         ev.ns_id.0,
         ev.producer.as_str(),
         body.len()
     );
-    out.extend_from_slice(req.as_bytes());
+    out.extend_from_slice(body);
+}
+
+pub fn encode_nats_pub(subject: &str, ev: &CommitTapEvent, out: &mut Vec<u8>) {
+    let mut body = Vec::with_capacity(160);
+    encode_nats_pub_into(subject, ev, &mut body, out);
+}
+
+pub fn encode_http_webhook(host: &str, path: &str, ev: &CommitTapEvent, out: &mut Vec<u8>) {
+    let mut body = Vec::with_capacity(160);
+    encode_http_webhook_into(host, path, ev, &mut body, out);
 }

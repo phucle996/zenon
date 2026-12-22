@@ -155,10 +155,11 @@ pub struct WireWatchEvent {
 
 impl WireWatchEvent {
     pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let p_bytes = self.producer.as_bytes();
+        out.reserve(28 + p_bytes.len());
         out.extend_from_slice(&self.table_id.0.to_le_bytes());
         out.extend_from_slice(&self.bucket_id.0.to_le_bytes());
         out.push(self.op as u8);
-        let p_bytes = self.producer.as_bytes();
         out.push(p_bytes.len() as u8);
         out.extend_from_slice(&self.lsn.0.to_le_bytes());
         out.extend_from_slice(&self.hlc_ts.to_le_bytes());
@@ -185,9 +186,9 @@ impl WireWatchEvent {
             }
         };
         let plen = buf[7] as usize;
-        if buf.len() < 28 + plen {
+        if buf.len() != 28 + plen {
             return Err(ZenonError::WireProtocol(
-                "truncated producer id in watch event".into(),
+                "invalid watch event length".into(),
             ));
         }
         let lsn = Lsn(u64::from_le_bytes([
@@ -329,10 +330,11 @@ pub struct WireNotifyPush {
 
 impl WireNotifyPush {
     pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let p_bytes = self.producer.as_bytes();
+        out.reserve(28 + p_bytes.len() + self.payload.len());
         out.extend_from_slice(&self.channel_hash.to_le_bytes());
         out.extend_from_slice(&self.lsn.0.to_le_bytes());
         out.extend_from_slice(&self.hlc_ts.to_le_bytes());
-        let p_bytes = self.producer.as_bytes();
         out.push(p_bytes.len() as u8);
         out.push(0);
         out.extend_from_slice(&(self.payload.len() as u16).to_le_bytes());

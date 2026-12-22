@@ -6,7 +6,8 @@ use crate::undo::RowVersionMeta;
 
 use super::arena::{ByteArena, ByteSpan};
 use super::simd::{
-    compare_prefix, extract_head_i32, lcp_len, pack_prefix_u64, simd_lower_bound_16,
+    compare_prefix_long, compare_prefix_short, extract_head_i32, lcp_len, pack_prefix_u64,
+    simd_lower_bound_16,
 };
 
 pub(crate) const NODE_CAP: usize = 16;
@@ -18,7 +19,6 @@ pub(crate) type NodeIdx = u32;
 pub(crate) struct LeafNode {
     pub(crate) heads: [i32; NODE_CAP],
     pub(crate) prefix_inline: u64,
-    pub(crate) prefix_span: ByteSpan,
     pub(crate) prefix_len: u16,
     pub(crate) len: u16,
     pub(crate) deleted_mask: u16,
@@ -37,7 +37,6 @@ impl LeafNode {
         Self {
             heads: [i32::MAX; NODE_CAP],
             prefix_inline: 0,
-            prefix_span: ByteSpan::EMPTY,
             prefix_len: 0,
             len: 0,
             deleted_mask: 0,
@@ -74,16 +73,8 @@ impl LeafNode {
         self.tx_ids[slot] = meta.tx_id.0;
         self.undo_ptrs[slot] = meta.undo_ptr;
         self.intent_txs[slot] = meta.intent_tx.0;
-        if meta.deleted {
-            self.deleted_mask |= bit;
-        } else {
-            self.deleted_mask &= !bit;
-        }
-        if meta.has_intent() {
-            self.intent_mask |= bit;
-        } else {
-            self.intent_mask &= !bit;
-        }
+        self.deleted_mask = (self.deleted_mask & !bit) | ((meta.deleted as u16) << slot);
+        self.intent_mask = (self.intent_mask & !bit) | ((meta.has_intent() as u16) << slot);
     }
 
     #[inline(always)]
@@ -94,29 +85,10 @@ impl LeafNode {
 
     #[inline]
     pub(crate) fn rebuild_prefix_and_heads(&mut self, arena: &ByteArena) {
-        let len = self.len as usize;
-        if len == 0 {
-            self.prefix_inline = 0;
-            self.prefix_span = ByteSpan::EMPTY;
-            self.prefix_len = 0;
-            self.heads = [i32::MAX; NODE_CAP];
-            return;
-        }
-        let first = arena.get(self.keys[0]);
-        let last = arena.get(self.keys[len - 1]);
-        let p = lcp_len(first, last).min(u16::MAX as usize);
-        self.prefix_len = p as u16;
-        self.prefix_span = ByteSpan {
-            off: self.keys[0].off,
-            len: p as u32,
-        };
-        self.prefix_inline = pack_prefix_u64(&first[..p]);
-        for i in 0..len {
-            self.heads[i] = extract_head_i32(arena.get(self.keys[i]), p);
-        }
-        for i in len..NODE_CAP {
-            self.heads[i] = i32::MAX;
-        }
+        let (inline, plen) =
+            rebuild_node_prefix_and_heads(&self.keys, &mut self.heads, self.len as usize, arena);
+        self.prefix_inline = inline;
+        self.prefix_len = plen;
     }
 
     #[inline]
@@ -125,45 +97,15 @@ impl LeafNode {
         arena: &ByteArena,
         needle: &[u8],
     ) -> std::result::Result<usize, usize> {
-        let len = self.len as usize;
-        if len == 0 {
-            return Err(0);
-        }
-        let p = self.prefix_len as usize;
-        if p > 0 {
-            let prefix_full = if p > 8 {
-                arena.get(self.prefix_span)
-            } else {
-                &[]
-            };
-            match compare_prefix(needle, self.prefix_inline, p, prefix_full) {
-                Ordering::Less => return Err(0),
-                Ordering::Greater => return Err(len),
-                Ordering::Equal => {}
-            }
-        }
-
-        let needle_head = extract_head_i32(needle, p);
-        let mut idx = simd_lower_bound_16(&self.heads, len, needle_head);
-        let fast_exact_len = p + 4;
-        while idx < len && self.heads[idx] == needle_head {
-            let k_span = self.keys[idx];
-            if needle.len() == fast_exact_len && k_span.len_usize() == fast_exact_len {
-                return Ok(idx);
-            }
-            let cand = arena.get(k_span);
-            let cmp = if needle.len() >= fast_exact_len && cand.len() >= fast_exact_len {
-                needle[fast_exact_len..].cmp(&cand[fast_exact_len..])
-            } else {
-                needle[p..].cmp(&cand[p..])
-            };
-            match cmp {
-                Ordering::Equal => return Ok(idx),
-                Ordering::Less => return Err(idx),
-                Ordering::Greater => idx += 1,
-            }
-        }
-        Err(idx)
+        search_node_keys(
+            &self.heads,
+            &self.keys,
+            self.prefix_inline,
+            self.prefix_len as usize,
+            self.len as usize,
+            arena,
+            needle,
+        )
     }
 
     pub(crate) fn insert_at(
@@ -201,17 +143,12 @@ impl LeafNode {
             return;
         }
         if pos == 0 || pos == len {
+            let ref_span = self.keys[if pos == 0 { 1 } else { 0 }];
             let prefix_ok = old_p == 0
-                || (new_key.len() >= old_p && &new_key[..old_p] == arena.get(self.prefix_span));
+                || (new_key.len() >= old_p && new_key[..old_p] == arena.get(ref_span)[..old_p]);
             if !prefix_ok {
                 self.rebuild_prefix_and_heads(arena);
                 return;
-            }
-            if pos == 0 {
-                self.prefix_span = ByteSpan {
-                    off: key_span.off,
-                    len: old_p as u32,
-                };
             }
         }
         self.heads[pos] = extract_head_i32(new_key, old_p);
@@ -268,7 +205,6 @@ fn remove_bit_u16(mask: u16, pos: usize) -> u16 {
 pub(crate) struct InternalNode {
     pub(crate) heads: [i32; NODE_CAP],
     pub(crate) prefix_inline: u64,
-    pub(crate) prefix_span: ByteSpan,
     pub(crate) prefix_len: u16,
     pub(crate) len: u16,
     pub(crate) children: [NodeIdx; NODE_CAP + 1],
@@ -287,7 +223,6 @@ impl InternalNode {
             keys: [ByteSpan::EMPTY; NODE_CAP],
             children: [NODE_NONE; NODE_CAP + 1],
             prefix_inline: 0,
-            prefix_span: ByteSpan::EMPTY,
             prefix_len: 0,
             len: 1,
         };
@@ -299,72 +234,26 @@ impl InternalNode {
     }
 
     pub(crate) fn rebuild_prefix_and_heads(&mut self, arena: &ByteArena) {
-        let len = self.len as usize;
-        if len == 0 {
-            self.prefix_inline = 0;
-            self.prefix_span = ByteSpan::EMPTY;
-            self.prefix_len = 0;
-            self.heads = [i32::MAX; NODE_CAP];
-            return;
-        }
-        let first = arena.get(self.keys[0]);
-        let last = arena.get(self.keys[len - 1]);
-        let p = lcp_len(first, last).min(u16::MAX as usize);
-        self.prefix_len = p as u16;
-        self.prefix_span = ByteSpan {
-            off: self.keys[0].off,
-            len: p as u32,
-        };
-        self.prefix_inline = pack_prefix_u64(&first[..p]);
-        for i in 0..len {
-            self.heads[i] = extract_head_i32(arena.get(self.keys[i]), p);
-        }
-        for i in len..NODE_CAP {
-            self.heads[i] = i32::MAX;
-        }
+        let (inline, plen) =
+            rebuild_node_prefix_and_heads(&self.keys, &mut self.heads, self.len as usize, arena);
+        self.prefix_inline = inline;
+        self.prefix_len = plen;
     }
 
     #[inline]
     pub(crate) fn route_child(&self, arena: &ByteArena, needle: &[u8]) -> usize {
-        let len = self.len as usize;
-        if len == 0 {
-            return 0;
+        match search_node_keys(
+            &self.heads,
+            &self.keys,
+            self.prefix_inline,
+            self.prefix_len as usize,
+            self.len as usize,
+            arena,
+            needle,
+        ) {
+            Ok(idx) => idx + 1,
+            Err(idx) => idx,
         }
-        let p = self.prefix_len as usize;
-        if p > 0 {
-            let prefix_full = if p > 8 {
-                arena.get(self.prefix_span)
-            } else {
-                &[]
-            };
-            match compare_prefix(needle, self.prefix_inline, p, prefix_full) {
-                Ordering::Less => return 0,
-                Ordering::Greater => return len,
-                Ordering::Equal => {}
-            }
-        }
-
-        let needle_head = extract_head_i32(needle, p);
-        let mut idx = simd_lower_bound_16(&self.heads, len, needle_head);
-        let fast_exact_len = p + 4;
-        while idx < len && self.heads[idx] == needle_head {
-            let k_span = self.keys[idx];
-            if needle.len() == fast_exact_len && k_span.len_usize() == fast_exact_len {
-                return idx + 1;
-            }
-            let cand = arena.get(k_span);
-            let cmp = if needle.len() >= fast_exact_len && cand.len() >= fast_exact_len {
-                needle[fast_exact_len..].cmp(&cand[fast_exact_len..])
-            } else {
-                needle[p..].cmp(&cand[p..])
-            };
-            match cmp {
-                Ordering::Less => return idx,
-                Ordering::Equal => return idx + 1,
-                Ordering::Greater => idx += 1,
-            }
-        }
-        idx
     }
 
     pub(crate) fn insert_sep(
@@ -387,19 +276,89 @@ impl InternalNode {
         let old_p = self.prefix_len as usize;
         let new_key = arena.get(sep_key);
         if pos == 0 || pos == len {
+            let ref_span = self.keys[if pos == 0 { 1 } else { 0 }];
             let prefix_ok = old_p == 0
-                || (new_key.len() >= old_p && &new_key[..old_p] == arena.get(self.prefix_span));
+                || (new_key.len() >= old_p && new_key[..old_p] == arena.get(ref_span)[..old_p]);
             if !prefix_ok {
                 self.rebuild_prefix_and_heads(arena);
                 return;
             }
-            if pos == 0 {
-                self.prefix_span = ByteSpan {
-                    off: sep_key.off,
-                    len: old_p as u32,
-                };
-            }
         }
         self.heads[pos] = extract_head_i32(new_key, old_p);
     }
+}
+
+#[inline]
+fn rebuild_node_prefix_and_heads(
+    keys: &[ByteSpan; NODE_CAP],
+    heads: &mut [i32; NODE_CAP],
+    len: usize,
+    arena: &ByteArena,
+) -> (u64, u16) {
+    if len == 0 {
+        *heads = [i32::MAX; NODE_CAP];
+        return (0, 0);
+    }
+    let first = arena.get(keys[0]);
+    let last = arena.get(keys[len - 1]);
+    let p = lcp_len(first, last).min(u16::MAX as usize);
+    let prefix_inline = pack_prefix_u64(&first[..p]);
+    for i in 0..len {
+        heads[i] = extract_head_i32(arena.get(keys[i]), p);
+    }
+    heads[len..NODE_CAP].fill(i32::MAX);
+    (prefix_inline, p as u16)
+}
+
+#[inline(always)]
+fn search_node_keys(
+    heads: &[i32; NODE_CAP],
+    keys: &[ByteSpan; NODE_CAP],
+    prefix_inline: u64,
+    p: usize,
+    len: usize,
+    arena: &ByteArena,
+    needle: &[u8],
+) -> std::result::Result<usize, usize> {
+    if len == 0 {
+        return Err(0);
+    }
+    if p > 0 {
+        let ord = if p <= 8 {
+            compare_prefix_short(needle, prefix_inline, p)
+        } else {
+            let prefix_full = arena.get(ByteSpan {
+                off: keys[0].off,
+                len: p as u32,
+            });
+            compare_prefix_long(needle, prefix_inline, p, prefix_full)
+        };
+        match ord {
+            Ordering::Less => return Err(0),
+            Ordering::Greater => return Err(len),
+            Ordering::Equal => {}
+        }
+    }
+
+    let needle_head = extract_head_i32(needle, p);
+    let mut idx = simd_lower_bound_16(heads, len, needle_head);
+    let fast_exact_len = p + 4;
+    while idx < len && heads[idx] == needle_head {
+        let k_span = keys[idx];
+        if needle.len() == fast_exact_len && k_span.len_usize() == fast_exact_len {
+            return Ok(idx);
+        }
+        let cand = arena.get(k_span);
+        let cmp = if needle.len() >= fast_exact_len && cand.len() >= fast_exact_len {
+            needle[fast_exact_len..].cmp(&cand[fast_exact_len..])
+        } else {
+            needle[p..].cmp(&cand[p..])
+        };
+        match cmp {
+            Ordering::Equal => return Ok(idx),
+            Ordering::Less => return Err(idx),
+            Ordering::Greater => idx += 1,
+        }
+    }
+    Err(idx)
 }

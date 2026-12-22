@@ -320,7 +320,29 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .is_some_and(|set| set.contains(&table_id))
     }
 
+    fn is_select_rollup(&self, ns_id: NamespaceId, sql: &str) -> bool {
+        if self.catalog.rollups.is_empty() {
+            return false;
+        }
+        let lower = collapse_ws_lower(sql);
+        let Some(rest) = lower.strip_prefix("select * from ") else {
+            return false;
+        };
+        if rest.contains(' ') || self.catalog.table_by_name_in_ns(ns_id, rest).is_some() {
+            return false;
+        }
+        let Some(rollup_store) = self.tx_mgr.rollup(rest) else {
+            return false;
+        };
+        self.catalog
+            .table_by_id(rollup_store.def().table_id)
+            .is_some_and(|s| s.tenant_id == ns_id)
+    }
+
     fn try_select_rollup(&self, ns_id: NamespaceId, sql: &str) -> Option<Result<ExecResult>> {
+        if self.catalog.rollups.is_empty() {
+            return None;
+        }
         let lower = collapse_ws_lower(sql);
         let rest = lower.strip_prefix("select * from ")?;
         if rest.contains(' ') {
@@ -388,6 +410,10 @@ fn try_probe_query_common(
     conn_tx: Option<TxId>,
     last_tx_id: TxId,
 ) -> Option<ExecResult> {
+    let first = *sql.as_bytes().first()?;
+    if sql.len() > 64 || !matches!(first, b's' | b'S' | b'r' | b'R' | b'd' | b'D') {
+        return None;
+    }
     let lower = collapse_ws_lower(sql);
     match lower.as_str() {
         "select version()" => Some(single_text_result(

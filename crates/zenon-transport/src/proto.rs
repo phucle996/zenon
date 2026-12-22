@@ -78,20 +78,17 @@ pub fn encode_l4_req(
         )));
     }
 
-    let mut hdr = [0u8; L4_REQ_HEADER_SIZE];
-    hdr[0..4].copy_from_slice(&L4_REQ_MAGIC.to_le_bytes());
-    hdr[4..8].copy_from_slice(&req_id.to_le_bytes());
-    hdr[8..10].copy_from_slice(&bucket_id.to_le_bytes());
-    hdr[10..12].copy_from_slice(&tenant_id.to_le_bytes());
-    hdr[12] = op as u8;
-    hdr[13] = 0;
-    hdr[14..16].copy_from_slice(&0u16.to_le_bytes());
-    hdr[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    out[0..4].copy_from_slice(&L4_REQ_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&req_id.to_le_bytes());
+    out[8..10].copy_from_slice(&bucket_id.to_le_bytes());
+    out[10..12].copy_from_slice(&tenant_id.to_le_bytes());
+    out[12] = op as u8;
+    out[13] = 0;
+    out[14..16].copy_from_slice(&0u16.to_le_bytes());
+    out[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
 
-    let csum = crc32c_append(crc32c(&hdr[0..20]), payload);
-    hdr[20..24].copy_from_slice(&csum.to_le_bytes());
-
-    out[0..L4_REQ_HEADER_SIZE].copy_from_slice(&hdr);
+    let csum = crc32c_append(crc32c(&out[0..20]), payload);
+    out[20..24].copy_from_slice(&csum.to_le_bytes());
     out[L4_REQ_HEADER_SIZE..frame_len].copy_from_slice(payload);
     Ok(frame_len)
 }

@@ -37,11 +37,9 @@ impl PendingTxHandle {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RingWalSlotState {
-    pub slot_idx: usize,
     pub segment_gen: u64,
-    pub write_sector_seq: u32,
     pub max_lsn: u64,
-    pub free: bool,
+    pub write_sector_seq: u32,
 }
 
 pub struct RingSlotPool {
@@ -76,12 +74,7 @@ impl RingSlotPool {
             (1u64 << num_slots) - 1
         };
         let mut states = [RingWalSlotState::default(); MAX_RING_SEGMENTS];
-        for (i, st) in states.iter_mut().enumerate().take(num_slots) {
-            st.slot_idx = i;
-            st.free = i != initial_slot;
-        }
         states[initial_slot].segment_gen = initial_gen;
-        states[initial_slot].free = false;
         Ok(Self {
             num_slots,
             slot_free_mask: all_mask & !(1u64 << initial_slot),
@@ -136,11 +129,9 @@ impl RingSlotPool {
         self.active_gen += 1;
         self.active_slot = slot;
         self.states[slot] = RingWalSlotState {
-            slot_idx: slot,
             segment_gen: self.active_gen,
-            write_sector_seq: 0,
             max_lsn: 0,
-            free: false,
+            write_sector_seq: 0,
         };
         Some((slot, self.active_gen))
     }
@@ -149,7 +140,6 @@ impl RingSlotPool {
     pub fn mark_slot_free(&mut self, slot: usize) {
         if slot < self.num_slots && slot != self.active_slot {
             self.slot_free_mask |= 1u64 << slot;
-            self.states[slot].free = true;
         }
     }
 
@@ -165,12 +155,11 @@ impl RingSlotPool {
     pub fn reclaim_checkpointed(&mut self, checkpoint_lsn: u64) -> usize {
         let mut reclaimed = 0usize;
         for s in 0..self.num_slots {
-            if s == self.active_slot || self.states[s].free {
+            if s == self.active_slot || (self.slot_free_mask & (1u64 << s)) != 0 {
                 continue;
             }
             if self.states[s].max_lsn > 0 && self.states[s].max_lsn <= checkpoint_lsn {
                 self.slot_free_mask |= 1u64 << s;
-                self.states[s].free = true;
                 reclaimed += 1;
             }
         }
@@ -183,7 +172,6 @@ impl RingSlotPool {
         }
         self.slot_free_mask &= !(1u64 << slot);
         self.states[slot].segment_gen = segment_gen;
-        self.states[slot].free = false;
     }
 
     pub fn oldest_occupied_non_active(
@@ -192,7 +180,10 @@ impl RingSlotPool {
     ) -> Option<usize> {
         let mut best: Option<(usize, u64)> = None;
         for (s, &inflight_cnt) in in_flight.iter().enumerate().take(self.num_slots) {
-            if s == self.active_slot || self.states[s].free || inflight_cnt != 0 {
+            if s == self.active_slot
+                || (self.slot_free_mask & (1u64 << s)) != 0
+                || inflight_cnt != 0
+            {
                 continue;
             }
             let seg_gen = self.states[s].segment_gen;
@@ -209,7 +200,6 @@ struct InFlightBatch {
     batch_seq: u64,
     buf_slot: u8,
     seg_slot: u8,
-    occupied: bool,
     completed: bool,
     tx_handles: Vec<PendingTxHandle>,
 }
@@ -277,7 +267,6 @@ impl InOrderCommitBarrier {
         entry.batch_seq = batch_seq;
         entry.buf_slot = buf_slot;
         entry.seg_slot = seg_slot;
-        entry.occupied = true;
         entry.completed = false;
         entry.tx_handles.clear();
         for &tx in txs {
@@ -300,7 +289,7 @@ impl InOrderCommitBarrier {
         let mut found = false;
         let mut idx = self.head;
         for _ in 0..self.in_flight {
-            if self.slots[idx].occupied && self.slots[idx].batch_seq == batch_seq {
+            if self.slots[idx].batch_seq == batch_seq {
                 self.slots[idx].completed = true;
                 found = true;
                 break;
@@ -322,7 +311,6 @@ impl InOrderCommitBarrier {
                 out_durable.push(h);
             }
             out_freed.push((entry.buf_slot, entry.seg_slot));
-            entry.occupied = false;
             entry.completed = false;
             self.head = (self.head + 1) & (RING_FIXED_SLOTS - 1);
             self.in_flight -= 1;

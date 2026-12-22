@@ -27,6 +27,7 @@ use super::{
     advance_tls_handshake, flush_native_conn, read_native_io, send_topology_hint,
 };
 
+#[derive(Clone, Copy)]
 struct FrameDispatch<'a> {
     handle: ConnHandle,
     hdr: NativeFrameHeader,
@@ -95,6 +96,7 @@ pub(in crate::ingress) fn drive_native_connection(
     native_slab: &mut NativeConnSlab,
     worker_arena: &mut IsolatedWorkerArena,
     payload_scratch: &mut Vec<u8>,
+    frame_copy_scratch: &mut Vec<u8>,
     ctx: &mut WorkerCtx<'_>,
 ) -> bool {
     if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
@@ -128,12 +130,19 @@ pub(in crate::ingress) fn drive_native_connection(
 
     if !conn.closing && !conn.awaiting_writer {
         let frame_slot = worker_arena.slot_mut(0).expect("native frame slot 0");
-        if process_native_frames(handle, conn, frame_slot, payload_scratch, ctx) {
+        if process_native_frames(
+            handle,
+            conn,
+            frame_slot,
+            payload_scratch,
+            frame_copy_scratch,
+            ctx,
+        ) {
             return true;
         }
     }
 
-    if flush_native_conn(conn).is_err() {
+    if (conn.has_pending_write() || conn.io.is_tls()) && flush_native_conn(conn).is_err() {
         return true;
     }
 
@@ -153,6 +162,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
     native_slab: &mut NativeConnSlab,
     frame_slot: &mut [u8],
     payload_scratch: &mut Vec<u8>,
+    frame_copy_scratch: &mut Vec<u8>,
     ctx: &mut WorkerCtx<'_>,
 ) -> bool {
     let ReplyMeta {
@@ -296,13 +306,20 @@ pub(in crate::ingress) fn handle_native_writer_reply(
 
     if !conn.closing
         && !conn.awaiting_writer
-        && process_native_frames(reply.handle, conn, frame_slot, payload_scratch, ctx)
+        && process_native_frames(
+            reply.handle,
+            conn,
+            frame_slot,
+            payload_scratch,
+            frame_copy_scratch,
+            ctx,
+        )
     {
         conn.closing = true;
         return true;
     }
 
-    if flush_native_conn(conn).is_err() {
+    if (conn.has_pending_write() || conn.io.is_tls()) && flush_native_conn(conn).is_err() {
         conn.closing = true;
         return true;
     }
@@ -314,6 +331,7 @@ fn process_native_frames(
     conn: &mut NativeConn,
     frame_slot: &mut [u8],
     payload_scratch: &mut Vec<u8>,
+    frame_copy_scratch: &mut Vec<u8>,
     ctx: &mut WorkerCtx<'_>,
 ) -> bool {
     let mut bufs = FrameBufs {
@@ -406,9 +424,10 @@ fn process_native_frames(
             return false;
         }
 
-        let raw_copy = unread[..frame_len].to_vec();
+        frame_copy_scratch.clear();
+        frame_copy_scratch.extend_from_slice(&unread[..frame_len]);
         conn.consume_read(frame_len);
-        let (hdr, payload) = match decode_znw1_frame(&raw_copy) {
+        let (hdr, payload) = match decode_znw1_frame(frame_copy_scratch) {
             Ok(pair) => pair,
             Err(e) => {
                 let target = WireHeader {
@@ -523,15 +542,7 @@ fn handle_single_frame(
             let close = send_ok_ack(conn, target, 0, "PONG", bufs);
             (close, false)
         }
-        NativeOp::CreditAck => {
-            let delta = if payload.len() >= 4 {
-                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-            } else {
-                64
-            };
-            conn.stream_credits = conn.stream_credits.saturating_add(delta);
-            (false, false)
-        }
+        NativeOp::CreditAck => (false, false),
         NativeOp::Close => {
             conn.closing = true;
             (false, false)

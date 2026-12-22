@@ -101,30 +101,29 @@ impl Tablet {
             return self
                 .delta
                 .overlay
-                .put_version(pk_bytes, payload, tx_id, &mut self.undo);
+                .put_version(&pk_bytes, &payload, tx_id, &mut self.undo);
         }
         self.hot
-            .put_version(pk_bytes, payload, tx_id, &mut self.undo)
+            .put_version(&pk_bytes, &payload, tx_id, &mut self.undo)
     }
 
     pub fn delete(&mut self, pk_bytes: &[u8], tx_id: TxId) -> Result<bool> {
-        if self.hot.get_raw(pk_bytes).is_some() {
-            return self.hot.delete_version(pk_bytes, tx_id, &mut self.undo);
+        if self.hot.delete_version(pk_bytes, tx_id, &mut self.undo)? {
+            return Ok(true);
         }
         if let Some((_, _, global_idx)) =
             self.cold.as_ref().and_then(|c| c.find_row_by_key(pk_bytes))
         {
             let newly_marked = self.delta.mark_deleted(global_idx);
-            if self.delta.overlay.get_raw(pk_bytes).is_some() {
-                return self
-                    .delta
-                    .overlay
-                    .delete_version(pk_bytes, tx_id, &mut self.undo);
+            if self
+                .delta
+                .overlay
+                .delete_version(pk_bytes, tx_id, &mut self.undo)?
+            {
+                return Ok(true);
             }
             if newly_marked {
-                self.delta
-                    .overlay
-                    .insert_tombstone(pk_bytes.to_vec(), tx_id);
+                self.delta.overlay.insert_tombstone(pk_bytes, tx_id);
                 return Ok(true);
             }
         }

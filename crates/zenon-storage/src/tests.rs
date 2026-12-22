@@ -120,10 +120,8 @@ fn btree_mvcc_intents() {
     let mut undo = UndoLog::new();
     let k1 = key_i64(1);
 
-    tree.put_version(k1.clone(), b"v1".to_vec(), TxId(10), &mut undo)
-        .unwrap();
-    tree.put_version(k1.clone(), b"v2".to_vec(), TxId(20), &mut undo)
-        .unwrap();
+    tree.put_version(&k1, b"v1", TxId(10), &mut undo).unwrap();
+    tree.put_version(&k1, b"v2", TxId(20), &mut undo).unwrap();
     tree.delete_version(&k1, TxId(30), &mut undo).unwrap();
 
     let snap_early = Snapshot {
@@ -158,12 +156,11 @@ fn btree_mvcc_intents() {
     assert_eq!(tree.get_visible(&k1, &snap_late, &undo), None);
 
     let k2 = key_i64(2);
-    tree.put_version(k2.clone(), b"base".to_vec(), TxId(10), &mut undo)
-        .unwrap();
-    tree.write_intent(k2.clone(), Some(b"pending".to_vec()), TxId(40), &mut undo)
+    tree.put_version(&k2, b"base", TxId(10), &mut undo).unwrap();
+    tree.write_intent(&k2, Some(b"pending"), TxId(40), &mut undo)
         .unwrap();
     assert!(
-        tree.write_intent(k2.clone(), Some(b"conflict".to_vec()), TxId(41), &mut undo)
+        tree.write_intent(&k2, Some(b"conflict"), TxId(41), &mut undo)
             .is_err()
     );
     let snap_45 = Snapshot {
@@ -181,7 +178,7 @@ fn btree_mvcc_intents() {
         Some(b"base".as_slice())
     );
 
-    tree.write_intent(k2.clone(), Some(b"committed".to_vec()), TxId(42), &mut undo)
+    tree.write_intent(&k2, Some(b"committed"), TxId(42), &mut undo)
         .unwrap();
     assert!(tree.resolve_intent_commit(&k2, TxId(42)).unwrap());
     assert_eq!(

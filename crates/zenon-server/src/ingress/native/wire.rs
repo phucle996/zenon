@@ -262,7 +262,6 @@ pub(super) fn send_exec_result(
             payload_len: bufs.payload_scratch.len() as u32,
             crc32c: 0,
         };
-        conn.stream_credits = conn.stream_credits.saturating_sub(1);
         return send_znw1_frame(conn, &hdr, bufs.payload_scratch, bufs.frame_slot);
     }
 
@@ -356,7 +355,6 @@ pub(super) fn send_exec_result(
             payload_len: bufs.payload_scratch.len() as u32,
             crc32c: 0,
         };
-        conn.stream_credits = conn.stream_credits.saturating_sub(1);
         if send_znw1_frame(conn, &hdr, bufs.payload_scratch, bufs.frame_slot) {
             return true;
         }

@@ -131,6 +131,8 @@ pub struct WatchEngine {
     ns_tables: HashMap<(NamespaceId, TableId), TableWatchSpace>,
     replay_rings: HashMap<NamespaceId, NsReplayRing>,
     replay_scratch: Vec<CommitTapEvent>,
+    chosen_scratch: Vec<WatchSubKey>,
+    revoked_scratch: Vec<WatchSubKey>,
 }
 
 impl WatchEngine {
@@ -141,6 +143,8 @@ impl WatchEngine {
             ns_tables: HashMap::new(),
             replay_rings: HashMap::new(),
             replay_scratch: Vec::with_capacity(64),
+            chosen_scratch: Vec::with_capacity(16),
+            revoked_scratch: Vec::new(),
         }
     }
 
@@ -288,26 +292,20 @@ impl WatchEngine {
         let Some(space) = self.ns_tables.get_mut(&(event.ns_id, event.table_id)) else {
             return;
         };
-        let mut chosen: Vec<WatchSubKey> =
-            Vec::with_capacity(space.broadcast_keys.len() + space.groups.len());
+        self.chosen_scratch.clear();
         for &key in &space.broadcast_keys {
-            if self
-                .subs
-                .get(&key)
-                .is_some_and(|s| s.attach.target().is_some())
-            {
-                chosen.push(key);
-            }
+            self.chosen_scratch.push(key);
         }
         for group in space.groups.values_mut() {
             if let Some(member_key) = select_alive_group_member(group, &self.subs, event.bucket_id)
             {
-                chosen.push(member_key);
+                self.chosen_scratch.push(member_key);
             }
         }
 
-        let mut revoked_keys = Vec::new();
-        for key in chosen {
+        self.revoked_scratch.clear();
+        for idx in 0..self.chosen_scratch.len() {
+            let key = self.chosen_scratch[idx];
             let Some(sub) = self.subs.get_mut(&key) else {
                 continue;
             };
@@ -321,7 +319,7 @@ impl WatchEngine {
                         ns_id: sub.session.ns_id,
                         table_id: sub.table_id,
                     });
-                    revoked_keys.push(key);
+                    self.revoked_scratch.push(key);
                     continue;
                 }
                 sub.bound_epoch = snap.epoch;
@@ -363,7 +361,9 @@ impl WatchEngine {
                 },
             }
         }
-        for key in revoked_keys {
+        let rev_count = self.revoked_scratch.len();
+        for i in 0..rev_count {
+            let key = self.revoked_scratch[i];
             self.remove_sub(key);
         }
     }

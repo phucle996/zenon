@@ -265,20 +265,27 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         batch.clear();
         while batch.len() < MAX_GROUP_COMMIT_BATCH {
             let mut popped_any = false;
-            for offset in 0..worker_count {
+            let mut w = rr_cursor;
+            for _ in 0..worker_count {
                 if batch.len() >= MAX_GROUP_COMMIT_BATCH {
                     break;
                 }
-                let w = (rr_cursor + offset) % worker_count;
                 if let Some(req) = in_rings[w].try_pop() {
                     batch.push(req);
                     popped_any = true;
+                }
+                w += 1;
+                if w == worker_count {
+                    w = 0;
                 }
             }
             if !popped_any {
                 break;
             }
-            rr_cursor = (rr_cursor + 1) % worker_count;
+            rr_cursor += 1;
+            if rr_cursor == worker_count {
+                rr_cursor = 0;
+            }
         }
 
         if let Some(cl) = cluster.as_mut() {

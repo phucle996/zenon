@@ -119,19 +119,24 @@ fn split_two_socket_addrs(s: &str) -> std::result::Result<(SocketAddr, SocketAdd
 }
 
 #[repr(align(64))]
+struct RaftApplyLine {
+    commit_index: AtomicU64,
+    applied_index: AtomicU64,
+}
+
+#[repr(align(64))]
 pub(crate) struct LocalRaftView {
     mode: TopologyMode,
     role: AtomicU8,
     term: AtomicU64,
     leader_id: AtomicU32,
     hot_standby: AtomicU32,
-    commit_index: AtomicU64,
-    applied_index: AtomicU64,
     lease_deadline_ns: AtomicU64,
     last_leader_contact_ns: AtomicU64,
     lead_transferee: AtomicU32,
     voter_count: AtomicU32,
     is_local_voter: AtomicBool,
+    apply_line: RaftApplyLine,
 }
 
 impl LocalRaftView {
@@ -142,13 +147,15 @@ impl LocalRaftView {
             term: AtomicU64::new(1),
             leader_id: AtomicU32::new(local_node.0),
             hot_standby: AtomicU32::new(0),
-            commit_index: AtomicU64::new(0),
-            applied_index: AtomicU64::new(0),
             lease_deadline_ns: AtomicU64::new(u64::MAX),
             last_leader_contact_ns: AtomicU64::new(CoreClock::now_ns()),
             lead_transferee: AtomicU32::new(0),
             voter_count: AtomicU32::new(1),
             is_local_voter: AtomicBool::new(true),
+            apply_line: RaftApplyLine {
+                commit_index: AtomicU64::new(0),
+                applied_index: AtomicU64::new(0),
+            },
         }
     }
 
@@ -174,13 +181,15 @@ impl LocalRaftView {
             term: AtomicU64::new(u64::from(init_role == RaftRole::Leader)),
             leader_id: AtomicU32::new(0),
             hot_standby: AtomicU32::new(0),
-            commit_index: AtomicU64::new(0),
-            applied_index: AtomicU64::new(0),
             lease_deadline_ns: AtomicU64::new(init_lease),
             last_leader_contact_ns: AtomicU64::new(now_ns),
             lead_transferee: AtomicU32::new(0),
             voter_count: AtomicU32::new(voter_count),
             is_local_voter: AtomicBool::new(is_local_voter),
+            apply_line: RaftApplyLine {
+                commit_index: AtomicU64::new(0),
+                applied_index: AtomicU64::new(0),
+            },
         }
     }
 
@@ -191,7 +200,9 @@ impl LocalRaftView {
             .store(g.leader_id.map_or(0, |n| n.0), Ordering::Release);
         self.hot_standby
             .store(g.hot_standby().map_or(0, |n| n.0), Ordering::Release);
-        self.commit_index.store(g.commit_index.0, Ordering::Release);
+        self.apply_line
+            .commit_index
+            .store(g.commit_index.0, Ordering::Release);
         self.lease_deadline_ns
             .store(g.lease_deadline_ns, Ordering::Release);
         self.last_leader_contact_ns
@@ -208,7 +219,9 @@ impl LocalRaftView {
 
     #[inline]
     pub(crate) fn set_applied_index(&self, lsn: Lsn) {
-        self.applied_index.store(lsn.0, Ordering::Release);
+        self.apply_line
+            .applied_index
+            .store(lsn.0, Ordering::Release);
     }
 
     #[inline]
@@ -235,12 +248,12 @@ impl LocalRaftView {
 
     #[inline]
     pub(crate) fn commit_index(&self) -> Lsn {
-        Lsn(self.commit_index.load(Ordering::Acquire))
+        Lsn(self.apply_line.commit_index.load(Ordering::Acquire))
     }
 
     #[inline]
     pub(crate) fn applied_index(&self) -> Lsn {
-        Lsn(self.applied_index.load(Ordering::Acquire))
+        Lsn(self.apply_line.applied_index.load(Ordering::Acquire))
     }
 
     #[inline]

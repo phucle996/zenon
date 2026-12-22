@@ -40,17 +40,21 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
     if !id_ops.is_empty() {
         did_work = true;
         for op_bytes in id_ops {
-            let affected_tenant = identity_op_affected_tenant(identity, &op_bytes);
-            let poison_ns = match decode_identity_op(&op_bytes) {
-                Ok(
-                    IdentityOp::SetNamespaceSuspended {
-                        ns_id,
-                        suspended: true,
-                    }
-                    | IdentityOp::ReassignNamespaceOwner { ns_id, .. }
-                    | IdentityOp::PurgeNamespace { ns_id },
-                ) => Some(NamespaceId(ns_id)),
-                _ => None,
+            let (affected_tenant, poison_ns) = match decode_identity_op(&op_bytes) {
+                Ok(op) => {
+                    let affected = identity_op_affected_tenant(identity, &op);
+                    let poison = match op {
+                        IdentityOp::SetNamespaceSuspended {
+                            ns_id,
+                            suspended: true,
+                        }
+                        | IdentityOp::ReassignNamespaceOwner { ns_id, .. }
+                        | IdentityOp::PurgeNamespace { ns_id } => Some(NamespaceId(ns_id)),
+                        _ => None,
+                    };
+                    (affected, poison)
+                }
+                Err(_) => (None, None),
             };
             let apply_res = identity.apply_replicated_op(&op_bytes);
             if let Ok(new_epoch) = apply_res {
@@ -177,51 +181,23 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                 meta,
             } => match prepare_rbac_ddl_op(identity, engine, &actor, &stmt) {
                 Ok((op_bytes, command_tag)) => {
-                    let now_coarse_ns = CoreClock::coarse_ns();
-                    let deadline_ns = now_coarse_ns.saturating_add(5_000_000_000);
-                    if cl.is_meta_leader() {
-                        match cl.propose_identity_op(op_bytes.clone(), now_ns) {
-                            Ok((term, lsn)) => {
-                                pending_meta_proposals.push(PendingMetaProposal {
-                                    lsn: Some((term, lsn)),
-                                    op_bytes,
-                                    worker_id,
-                                    handle,
-                                    meta,
-                                    command_tag,
-                                    deadline_ns,
-                                    last_send_ns: now_coarse_ns,
-                                });
-                            }
-                            Err(e) => {
-                                push_reply_to_worker(
-                                    worker_id,
-                                    WriteReply {
-                                        handle,
-                                        meta,
-                                        conn_tx: None,
-                                        tx_still_pending: false,
-                                        result: Err(e),
-                                    },
-                                    out_rings,
-                                    out_efds,
-                                    notify_workers,
-                                );
-                            }
-                        }
-                    } else {
-                        let _ = cl.forward_identity_op_to_meta_leader(&op_bytes);
-                        pending_meta_proposals.push(PendingMetaProposal {
-                            lsn: None,
-                            op_bytes,
+                    submit_meta_identity_op(
+                        cl,
+                        pending_meta_proposals,
+                        op_bytes,
+                        MetaProposalTarget {
                             worker_id,
                             handle,
                             meta,
                             command_tag,
-                            deadline_ns,
-                            last_send_ns: now_coarse_ns,
-                        });
-                    }
+                        },
+                        now_ns,
+                        &mut WorkerReplyBus {
+                            out_rings,
+                            out_efds,
+                            notify_workers,
+                        },
+                    );
                 }
                 Err(e) => {
                     push_reply_to_worker(
@@ -309,51 +285,23 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                     );
                     match create_res {
                         Ok((_, Some(op_bytes))) => {
-                            let now_coarse_ns = CoreClock::coarse_ns();
-                            let deadline_ns = now_coarse_ns.saturating_add(5_000_000_000);
-                            if cl.is_meta_leader() {
-                                match cl.propose_identity_op(op_bytes.clone(), now_ns) {
-                                    Ok((term, lsn)) => {
-                                        pending_meta_proposals.push(PendingMetaProposal {
-                                            lsn: Some((term, lsn)),
-                                            op_bytes,
-                                            worker_id,
-                                            handle,
-                                            meta,
-                                            command_tag: "CREATE NAMESPACE",
-                                            deadline_ns,
-                                            last_send_ns: now_coarse_ns,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        push_reply_to_worker(
-                                            worker_id,
-                                            WriteReply {
-                                                handle,
-                                                meta,
-                                                conn_tx: None,
-                                                tx_still_pending: false,
-                                                result: Err(e),
-                                            },
-                                            out_rings,
-                                            out_efds,
-                                            notify_workers,
-                                        );
-                                    }
-                                }
-                            } else {
-                                let _ = cl.forward_identity_op_to_meta_leader(&op_bytes);
-                                pending_meta_proposals.push(PendingMetaProposal {
-                                    lsn: None,
-                                    op_bytes,
+                            submit_meta_identity_op(
+                                cl,
+                                pending_meta_proposals,
+                                op_bytes,
+                                MetaProposalTarget {
                                     worker_id,
                                     handle,
                                     meta,
                                     command_tag: "CREATE NAMESPACE",
-                                    deadline_ns,
-                                    last_send_ns: now_coarse_ns,
-                                });
-                            }
+                                },
+                                now_ns,
+                                &mut WorkerReplyBus {
+                                    out_rings,
+                                    out_efds,
+                                    notify_workers,
+                                },
+                            );
                         }
                         Ok((_, None)) => {
                             push_reply_to_worker(
@@ -439,51 +387,23 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                         })();
                     match prep_res {
                         Ok(op_bytes) => {
-                            let now_coarse_ns = CoreClock::coarse_ns();
-                            let deadline_ns = now_coarse_ns.saturating_add(5_000_000_000);
-                            if cl.is_meta_leader() {
-                                match cl.propose_identity_op(op_bytes.clone(), now_ns) {
-                                    Ok((term, lsn)) => {
-                                        pending_meta_proposals.push(PendingMetaProposal {
-                                            lsn: Some((term, lsn)),
-                                            op_bytes,
-                                            worker_id,
-                                            handle,
-                                            meta,
-                                            command_tag: "ALTER NAMESPACE",
-                                            deadline_ns,
-                                            last_send_ns: now_coarse_ns,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        push_reply_to_worker(
-                                            worker_id,
-                                            WriteReply {
-                                                handle,
-                                                meta,
-                                                conn_tx: None,
-                                                tx_still_pending: false,
-                                                result: Err(e),
-                                            },
-                                            out_rings,
-                                            out_efds,
-                                            notify_workers,
-                                        );
-                                    }
-                                }
-                            } else {
-                                let _ = cl.forward_identity_op_to_meta_leader(&op_bytes);
-                                pending_meta_proposals.push(PendingMetaProposal {
-                                    lsn: None,
-                                    op_bytes,
+                            submit_meta_identity_op(
+                                cl,
+                                pending_meta_proposals,
+                                op_bytes,
+                                MetaProposalTarget {
                                     worker_id,
                                     handle,
                                     meta,
                                     command_tag: "ALTER NAMESPACE",
-                                    deadline_ns,
-                                    last_send_ns: now_coarse_ns,
-                                });
-                            }
+                                },
+                                now_ns,
+                                &mut WorkerReplyBus {
+                                    out_rings,
+                                    out_efds,
+                                    notify_workers,
+                                },
+                            );
                         }
                         Err(e) => {
                             push_reply_to_worker(
@@ -1033,4 +953,66 @@ pub(super) fn fail_lost_leadership_proposals<E: StorageEnv>(
         );
     }
     flush_worker_signals(out_efds, notify_workers);
+}
+
+struct MetaProposalTarget {
+    worker_id: usize,
+    handle: crate::ingress::ConnHandle,
+    meta: super::ReplyMeta,
+    command_tag: &'static str,
+}
+
+fn submit_meta_identity_op<E: StorageEnv>(
+    cl: &mut ClusterRuntime<E>,
+    pending_meta_proposals: &mut Vec<PendingMetaProposal>,
+    op_bytes: Vec<u8>,
+    target: MetaProposalTarget,
+    now_ns: u64,
+    reply_bus: &mut WorkerReplyBus<'_>,
+) {
+    let now_coarse_ns = CoreClock::coarse_ns();
+    let deadline_ns = now_coarse_ns.saturating_add(5_000_000_000);
+    if cl.is_meta_leader() {
+        match cl.propose_identity_op(op_bytes.clone(), now_ns) {
+            Ok((term, lsn)) => {
+                pending_meta_proposals.push(PendingMetaProposal {
+                    lsn: Some((term, lsn)),
+                    op_bytes,
+                    worker_id: target.worker_id,
+                    handle: target.handle,
+                    meta: target.meta,
+                    command_tag: target.command_tag,
+                    deadline_ns,
+                    last_send_ns: now_coarse_ns,
+                });
+            }
+            Err(e) => {
+                push_reply_to_worker(
+                    target.worker_id,
+                    WriteReply {
+                        handle: target.handle,
+                        meta: target.meta,
+                        conn_tx: None,
+                        tx_still_pending: false,
+                        result: Err(e),
+                    },
+                    reply_bus.out_rings,
+                    reply_bus.out_efds,
+                    reply_bus.notify_workers,
+                );
+            }
+        }
+    } else {
+        let _ = cl.forward_identity_op_to_meta_leader(&op_bytes);
+        pending_meta_proposals.push(PendingMetaProposal {
+            lsn: None,
+            op_bytes,
+            worker_id: target.worker_id,
+            handle: target.handle,
+            meta: target.meta,
+            command_tag: target.command_tag,
+            deadline_ns,
+            last_send_ns: now_coarse_ns,
+        });
+    }
 }

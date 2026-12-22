@@ -93,9 +93,9 @@ pub(super) struct SealedSegment {
 
 #[derive(Clone, Copy)]
 pub(super) struct PendingEntry {
-    pub(super) tablet_id: TabletId,
     pub(super) tablet_lsn: Lsn,
-    pub(super) rel_offset: usize,
+    pub(super) tablet_id: TabletId,
+    pub(super) rel_offset: u32,
     pub(super) len: u32,
 }
 

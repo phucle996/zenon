@@ -554,10 +554,14 @@ pub fn decode_znw1_i64_col_sum_asm(chunk: &[u8]) -> Option<i64> {
 
     let (lanes, _) = data.as_chunks::<8>();
     let mut acc = 0i64;
-    for (r, &lane) in lanes.iter().enumerate() {
-        let mask_byte = bitmap.get(r >> 3).copied().unwrap_or(0);
-        if (mask_byte & (1u8 << (r & 7))) == 0 {
-            acc = acc.wrapping_add(i64::from_le_bytes(lane));
+    for (&mask_byte, chunk8) in bitmap.iter().zip(lanes.chunks(8)) {
+        for (b, &lane) in chunk8.iter().enumerate() {
+            let v = std::hint::select_unpredictable(
+                (mask_byte & (1u8 << b)) == 0,
+                i64::from_le_bytes(lane),
+                0,
+            );
+            acc = acc.wrapping_add(v);
         }
     }
     Some(acc)

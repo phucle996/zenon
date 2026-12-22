@@ -22,10 +22,8 @@ impl NullMask {
         if word_idx >= self.bits.len() {
             self.bits.push(0);
         }
-        if is_null {
-            self.bits[word_idx] |= 1u64 << (self.len & 63);
-            self.null_count += 1;
-        }
+        self.bits[word_idx] |= (is_null as u64) << (self.len & 63);
+        self.null_count += is_null as u32;
         self.len += 1;
     }
 

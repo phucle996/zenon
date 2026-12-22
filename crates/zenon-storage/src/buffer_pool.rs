@@ -37,7 +37,6 @@ impl FrameMeta {
 
 pub struct BufferPool {
     slab: HugeSlab,
-    capacity: usize,
     frames: Vec<FrameMeta>,
     free_list: Vec<u32>,
     page_table: HashMap<PageId, u32>,
@@ -64,7 +63,6 @@ impl BufferPool {
         }
         Ok(Self {
             slab,
-            capacity: frame_count,
             frames,
             free_list,
             page_table: HashMap::with_capacity(frame_count),
@@ -76,7 +74,7 @@ impl BufferPool {
 
     #[inline(always)]
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.frames.len()
     }
 
     #[inline(always)]
@@ -96,7 +94,7 @@ impl BufferPool {
 
     #[inline(always)]
     pub fn free_ratio(&self) -> f64 {
-        (self.clean_evictable_count as f64) / (self.capacity as f64)
+        (self.clean_evictable_count as f64) / (self.frames.len() as f64)
     }
 
     #[inline(always)]
@@ -110,9 +108,7 @@ impl BufferPool {
         let was_clean_evict = meta.is_clean_evictable();
         meta.pin_count += 1;
         meta.ref_bit = true;
-        if was_clean_evict && !meta.is_clean_evictable() {
-            self.clean_evictable_count -= 1;
-        }
+        self.clean_evictable_count -= was_clean_evict as usize;
         Some(frame_idx)
     }
 
@@ -227,12 +223,9 @@ impl BufferPool {
         if !meta.dirty {
             return;
         }
-        let was_clean_evict = meta.is_clean_evictable();
         meta.dirty = false;
         self.dirty_count -= 1;
-        if !was_clean_evict && meta.is_clean_evictable() {
-            self.clean_evictable_count += 1;
-        }
+        self.clean_evictable_count += (meta.pin_count == 0) as usize;
     }
 
     pub fn invalidate_page(&mut self, page_id: PageId) -> bool {
@@ -258,7 +251,7 @@ impl BufferPool {
 
     pub fn invalidate_tablet(&mut self, tablet_id: TabletId) -> usize {
         let mut removed = 0usize;
-        for idx in 0..self.capacity {
+        for idx in 0..self.frames.len() {
             let m = self.frames[idx];
             if m.page_id.0 != PAGE_ID_NONE && m.tablet_id == tablet_id && m.pin_count == 0 {
                 self.page_table.remove(&m.page_id);
@@ -297,11 +290,12 @@ impl BufferPool {
     }
 
     fn evict_clean_clock(&mut self) -> Result<u32> {
-        let max_probes = self.capacity * 2;
+        let cap = self.frames.len();
+        let max_probes = cap * 2;
         for _ in 0..max_probes {
             let idx = self.clock_hand;
             self.clock_hand += 1;
-            if self.clock_hand == self.capacity {
+            if self.clock_hand == cap {
                 self.clock_hand = 0;
             }
             let meta = &mut self.frames[idx];

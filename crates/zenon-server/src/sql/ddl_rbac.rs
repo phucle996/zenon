@@ -1,5 +1,5 @@
 use zenon_core::{ColType, NamespaceId, Result, StorageEnv, Value, ZenonError};
-use zenon_identity::{ActorContext, IdentityEngine, IdentityOp, PermMask, decode_identity_op};
+use zenon_identity::{ActorContext, IdentityEngine, IdentityOp, PermMask};
 use zenon_planner::{OutputCol, Statement};
 use zenon_pool::ZenonPoolManager;
 use zenon_worker::ExecResult;
@@ -105,27 +105,24 @@ pub(crate) fn exec_show_users(
 
 pub(crate) fn identity_op_affected_tenant(
     identity: &IdentityEngine,
-    op_bytes: &[u8],
+    op: &IdentityOp,
 ) -> Option<u32> {
-    let Ok(op) = decode_identity_op(op_bytes) else {
-        return None;
-    };
     match op {
         IdentityOp::CreateRole { tenant_id, .. }
         | IdentityOp::DropRole { tenant_id, .. }
         | IdentityOp::GrantPerm { tenant_id, .. }
         | IdentityOp::RevokePerm { tenant_id, .. }
-        | IdentityOp::CreateUser { tenant_id, .. } => Some(tenant_id),
+        | IdentityOp::CreateUser { tenant_id, .. } => Some(*tenant_id),
         IdentityOp::DropUser { user_id } | IdentityOp::ResetPassword { user_id, .. } => identity
             .snapshot_guard()
-            .user_slot(user_id)
+            .user_slot(*user_id)
             .map(|u| u.tenant_id),
-        IdentityOp::TransferNamespaceOwner { target_ns_id, .. } => Some(target_ns_id),
+        IdentityOp::TransferNamespaceOwner { target_ns_id, .. } => Some(*target_ns_id),
         IdentityOp::ReassignNamespaceOwner { ns_id, .. }
         | IdentityOp::SetNamespaceSuspended { ns_id, .. }
         | IdentityOp::GrantOwnerPerm { ns_id, .. }
         | IdentityOp::RevokeOwnerPerm { ns_id, .. }
-        | IdentityOp::PurgeNamespace { ns_id } => Some(ns_id),
+        | IdentityOp::PurgeNamespace { ns_id } => Some(*ns_id),
     }
 }
 

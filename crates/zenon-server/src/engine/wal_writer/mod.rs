@@ -46,7 +46,7 @@ impl WriterWake {
     #[inline]
     pub(crate) fn notify(&self) {
         fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::SeqCst) {
+        if self.sleeping.load(Ordering::Relaxed) {
             self.efd.signal();
         }
     }

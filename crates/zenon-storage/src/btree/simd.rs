@@ -9,24 +9,40 @@ pub(crate) fn extract_head_i32(key: &[u8], prefix_len: usize) -> i32 {
     } else if rem == 0 {
         0
     } else {
-        let mut buf = [0u8; 4];
-        buf[..rem].copy_from_slice(&key[prefix_len..]);
-        u32::from_be_bytes(buf)
+        let tail = &key[prefix_len..];
+        let b0 = (tail[0] as u32) << 24;
+        let b1 = if rem >= 2 { (tail[1] as u32) << 16 } else { 0 };
+        let b2 = if rem >= 3 { (tail[2] as u32) << 8 } else { 0 };
+        b0 | b1 | b2
     };
     (raw ^ 0x8000_0000) as i32
 }
 
 #[inline(always)]
 pub(crate) fn pack_prefix_u64(bytes: &[u8]) -> u64 {
-    let n = bytes.len().min(8);
-    if n == 8 {
+    let n = bytes.len();
+    if n >= 8 {
         return u64::from_be_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]);
     }
-    let mut buf = [0u8; 8];
-    buf[..n].copy_from_slice(&bytes[..n]);
-    u64::from_be_bytes(buf)
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    let mut shift = 56u32;
+    if n >= 4 {
+        acc = (u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64) << 32;
+        i = 4;
+        shift = 24;
+    }
+    if n - i >= 2 {
+        acc |= (u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u64) << (shift - 8);
+        i += 2;
+        shift = shift.saturating_sub(16);
+    }
+    if i < n {
+        acc |= (bytes[i] as u64) << shift;
+    }
+    acc
 }
 
 #[inline(always)]
@@ -66,6 +82,75 @@ pub(crate) fn lcp_len(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
+const PREFIX_MASKS: [u64; 9] = [
+    0x0000_0000_0000_0000,
+    0xFF00_0000_0000_0000,
+    0xFFFF_0000_0000_0000,
+    0xFFFF_FF00_0000_0000,
+    0xFFFF_FFFF_0000_0000,
+    0xFFFF_FFFF_FF00_0000,
+    0xFFFF_FFFF_FFFF_0000,
+    0xFFFF_FFFF_FFFF_FF00,
+    0xFFFF_FFFF_FFFF_FFFF,
+];
+
+#[cold]
+#[inline(never)]
+pub(crate) fn compare_prefix_long(
+    needle: &[u8],
+    prefix_inline: u64,
+    prefix_len: usize,
+    prefix_full: &[u8],
+) -> Ordering {
+    let cmp8 = needle.len().min(8);
+    let mask = PREFIX_MASKS[cmp8];
+    let n_word = pack_prefix_u64(needle) & mask;
+    let p_word = prefix_inline & mask;
+    match n_word.cmp(&p_word) {
+        Ordering::Equal => {
+            if needle.len() < 8 {
+                return Ordering::Less;
+            }
+        }
+        ord => return ord,
+    }
+    let rem = needle.len().min(prefix_len);
+    match needle[8..rem].cmp(&prefix_full[8..rem]) {
+        Ordering::Equal => {
+            if needle.len() < prefix_len {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn compare_prefix_short(
+    needle: &[u8],
+    prefix_inline: u64,
+    prefix_len: usize,
+) -> Ordering {
+    debug_assert!(prefix_len > 0 && prefix_len <= 8);
+    let cmp_len = needle.len().min(prefix_len);
+    let mask = PREFIX_MASKS[cmp_len];
+    let n_word = pack_prefix_u64(needle) & mask;
+    let p_word = prefix_inline & mask;
+    match n_word.cmp(&p_word) {
+        Ordering::Equal => {
+            if needle.len() < prefix_len {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn compare_prefix(
     needle: &[u8],
@@ -77,63 +162,9 @@ pub(crate) fn compare_prefix(
         return Ordering::Equal;
     }
     if prefix_len <= 8 {
-        let cmp_len = needle.len().min(prefix_len);
-        let mask = if cmp_len == 8 {
-            u64::MAX
-        } else if cmp_len == 0 {
-            0
-        } else {
-            !0u64 << ((8 - cmp_len) * 8)
-        };
-        let n_word = if needle.len() >= 8 {
-            u64::from_be_bytes([
-                needle[0], needle[1], needle[2], needle[3], needle[4], needle[5], needle[6],
-                needle[7],
-            ]) & mask
-        } else {
-            pack_prefix_u64(&needle[..cmp_len])
-        };
-        let p_word = prefix_inline & mask;
-        match n_word.cmp(&p_word) {
-            Ordering::Equal => {
-                if needle.len() < prefix_len {
-                    Ordering::Less
-                } else {
-                    Ordering::Equal
-                }
-            }
-            ord => ord,
-        }
+        compare_prefix_short(needle, prefix_inline, prefix_len)
     } else {
-        let cmp8 = needle.len().min(8);
-        let mask = if cmp8 == 8 {
-            u64::MAX
-        } else if cmp8 == 0 {
-            0
-        } else {
-            !0u64 << ((8 - cmp8) * 8)
-        };
-        let n_word = pack_prefix_u64(needle) & mask;
-        let p_word = prefix_inline & mask;
-        match n_word.cmp(&p_word) {
-            Ordering::Equal => {
-                if needle.len() < 8 {
-                    return Ordering::Less;
-                }
-            }
-            ord => return ord,
-        }
-        let rem = needle.len().min(prefix_len);
-        match needle[8..rem].cmp(&prefix_full[8..rem]) {
-            Ordering::Equal => {
-                if needle.len() < prefix_len {
-                    Ordering::Less
-                } else {
-                    Ordering::Equal
-                }
-            }
-            ord => ord,
-        }
+        compare_prefix_long(needle, prefix_inline, prefix_len, prefix_full)
     }
 }
 

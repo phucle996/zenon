@@ -260,13 +260,21 @@ impl FlatJoinBuildArena {
         };
         arena.check_budget()?;
 
-        for (ri, &null) in is_null.iter().enumerate().take(row_count) {
-            if null {
-                continue;
+        if is_null.is_empty() {
+            for ri in 0..row_count {
+                let bucket = (arena.hashes[ri] as usize) & mask;
+                arena.next[ri] = arena.slots[bucket];
+                arena.slots[bucket] = ri as u32;
             }
-            let bucket = (arena.hashes[ri] as usize) & mask;
-            arena.next[ri] = arena.slots[bucket];
-            arena.slots[bucket] = ri as u32;
+        } else {
+            for (ri, &null) in is_null.iter().enumerate().take(row_count) {
+                if null {
+                    continue;
+                }
+                let bucket = (arena.hashes[ri] as usize) & mask;
+                arena.next[ri] = arena.slots[bucket];
+                arena.slots[bucket] = ri as u32;
+            }
         }
         Ok(arena)
     }
@@ -279,13 +287,16 @@ impl FlatJoinBuildArena {
     ) -> Result<Self> {
         let row_count = build_table.row_count;
         let mut keys = Vec::with_capacity(row_count);
-        let mut is_null = Vec::with_capacity(row_count);
         let col = &build_table.cols[key_col];
         let has_nulls = col.has_nulls();
+        let mut is_null = if has_nulls {
+            Vec::with_capacity(row_count)
+        } else {
+            Vec::new()
+        };
         if let Some(vals) = col.as_i64_slice() {
             if !has_nulls {
                 keys.extend_from_slice(&vals[..row_count]);
-                is_null.resize(row_count, false);
             } else {
                 for (r, &v) in vals.iter().take(row_count).enumerate() {
                     if col.is_null(r) {
@@ -300,7 +311,6 @@ impl FlatJoinBuildArena {
         } else if let Some(vals) = col.as_i32_slice() {
             if !has_nulls {
                 keys.extend(vals.iter().take(row_count).map(|&v| v as i64));
-                is_null.resize(row_count, false);
             } else {
                 for (r, &v) in vals.iter().take(row_count).enumerate() {
                     if col.is_null(r) {
@@ -497,24 +507,26 @@ impl FlatJoinBuildArena {
                 if bidx >= build_len {
                     break;
                 }
-                let bs = build_offsets[bidx] as usize;
-                let be = build_offsets[bidx + 1] as usize;
-                if self.hashes[bidx] == ph && &build_data[bs..be] == pkey {
-                    matched = true;
-                    if mode == PROBE_MODE_ANTI {
-                        break;
-                    }
-                    if written == cap {
-                        in_out_state[0] = i;
-                        in_out_state[1] = bidx;
-                        in_out_state[2] = 1;
-                        return written;
-                    }
-                    out_probe[written] = i as u32;
-                    out_build[written] = cur;
-                    written += 1;
-                    if mode == PROBE_MODE_SEMI {
-                        break;
+                if self.hashes[bidx] == ph {
+                    let bs = build_offsets[bidx] as usize;
+                    let be = build_offsets[bidx + 1] as usize;
+                    if &build_data[bs..be] == pkey {
+                        matched = true;
+                        if mode == PROBE_MODE_ANTI {
+                            break;
+                        }
+                        if written == cap {
+                            in_out_state[0] = i;
+                            in_out_state[1] = bidx;
+                            in_out_state[2] = 1;
+                            return written;
+                        }
+                        out_probe[written] = i as u32;
+                        out_build[written] = cur;
+                        written += 1;
+                        if mode == PROBE_MODE_SEMI {
+                            break;
+                        }
                     }
                 }
                 cur = self.next[bidx];

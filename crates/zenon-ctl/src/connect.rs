@@ -186,6 +186,7 @@ fn read_hidden_password(prompt: &str) -> io::Result<String> {
     eprint!("{prompt}");
     io::stderr().flush()?;
     let fd = libc::STDIN_FILENO;
+    // SAFETY: `termios` is POD and initialized by `tcgetattr` before any reads.
     let mut orig: libc::termios = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is STDIN_FILENO; `orig` is valid mutable `termios` memory.
     let is_tty = unsafe { libc::tcgetattr(fd, &mut orig) } == 0;

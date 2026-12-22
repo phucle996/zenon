@@ -36,7 +36,6 @@ pub(in crate::ingress) use session::{
 
 const ZNW1_SERVER_VERSION: u16 = 1;
 const ZNW1_MAX_STREAMS: u16 = 64;
-const ZNW1_INITIAL_CREDITS: u32 = 256;
 const ZNW1_COLUMNAR_MIN_ROWS: usize = 4;
 
 pub(in crate::ingress) enum NativeConnIo {
@@ -98,7 +97,6 @@ pub(in crate::ingress) struct NativeConn {
     hello_user: String,
     requested_ns: Option<String>,
     authenticated: bool,
-    hello_done: bool,
     use_crc: bool,
     identity: SessionIdentityCache,
     scram: Option<ScramServer>,
@@ -108,7 +106,6 @@ pub(in crate::ingress) struct NativeConn {
     next_tx_id: u64,
     active_txs: HashMap<u64, ActiveNativeTx>,
     session_vars: HashMap<String, String>,
-    stream_credits: u32,
     last_topology_epoch: u64,
     last_identity_epoch: u64,
     pending_batch: VecDeque<Vec<u8>>,
@@ -202,7 +199,6 @@ impl NativeConnSlab {
             hello_user: String::new(),
             requested_ns: None,
             authenticated: false,
-            hello_done: false,
             use_crc,
             identity: SessionIdentityCache::root(init_id_epoch),
             scram: None,
@@ -212,7 +208,6 @@ impl NativeConnSlab {
             next_tx_id: 1,
             active_txs: HashMap::new(),
             session_vars: HashMap::new(),
-            stream_credits: ZNW1_INITIAL_CREDITS,
             last_topology_epoch: init_topo_epoch,
             last_identity_epoch: init_id_epoch,
             pending_batch: VecDeque::new(),

@@ -99,36 +99,45 @@ fn collect_query_perms<'a>(
     outer_ctes: &[&'a str],
     out: &mut Vec<(PermMask, Option<&'a str>)>,
 ) {
-    let mut visible: Vec<&'a str> = outer_ctes.to_vec();
-    for cte in &q.ctes {
-        match &cte.body {
-            CteBody::Query(subq) => collect_query_perms(subq, &visible, out),
-            CteBody::Insert(ins) => {
-                push_perm(out, insert_perm_mask(ins), Some(ins.table.as_str()));
-                if let InsertSource::Query(subq) = &ins.source {
-                    collect_query_perms(subq, &visible, out);
+    let mut owned_visible: Vec<&'a str>;
+    let visible: &[&'a str] = if q.ctes.is_empty() {
+        outer_ctes
+    } else {
+        owned_visible = Vec::with_capacity(outer_ctes.len() + q.ctes.len());
+        owned_visible.extend_from_slice(outer_ctes);
+        for cte in &q.ctes {
+            match &cte.body {
+                CteBody::Query(subq) => collect_query_perms(subq, &owned_visible, out),
+                CteBody::Insert(ins) => {
+                    push_perm(out, insert_perm_mask(ins), Some(ins.table.as_str()));
+                    if let InsertSource::Query(subq) = &ins.source {
+                        collect_query_perms(subq, &owned_visible, out);
+                    }
+                }
+                CteBody::Update(upd) => {
+                    push_perm(out, PermMask::UPDATE, Some(upd.table.as_str()));
+                    if let Some(from) = &upd.from
+                        && !owned_visible
+                            .iter()
+                            .any(|c| c.eq_ignore_ascii_case(&from.name))
+                    {
+                        push_perm(out, PermMask::SELECT, Some(from.name.as_str()));
+                    }
+                    if let Some(f) = &upd.filter {
+                        collect_expr_perms(f, &owned_visible, out);
+                    }
+                }
+                CteBody::Delete(del) => {
+                    push_perm(out, PermMask::DELETE, Some(del.table.as_str()));
+                    if let Some(f) = &del.filter {
+                        collect_expr_perms(f, &owned_visible, out);
+                    }
                 }
             }
-            CteBody::Update(upd) => {
-                push_perm(out, PermMask::UPDATE, Some(upd.table.as_str()));
-                if let Some(from) = &upd.from
-                    && !visible.iter().any(|c| c.eq_ignore_ascii_case(&from.name))
-                {
-                    push_perm(out, PermMask::SELECT, Some(from.name.as_str()));
-                }
-                if let Some(f) = &upd.filter {
-                    collect_expr_perms(f, &visible, out);
-                }
-            }
-            CteBody::Delete(del) => {
-                push_perm(out, PermMask::DELETE, Some(del.table.as_str()));
-                if let Some(f) = &del.filter {
-                    collect_expr_perms(f, &visible, out);
-                }
-            }
+            owned_visible.push(cte.name.as_str());
         }
-        visible.push(cte.name.as_str());
-    }
+        &owned_visible
+    };
 
     if let Some(from) = &q.from
         && !visible.iter().any(|c| c.eq_ignore_ascii_case(&from.name))
@@ -145,11 +154,11 @@ fn collect_query_perms<'a>(
     }
     for item in &q.projection {
         if let SelectItem::Expr { expr, .. } = item {
-            collect_expr_perms(expr, &visible, out);
+            collect_expr_perms(expr, visible, out);
         }
     }
     if let Some(f) = &q.filter {
-        collect_expr_perms(f, &visible, out);
+        collect_expr_perms(f, visible, out);
     }
 }
 

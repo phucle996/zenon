@@ -34,12 +34,6 @@ pub struct HotIndexMemoryStats {
     pub internal_struct_bytes: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HotRowEntry {
-    pub meta: RowVersionMeta,
-    pub payload: Vec<u8>,
-}
-
 #[derive(Debug, Clone)]
 pub struct HotBTree {
     leaves: Vec<LeafNode>,
@@ -174,82 +168,78 @@ impl HotBTree {
             }
             return VisibleLookup::Value(self.arena.get(leaf.vals[slot]));
         }
-        resolve_slot_visible(
-            leaf.meta_at(slot),
-            self.arena.get(leaf.vals[slot]),
-            snap,
-            undo,
-            &committed_check,
-        )
+        resolve_undo_visible(leaf.undo_ptrs[slot], snap, undo, &committed_check)
     }
 
     pub fn put_version(
         &mut self,
-        key: Vec<u8>,
-        payload: Vec<u8>,
+        key: &[u8],
+        payload: &[u8],
         tx_id: TxId,
         undo: &mut UndoLog,
     ) -> Result<()> {
-        if self.is_strictly_after_tail(&key) {
-            let added = key.len() + payload.len() + ENTRY_OVERHEAD_BYTES;
-            let meta = RowVersionMeta {
-                tx_id,
-                undo_ptr: UNDO_PTR_NONE,
-                deleted: false,
-                intent_tx: TxId(TX_ID_NONE),
-            };
-            self.append_right_edge(&key, meta, &payload)?;
-            self.approx_bytes += added;
-            return Ok(());
-        }
-        if let Some((leaf_idx, slot)) = self.find_slot(&key) {
-            let meta = self.leaves[leaf_idx as usize].meta_at(slot);
-            if meta.has_intent() && meta.intent_tx != tx_id {
-                return Err(ZenonError::TxConflict(format!(
-                    "write-write conflict with intent tx {}",
-                    meta.intent_tx.0
-                )));
-            }
-            let old_span = self.leaves[leaf_idx as usize].vals[slot];
-            let old_len = old_span.len_usize();
-            let new_len = payload.len();
-            let old_payload = self.arena.get(old_span).to_vec();
-            let new_span = self.arena.replace_unique(old_span, &payload)?;
-            let undo_ptr = undo.push_for_tx(
-                tx_id,
-                UndoRecord {
-                    prev_tx_id: meta.tx_id,
-                    prev_undo_ptr: meta.undo_ptr,
-                    prev_deleted: meta.deleted,
-                    prev_payload: old_payload,
-                },
-            );
-            let leaf = &mut self.leaves[leaf_idx as usize];
-            leaf.vals[slot] = new_span;
-            leaf.set_meta(
-                slot,
-                RowVersionMeta {
-                    tx_id,
-                    undo_ptr,
-                    deleted: false,
-                    intent_tx: TxId(TX_ID_NONE),
-                },
-            );
-            self.approx_bytes = self.approx_bytes.saturating_sub(old_len) + new_len;
-            self.maybe_compact_arena();
-            return Ok(());
-        }
-
-        let added = key.len() + payload.len() + ENTRY_OVERHEAD_BYTES;
         let meta = RowVersionMeta {
             tx_id,
             undo_ptr: UNDO_PTR_NONE,
             deleted: false,
             intent_tx: TxId(TX_ID_NONE),
         };
-        self.insert_new_entry(&key, meta, &payload)?;
-        self.approx_bytes += added;
-        Ok(())
+        if self.root == NODE_NONE {
+            self.insert_root_entry(key, meta, payload)?;
+            self.approx_bytes += key.len() + payload.len() + ENTRY_OVERHEAD_BYTES;
+            return Ok(());
+        }
+        if self.is_strictly_after_tail(key) {
+            self.append_right_edge(key, meta, payload)?;
+            self.approx_bytes += key.len() + payload.len() + ENTRY_OVERHEAD_BYTES;
+            return Ok(());
+        }
+        let mut path = [(NODE_NONE, 0usize); MAX_TREE_HEIGHT];
+        let (leaf_idx, depth) = self.descend_with_path(key, &mut path)?;
+        match self.leaves[leaf_idx as usize].search(&self.arena, key) {
+            Ok(slot) => {
+                let existing = self.leaves[leaf_idx as usize].meta_at(slot);
+                if existing.has_intent() && existing.intent_tx != tx_id {
+                    return Err(ZenonError::TxConflict(format!(
+                        "write-write conflict with intent tx {}",
+                        existing.intent_tx.0
+                    )));
+                }
+                let old_span = self.leaves[leaf_idx as usize].vals[slot];
+                let old_len = old_span.len_usize();
+                let new_len = payload.len();
+                let old_payload = self.arena.get(old_span).to_vec();
+                let new_span = self.arena.replace_unique(old_span, payload)?;
+                let undo_ptr = undo.push_for_tx(
+                    tx_id,
+                    UndoRecord {
+                        prev_tx_id: existing.tx_id,
+                        prev_undo_ptr: existing.undo_ptr,
+                        prev_deleted: existing.deleted,
+                        prev_payload: old_payload,
+                    },
+                );
+                let leaf = &mut self.leaves[leaf_idx as usize];
+                leaf.vals[slot] = new_span;
+                leaf.set_meta(
+                    slot,
+                    RowVersionMeta {
+                        tx_id,
+                        undo_ptr,
+                        deleted: false,
+                        intent_tx: TxId(TX_ID_NONE),
+                    },
+                );
+                self.approx_bytes = self.approx_bytes.saturating_sub(old_len) + new_len;
+                self.maybe_compact_arena();
+                Ok(())
+            }
+            Err(pos) => {
+                self.insert_at_leaf(leaf_idx, pos, key, meta, payload, &path[..depth])?;
+                self.approx_bytes += key.len() + payload.len() + ENTRY_OVERHEAD_BYTES;
+                Ok(())
+            }
+        }
     }
 
     pub fn delete_version(&mut self, key: &[u8], tx_id: TxId, undo: &mut UndoLog) -> Result<bool> {
@@ -295,55 +285,55 @@ impl HotBTree {
         Ok(true)
     }
 
-    pub(crate) fn insert_tombstone(&mut self, key: Vec<u8>, tx_id: TxId) {
-        if self.is_strictly_after_tail(&key) {
-            let added = key.len() + ENTRY_OVERHEAD_BYTES;
-            let meta = RowVersionMeta {
-                tx_id,
-                undo_ptr: UNDO_PTR_NONE,
-                deleted: true,
-                intent_tx: TxId(TX_ID_NONE),
-            };
-            if self.append_right_edge(&key, meta, &[]).is_ok() {
-                self.approx_bytes += added;
-            }
-            return;
-        }
-        if let Some((leaf_idx, slot)) = self.find_slot(&key) {
-            let old_span = self.leaves[leaf_idx as usize].vals[slot];
-            let old_len = old_span.len_usize();
-            self.arena.mark_dead(old_span);
-            let leaf = &mut self.leaves[leaf_idx as usize];
-            leaf.vals[slot] = ByteSpan::EMPTY;
-            leaf.set_meta(
-                slot,
-                RowVersionMeta {
-                    tx_id,
-                    undo_ptr: UNDO_PTR_NONE,
-                    deleted: true,
-                    intent_tx: TxId(TX_ID_NONE),
-                },
-            );
-            self.approx_bytes = self.approx_bytes.saturating_sub(old_len);
-            self.maybe_compact_arena();
-            return;
-        }
-        let added = key.len() + ENTRY_OVERHEAD_BYTES;
+    pub(crate) fn insert_tombstone(&mut self, key: &[u8], tx_id: TxId) {
         let meta = RowVersionMeta {
             tx_id,
             undo_ptr: UNDO_PTR_NONE,
             deleted: true,
             intent_tx: TxId(TX_ID_NONE),
         };
-        if self.insert_new_entry(&key, meta, &[]).is_ok() {
-            self.approx_bytes += added;
+        if self.root == NODE_NONE {
+            if self.insert_root_entry(key, meta, &[]).is_ok() {
+                self.approx_bytes += key.len() + ENTRY_OVERHEAD_BYTES;
+            }
+            return;
+        }
+        if self.is_strictly_after_tail(key) {
+            if self.append_right_edge(key, meta, &[]).is_ok() {
+                self.approx_bytes += key.len() + ENTRY_OVERHEAD_BYTES;
+            }
+            return;
+        }
+        let mut path = [(NODE_NONE, 0usize); MAX_TREE_HEIGHT];
+        let Ok((leaf_idx, depth)) = self.descend_with_path(key, &mut path) else {
+            return;
+        };
+        match self.leaves[leaf_idx as usize].search(&self.arena, key) {
+            Ok(slot) => {
+                let old_span = self.leaves[leaf_idx as usize].vals[slot];
+                let old_len = old_span.len_usize();
+                self.arena.mark_dead(old_span);
+                let leaf = &mut self.leaves[leaf_idx as usize];
+                leaf.vals[slot] = ByteSpan::EMPTY;
+                leaf.set_meta(slot, meta);
+                self.approx_bytes = self.approx_bytes.saturating_sub(old_len);
+                self.maybe_compact_arena();
+            }
+            Err(pos) => {
+                if self
+                    .insert_at_leaf(leaf_idx, pos, key, meta, &[], &path[..depth])
+                    .is_ok()
+                {
+                    self.approx_bytes += key.len() + ENTRY_OVERHEAD_BYTES;
+                }
+            }
         }
     }
 
     pub fn write_intent(
         &mut self,
-        key: Vec<u8>,
-        payload: Option<Vec<u8>>,
+        key: &[u8],
+        payload: Option<&[u8]>,
         tx_id: TxId,
         undo: &mut UndoLog,
     ) -> Result<()> {
@@ -352,76 +342,74 @@ impl HotBTree {
                 "intent tx_id must be non-zero".into(),
             ));
         }
-        if self.is_strictly_after_tail(&key) {
-            let deleted = payload.is_none();
-            let new_bytes = payload.as_deref().unwrap_or(&[]);
-            let added = key.len() + new_bytes.len() + ENTRY_OVERHEAD_BYTES;
-            let meta = RowVersionMeta {
-                tx_id,
-                undo_ptr: UNDO_PTR_NONE,
-                deleted,
-                intent_tx: tx_id,
-            };
-            self.append_right_edge(&key, meta, new_bytes)?;
-            self.approx_bytes += added;
-            return Ok(());
-        }
-        if let Some((leaf_idx, slot)) = self.find_slot(&key) {
-            let meta = self.leaves[leaf_idx as usize].meta_at(slot);
-            if meta.has_intent() && meta.intent_tx != tx_id {
-                return Err(ZenonError::TxConflict(format!(
-                    "intent conflict with tx {}",
-                    meta.intent_tx.0
-                )));
-            }
-            let old_span = self.leaves[leaf_idx as usize].vals[slot];
-            let old_len = old_span.len_usize();
-            let deleted = payload.is_none();
-            let new_bytes = payload.as_deref().unwrap_or(&[]);
-            let new_len = new_bytes.len();
-            let undo_ptr = if meta.intent_tx == tx_id {
-                meta.undo_ptr
-            } else {
-                let old_payload = self.arena.get(old_span).to_vec();
-                undo.push_for_tx(
-                    tx_id,
-                    UndoRecord {
-                        prev_tx_id: meta.tx_id,
-                        prev_undo_ptr: meta.undo_ptr,
-                        prev_deleted: meta.deleted,
-                        prev_payload: old_payload,
-                    },
-                )
-            };
-            let new_span = self.arena.replace_unique(old_span, new_bytes)?;
-            let leaf = &mut self.leaves[leaf_idx as usize];
-            leaf.vals[slot] = new_span;
-            leaf.set_meta(
-                slot,
-                RowVersionMeta {
-                    tx_id,
-                    undo_ptr,
-                    deleted,
-                    intent_tx: tx_id,
-                },
-            );
-            self.approx_bytes = self.approx_bytes.saturating_sub(old_len) + new_len;
-            self.maybe_compact_arena();
-            return Ok(());
-        }
-
         let deleted = payload.is_none();
-        let new_bytes = payload.as_deref().unwrap_or(&[]);
-        let added = key.len() + new_bytes.len() + ENTRY_OVERHEAD_BYTES;
-        let meta = RowVersionMeta {
+        let new_bytes = payload.unwrap_or(&[]);
+        let new_meta = RowVersionMeta {
             tx_id,
             undo_ptr: UNDO_PTR_NONE,
             deleted,
             intent_tx: tx_id,
         };
-        self.insert_new_entry(&key, meta, new_bytes)?;
-        self.approx_bytes += added;
-        Ok(())
+        if self.root == NODE_NONE {
+            self.insert_root_entry(key, new_meta, new_bytes)?;
+            self.approx_bytes += key.len() + new_bytes.len() + ENTRY_OVERHEAD_BYTES;
+            return Ok(());
+        }
+        if self.is_strictly_after_tail(key) {
+            self.append_right_edge(key, new_meta, new_bytes)?;
+            self.approx_bytes += key.len() + new_bytes.len() + ENTRY_OVERHEAD_BYTES;
+            return Ok(());
+        }
+        let mut path = [(NODE_NONE, 0usize); MAX_TREE_HEIGHT];
+        let (leaf_idx, depth) = self.descend_with_path(key, &mut path)?;
+        match self.leaves[leaf_idx as usize].search(&self.arena, key) {
+            Ok(slot) => {
+                let meta = self.leaves[leaf_idx as usize].meta_at(slot);
+                if meta.has_intent() && meta.intent_tx != tx_id {
+                    return Err(ZenonError::TxConflict(format!(
+                        "intent conflict with tx {}",
+                        meta.intent_tx.0
+                    )));
+                }
+                let old_span = self.leaves[leaf_idx as usize].vals[slot];
+                let old_len = old_span.len_usize();
+                let new_len = new_bytes.len();
+                let undo_ptr = if meta.intent_tx == tx_id {
+                    meta.undo_ptr
+                } else {
+                    let old_payload = self.arena.get(old_span).to_vec();
+                    undo.push_for_tx(
+                        tx_id,
+                        UndoRecord {
+                            prev_tx_id: meta.tx_id,
+                            prev_undo_ptr: meta.undo_ptr,
+                            prev_deleted: meta.deleted,
+                            prev_payload: old_payload,
+                        },
+                    )
+                };
+                let new_span = self.arena.replace_unique(old_span, new_bytes)?;
+                let leaf = &mut self.leaves[leaf_idx as usize];
+                leaf.vals[slot] = new_span;
+                leaf.set_meta(
+                    slot,
+                    RowVersionMeta {
+                        tx_id,
+                        undo_ptr,
+                        deleted,
+                        intent_tx: tx_id,
+                    },
+                );
+                self.approx_bytes = self.approx_bytes.saturating_sub(old_len) + new_len;
+                self.maybe_compact_arena();
+                Ok(())
+            }
+            Err(pos) => {
+                self.insert_at_leaf(leaf_idx, pos, key, new_meta, new_bytes, &path[..depth])?;
+                self.approx_bytes += key.len() + new_bytes.len() + ENTRY_OVERHEAD_BYTES;
+                Ok(())
+            }
+        }
     }
 
     pub fn resolve_intent_commit(&mut self, key: &[u8], tx_id: TxId) -> Result<bool> {
@@ -770,30 +758,36 @@ impl HotBTree {
             .map(|slot| (leaf_idx, slot))
     }
 
-    fn insert_new_entry(&mut self, key: &[u8], meta: RowVersionMeta, payload: &[u8]) -> Result<()> {
-        if self.root == NODE_NONE {
-            let key_span = self.arena.alloc(key)?;
-            let val_span = self.arena.alloc(payload)?;
-            let mut leaf = LeafNode::new();
-            leaf.insert_at(0, key_span, val_span, meta, &self.arena);
-            let idx = self.alloc_leaf(leaf)?;
-            self.root = idx;
-            self.head_leaf = idx;
-            self.tail_leaf = idx;
-            self.height = 0;
-            self.count = 1;
-            return Ok(());
-        }
+    #[inline]
+    fn insert_root_entry(
+        &mut self,
+        key: &[u8],
+        meta: RowVersionMeta,
+        payload: &[u8],
+    ) -> Result<()> {
+        let key_span = self.arena.alloc(key)?;
+        let val_span = self.arena.alloc(payload)?;
+        let mut leaf = LeafNode::new();
+        leaf.insert_at(0, key_span, val_span, meta, &self.arena);
+        let idx = self.alloc_leaf(leaf)?;
+        self.root = idx;
+        self.head_leaf = idx;
+        self.tail_leaf = idx;
+        self.height = 0;
+        self.count = 1;
+        Ok(())
+    }
 
-        if self.is_strictly_after_tail(key) {
-            return self.append_right_edge(key, meta, payload);
-        }
-
+    #[inline]
+    fn descend_with_path(
+        &self,
+        key: &[u8],
+        path: &mut [(NodeIdx, usize); MAX_TREE_HEIGHT],
+    ) -> Result<(NodeIdx, usize)> {
         let depth = self.height as usize;
         if depth >= MAX_TREE_HEIGHT {
             return Err(ZenonError::Full("hot index height limit".into()));
         }
-        let mut path = [(NODE_NONE, 0usize); MAX_TREE_HEIGHT];
         let mut cur = self.root;
         for slot in path.iter_mut().take(depth) {
             let internal = &self.internals[cur as usize];
@@ -801,23 +795,42 @@ impl HotBTree {
             *slot = (cur, child_pos);
             cur = internal.children[child_pos];
         }
+        Ok((cur, depth))
+    }
 
-        let leaf_idx = cur;
-        let pos = match self.leaves[leaf_idx as usize].search(&self.arena, key) {
-            Ok(_) => unreachable!("insert_new_entry called with existing key"),
-            Err(p) => p,
-        };
-
+    #[inline]
+    fn insert_at_leaf(
+        &mut self,
+        leaf_idx: NodeIdx,
+        pos: usize,
+        key: &[u8],
+        meta: RowVersionMeta,
+        payload: &[u8],
+        path: &[(NodeIdx, usize)],
+    ) -> Result<()> {
         let key_span = self.arena.alloc(key)?;
         let val_span = self.arena.alloc(payload)?;
-
         if self.leaves[leaf_idx as usize].len_usize() < NODE_CAP {
             self.leaves[leaf_idx as usize].insert_at(pos, key_span, val_span, meta, &self.arena);
             self.count += 1;
             return Ok(());
         }
+        self.split_leaf_and_insert(leaf_idx, pos, key_span, val_span, meta, path)
+    }
 
-        self.split_leaf_and_insert(leaf_idx, pos, key_span, val_span, meta, &path[..depth])
+    fn insert_new_entry(&mut self, key: &[u8], meta: RowVersionMeta, payload: &[u8]) -> Result<()> {
+        if self.root == NODE_NONE {
+            return self.insert_root_entry(key, meta, payload);
+        }
+        if self.is_strictly_after_tail(key) {
+            return self.append_right_edge(key, meta, payload);
+        }
+        let mut path = [(NODE_NONE, 0usize); MAX_TREE_HEIGHT];
+        let (leaf_idx, depth) = self.descend_with_path(key, &mut path)?;
+        let Err(pos) = self.leaves[leaf_idx as usize].search(&self.arena, key) else {
+            unreachable!("insert_new_entry called with existing key");
+        };
+        self.insert_at_leaf(leaf_idx, pos, key, meta, payload, &path[..depth])
     }
 
     fn append_right_edge(
@@ -917,8 +930,7 @@ impl HotBTree {
             NODE_CAP / 2
         };
 
-        let sep_bytes = self.arena.get(tmp_keys[mid]).to_vec();
-        let sep_span = self.arena.alloc(&sep_bytes)?;
+        let sep_span = self.arena.alloc_from_span(tmp_keys[mid])?;
 
         let mut right = LeafNode::new();
         let right_len = (NODE_CAP + 1) - mid;
@@ -1009,7 +1021,6 @@ impl HotBTree {
                 keys: [ByteSpan::EMPTY; NODE_CAP],
                 children: [NODE_NONE; NODE_CAP + 1],
                 prefix_inline: 0,
-                prefix_span: ByteSpan::EMPTY,
                 prefix_len: 0,
                 len: right_key_len as u16,
             };
@@ -1078,12 +1089,6 @@ impl HotBTree {
                     leaf.vals[i] = nv;
                 }
             }
-            if len > 0 {
-                leaf.prefix_span = ByteSpan {
-                    off: leaf.keys[0].off,
-                    len: leaf.prefix_len as u32,
-                };
-            }
         }
         for internal in &mut self.internals {
             let len = internal.len as usize;
@@ -1092,12 +1097,6 @@ impl HotBTree {
                 if let Ok(nk) = new_arena.alloc(k) {
                     internal.keys[i] = nk;
                 }
-            }
-            if len > 0 {
-                internal.prefix_span = ByteSpan {
-                    off: internal.keys[0].off,
-                    len: internal.prefix_len as u32,
-                };
             }
         }
         self.arena = new_arena;
@@ -1148,6 +1147,32 @@ pub(crate) enum VisibleLookup<'a> {
     NotVisible,
 }
 
+#[cold]
+#[inline(never)]
+fn resolve_undo_visible<'a, F>(
+    mut ptr: u64,
+    snap: &Snapshot,
+    undo: &'a UndoLog,
+    committed_check: &F,
+) -> VisibleLookup<'a>
+where
+    F: Fn(TxId) -> bool,
+{
+    while ptr != UNDO_PTR_NONE {
+        let Some(rec) = undo.get(ptr) else {
+            break;
+        };
+        if snap.is_visible(rec.prev_tx_id, committed_check) {
+            if rec.prev_deleted {
+                return VisibleLookup::Deleted;
+            }
+            return VisibleLookup::Value(rec.prev_payload.as_slice());
+        }
+        ptr = rec.prev_undo_ptr;
+    }
+    VisibleLookup::NotVisible
+}
+
 #[inline]
 fn resolve_slot_visible<'a, F>(
     meta: RowVersionMeta,
@@ -1165,21 +1190,7 @@ where
         }
         return VisibleLookup::Value(payload);
     }
-
-    let mut ptr = meta.undo_ptr;
-    while ptr != UNDO_PTR_NONE {
-        let Some(rec) = undo.get(ptr) else {
-            break;
-        };
-        if snap.is_visible(rec.prev_tx_id, committed_check) {
-            if rec.prev_deleted {
-                return VisibleLookup::Deleted;
-            }
-            return VisibleLookup::Value(rec.prev_payload.as_slice());
-        }
-        ptr = rec.prev_undo_ptr;
-    }
-    VisibleLookup::NotVisible
+    resolve_undo_visible(meta.undo_ptr, snap, undo, committed_check)
 }
 
 #[cfg(test)]
@@ -1271,12 +1282,12 @@ mod unit_tests {
         for i in 0u64..1200 {
             let k = format!("https://api.velda.dev/v1/users/u_{i:06}").into_bytes();
             let v = format!("row_{i}").into_bytes();
-            tree.put_version(k, v, TxId(i + 1), &mut undo).unwrap();
+            tree.put_version(&k, &v, TxId(i + 1), &mut undo).unwrap();
         }
         for i in (0u64..600).rev() {
             let k = format!("https://api.velda.dev/v1/admins/a_{i:06}").into_bytes();
             let v = format!("adm_{i}").into_bytes();
-            tree.put_version(k, v, TxId(2000 + i), &mut undo).unwrap();
+            tree.put_version(&k, &v, TxId(2000 + i), &mut undo).unwrap();
         }
         assert_eq!(tree.len(), 1800);
 
@@ -1319,13 +1330,8 @@ mod unit_tests {
         let mut tree = HotBTree::new();
         let mut undo = UndoLog::new();
         for i in 0u64..1000 {
-            tree.write_intent(
-                i.to_be_bytes().to_vec(),
-                Some(vec![0xAB; 48]),
-                TxId(i + 1),
-                &mut undo,
-            )
-            .unwrap();
+            tree.write_intent(&i.to_be_bytes(), Some(&[0xAB; 48]), TxId(i + 1), &mut undo)
+                .unwrap();
         }
         for i in 1u64..1000 {
             tree.resolve_intent_abort(&i.to_be_bytes(), TxId(i + 1), &undo)

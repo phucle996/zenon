@@ -189,12 +189,25 @@ pub fn simd_sum_f64(data: &[f64]) -> f64 {
     }
 }
 
-pub fn scalar_filter_eq_i64(data: &[i64], target: i64, out_sel: &mut [u16]) -> usize {
+#[inline(always)]
+fn scalar_filter_pred_i64<F: Fn(i64) -> bool>(data: &[i64], out_sel: &mut [u16], pred: F) -> usize {
     let n = data.len().min(u16::MAX as usize + 1);
     let cap = out_sel.len();
     let mut written = 0usize;
+    if cap >= n {
+        let out = &mut out_sel[..n];
+        for (i, &v) in data[..n].iter().enumerate() {
+            // SAFETY: At iteration `i < n == out.len()`, `written <= i` because `written`
+            // increases by at most 1 per prior iteration.
+            unsafe {
+                *out.get_unchecked_mut(written) = i as u16;
+            }
+            written += pred(v) as usize;
+        }
+        return written;
+    }
     for (i, &v) in data[..n].iter().enumerate() {
-        if v == target {
+        if pred(v) {
             if written >= cap {
                 break;
             }
@@ -203,70 +216,26 @@ pub fn scalar_filter_eq_i64(data: &[i64], target: i64, out_sel: &mut [u16]) -> u
         }
     }
     written
+}
+
+pub fn scalar_filter_eq_i64(data: &[i64], target: i64, out_sel: &mut [u16]) -> usize {
+    scalar_filter_pred_i64(data, out_sel, |v| v == target)
 }
 
 pub fn scalar_filter_gt_i64(data: &[i64], target: i64, out_sel: &mut [u16]) -> usize {
-    let n = data.len().min(u16::MAX as usize + 1);
-    let cap = out_sel.len();
-    let mut written = 0usize;
-    for (i, &v) in data[..n].iter().enumerate() {
-        if v > target {
-            if written >= cap {
-                break;
-            }
-            out_sel[written] = i as u16;
-            written += 1;
-        }
-    }
-    written
+    scalar_filter_pred_i64(data, out_sel, |v| v > target)
 }
 
 pub fn scalar_filter_ge_i64(data: &[i64], target: i64, out_sel: &mut [u16]) -> usize {
-    let n = data.len().min(u16::MAX as usize + 1);
-    let cap = out_sel.len();
-    let mut written = 0usize;
-    for (i, &v) in data[..n].iter().enumerate() {
-        if v >= target {
-            if written >= cap {
-                break;
-            }
-            out_sel[written] = i as u16;
-            written += 1;
-        }
-    }
-    written
+    scalar_filter_pred_i64(data, out_sel, |v| v >= target)
 }
 
 pub fn scalar_filter_lt_i64(data: &[i64], target: i64, out_sel: &mut [u16]) -> usize {
-    let n = data.len().min(u16::MAX as usize + 1);
-    let cap = out_sel.len();
-    let mut written = 0usize;
-    for (i, &v) in data[..n].iter().enumerate() {
-        if v < target {
-            if written >= cap {
-                break;
-            }
-            out_sel[written] = i as u16;
-            written += 1;
-        }
-    }
-    written
+    scalar_filter_pred_i64(data, out_sel, |v| v < target)
 }
 
 pub fn scalar_filter_between_i64(data: &[i64], lo: i64, hi: i64, out_sel: &mut [u16]) -> usize {
-    let n = data.len().min(u16::MAX as usize + 1);
-    let cap = out_sel.len();
-    let mut written = 0usize;
-    for (i, &v) in data[..n].iter().enumerate() {
-        if v >= lo && v <= hi {
-            if written >= cap {
-                break;
-            }
-            out_sel[written] = i as u16;
-            written += 1;
-        }
-    }
-    written
+    scalar_filter_pred_i64(data, out_sel, |v| v >= lo && v <= hi)
 }
 
 pub fn scalar_sum_i64(data: &[i64]) -> i128 {

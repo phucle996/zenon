@@ -167,27 +167,22 @@ impl PlanCache {
             self.misses += 1;
             return None;
         }
-        let stale = match self.entries.get(key) {
-            Some(entry) => {
-                !entry.referenced_tables.is_empty()
-                    && entry.stats_epoch
-                        != compute_tables_stats_epoch(catalog, &entry.referenced_tables)
-            }
-            None => {
-                self.misses += 1;
-                return None;
-            }
+        let hashbrown::hash_map::EntryRef::Occupied(mut occ) = self.entries.entry_ref(key) else {
+            self.misses += 1;
+            return None;
         };
-        if stale {
-            self.entries.remove(key);
+        let entry = occ.get_mut();
+        if !entry.referenced_tables.is_empty()
+            && entry.stats_epoch != compute_tables_stats_epoch(catalog, &entry.referenced_tables)
+        {
+            occ.remove();
             self.misses += 1;
             return None;
         }
-        let entry = self.entries.get_mut(key)?;
         self.clock += 1;
         entry.last_used = self.clock;
         self.hits += 1;
-        Some(&entry.compiled)
+        Some(&occ.into_mut().compiled)
     }
 
     #[inline]

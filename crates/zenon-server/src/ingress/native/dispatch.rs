@@ -24,6 +24,7 @@ use super::wire::{
 };
 use super::{NativeConn, PreparedNativeStmt};
 
+#[derive(Clone, Copy)]
 pub(super) struct AuthedRequest {
     pub(super) hdr: NativeFrameHeader,
     pub(super) target_ns: NamespaceId,
@@ -502,13 +503,15 @@ fn check_native_stmt_perm(
         return check_base_perm_fast(identity, id_snap.epoch, PermMask::CREATE_TABLE)
             || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN);
     }
-    let rsnap = ctx.read_snapshot.load();
+    let mut rsnap_opt = None;
     for (req_mask, table_name) in perms {
         if req_mask == PermMask::NONE || check_base_perm_fast(identity, id_snap.epoch, req_mask) {
             continue;
         }
-        let table_id =
-            table_name.and_then(|t| rsnap.table_id_by_name_in_ns(target_ns, t).map(|id| id.0));
+        let table_id = table_name.and_then(|t| {
+            let rsnap = rsnap_opt.get_or_insert_with(|| ctx.read_snapshot.load());
+            rsnap.table_id_by_name_in_ns(target_ns, t).map(|id| id.0)
+        });
         if check_perm_fast(identity, &id_snap, req_mask, table_id).is_err() {
             return false;
         }

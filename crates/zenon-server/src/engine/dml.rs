@@ -45,7 +45,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let trimmed = strip_trailing_semis(sql);
         if trimmed.is_empty()
             || try_probe_query_common(trimmed, None, self.tx_mgr.hlc().current()).is_some()
-            || self.try_select_rollup(ns_id, trimmed).is_some()
+            || self.is_select_rollup(ns_id, trimmed)
         {
             return SqlClusterKind::ReadOnly;
         }
@@ -259,21 +259,30 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             false
         };
 
-        if let Ok(Statement::ShowTables) = parse_sql(trimmed) {
-            return Ok(DeferredExecOutcome {
-                result: self.exec_show_tables_catalog(ns_id),
-                wal_dirty: false,
-                full_snapshot_rebuild: reactivated,
-                dirty_keys: Vec::new(),
-            });
-        }
-        if let Ok(Statement::DescribeTable { name }) = parse_sql(trimmed) {
-            return Ok(DeferredExecOutcome {
-                result: self.exec_describe_table_catalog(ns_id, &name)?,
-                wal_dirty: false,
-                full_snapshot_rebuild: reactivated,
-                dirty_keys: Vec::new(),
-            });
+        if trimmed
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"show") || p.eq_ignore_ascii_case(b"desc"))
+        {
+            match parse_sql(trimmed) {
+                Ok(Statement::ShowTables) => {
+                    return Ok(DeferredExecOutcome {
+                        result: self.exec_show_tables_catalog(ns_id),
+                        wal_dirty: false,
+                        full_snapshot_rebuild: reactivated,
+                        dirty_keys: Vec::new(),
+                    });
+                }
+                Ok(Statement::DescribeTable { name }) => {
+                    return Ok(DeferredExecOutcome {
+                        result: self.exec_describe_table_catalog(ns_id, &name)?,
+                        wal_dirty: false,
+                        full_snapshot_rebuild: reactivated,
+                        dirty_keys: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
         }
 
         if let Some(rollup_res) = self.try_select_rollup(ns_id, trimmed) {

@@ -25,8 +25,8 @@ impl<E: StorageEnv> CoreWal<E> {
         };
 
         let stride = encoded_record_len(rec.payload.len());
-        let needed = align_up(self.batch_pos + stride, SECTOR_SIZE);
-        if needed > self.batch_buf.len() {
+        if self.batch_pos + stride > self.batch_buf.len() {
+            let needed = align_up(self.batch_pos + stride, SECTOR_SIZE);
             let new_cap = needed.max(self.batch_buf.len() * 2);
             let mut grown = AlignedBuf::new_zeroed(new_cap, SECTOR_SIZE);
             grown[..self.batch_pos].copy_from_slice(&self.batch_buf[..self.batch_pos]);
@@ -39,9 +39,9 @@ impl<E: StorageEnv> CoreWal<E> {
         self.batch_pos += written;
 
         self.pending_entries.push(PendingEntry {
-            tablet_id: rec.tablet_id,
             tablet_lsn: effective_lsn,
-            rel_offset,
+            tablet_id: rec.tablet_id,
+            rel_offset: rel_offset as u32,
             len: written as u32,
         });
         if effective_lsn.0 > self.pending_max_lsn {

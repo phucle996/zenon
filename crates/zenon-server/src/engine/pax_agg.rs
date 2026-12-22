@@ -43,61 +43,118 @@ struct FastAggSpec {
     col_type: ColType,
 }
 
-#[derive(Clone)]
-struct FastAggAcc {
-    func: AggFuncAst,
-    col_type: ColType,
-    count: u64,
-    sum_i128: i128,
-    sum_f64: f64,
-    min_i64: i64,
-    max_i64: i64,
-    min_f64: f64,
-    max_f64: f64,
-    has_val: bool,
+#[derive(Clone, Copy)]
+enum FastAggAcc {
+    Count(u64),
+    SumI128 {
+        count: u64,
+        sum: i128,
+    },
+    SumF64 {
+        count: u64,
+        sum: f64,
+    },
+    Avg {
+        count: u64,
+        sum: f64,
+    },
+    MinI64 {
+        col_type: ColType,
+        count: u64,
+        min: i64,
+    },
+    MaxI64 {
+        col_type: ColType,
+        count: u64,
+        max: i64,
+    },
+    MinF64 {
+        count: u64,
+        min: f64,
+    },
+    MaxF64 {
+        count: u64,
+        max: f64,
+    },
 }
 
+const _: () = assert!(std::mem::size_of::<FastAggAcc>() <= 32);
+
 impl FastAggAcc {
+    #[inline(always)]
     fn new(spec: FastAggSpec) -> Self {
-        Self {
-            func: spec.func,
-            col_type: spec.col_type,
-            count: 0,
-            sum_i128: 0,
-            sum_f64: 0.0,
-            min_i64: i64::MAX,
-            max_i64: i64::MIN,
-            min_f64: f64::INFINITY,
-            max_f64: f64::NEG_INFINITY,
-            has_val: false,
+        match (spec.func, spec.col_type) {
+            (AggFuncAst::Count, _) => Self::Count(0),
+            (AggFuncAst::Sum, ColType::Float64) => Self::SumF64 { count: 0, sum: 0.0 },
+            (AggFuncAst::Sum, _) => Self::SumI128 { count: 0, sum: 0 },
+            (AggFuncAst::Avg, _) => Self::Avg { count: 0, sum: 0.0 },
+            (AggFuncAst::Min, ColType::Float64) => Self::MinF64 {
+                count: 0,
+                min: f64::INFINITY,
+            },
+            (AggFuncAst::Min, col_type) => Self::MinI64 {
+                col_type,
+                count: 0,
+                min: i64::MAX,
+            },
+            (AggFuncAst::Max, ColType::Float64) => Self::MaxF64 {
+                count: 0,
+                max: f64::NEG_INFINITY,
+            },
+            (AggFuncAst::Max, col_type) => Self::MaxI64 {
+                col_type,
+                count: 0,
+                max: i64::MIN,
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn add_count(&mut self) {
+        match self {
+            Self::Count(c)
+            | Self::SumI128 { count: c, .. }
+            | Self::SumF64 { count: c, .. }
+            | Self::Avg { count: c, .. }
+            | Self::MinI64 { count: c, .. }
+            | Self::MaxI64 { count: c, .. }
+            | Self::MinF64 { count: c, .. }
+            | Self::MaxF64 { count: c, .. } => *c += 1,
         }
     }
 
     #[inline(always)]
     fn add_i64(&mut self, v: i64) {
-        self.count += 1;
-        match self.func {
-            AggFuncAst::Count => {}
-            AggFuncAst::Sum => {
-                if self.col_type == ColType::Float64 {
-                    self.sum_f64 += v as f64;
-                } else {
-                    self.sum_i128 += v as i128;
+        match self {
+            Self::Count(c) => *c += 1,
+            Self::SumI128 { count, sum } => {
+                *count += 1;
+                *sum += v as i128;
+            }
+            Self::SumF64 { count, sum } | Self::Avg { count, sum } => {
+                *count += 1;
+                *sum += v as f64;
+            }
+            Self::MinI64 { count, min, .. } => {
+                *count += 1;
+                *min = (*min).min(v);
+            }
+            Self::MaxI64 { count, max, .. } => {
+                *count += 1;
+                *max = (*max).max(v);
+            }
+            Self::MinF64 { count, min } => {
+                *count += 1;
+                let vf = v as f64;
+                if *count == 1 || vf < *min {
+                    *min = vf;
                 }
             }
-            AggFuncAst::Avg => {
-                self.sum_f64 += v as f64;
-            }
-            AggFuncAst::Min => {
-                if !self.has_val || v < self.min_i64 {
-                    self.min_i64 = v;
-                    self.has_val = true;
-                }
-            }
-            AggFuncAst::Max => {
-                if !self.has_val || v > self.max_i64 {
-                    self.max_i64 = v;
-                    self.has_val = true;
+            Self::MaxF64 { count, max } => {
+                *count += 1;
+                let vf = v as f64;
+                if *count == 1 || vf > *max {
+                    *max = vf;
                 }
             }
         }
@@ -105,115 +162,104 @@ impl FastAggAcc {
 
     #[inline(always)]
     fn add_f64(&mut self, v: f64) {
-        self.count += 1;
-        match self.func {
-            AggFuncAst::Count => {}
-            AggFuncAst::Sum | AggFuncAst::Avg => {
-                self.sum_f64 += v;
+        match self {
+            Self::Count(c) => *c += 1,
+            Self::SumF64 { count, sum } | Self::Avg { count, sum } => {
+                *count += 1;
+                *sum += v;
             }
-            AggFuncAst::Min => {
-                if !self.has_val || v < self.min_f64 {
-                    self.min_f64 = v;
-                    self.has_val = true;
+            Self::MinF64 { count, min } => {
+                *count += 1;
+                if *count == 1 || v < *min {
+                    *min = v;
                 }
             }
-            AggFuncAst::Max => {
-                if !self.has_val || v > self.max_f64 {
-                    self.max_f64 = v;
-                    self.has_val = true;
+            Self::MaxF64 { count, max } => {
+                *count += 1;
+                if *count == 1 || v > *max {
+                    *max = v;
                 }
+            }
+            Self::SumI128 { count, .. }
+            | Self::MinI64 { count, .. }
+            | Self::MaxI64 { count, .. } => {
+                *count += 1;
             }
         }
     }
 
     #[inline]
     fn merge(&mut self, other: &Self) {
-        if other.count == 0 && !other.has_val {
-            return;
-        }
-        self.count += other.count;
-        match self.func {
-            AggFuncAst::Count => {}
-            AggFuncAst::Sum => {
-                if self.col_type == ColType::Float64 {
-                    self.sum_f64 += other.sum_f64;
-                } else {
-                    self.sum_i128 += other.sum_i128;
+        match (self, other) {
+            (Self::Count(a), Self::Count(b)) => *a += *b,
+            (Self::SumI128 { count: ca, sum: sa }, Self::SumI128 { count: cb, sum: sb }) => {
+                *ca += *cb;
+                *sa += *sb;
+            }
+            (Self::SumF64 { count: ca, sum: sa }, Self::SumF64 { count: cb, sum: sb })
+            | (Self::Avg { count: ca, sum: sa }, Self::Avg { count: cb, sum: sb }) => {
+                *ca += *cb;
+                *sa += *sb;
+            }
+            (
+                Self::MinI64 {
+                    count: ca, min: ma, ..
+                },
+                Self::MinI64 {
+                    count: cb, min: mb, ..
+                },
+            ) => {
+                *ca += *cb;
+                *ma = (*ma).min(*mb);
+            }
+            (
+                Self::MaxI64 {
+                    count: ca, max: ma, ..
+                },
+                Self::MaxI64 {
+                    count: cb, max: mb, ..
+                },
+            ) => {
+                *ca += *cb;
+                *ma = (*ma).max(*mb);
+            }
+            (Self::MinF64 { count: ca, min: ma }, Self::MinF64 { count: cb, min: mb })
+                if *cb > 0 =>
+            {
+                if *ca == 0 || *mb < *ma {
+                    *ma = *mb;
                 }
+                *ca += *cb;
             }
-            AggFuncAst::Avg => {
-                self.sum_f64 += other.sum_f64;
-            }
-            AggFuncAst::Min => {
-                if other.has_val {
-                    if !self.has_val {
-                        self.min_i64 = other.min_i64;
-                        self.min_f64 = other.min_f64;
-                        self.has_val = true;
-                    } else if self.col_type == ColType::Float64 {
-                        if other.min_f64 < self.min_f64 {
-                            self.min_f64 = other.min_f64;
-                        }
-                    } else if other.min_i64 < self.min_i64 {
-                        self.min_i64 = other.min_i64;
-                    }
+            (Self::MaxF64 { count: ca, max: ma }, Self::MaxF64 { count: cb, max: mb })
+                if *cb > 0 =>
+            {
+                if *ca == 0 || *mb > *ma {
+                    *ma = *mb;
                 }
+                *ca += *cb;
             }
-            AggFuncAst::Max => {
-                if other.has_val {
-                    if !self.has_val {
-                        self.max_i64 = other.max_i64;
-                        self.max_f64 = other.max_f64;
-                        self.has_val = true;
-                    } else if self.col_type == ColType::Float64 {
-                        if other.max_f64 > self.max_f64 {
-                            self.max_f64 = other.max_f64;
-                        }
-                    } else if other.max_i64 > self.max_i64 {
-                        self.max_i64 = other.max_i64;
-                    }
-                }
-            }
+            _ => {}
         }
     }
 
     fn finalize(self) -> Value {
-        match self.func {
-            AggFuncAst::Count => Value::Int64(self.count as i64),
-            AggFuncAst::Sum => {
-                if self.count == 0 {
-                    Value::Null
-                } else if self.col_type == ColType::Float64 {
-                    Value::Float64(self.sum_f64)
-                } else {
-                    Value::Int64(self.sum_i128 as i64)
-                }
-            }
-            AggFuncAst::Avg => {
-                if self.count == 0 {
-                    Value::Null
-                } else {
-                    Value::Float64(self.sum_f64 / self.count as f64)
-                }
-            }
-            AggFuncAst::Min => {
-                if !self.has_val {
-                    Value::Null
-                } else if self.col_type == ColType::Float64 {
-                    Value::Float64(self.min_f64)
-                } else {
-                    coerce_i64_value(self.min_i64, self.col_type)
-                }
-            }
-            AggFuncAst::Max => {
-                if !self.has_val {
-                    Value::Null
-                } else if self.col_type == ColType::Float64 {
-                    Value::Float64(self.max_f64)
-                } else {
-                    coerce_i64_value(self.max_i64, self.col_type)
-                }
-            }
+        match self {
+            Self::Count(c) => Value::Int64(c as i64),
+            Self::SumI128 { count: 0, .. }
+            | Self::SumF64 { count: 0, .. }
+            | Self::Avg { count: 0, .. }
+            | Self::MinI64 { count: 0, .. }
+            | Self::MaxI64 { count: 0, .. }
+            | Self::MinF64 { count: 0, .. }
+            | Self::MaxF64 { count: 0, .. } => Value::Null,
+            Self::SumI128 { sum, .. } => Value::Int64(sum as i64),
+            Self::SumF64 { sum, .. } => Value::Float64(sum),
+            Self::Avg { count, sum } => Value::Float64(sum / count as f64),
+            Self::MinI64 { col_type, min, .. } => coerce_i64_value(min, col_type),
+            Self::MaxI64 { col_type, max, .. } => coerce_i64_value(max, col_type),
+            Self::MinF64 { min, .. } => Value::Float64(min),
+            Self::MaxF64 { max, .. } => Value::Float64(max),
         }
     }
 }
@@ -971,7 +1017,7 @@ fn update_accs_from_pax(
 ) {
     for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
         let Some(ci) = spec.tbl_col else {
-            acc.count += 1;
+            acc.add_count();
             continue;
         };
         let col = &columns[ci];
@@ -982,7 +1028,7 @@ fn update_accs_from_pax(
             PaxColumn::I64 { values, .. } => acc.add_i64(values[r]),
             PaxColumn::I32 { values, .. } => acc.add_i64(values[r] as i64),
             PaxColumn::F64 { values, .. } => acc.add_f64(values[r]),
-            _ => acc.count += 1,
+            _ => acc.add_count(),
         }
     }
 }
@@ -991,7 +1037,7 @@ fn update_accs_from_pax(
 fn update_accs_from_row(accs: &mut [FastAggAcc], specs: &[FastAggSpec], row: &[Value]) {
     for (acc, spec) in accs.iter_mut().zip(specs.iter()) {
         let Some(ci) = spec.tbl_col else {
-            acc.count += 1;
+            acc.add_count();
             continue;
         };
         let val = &row[ci];
@@ -1002,7 +1048,7 @@ fn update_accs_from_row(accs: &mut [FastAggAcc], specs: &[FastAggSpec], row: &[V
             Value::Int64(v) | Value::Timestamp(v) => acc.add_i64(v),
             Value::Int32(v) => acc.add_i64(v as i64),
             Value::Float64(v) => acc.add_f64(v),
-            _ => acc.count += 1,
+            _ => acc.add_count(),
         }
     }
 }

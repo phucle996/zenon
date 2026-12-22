@@ -169,62 +169,70 @@ impl AuthRateLimiter {
     }
 
     fn bump_user(&mut self, username: &str, now_ms: u64) -> u64 {
-        if !self.by_user.contains_key(username) && self.by_user.len() >= self.max_entries {
-            self.by_user.retain(|_, v| now_ms < v.locked_until_ms);
-            if self.by_user.len() >= self.max_entries
-                && let Some(oldest) = self
-                    .by_user
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_seen_ms)
-                    .map(|(k, _)| k.clone())
-            {
-                self.by_user.remove(&oldest);
-            }
-        }
         let free = self.free_attempts;
         let base = self.base_backoff_ms;
         let max_b = self.max_backoff_ms;
-        let entry = self
-            .by_user
-            .entry(username.to_owned())
-            .or_insert(BackoffState {
-                failures: 0,
-                locked_until_ms: 0,
+        if let Some(entry) = self.by_user.get_mut(username) {
+            entry.failures = entry.failures.saturating_add(1);
+            entry.last_seen_ms = now_ms;
+            let locked_until = compute_locked_until(free, base, max_b, entry.failures, now_ms);
+            entry.locked_until_ms = locked_until;
+            return locked_until;
+        }
+        evict_if_full(&mut self.by_user, self.max_entries, now_ms);
+        let locked_until = compute_locked_until(free, base, max_b, 1, now_ms);
+        self.by_user.insert(
+            username.to_owned(),
+            BackoffState {
+                failures: 1,
+                locked_until_ms: locked_until,
                 last_seen_ms: now_ms,
-            });
-        entry.failures = entry.failures.saturating_add(1);
-        entry.last_seen_ms = now_ms;
-        let locked_until = compute_locked_until(free, base, max_b, entry.failures, now_ms);
-        entry.locked_until_ms = locked_until;
+            },
+        );
         locked_until
     }
 
     fn bump_ip(&mut self, client_ip: IpAddr, now_ms: u64) -> u64 {
-        if !self.by_ip.contains_key(&client_ip) && self.by_ip.len() >= self.max_entries {
-            self.by_ip.retain(|_, v| now_ms < v.locked_until_ms);
-            if self.by_ip.len() >= self.max_entries
-                && let Some(oldest) = self
-                    .by_ip
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_seen_ms)
-                    .map(|(&k, _)| k)
-            {
-                self.by_ip.remove(&oldest);
-            }
-        }
         let free = self.free_attempts;
         let base = self.base_backoff_ms;
         let max_b = self.max_backoff_ms;
-        let entry = self.by_ip.entry(client_ip).or_insert(BackoffState {
-            failures: 0,
-            locked_until_ms: 0,
-            last_seen_ms: now_ms,
-        });
-        entry.failures = entry.failures.saturating_add(1);
-        entry.last_seen_ms = now_ms;
-        let locked_until = compute_locked_until(free, base, max_b, entry.failures, now_ms);
-        entry.locked_until_ms = locked_until;
+        if let Some(entry) = self.by_ip.get_mut(&client_ip) {
+            entry.failures = entry.failures.saturating_add(1);
+            entry.last_seen_ms = now_ms;
+            let locked_until = compute_locked_until(free, base, max_b, entry.failures, now_ms);
+            entry.locked_until_ms = locked_until;
+            return locked_until;
+        }
+        evict_if_full(&mut self.by_ip, self.max_entries, now_ms);
+        let locked_until = compute_locked_until(free, base, max_b, 1, now_ms);
+        self.by_ip.insert(
+            client_ip,
+            BackoffState {
+                failures: 1,
+                locked_until_ms: locked_until,
+                last_seen_ms: now_ms,
+            },
+        );
         locked_until
+    }
+}
+
+fn evict_if_full<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, BackoffState>,
+    max_entries: usize,
+    now_ms: u64,
+) {
+    if map.len() < max_entries {
+        return;
+    }
+    map.retain(|_, v| now_ms < v.locked_until_ms);
+    if map.len() >= max_entries
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| v.last_seen_ms)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
     }
 }
 

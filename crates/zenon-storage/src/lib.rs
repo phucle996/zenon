@@ -8,7 +8,7 @@ pub mod snapshot;
 pub mod tablet;
 pub mod undo;
 
-pub use btree::{HotBTree, HotRowEntry};
+pub use btree::HotBTree;
 pub use buffer_pool::{BufferPool, FrameMeta};
 pub use namespace::{
     ActiveNamespaceSlot, DEFAULT_NS_ID, LocalSnapshotInfo, NS_REGISTRY_MAGIC, NS_REGISTRY_VERSION,

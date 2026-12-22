@@ -303,7 +303,8 @@ fn pax_checkpoint_dst() {
             let reclaimed = ring_pool.reclaim_checkpointed(ckpt_lsn.0);
             for slot_idx in 0..ring_pool.num_slots() {
                 let st = ring_pool.slot_state(slot_idx);
-                if st.free && st.max_lsn > 0 {
+                let is_free = (ring_pool.free_mask() & (1u64 << slot_idx)) != 0;
+                if is_free && st.max_lsn > 0 {
                     assert!(st.max_lsn <= ckpt_lsn.0);
                     assert_ne!(slot_idx, ring_pool.active_slot());
                 }

@@ -91,6 +91,8 @@ pub struct NotifyEngine {
     listeners: HashMap<ListenSubKey, NotifyListener>,
     ns_channels: HashMap<(NamespaceId, u64), ChannelSpace>,
     staged_txs: HashMap<TxId, Vec<StagedNotify>>,
+    chosen_scratch: Vec<ListenSubKey>,
+    revoked_scratch: Vec<ListenSubKey>,
 }
 
 impl NotifyEngine {
@@ -100,6 +102,8 @@ impl NotifyEngine {
             listeners: HashMap::new(),
             ns_channels: HashMap::new(),
             staged_txs: HashMap::new(),
+            chosen_scratch: Vec::with_capacity(16),
+            revoked_scratch: Vec::new(),
         }
     }
 
@@ -210,24 +214,19 @@ impl NotifyEngine {
             let Some(space) = self.ns_channels.get_mut(&(msg.ns_id, msg.channel_hash)) else {
                 continue;
             };
-            let mut chosen = Vec::with_capacity(space.broadcast_keys.len() + space.groups.len());
+            self.chosen_scratch.clear();
             for &key in &space.broadcast_keys {
-                if self
-                    .listeners
-                    .get(&key)
-                    .is_some_and(|l| l.attach.target().is_some())
-                {
-                    chosen.push(key);
-                }
+                self.chosen_scratch.push(key);
             }
             for group in space.groups.values_mut() {
                 if let Some(m) = select_alive_notify_member(group, &self.listeners) {
-                    chosen.push(m);
+                    self.chosen_scratch.push(m);
                 }
             }
 
-            let mut revoked = Vec::new();
-            for key in chosen {
+            self.revoked_scratch.clear();
+            for idx in 0..self.chosen_scratch.len() {
+                let key = self.chosen_scratch[idx];
                 let Some(listener) = self.listeners.get_mut(&key) else {
                     continue;
                 };
@@ -241,7 +240,7 @@ impl NotifyEngine {
                             ns_id: listener.session.ns_id,
                             channel_hash: listener.channel_hash,
                         });
-                        revoked.push(key);
+                        self.revoked_scratch.push(key);
                         continue;
                     }
                     listener.bound_epoch = snap.epoch;
@@ -257,7 +256,9 @@ impl NotifyEngine {
                 });
                 delivered += 1;
             }
-            for key in revoked {
+            let rev_count = self.revoked_scratch.len();
+            for i in 0..rev_count {
+                let key = self.revoked_scratch[i];
                 self.remove_listener(key);
             }
         }

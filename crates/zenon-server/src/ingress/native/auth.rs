@@ -75,7 +75,6 @@ pub(super) fn handle_hello(
             }
         }
     }
-    conn.hello_done = true;
 
     let rsnap = ctx.read_snapshot.load();
     let topo_epoch = ctx.topology_watch.current().epoch.0;
@@ -193,13 +192,7 @@ pub(super) fn handle_hello(
                         );
                     }
                 },
-                None => {
-                    if ctx.cfg.auth.is_identity() {
-                        NamespaceId(0)
-                    } else {
-                        NamespaceId(DEFAULT_TENANT_ID)
-                    }
-                }
+                None => NamespaceId(DEFAULT_TENANT_ID),
             };
             conn.ns_id = resolved_ns;
             conn.identity = SessionIdentityCache::root(id_epoch);

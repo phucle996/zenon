@@ -338,9 +338,10 @@ pub(super) fn exec_hash_aggregate<B: QueryBackend>(
     let mut group_keys_vec: Vec<Vec<Value>> = Vec::new();
     let mut group_states: Vec<Vec<AggState>> = Vec::new();
     let mut key_buf = Vec::new();
+    let mut gvals = Vec::with_capacity(group_exprs.len());
 
     for row in &rows {
-        let mut gvals = Vec::with_capacity(group_exprs.len());
+        gvals.clear();
         for g in group_exprs {
             gvals.push(eval_expr(g, row, params)?);
         }
@@ -351,7 +352,7 @@ pub(super) fn exec_hash_aggregate<B: QueryBackend>(
         } else {
             let idx = group_keys_vec.len();
             groups.insert(key_buf.clone(), idx);
-            group_keys_vec.push(gvals);
+            group_keys_vec.push(gvals.clone());
             group_states.push(
                 aggs.iter()
                     .map(|a| AggState::new(a.func, a.distinct, a.col_type))
@@ -399,7 +400,8 @@ pub(super) fn exec_distinct<B: QueryBackend>(
     for row in rows {
         key_buf.clear();
         encode_key_into(&row, &mut key_buf);
-        if seen.insert(key_buf.clone()) {
+        if !seen.contains(&key_buf) {
+            seen.insert(key_buf.clone());
             out.push(row);
         }
     }

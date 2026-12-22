@@ -152,9 +152,12 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     let mut native_slab = NativeConnSlab::new(worker_id, max_conns);
     let mut native_active_handles: Vec<ConnHandle> = Vec::with_capacity(64);
     let mut native_payload_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
+    let mut native_frame_copy_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
     let mut stream_push_scratch: Vec<StreamPushMsg> = Vec::with_capacity(32);
     let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(72);
     let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
+    let mut last_hint_topo_epoch = topology_watch.current().epoch.0;
+    let mut last_hint_id_epoch = identity.epoch();
 
     let reply_fd = reply_efd.as_raw_fd();
     let listen_fd = listener.as_raw_fd();
@@ -265,6 +268,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                     &mut native_slab,
                     frame_slot,
                     &mut native_payload_scratch,
+                    &mut native_frame_copy_scratch,
                     &mut ctx,
                 ) {
                     native_to_close.push(h);
@@ -317,6 +321,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                     &mut native_slab,
                     &mut worker_arena,
                     &mut native_payload_scratch,
+                    &mut native_frame_copy_scratch,
                     &mut ctx,
                 );
                 if close_now {
@@ -326,15 +331,21 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
         }
 
         if !native_active_handles.is_empty() {
-            let frame_slot = worker_arena.slot_mut(0).expect("native hint slot 0");
-            let hint_closed = push_topology_hints_all(
-                &mut native_slab,
-                &native_active_handles,
-                frame_slot,
-                &mut native_payload_scratch,
-                &ctx,
-            );
-            native_to_close.extend(hint_closed);
+            let cur_topo_epoch = topology_watch.current().epoch.0;
+            let cur_id_epoch = identity.epoch();
+            if cur_topo_epoch != last_hint_topo_epoch || cur_id_epoch != last_hint_id_epoch {
+                last_hint_topo_epoch = cur_topo_epoch;
+                last_hint_id_epoch = cur_id_epoch;
+                let frame_slot = worker_arena.slot_mut(0).expect("native hint slot 0");
+                let hint_closed = push_topology_hints_all(
+                    &mut native_slab,
+                    &native_active_handles,
+                    frame_slot,
+                    &mut native_payload_scratch,
+                    &ctx,
+                );
+                native_to_close.extend(hint_closed);
+            }
         }
 
         if ctx.pushed_to_writer {
