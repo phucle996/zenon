@@ -27,6 +27,7 @@ pub enum CtlOp {
     BackupVerify = 16,
     NamespaceSnapshot = 17,
     RestoreNamespace = 18,
+    SlowLog = 19,
 }
 
 impl CtlOp {
@@ -51,6 +52,7 @@ impl CtlOp {
             16 => Some(Self::BackupVerify),
             17 => Some(Self::NamespaceSnapshot),
             18 => Some(Self::RestoreNamespace),
+            19 => Some(Self::SlowLog),
             _ => None,
         }
     }
@@ -76,6 +78,7 @@ impl CtlOp {
             Self::BackupVerify => "backup-verify",
             Self::NamespaceSnapshot => "namespace-snapshot",
             Self::RestoreNamespace => "restore-namespace",
+            Self::SlowLog => "slowlog",
         }
     }
 }

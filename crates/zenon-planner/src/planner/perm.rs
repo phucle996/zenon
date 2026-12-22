@@ -162,12 +162,23 @@ pub fn required_permissions(stmt: &Statement) -> Vec<(PermMask, Option<&str>)> {
                 collect_query_perms(subq, &[], &mut out);
             }
         }
-        Statement::Explain { stmt, .. } => {
+        Statement::Explain {
+            analyze,
+            perf,
+            stmt,
+        } => {
+            let mut extra = PermMask::EXPLAIN;
+            if *analyze {
+                extra |= PermMask::ANALYZE;
+            }
+            if *perf {
+                extra |= PermMask::ANALYZE | PermMask::PERF;
+            }
             out = required_permissions(stmt);
             if let Some(first) = out.first_mut() {
-                first.0 |= PermMask::EXPLAIN;
+                first.0 |= extra;
             } else {
-                out.push((PermMask::EXPLAIN, None));
+                out.push((extra, None));
             }
         }
         _ => {
@@ -197,9 +208,20 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         Statement::CreateRollup(s) => (PermMask::CREATE_ROLLUP, Some(s.table.as_str())),
         Statement::CreateSnapshot(s) => (PermMask::CREATE_SNAPSHOT, s.table.as_deref()),
         Statement::Copy(s) => (PermMask::COPY, Some(s.table.as_str())),
-        Statement::Explain { stmt, .. } => {
+        Statement::Explain {
+            analyze,
+            perf,
+            stmt,
+        } => {
+            let mut extra = PermMask::EXPLAIN;
+            if *analyze {
+                extra |= PermMask::ANALYZE;
+            }
+            if *perf {
+                extra |= PermMask::ANALYZE | PermMask::PERF;
+            }
             let (mask, table) = required_permission(stmt);
-            (mask | PermMask::EXPLAIN, table)
+            (mask | extra, table)
         }
         Statement::CreateRole(_) => (PermMask::CREATE_ROLE, None),
         Statement::DropRole(_) => (PermMask::DROP_ROLE, None),

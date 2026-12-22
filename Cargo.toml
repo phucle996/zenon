@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/zenon-core",
     "crates/zenon-config",
+    "crates/zenon-observability",
     "crates/zenon-identity",
     "crates/zenon-tls",
     "crates/zenon-wal",
@@ -27,6 +28,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 zenon-core = { path = "crates/zenon-core" }
 zenon-config = { path = "crates/zenon-config" }
+zenon-observability = { path = "crates/zenon-observability" }
 zenon-identity = { path = "crates/zenon-identity" }
 zenon-tls = { path = "crates/zenon-tls" }
 zenon-wal = { path = "crates/zenon-wal" }

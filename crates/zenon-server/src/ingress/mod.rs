@@ -12,6 +12,7 @@ use zenon_core::{
     SpscRing, ZenonError, configure_frontline_thread,
 };
 use zenon_identity::{AuthRateLimiter, IdentityEngine};
+use zenon_observability::{LogProducer, ObservabilityRuntime};
 use zenon_planner::PlanCache;
 use zenon_pool::{ZenonPoolManager, set_current_thread_lane};
 use zenon_tls::TlsHandshakeLimiter;
@@ -53,6 +54,8 @@ pub(crate) struct WorkerCtx<'a> {
     pub(crate) tls_limiter: &'a Mutex<TlsHandshakeLimiter>,
     pub(crate) forward_pool: &'a ZenonPoolManager<NativeForwardConn>,
     pub(crate) metrics: &'a WorkerReadMetrics,
+    pub(crate) observability: &'a ObservabilityRuntime,
+    pub(crate) log_tx: &'a LogProducer,
     pub(crate) to_writer: &'a SpscRing<WriteReq>,
     pub(crate) plan_cache: &'a mut PlanCache,
     pub(crate) pushed_to_writer: bool,
@@ -97,6 +100,8 @@ pub(crate) struct FrontlineWorkerArgs {
     pub(crate) reply_efd: Arc<EventFd>,
     pub(crate) writer_wake: Arc<WriterWake>,
     pub(crate) metrics: Arc<WorkerReadMetrics>,
+    pub(crate) observability: Arc<ObservabilityRuntime>,
+    pub(crate) log_tx: LogProducer,
     pub(crate) logistics_tx: FrontlineLaneHandle,
     pub(crate) logistics_wake: Arc<EventFd>,
     pub(crate) sighup_flag: Option<&'static AtomicBool>,
@@ -128,6 +133,8 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
         reply_efd,
         writer_wake,
         metrics,
+        observability,
+        log_tx,
         logistics_tx,
         logistics_wake,
         sighup_flag,
@@ -232,6 +239,8 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
             tls_limiter: &tls_limiter,
             forward_pool: &forward_pool,
             metrics: &metrics,
+            observability: &observability,
+            log_tx: &log_tx,
             to_writer: &to_writer,
             plan_cache: &mut plan_cache,
             pushed_to_writer: false,

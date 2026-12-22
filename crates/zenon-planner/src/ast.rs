@@ -14,6 +14,7 @@ pub enum Statement {
     Query(QueryStmt),
     Explain {
         analyze: bool,
+        perf: bool,
         stmt: Box<Statement>,
     },
     Begin {

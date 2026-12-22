@@ -1,6 +1,6 @@
 # Zenon — System Architecture Blueprint
 
-Architectural blueprint for **Zenon** (`zenond`), a standalone Linux-kernel-native **OLTP & heavy-query relational database** written from scratch in Rust (Edition 2024 / Rust 1.98). Zenon communicates exclusively over **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`) backed by a standalone polyglot SDK (`sdk/` `v0.3.0`, 8 languages), organized across **15 engine crates** plus the independent `/sdk` workspace.
+Architectural blueprint for **Zenon** (`zenond`), a standalone Linux-kernel-native **OLTP & heavy-query relational database** written from scratch in Rust (Edition 2024 / Rust 1.98). Zenon communicates exclusively over **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`) backed by a standalone polyglot SDK (`sdk/` `v0.3.0`, 8 languages), organized across **16 engine crates** plus the independent `/sdk` workspace.
 
 > [!IMPORTANT]
 > **Ecosystem Boundaries & Hardware-Probed Kernel-Native Philosophy:**
@@ -26,7 +26,7 @@ flowchart TD
 
     subgraph QueryLayer["Planner & Control Layer (zenon-planner + zenon-config)"]
         Cfg["zenon-config (zenon.toml + ZCF1 LKG fallback)"]
-        Planner["zenon-planner (118-Keyword LUT, FlatPlanArena, Cost/Stats Cache, BatchPipelinePlan)"]
+        Planner["zenon-planner (119-Keyword LUT, FlatPlanArena, Cost/Stats Cache, BatchPipelinePlan)"]
     end
 
     subgraph CorePool["Pinned CPU Cores (1-to-1 FrontlineLane + LogisticsLane)"]
@@ -83,7 +83,7 @@ flowchart TD
 
 | Subsystem | Design Decision | Rationale & Invariants |
 | :--- | :--- | :--- |
-| **Crate Boundaries** | 15 bounded engine crates in root `Cargo.toml` + independent `/sdk` workspace (`v0.3.0`) | Keeps `zenon-core` pure (`libc` + `serde`), isolates I/O engines in owning crates, and keeps `/sdk` free of `velda` dependencies. |
+| **Crate Boundaries** | 16 bounded engine crates in root `Cargo.toml` + independent `/sdk` workspace (`v0.3.0`) | Keeps `zenon-core` pure (`libc` + `serde`), isolates I/O engines in owning crates, and keeps `/sdk` free of `velda` dependencies. |
 | **Hardware Probe & Kernel I/O** | One-shot `bootstrap_probe()` SOT (`zenon-core/src/sys/probe/`) selecting `SelectedBlockIoPath` + `SelectedSockIoPath` and auto-probing 100% online CPUs (no manual `cores` knob) | Enables `io_uring` (`SINGLE_ISSUER \| DEFER_TASKRUN \| COOP_TASKRUN`, `O_DIRECT`, fixed files/buffers, `RWF_DSYNC`, `SEND_ZC`) where supported, while cleanly downgrading to `LinuxPosixEnv` on older kernels without hot-path branches. |
 | **Wire Protocol & SDK** | Exclusive **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`, 32B header, 64-stream mux, Row Binary + `FLAG_COLUMNAR`) + `/sdk` `v0.3.0` (`libzenon.so`, 29 C-ABI symbols, 8 languages) | Eliminates PGv3 parsing/framing overhead. Commands and typed binary parameters never share a string buffer, making SQL injection structurally impossible. |
 | **Storage Engine** | Disk-backed Hot-Row B-Tree + 64-bit Undo MVCC + Cold-Sealed-PAX (`ZPX1`, `Fixed16` for 16B IDs) + `PaxDiskStore` dual-buffer atomic `manifest_a/b.bin` (`ZMN1`) | In-place OLTP updates with zero `VACUUM` or 32-bit XID wraparound; immutable Cold-PAX unlocks O(1) `PreAggregates`, `ZoneMap`, `BloomFilter64`, instant `65 ms` KVM boot, and hardlink CoW snapshots. |
@@ -116,13 +116,14 @@ flowchart TD
 
 ---
 
-## 4. Crate Ownership Map (15 Engine Crates + Standalone `/sdk`)
+## 4. Crate Ownership Map (16 Engine Crates + Standalone `/sdk`)
 
 | Layer | Crate | Core Ownership |
 | :--- | :--- | :--- |
 | **Foundation** | `zenon-core` | Pure zero-IO foundation (`libc` + `serde` only): `types/` (`ids`, `schema`, `vocab`, `auto_id`, `error`), `sys/` (`probe/`, `clock`, `lanes`, `storage_env`), `mem/` (`arena`, `hugepage`, `spsc`), `algo/` (`crc32c`, `stats`, `partition`). |
-| **Config & Ops** | `zenon-config` | Strict line-numbered `zenon.toml` parser, SOT fail-fast validation, atomic `0600` `config.lkg.bin` (`ZCF1` CRC32C). |
-| | `zenon-ctl` | Standalone `zenonctl` CLI over `0600` UDS (`ZCTL` + `SO_PEERCRED`): inspection, namespaces, local snapshots, `backup`/`restore` bare-metal DR, `attach` REPL, `config validate`. |
+| **Config & Ops** | `zenon-config` | Strict line-numbered `zenon.toml` parser (`[observability]` + cluster/storage/TLS), SOT fail-fast validation, atomic `0600` `config.lkg.bin` (`ZCF1` CRC32C). |
+| | `zenon-observability` | Native zero-hot-path observability: per-core SPSC log ring (`stdout`/`stderr`), 64B-aligned `CoreMetricsShard` (`lzcnt` log2 histogram) + optional HTTP `/metrics` exporter, `SlowQueryRing`, and zero-cost `NoopProbe` ZST + 2-tier `EXPLAIN ANALYZE` / `EXPLAIN (ANALYZE, PERF)` (`perf_event_open` PMU + `RUSAGE_THREAD` downgrade). |
+| | `zenon-ctl` | Standalone `zenonctl` CLI over `0600` UDS (`ZCTL` + `SO_PEERCRED`): inspection (`metrics`, `slowlog`), namespaces, local snapshots, `backup`/`restore` bare-metal DR, `attach` REPL, `config validate`. |
 | **Security** | `zenon-identity` | `UserNsBinding` zero-fallback RBAC, `RoleId(u16)`, hidden `role_level`, 2-tier `PermMask`, RFC 5802 SCRAM-SHA-256, `AuthRateLimiter`, `ZID1` v2, `ArcSwap` + `identity_epoch`. |
 | | `zenon-tls` | TLS 1.3-only mTLS, zero-dep ASN.1 DER X.509 v3 parser, `SOL_TLS` `kTLS` offload, `ArcSwap<TlsBundle>` + `tls_epoch` + `SIGHUP` rotation, `check_tls_epoch_asm`, `TlsHandshakeLimiter`. |
 | **Transport & Pool** | `zenon-transport` | `native/` (`ZNW1` 32B wire, `FLAG_COLUMNAR`), `sock/` (`SO_REUSEPORT` + `SockZcEngine` `SEND_ZC`), `rdma/`, `xdp/`, `uds/` (`0600` + `SO_PEERCRED` + `ZCTL`). |

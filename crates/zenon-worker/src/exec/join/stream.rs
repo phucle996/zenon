@@ -2,8 +2,12 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use zenon_core::{
-    ColType, CoreId, Result, VECTOR_BATCH_SIZE, Value, ZenonError, fast_hash_bytes_asm,
+    ColType, CoreClock, CoreId, Result, VECTOR_BATCH_SIZE, Value, ZenonError, fast_hash_bytes_asm,
     pin_thread_to_core, types::schema::encode_key_into,
+};
+use zenon_observability::{
+    ActiveTapeProbe, AnalyzeMode, NoopProbe, PmuSession, QueryAnalyzeReport, TapeProbe,
+    WorkerAnalyzeStats,
 };
 use zenon_planner::{
     BatchPipelinePlan, BoundExpr, BuildTableSpec, FinalizeOp, PROBE_OP_NOT_EXISTS,
@@ -558,13 +562,14 @@ fn extract_row_projected(
     }
 }
 
-fn run_worker_tape<C: BatchCursor>(
+fn run_worker_tape<C: BatchCursor, P: TapeProbe>(
     mut cursor: C,
     leaf: &ScanTaskSpec,
     col_types: &[ColType],
     arenas: &[Arc<FlatJoinBuildArena>],
     ops: &[WorkerBatchOp],
     params: &[Value],
+    probe: &mut P,
 ) -> Result<(WorkerPartialResult, u64)> {
     let leaf_out_types: Vec<ColType> = leaf.output_cols.iter().map(|c| c.col_type).collect();
     let batch_rows =
@@ -626,13 +631,15 @@ fn run_worker_tape<C: BatchCursor>(
         }
         stage_bufs[0].clear();
         stage_bufs[0].append_from_vector_batch(&batch, active_mask.as_deref());
+        probe.on_scan_batch(stage_bufs[0].row_count);
         yielded += 1;
 
         let mut cur_buf_idx = 0usize;
         let mut empty_chunk = false;
         let mut stop_early = false;
 
-        for op in ops {
+        for (op_idx, op) in ops.iter().enumerate() {
+            let op_t0 = probe.on_op_start(op_idx);
             match op {
                 WorkerBatchOp::ProbeTable {
                     arena_idx,
@@ -647,6 +654,7 @@ fn run_worker_tape<C: BatchCursor>(
                     let next_idx = cur_buf_idx + 1;
                     let (left, right) = stage_bufs.split_at_mut(next_idx);
                     let src = &left[cur_buf_idx];
+                    let rows_in = src.row_count;
                     let dst = &mut right[0];
                     let args = ProbeExecArgs {
                         arena: &arenas[*arena_idx as usize],
@@ -658,6 +666,8 @@ fn run_worker_tape<C: BatchCursor>(
                         is_i64_probe_col: *is_i64_probe_col,
                     };
                     probe_chunk_op(&args, src, dst, params, &mut scratch)?;
+                    let rows_out = dst.row_count;
+                    probe.on_op_end(op_idx, "ProbeTable", rows_in, rows_out, op_t0);
                     cur_buf_idx = next_idx;
                     if stage_bufs[cur_buf_idx].row_count == 0 {
                         empty_chunk = true;
@@ -668,6 +678,7 @@ fn run_worker_tape<C: BatchCursor>(
                     let next_idx = cur_buf_idx + 1;
                     let (left, right) = stage_bufs.split_at_mut(next_idx);
                     let src = &left[cur_buf_idx];
+                    let rows_in = src.row_count;
                     let dst = &mut right[0];
                     dst.clear();
                     scratch.kept_rows.clear();
@@ -687,6 +698,8 @@ fn run_worker_tape<C: BatchCursor>(
                             true,
                         );
                     }
+                    let rows_out = dst.row_count;
+                    probe.on_op_end(op_idx, "FilterChunk", rows_in, rows_out, op_t0);
                     cur_buf_idx = next_idx;
                     if stage_bufs[cur_buf_idx].row_count == 0 {
                         empty_chunk = true;
@@ -694,6 +707,7 @@ fn run_worker_tape<C: BatchCursor>(
                     }
                 }
                 WorkerBatchOp::LocalGroupAgg(_) => {
+                    let rows_in = stage_bufs[cur_buf_idx].row_count;
                     if let WorkerPartialResult::GroupAgg(ref mut agg) = partial
                         && !agg.push_chunk(&stage_bufs[cur_buf_idx])
                     {
@@ -701,6 +715,7 @@ fn run_worker_tape<C: BatchCursor>(
                             "unexpected non-integer group column in flat agg".into(),
                         ));
                     }
+                    probe.on_op_end(op_idx, "LocalGroupAgg", rows_in, 0, op_t0);
                 }
                 WorkerBatchOp::LocalTopK {
                     key_col,
@@ -709,6 +724,7 @@ fn run_worker_tape<C: BatchCursor>(
                     cap,
                     proj_cols,
                 } => {
+                    let rows_in = stage_bufs[cur_buf_idx].row_count;
                     if let WorkerPartialResult::TopK(ref mut heap) = partial {
                         let chunk = &stage_bufs[cur_buf_idx];
                         let kcol = &chunk.cols[*key_col as usize];
@@ -759,12 +775,15 @@ fn run_worker_tape<C: BatchCursor>(
                                 *nulls_first,
                             );
                         }
+                        probe.on_op_end(op_idx, "LocalTopK", rows_in, heap.len(), op_t0);
                     }
                 }
                 WorkerBatchOp::TakeFirst {
                     max_rows,
                     proj_cols,
                 } => {
+                    let rows_in = stage_bufs[cur_buf_idx].row_count;
+                    let mut pushed = 0usize;
                     if let WorkerPartialResult::Rows(ref mut rows) = partial {
                         let chunk = &stage_bufs[cur_buf_idx];
                         for r in 0..chunk.row_count {
@@ -778,13 +797,16 @@ fn run_worker_tape<C: BatchCursor>(
                                 proj_cols.as_deref(),
                                 &mut scratch.row_tmp,
                             ));
+                            pushed += 1;
                         }
                         if rows.len() >= *max_rows {
                             stop_early = true;
                         }
                     }
+                    probe.on_op_end(op_idx, "TakeFirst", rows_in, pushed, op_t0);
                 }
                 WorkerBatchOp::EmitRows { proj_cols } => {
+                    let rows_in = stage_bufs[cur_buf_idx].row_count;
                     if let WorkerPartialResult::Rows(ref mut rows) = partial {
                         let chunk = &stage_bufs[cur_buf_idx];
                         rows.reserve(chunk.row_count);
@@ -797,6 +819,7 @@ fn run_worker_tape<C: BatchCursor>(
                             ));
                         }
                     }
+                    probe.on_op_end(op_idx, "EmitRows", rows_in, rows_in, op_t0);
                 }
             }
         }
@@ -960,9 +983,19 @@ pub(in crate::exec) fn execute_batch_pipeline<B: QueryBackend>(
                 let target = CoreId(((offset + 1) % workers) as u16);
                 handles.push(scope.spawn(move || {
                     let _ = pin_thread_to_core(target);
-                    run_worker_tape(cur, leaf_ref, col_types_ref, arenas_ref, ops_ref, params)
+                    let mut noop = NoopProbe;
+                    run_worker_tape(
+                        cur,
+                        leaf_ref,
+                        col_types_ref,
+                        arenas_ref,
+                        ops_ref,
+                        params,
+                        &mut noop,
+                    )
                 }));
             }
+            let mut noop0 = NoopProbe;
             let first = run_worker_tape(
                 first_cur,
                 leaf_ref,
@@ -970,6 +1003,7 @@ pub(in crate::exec) fn execute_batch_pipeline<B: QueryBackend>(
                 arenas_ref,
                 ops_ref,
                 params,
+                &mut noop0,
             );
             let mut out = Vec::with_capacity(handles.len() + 1);
             out.push(first);
@@ -991,6 +1025,7 @@ pub(in crate::exec) fn execute_batch_pipeline<B: QueryBackend>(
             &eval_zps,
             pipeline.leaf.needed_cols.as_deref(),
         )?;
+        let mut noop = NoopProbe;
         let (partial, y) = run_worker_tape(
             cur,
             &pipeline.leaf,
@@ -998,6 +1033,7 @@ pub(in crate::exec) fn execute_batch_pipeline<B: QueryBackend>(
             &arenas,
             &pipeline.worker_ops,
             params,
+            &mut noop,
         )?;
         ctx.batches_yielded += y;
         partials.push(partial);
@@ -1012,4 +1048,185 @@ pub(in crate::exec) fn execute_batch_pipeline<B: QueryBackend>(
         command_tag: format!("SELECT {count}"),
         batches_yielded: ctx.batches_yielded,
     })
+}
+
+pub(in crate::exec) fn execute_batch_pipeline_analyzed<B: QueryBackend>(
+    backend: &B,
+    pipeline: &BatchPipelinePlan,
+    params: &[Value],
+    mode: AnalyzeMode,
+) -> Result<(ExecResult, QueryAnalyzeReport)> {
+    let t_total = CoreClock::now_ns();
+    if matches!(
+        pipeline.finalize,
+        FinalizeOp::CollectRows { limit: Some(0), .. } | FinalizeOp::MergeTopK { limit: 0, .. }
+    ) {
+        let res = ExecResult {
+            columns: pipeline.output_cols.clone(),
+            rows: Vec::new(),
+            rows_affected: 0,
+            command_tag: "SELECT 0".into(),
+            batches_yielded: 0,
+        };
+        let report = QueryAnalyzeReport {
+            mode,
+            total_us: CoreClock::now_ns().saturating_sub(t_total) / 1000,
+            build_arena_us: 0,
+            worker_exec_us: 0,
+            finalize_us: 0,
+            dop: 0,
+            arena_bytes: 0,
+            rows_returned: 0,
+            batches_yielded: 0,
+            workers: Vec::new(),
+            coordinator_pmu: None,
+        };
+        return Ok((res, report));
+    }
+
+    let coord_pmu = if mode == AnalyzeMode::Perf {
+        Some(PmuSession::start(true))
+    } else {
+        None
+    };
+
+    let mut ctx = ExecCtx {
+        ctes: Vec::new(),
+        batches_yielded: 0,
+    };
+    let t_build = CoreClock::now_ns();
+    let arenas = build_arenas(backend, &pipeline.build_tables, params, &mut ctx)?;
+    let build_arena_us = CoreClock::now_ns().saturating_sub(t_build) / 1000;
+    let arena_bytes: usize = arenas.iter().map(|a| a.estimated_bytes()).sum();
+    let (col_types, eval_zps) = eval_zone_preds(backend, &pipeline.leaf, params)?;
+
+    let workers = batch_worker_count();
+    let parallel_cursors = if let Some(min_rows) = pipeline.parallel_min_rows
+        && backend.supports_partitioned_scan()
+        && workers > 1
+        && backend.estimated_rows(pipeline.leaf.table_id).unwrap_or(0) >= min_rows
+    {
+        backend.open_partition_scans(
+            pipeline.leaf.table_id,
+            None,
+            &eval_zps,
+            pipeline.leaf.needed_cols.as_deref(),
+            workers,
+        )?
+    } else {
+        None
+    };
+
+    let t_workers = CoreClock::now_ns();
+    let mut partials = Vec::new();
+    let mut worker_stats: Vec<WorkerAnalyzeStats> = Vec::new();
+    let dop;
+
+    if let Some(mut cursors) = parallel_cursors
+        && cursors.len() > 1
+    {
+        dop = cursors.len();
+        let first_cur = cursors.remove(0);
+        let leaf_ref = &pipeline.leaf;
+        let col_types_ref = &col_types;
+        let arenas_ref = &arenas;
+        let ops_ref = &pipeline.worker_ops;
+
+        let results = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(cursors.len());
+            for (offset, cur) in cursors.into_iter().enumerate() {
+                let wid = (offset + 1) as u16;
+                let target = CoreId(((offset + 1) % workers) as u16);
+                handles.push(scope.spawn(move || {
+                    let _ = pin_thread_to_core(target);
+                    let mut probe = ActiveTapeProbe::start(wid, ops_ref.len(), mode);
+                    let res = run_worker_tape(
+                        cur,
+                        leaf_ref,
+                        col_types_ref,
+                        arenas_ref,
+                        ops_ref,
+                        params,
+                        &mut probe,
+                    );
+                    res.map(|(p, y)| (p, y, probe.finish()))
+                }));
+            }
+            let mut probe0 = ActiveTapeProbe::start(0, ops_ref.len(), mode);
+            let first = run_worker_tape(
+                first_cur,
+                leaf_ref,
+                col_types_ref,
+                arenas_ref,
+                ops_ref,
+                params,
+                &mut probe0,
+            )
+            .map(|(p, y)| (p, y, probe0.finish()));
+            let mut out = Vec::with_capacity(handles.len() + 1);
+            out.push(first);
+            for h in handles {
+                out.push(h.join().expect("batch pipeline worker panicked"));
+            }
+            out
+        });
+
+        for res in results {
+            let (partial, y, ws) = res?;
+            ctx.batches_yielded += y;
+            partials.push(partial);
+            worker_stats.push(ws);
+        }
+    } else {
+        dop = 1;
+        let cur = backend.open_scan_projected(
+            pipeline.leaf.table_id,
+            None,
+            &eval_zps,
+            pipeline.leaf.needed_cols.as_deref(),
+        )?;
+        let mut probe = ActiveTapeProbe::start(0, pipeline.worker_ops.len(), mode);
+        let (partial, y) = run_worker_tape(
+            cur,
+            &pipeline.leaf,
+            &col_types,
+            &arenas,
+            &pipeline.worker_ops,
+            params,
+            &mut probe,
+        )?;
+        ctx.batches_yielded += y;
+        partials.push(partial);
+        worker_stats.push(probe.finish());
+    }
+    let worker_exec_us = CoreClock::now_ns().saturating_sub(t_workers) / 1000;
+
+    let t_fin = CoreClock::now_ns();
+    let rows = finalize_pipeline_result(partials, &arenas, &pipeline.finalize, params)?;
+    let finalize_us = CoreClock::now_ns().saturating_sub(t_fin) / 1000;
+    let total_us = CoreClock::now_ns().saturating_sub(t_total) / 1000;
+    let coordinator_pmu = coord_pmu.map(PmuSession::finish);
+
+    let count = rows.len() as u64;
+    let report = QueryAnalyzeReport {
+        mode,
+        total_us,
+        build_arena_us,
+        worker_exec_us,
+        finalize_us,
+        dop,
+        arena_bytes,
+        rows_returned: rows.len(),
+        batches_yielded: ctx.batches_yielded,
+        workers: worker_stats,
+        coordinator_pmu,
+    };
+    let res = ExecResult {
+        columns: pipeline.output_cols.clone(),
+        rows,
+        rows_affected: count,
+        command_tag: format!("SELECT {count}"),
+        batches_yielded: ctx.batches_yielded,
+    };
+    Ok((res, report))
 }

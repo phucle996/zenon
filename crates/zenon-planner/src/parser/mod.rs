@@ -144,6 +144,7 @@ impl Parser {
                 | Keyword::Snapshot
                 | Keyword::Rollup
                 | Keyword::Analyze
+                | Keyword::Perf
                 | Keyword::Show
                 | Keyword::Default
                 | Keyword::Copy

@@ -198,6 +198,7 @@ pub(crate) fn parse_uds_command(tokens: &[&str]) -> Result<(CtlOp, Vec<u8>), Str
         ["status"] => Ok((CtlOp::Status, Vec::new())),
         ["hardware"] => Ok((CtlOp::Hardware, Vec::new())),
         ["metrics"] => Ok((CtlOp::Metrics, Vec::new())),
+        ["slowlog"] => Ok((CtlOp::SlowLog, Vec::new())),
         ["topology"] => Ok((CtlOp::Topology, Vec::new())),
         ["identity"] => Ok((CtlOp::IdentityEpoch, Vec::new())),
         ["namespaces"] => Ok((CtlOp::Namespaces, Vec::new())),

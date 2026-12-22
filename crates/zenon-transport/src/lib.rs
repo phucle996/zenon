@@ -329,7 +329,8 @@ mod tests {
         assert_eq!(CtlOp::from_u16(16), Some(CtlOp::BackupVerify));
         assert_eq!(CtlOp::from_u16(17), Some(CtlOp::NamespaceSnapshot));
         assert_eq!(CtlOp::from_u16(18), Some(CtlOp::RestoreNamespace));
-        assert_eq!(CtlOp::from_u16(19), None);
+        assert_eq!(CtlOp::from_u16(19), Some(CtlOp::SlowLog));
+        assert_eq!(CtlOp::from_u16(20), None);
         assert_eq!(CtlOp::from_u16(0), None);
         assert_eq!(CtlOp::TransferLeader.as_str(), "transfer-leader");
         assert_eq!(CtlOp::Namespaces.as_str(), "namespaces");
@@ -337,6 +338,7 @@ mod tests {
         assert_eq!(CtlOp::BackupVerify.as_str(), "backup-verify");
         assert_eq!(CtlOp::NamespaceSnapshot.as_str(), "namespace-snapshot");
         assert_eq!(CtlOp::RestoreNamespace.as_str(), "restore-namespace");
+        assert_eq!(CtlOp::SlowLog.as_str(), "slowlog");
         assert_eq!(CtlStatus::from_u16(0), Some(CtlStatus::Ok));
         assert_eq!(CtlStatus::from_u16(5), Some(CtlStatus::Unsupported));
         assert_eq!(CtlStatus::from_u16(6), None);

@@ -509,6 +509,7 @@ pub enum PhysicalPlan {
     TxControl(TxControlPlan),
     Explain {
         analyze: bool,
+        perf: bool,
         inner: Box<PhysicalPlan>,
         output_cols: Vec<OutputCol>,
     },
@@ -770,8 +771,13 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
         }
         PhysicalPlan::Ddl(d) => out.push(format!("{indent}Ddl ({d:?})")),
         PhysicalPlan::TxControl(t) => out.push(format!("{indent}TxControl ({t:?})")),
-        PhysicalPlan::Explain { analyze, inner, .. } => {
-            out.push(format!("{indent}Explain (analyze={analyze})"));
+        PhysicalPlan::Explain {
+            analyze,
+            perf,
+            inner,
+            ..
+        } => {
+            out.push(format!("{indent}Explain (analyze={analyze}, perf={perf})"));
             fmt_plan_node(inner, depth + 1, out);
         }
     }

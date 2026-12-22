@@ -167,6 +167,29 @@ impl Default for TlsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservabilityConfig {
+    pub log_level: String,
+    pub log_format: String,
+    pub metrics_enabled: bool,
+    pub metrics_listen: String,
+    pub slow_query_ms: u64,
+    pub perf_pmu_enabled: bool,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            log_level: String::from("info"),
+            log_format: String::from("text"),
+            metrics_enabled: false,
+            metrics_listen: String::from("127.0.0.1:9100"),
+            slow_query_ms: 0,
+            perf_pmu_enabled: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZenonConfig {
     pub node: NodeConfig,
@@ -176,6 +199,8 @@ pub struct ZenonConfig {
     pub storage: StorageConfig,
     pub identity: IdentityConfig,
     pub tls: TlsConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
 }
 
 fn entry_err(entry: &TomlEntry, msg: impl AsRef<str>) -> ZenonError {
@@ -240,6 +265,16 @@ fn expect_usize(entry: &TomlEntry) -> Result<usize> {
         other => Err(entry_err(
             entry,
             format!("expected integer, got {}", other.type_name()),
+        )),
+    }
+}
+
+fn expect_bool(entry: &TomlEntry) -> Result<bool> {
+    match &entry.value {
+        TomlValue::Bool(v) => Ok(*v),
+        other => Err(entry_err(
+            entry,
+            format!("expected boolean, got {}", other.type_name()),
         )),
     }
 }
@@ -392,6 +427,32 @@ impl ZenonConfig {
                             unknown => {
                                 return Err(ZenonError::InvalidArg(format!(
                                     "zenon.toml:{}: unknown key '{}' in [tls]",
+                                    entry.line, unknown
+                                )));
+                            }
+                        }
+                    }
+                }
+                "observability" => {
+                    for entry in &table.entries {
+                        match entry.key.as_str() {
+                            "log_level" => cfg.observability.log_level = expect_str(entry)?,
+                            "log_format" => cfg.observability.log_format = expect_str(entry)?,
+                            "metrics_enabled" => {
+                                cfg.observability.metrics_enabled = expect_bool(entry)?;
+                            }
+                            "metrics_listen" => {
+                                cfg.observability.metrics_listen = expect_str(entry)?;
+                            }
+                            "slow_query_ms" => {
+                                cfg.observability.slow_query_ms = expect_u64(entry)?;
+                            }
+                            "perf_pmu_enabled" => {
+                                cfg.observability.perf_pmu_enabled = expect_bool(entry)?;
+                            }
+                            unknown => {
+                                return Err(ZenonError::InvalidArg(format!(
+                                    "zenon.toml:{}: unknown key '{}' in [observability]",
                                     entry.line, unknown
                                 )));
                             }
@@ -619,6 +680,28 @@ impl ZenonConfig {
                     self.tls.client_auth
                 )));
             }
+        }
+
+        if !matches!(
+            self.observability.log_level.as_str(),
+            "debug" | "info" | "warn" | "error"
+        ) {
+            return Err(ZenonError::InvalidArg(format!(
+                "invalid observability.log_level '{}' (expected debug|info|warn|error)",
+                self.observability.log_level
+            )));
+        }
+        if !matches!(self.observability.log_format.as_str(), "text" | "json") {
+            return Err(ZenonError::InvalidArg(format!(
+                "invalid observability.log_format '{}' (expected text|json)",
+                self.observability.log_format
+            )));
+        }
+        if self.observability.metrics_enabled {
+            validate_socket_addr(
+                "observability.metrics_listen",
+                &self.observability.metrics_listen,
+            )?;
         }
 
         Ok(())

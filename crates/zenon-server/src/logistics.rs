@@ -15,6 +15,7 @@ use zenon_core::{
     AlignedBuf, CoreClock, LogisticsLaneInbox, LogisticsTask, Result, SECTOR_SIZE, ZenonError,
     align_up, configure_logistics_thread,
 };
+use zenon_observability::LogConsumer;
 use zenon_pool::ZenonPoolManager;
 use zenon_tls::TlsEngine;
 use zenon_transport::{read_ctl_frame, write_ctl_frame};
@@ -44,6 +45,7 @@ pub(crate) struct LogisticsLaneArgs {
     pub(crate) backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
     pub(crate) data_dir: PathBuf,
     pub(crate) uds_ctl: Option<UdsCtlServer>,
+    pub(crate) log_consumer: LogConsumer,
 }
 
 pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
@@ -65,6 +67,7 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
         backup_profiles_redacted,
         data_dir,
         mut uds_ctl,
+        mut log_consumer,
     } = args;
     let binding = inbox.binding;
     let _ = configure_logistics_thread(binding.logistics_core);
@@ -94,6 +97,7 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
         if let Some(w_inbox) = writer_inbox.as_ref() {
             w_inbox.drain_into(&mut tasks, 64);
         }
+        let _ = log_consumer.drain_to_stdio(64);
 
         let mut stop = false;
         for task in tasks.drain(..) {

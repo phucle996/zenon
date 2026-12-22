@@ -101,6 +101,8 @@ impl PermMask {
     pub const USE_INDEX: Self = Self(1 << 7);
     pub const USE_ROLLUP: Self = Self(1 << 8);
     pub const READ_REPLICA: Self = Self(1 << 9);
+    pub const ANALYZE: Self = Self(1 << 10);
+    pub const PERF: Self = Self(1 << 11);
 
     pub const CREATE_TABLE: Self = Self(1 << 16);
     pub const DROP_TABLE: Self = Self(1 << 17);
@@ -141,7 +143,7 @@ impl PermMask {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        const TABLE: [(&str, PermMask); 37] = [
+        const TABLE: [(&str, PermMask); 39] = [
             ("NONE", PermMask::NONE),
             ("ALL", PermMask::ALL),
             ("SELECT", PermMask::SELECT),
@@ -154,6 +156,8 @@ impl PermMask {
             ("USE_INDEX", PermMask::USE_INDEX),
             ("USE_ROLLUP", PermMask::USE_ROLLUP),
             ("READ_REPLICA", PermMask::READ_REPLICA),
+            ("ANALYZE", PermMask::ANALYZE),
+            ("PERF", PermMask::PERF),
             ("CREATE_TABLE", PermMask::CREATE_TABLE),
             ("DROP_TABLE", PermMask::DROP_TABLE),
             ("ALTER_TABLE", PermMask::ALTER_TABLE),

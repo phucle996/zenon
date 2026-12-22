@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Value, ZenonError};
+use zenon_observability::{LogLevel, LogProducer, ObservabilityRuntime};
 use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached};
 use zenon_topology::RaftRole;
 use zenon_worker::{ExecResult, execute_compiled_plan};
@@ -15,11 +16,14 @@ use super::{
 };
 
 pub(crate) struct LocalReadCtx<'a> {
+    pub(crate) worker_id: usize,
     pub(crate) snap: &'a ReadSnapshot,
     pub(crate) ns_id: NamespaceId,
     pub(crate) plan_cache: &'a mut PlanCache,
     pub(crate) session_vars: &'a mut HashMap<String, String>,
     pub(crate) metrics: &'a WorkerReadMetrics,
+    pub(crate) observability: &'a ObservabilityRuntime,
+    pub(crate) log_tx: &'a LogProducer,
     pub(crate) gate: ReadGate<'a>,
 }
 
@@ -29,16 +33,22 @@ pub(crate) fn try_execute_local(
     params: &[Value],
 ) -> LocalTryResult {
     let LocalReadCtx {
+        worker_id,
         snap,
         ns_id,
         plan_cache,
         session_vars,
         metrics,
+        observability,
+        log_tx,
         gate,
     } = ctx;
+    let worker_id = *worker_id;
     let snap = *snap;
     let ns_id = *ns_id;
     let metrics = *metrics;
+    let observability = *observability;
+    let log_tx = *log_tx;
     let gate = *gate;
     let trimmed = strip_trailing_semis(sql);
     if trimmed.is_empty() {
@@ -133,8 +143,54 @@ pub(crate) fn try_execute_local(
     }
 
     metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+    let shard = observability.metrics.shard(worker_id);
+    shard.queries_total.fetch_add(1, Ordering::Relaxed);
+    match &compiled.plan {
+        PhysicalPlan::PkPointLookup { .. } | PhysicalPlan::IndexLookup { .. } => {
+            shard.queries_point.fetch_add(1, Ordering::Relaxed);
+        }
+        PhysicalPlan::Explain {
+            analyze: true,
+            perf: true,
+            ..
+        } => {
+            shard.queries_explain_perf.fetch_add(1, Ordering::Relaxed);
+        }
+        PhysicalPlan::Explain {
+            analyze: true,
+            perf: false,
+            ..
+        } => {
+            shard
+                .queries_explain_analyze
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        _ if compiled.batch_pipeline.is_some() => {
+            shard.queries_batch_pipeline.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            shard.queries_scan.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
+    let t0_ns = CoreClock::now_ns();
     if let Some(fast_res) = try_exec_pax_hash_aggregate(snap, &compiled.plan, params, metrics) {
+        let elapsed_us = CoreClock::now_ns().saturating_sub(t0_ns) / 1000;
+        shard.record_latency_us(elapsed_us);
+        if let Ok(ref r) = fast_res {
+            shard
+                .rows_returned
+                .fetch_add(r.rows.len() as u64, Ordering::Relaxed);
+            if observability.slowlog.maybe_record(
+                elapsed_us,
+                r.rows.len() as u64,
+                ns_id.0,
+                &compiled.fingerprint,
+            ) {
+                shard.slow_queries.fetch_add(1, Ordering::Relaxed);
+                let _ = log_tx.emit(LogLevel::Warn, ns_id.0, 1, compiled.fingerprint.as_bytes());
+            }
+        }
         return LocalTryResult::Handled(fast_res);
     }
 
@@ -143,7 +199,27 @@ pub(crate) fn try_execute_local(
         snap,
         metrics,
     };
-    LocalTryResult::Handled(execute_compiled_plan(&mut backend, &compiled, params))
+    let res = execute_compiled_plan(&mut backend, &compiled, params);
+    let elapsed_us = CoreClock::now_ns().saturating_sub(t0_ns) / 1000;
+    shard.record_latency_us(elapsed_us);
+    if let Ok(ref r) = res {
+        shard
+            .rows_returned
+            .fetch_add(r.rows.len() as u64, Ordering::Relaxed);
+        shard
+            .batches_yielded
+            .fetch_add(r.batches_yielded, Ordering::Relaxed);
+        if observability.slowlog.maybe_record(
+            elapsed_us,
+            r.rows.len() as u64,
+            ns_id.0,
+            &compiled.fingerprint,
+        ) {
+            shard.slow_queries.fetch_add(1, Ordering::Relaxed);
+            let _ = log_tx.emit(LogLevel::Warn, ns_id.0, 1, compiled.fingerprint.as_bytes());
+        }
+    }
+    LocalTryResult::Handled(res)
 }
 
 #[inline]

@@ -6,12 +6,12 @@ mod scan;
 mod wcte;
 
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
-use std::time::Instant;
 
-use zenon_core::{BucketId, IndexId, PreAggregates, Result, TableId, Value, ZenonError};
+use zenon_core::{BucketId, CoreClock, IndexId, PreAggregates, Result, TableId, Value, ZenonError};
+use zenon_observability::{AnalyzeMode, PmuSession};
 use zenon_planner::{
     CatalogProvider, CompiledPlan, CompiledProgram, DdlPlan, OutputCol, PhysicalPlan,
-    TxControlPlan, format_explain,
+    TxControlPlan, compile_batch_pipeline, format_explain,
 };
 
 pub use eval::{coerce_value, eval_expr};
@@ -208,22 +208,55 @@ pub fn execute_plan<B: QueryBackend>(
         }
         PhysicalPlan::Explain {
             analyze,
+            perf,
             inner,
             output_cols,
         } => {
             let mut lines = format_explain(inner);
+            let pipeline = compile_batch_pipeline(inner);
+            if let Some(ref pipe) = pipeline {
+                lines.push(format!(
+                    "BatchPipeline (build_tables={}, worker_ops={}, parallel_min_rows={:?})",
+                    pipe.build_tables.len(),
+                    pipe.worker_ops.len(),
+                    pipe.parallel_min_rows
+                ));
+            }
             let mut yielded = 0;
             if *analyze {
-                let start = Instant::now();
-                let res = execute_plan(backend, inner, params)?;
-                let elapsed_us = start.elapsed().as_micros();
-                yielded = res.batches_yielded;
-                lines.push(format!(
-                    "Execution: rows={}, batches_yielded={}, time={}us",
-                    res.rows.len(),
-                    res.batches_yielded,
-                    elapsed_us
-                ));
+                let mode = if *perf {
+                    AnalyzeMode::Perf
+                } else {
+                    AnalyzeMode::Shallow
+                };
+                if let Some(ref pipe) = pipeline {
+                    let (res, report) = join::stream::execute_batch_pipeline_analyzed(
+                        &*backend, pipe, params, mode,
+                    )?;
+                    yielded = res.batches_yielded;
+                    lines.extend(report.format_lines());
+                } else {
+                    let t0 = CoreClock::now_ns();
+                    let pmu = if *perf {
+                        Some(PmuSession::start(true))
+                    } else {
+                        None
+                    };
+                    let res = execute_plan(backend, inner, params)?;
+                    let elapsed_us = CoreClock::now_ns().saturating_sub(t0) / 1000;
+                    let pmu_counters = pmu.map(PmuSession::finish);
+                    yielded = res.batches_yielded;
+                    let mode_str = if *perf { "perf" } else { "shallow" };
+                    lines.push(format!(
+                        "Execution: mode={mode_str}, rows={}, batches_yielded={}, time={}us",
+                        res.rows.len(),
+                        res.batches_yielded,
+                        elapsed_us
+                    ));
+                    if let Some(counters) = pmu_counters {
+                        lines.push(counters.format_line("  Perf [total]: "));
+                    }
+                }
             }
             let rows = lines.into_iter().map(|l| vec![Value::Text(l)]).collect();
             Ok(ExecResult {

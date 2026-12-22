@@ -588,6 +588,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenon-observability"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "zenon-core",
+]
+
+[[package]]
 name = "zenon-planner"
 version = "0.1.0"
 dependencies = [
@@ -625,6 +635,7 @@ dependencies = [
  "zenon-config",
  "zenon-core",
  "zenon-identity",
+ "zenon-observability",
  "zenon-planner",
  "zenon-pool",
  "zenon-storage",
@@ -737,6 +748,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-core",
+ "zenon-observability",
  "zenon-planner",
  "zenon-sim",
  "zenon-storage",

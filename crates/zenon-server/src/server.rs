@@ -15,6 +15,9 @@ use zenon_core::{
     probe::bootstrap_probe,
 };
 use zenon_identity::{AuthRateLimiter, IdentityEngine};
+use zenon_observability::{
+    LogFormat, LogLevel, ObservabilityRuntime, create_core_log_channel, spawn_metrics_http_server,
+};
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager};
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_tls::{TlsEngine, TlsHandshakeLimiter, install_sighup_flag};
@@ -142,6 +145,8 @@ pub struct ZenonServer {
     peer_listen_addr: Option<SocketAddr>,
     uds_socket_path: Option<PathBuf>,
     admin_addr: Option<SocketAddr>,
+    metrics_addr: Option<SocketAddr>,
+    observability: Arc<ObservabilityRuntime>,
     client_tls: Option<Arc<TlsEngine>>,
     peer_tls: Option<Arc<TlsEngine>>,
     hardware: &'static BootstrapHardwareProfile,
@@ -157,6 +162,7 @@ pub struct ZenonServer {
     writer_handle: Option<JoinHandle<()>>,
     forwarder_handle: Option<JoinHandle<()>>,
     admin_handle: Option<JoinHandle<()>>,
+    metrics_handle: Option<JoinHandle<()>>,
 }
 
 impl ZenonServer {
@@ -211,7 +217,20 @@ impl ZenonServer {
         let mut frontline_logistics_txs = Vec::with_capacity(worker_count);
         let mut logistics_inboxes = Vec::with_capacity(worker_count);
         let mut logistics_wakes = Vec::with_capacity(worker_count);
-        for binding in &lane_bindings {
+        let log_level =
+            LogLevel::from_str_name(&cfg.observability.log_level).unwrap_or(LogLevel::Info);
+        let log_format =
+            LogFormat::from_str_name(&cfg.observability.log_format).unwrap_or(LogFormat::Text);
+        let observability = Arc::new(ObservabilityRuntime::new(
+            worker_count,
+            log_level,
+            log_format,
+            cfg.observability.slow_query_ms,
+            cfg.observability.perf_pmu_enabled,
+        ));
+        let mut log_producers = Vec::with_capacity(worker_count);
+        let mut log_consumers = Vec::with_capacity(worker_count);
+        for (lane_idx, binding) in lane_bindings.iter().enumerate() {
             let arena = IsolatedWorkerArena::with_defaults()?;
             if !arena.has_guard_pages()
                 || arena.front_guard_ptr() >= arena.base_ptr()
@@ -232,6 +251,9 @@ impl ZenonServer {
             frontline_logistics_txs.push(fl_tx);
             logistics_inboxes.push(lg_rx);
             logistics_wakes.push(Arc::new(EventFd::new()?));
+            let (lp, lc) = create_core_log_channel(lane_idx as u16, log_level, log_format);
+            log_producers.push(lp);
+            log_consumers.push(lc);
         }
         let (writer_logistics_tx, writer_logistics_inbox) =
             create_lane_pair(lane_bindings[0], DEFAULT_LOGISTICS_RING_CAP);
@@ -439,6 +461,8 @@ impl ZenonServer {
             let w_reply_efd = Arc::clone(&worker_reply_efds[worker_id]);
             let w_wake = Arc::clone(&writer_wake);
             let w_metrics = Arc::clone(&worker_metrics[worker_id]);
+            let w_observability = Arc::clone(&observability);
+            let w_log_tx = log_producers.remove(0);
             let w_logistics_wake = Arc::clone(&logistics_wakes[worker_id]);
             let w_sighup = if worker_id == 0 { sighup_flag } else { None };
             let w_topology_watch = topology_watch.clone();
@@ -475,6 +499,8 @@ impl ZenonServer {
                         reply_efd: w_reply_efd,
                         writer_wake: w_wake,
                         metrics: w_metrics,
+                        observability: w_observability,
+                        log_tx: w_log_tx,
                         logistics_tx,
                         logistics_wake: w_logistics_wake,
                         sighup_flag: w_sighup,
@@ -525,6 +551,7 @@ impl ZenonServer {
                     pitr_archive_gaps: Arc::clone(&pitr_archive_gaps),
                     client_tls: client_tls_ref.clone(),
                     peer_tls: peer_tls_ref.clone(),
+                    observability: Arc::clone(&observability),
                 })
             } else {
                 None
@@ -535,6 +562,7 @@ impl ZenonServer {
             let lg_backup_profiles = Arc::clone(&backup_profiles);
             let lg_backup_redacted = Arc::clone(&backup_profiles_redacted);
             let lg_data_dir = cfg.data_dir.clone();
+            let lg_log_consumer = log_consumers.remove(0);
             let handle = thread::Builder::new()
                 .name(format!("zenon-logistics-{lane_id}"))
                 .spawn(move || {
@@ -556,6 +584,7 @@ impl ZenonServer {
                         backup_profiles_redacted: lg_backup_redacted,
                         data_dir: lg_data_dir,
                         uds_ctl: lg_uds_ctl,
+                        log_consumer: lg_log_consumer,
                     });
                 })?;
             logistics_handles.push(handle);
@@ -589,11 +618,27 @@ impl ZenonServer {
             None
         };
 
+        let (metrics_addr, metrics_handle) = if cfg.observability.metrics_enabled {
+            let req_addr: SocketAddr = cfg.observability.metrics_listen.parse().map_err(|e| {
+                ZenonError::InvalidArg(format!("invalid observability.metrics_listen: {e}"))
+            })?;
+            let (bound, h) = spawn_metrics_http_server(
+                req_addr,
+                Arc::clone(&observability.metrics),
+                Arc::clone(&shutdown_flag),
+            )?;
+            (Some(bound), Some(h))
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             listen_addr,
             peer_listen_addr,
             uds_socket_path,
             admin_addr,
+            metrics_addr,
+            observability,
             client_tls: client_tls_ref,
             peer_tls: peer_tls_ref,
             hardware,
@@ -609,6 +654,7 @@ impl ZenonServer {
             writer_handle: Some(writer_handle),
             forwarder_handle,
             admin_handle,
+            metrics_handle,
         })
     }
 
@@ -630,6 +676,16 @@ impl ZenonServer {
     #[inline(always)]
     pub fn admin_addr(&self) -> Option<SocketAddr> {
         self.admin_addr
+    }
+
+    #[inline(always)]
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics_addr
+    }
+
+    #[inline]
+    pub fn observability(&self) -> &Arc<ObservabilityRuntime> {
+        &self.observability
     }
 
     #[inline(always)]
@@ -847,6 +903,12 @@ impl ZenonServer {
             let _ = TcpStream::connect_timeout(&a, Duration::from_millis(50));
         }
         if let Some(h) = self.admin_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(a) = self.metrics_addr {
+            let _ = TcpStream::connect_timeout(&a, Duration::from_millis(50));
+        }
+        if let Some(h) = self.metrics_handle.take() {
             let _ = h.join();
         }
         for h in self.worker_handles.drain(..) {

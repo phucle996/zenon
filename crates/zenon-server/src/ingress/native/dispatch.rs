@@ -335,11 +335,14 @@ pub(super) fn dispatch_native_sql(
         let snap = ctx.read_snapshot.load();
         let gate = ctx.read_gate();
         let mut local_ctx = LocalReadCtx {
+            worker_id: ctx.worker_id,
             snap: &snap,
             ns_id: target_ns,
             plan_cache: ctx.plan_cache,
             session_vars: &mut conn.session_vars,
             metrics: ctx.metrics,
+            observability: ctx.observability,
+            log_tx: ctx.log_tx,
             gate,
         };
         match try_execute_local(&mut local_ctx, sql, &params) {

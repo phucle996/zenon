@@ -8,10 +8,39 @@ use super::{Parser, parse_agg_func};
 impl Parser {
     pub(super) fn parse_explain(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Explain)?;
-        let analyze = self.consume_kw(Keyword::Analyze);
+        let mut analyze = false;
+        let mut perf = false;
+        if self.consume_kind(&TokenKind::LParen) {
+            loop {
+                if self.consume_kw(Keyword::Analyze) {
+                    analyze = true;
+                } else if self.consume_kw(Keyword::Perf) {
+                    analyze = true;
+                    perf = true;
+                } else {
+                    return Err(ZenonError::InvalidSql(format!(
+                        "unsupported EXPLAIN option {:?}",
+                        self.peek_kind()
+                    )));
+                }
+                if !self.consume_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect_kind(TokenKind::RParen)?;
+        } else {
+            if self.consume_kw(Keyword::Analyze) {
+                analyze = true;
+            }
+            if self.consume_kw(Keyword::Perf) {
+                analyze = true;
+                perf = true;
+            }
+        }
         let stmt = self.parse_statement()?;
         Ok(Statement::Explain {
             analyze,
+            perf,
             stmt: Box::new(stmt),
         })
     }

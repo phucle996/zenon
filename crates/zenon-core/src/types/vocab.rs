@@ -1,5 +1,5 @@
 pub const VOCAB_LUT_LEN: usize = 128;
-pub const KEYWORD_COUNT: usize = 118;
+pub const KEYWORD_COUNT: usize = 119;
 
 pub const KW_CLASS_DML: u8 = 1 << 0;
 pub const KW_CLASS_DDL: u8 = 1 << 1;
@@ -132,6 +132,7 @@ pub enum KeywordId {
     MaxDiskMb = 116,
     MaxConns = 117,
     Right = 118,
+    Perf = 119,
 }
 
 const KEYWORD_DEFS: [(&str, KeywordId, u8); KEYWORD_COUNT] = [
@@ -229,6 +230,7 @@ const KEYWORD_DEFS: [(&str, KeywordId, u8); KEYWORD_COUNT] = [
     ("OUTER", KeywordId::Outer, KW_CLASS_CLAUSE),
     ("PARTITION", KeywordId::Partition, KW_CLASS_DDL),
     ("PASSWORD", KeywordId::Password, KW_CLASS_ADMIN),
+    ("PERF", KeywordId::Perf, KW_CLASS_CLAUSE),
     ("PERMISSIONS", KeywordId::Permissions, KW_CLASS_ADMIN),
     ("PRIMARY", KeywordId::Primary, KW_CLASS_DDL),
     ("PROFILE", KeywordId::Profile, KW_CLASS_ADMIN),

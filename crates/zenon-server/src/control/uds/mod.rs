@@ -10,6 +10,7 @@ use arc_swap::ArcSwap;
 use zenon_backup::BackupProfileRegistry;
 use zenon_core::{BootstrapHardwareProfile, NamespaceId, Result, ZenonError};
 use zenon_identity::IdentityEngine;
+use zenon_observability::ObservabilityRuntime;
 use zenon_pool::ZenonPoolManager;
 use zenon_tls::{CertSerial, TlsEngine};
 use zenon_topology::{NodeId, TopologyMode, TopologyWatch};
@@ -45,6 +46,7 @@ pub(crate) struct UdsCtlServer {
     pub(crate) pitr_archive_gaps: Arc<AtomicU64>,
     pub(crate) client_tls: Option<Arc<TlsEngine>>,
     pub(crate) peer_tls: Option<Arc<TlsEngine>>,
+    pub(crate) observability: Arc<ObservabilityRuntime>,
 }
 
 pub(crate) fn query_admin_stats(
@@ -504,6 +506,11 @@ pub(crate) fn handle_uds_ctl_op(
             handle_uds_namespace_snapshot(payload, ctl, cmd_tx, writer_wake)
         }
         CtlOp::RestoreNamespace => handle_uds_restore_namespace(payload, ctl, cmd_tx, writer_wake),
+        CtlOp::SlowLog => (
+            CtlStatus::Ok,
+            ctl.observability.slowlog.to_json().into_bytes(),
+            false,
+        ),
         CtlOp::Shutdown => {
             shutdown.store(true, Ordering::Release);
             writer_wake.notify_always();

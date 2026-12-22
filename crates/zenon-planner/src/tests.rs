@@ -904,6 +904,31 @@ fn classify_required_permission() {
     }
 
     assert_eq!(
+        required_permission(&parse_sql("EXPLAIN SELECT id FROM t").unwrap()),
+        (PermMask::SELECT | PermMask::EXPLAIN, Some("t"))
+    );
+    assert_eq!(
+        required_permission(&parse_sql("EXPLAIN ANALYZE SELECT id FROM t").unwrap()),
+        (
+            PermMask::SELECT | PermMask::EXPLAIN | PermMask::ANALYZE,
+            Some("t")
+        )
+    );
+    assert_eq!(
+        required_permission(&parse_sql("EXPLAIN (ANALYZE, PERF) SELECT id FROM t").unwrap()),
+        (
+            PermMask::SELECT | PermMask::EXPLAIN | PermMask::ANALYZE | PermMask::PERF,
+            Some("t")
+        )
+    );
+    assert_eq!(
+        required_permission(&parse_sql("EXPLAIN PERF SELECT id FROM t").unwrap()),
+        (
+            PermMask::SELECT | PermMask::EXPLAIN | PermMask::ANALYZE | PermMask::PERF,
+            Some("t")
+        )
+    );
+    assert_eq!(
         required_permission(&parse_sql("REVOKE SELECT FROM ROLE r1").unwrap()),
         (PermMask::REVOKE_PERM, None)
     );

@@ -79,10 +79,15 @@ fn plan_statement_inner<C: CatalogProvider>(
         Statement::Insert(ins) => dml::plan_insert(catalog, ins),
         Statement::Update(upd) => dml::plan_update(catalog, upd),
         Statement::Delete(del) => dml::plan_delete(catalog, del),
-        Statement::Explain { analyze, stmt } => {
+        Statement::Explain {
+            analyze,
+            perf,
+            stmt,
+        } => {
             let inner = plan_statement_inner(catalog, stmt, micro_cache)?;
             Ok(PhysicalPlan::Explain {
                 analyze: *analyze,
+                perf: *perf,
                 inner: Box::new(inner),
                 output_cols: vec![OutputCol {
                     name: "QUERY PLAN".into(),

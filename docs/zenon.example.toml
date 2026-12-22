@@ -48,3 +48,11 @@ ktls_mode = "auto"
 # peer_cert_path = "/etc/zenon/tls/peer.crt"
 # peer_key_path = "/etc/zenon/tls/peer.key"
 # peer_ca_path = "/etc/zenon/tls/cluster-ca.crt"
+
+[observability]
+log_level = "info"
+log_format = "text"
+metrics_enabled = false
+metrics_listen = "127.0.0.1:9100"
+slow_query_ms = 0
+perf_pmu_enabled = true
