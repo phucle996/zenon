@@ -328,34 +328,17 @@ impl FlatCol {
                         ..
                     },
                     ColumnVector::Text {
+                        offsets: soff,
                         data: sdata,
                         nulls: sn,
-                    },
-                ) => {
-                    let has_n = sn.has_nulls();
-                    for &ri in sel_slice {
-                        let r = ri as usize;
-                        let dst = offsets.len() - 1;
-                        let n = has_n && sn.is_null(r);
-                        if !n {
-                            data.extend_from_slice(sdata[r].as_bytes());
-                        }
-                        offsets.push(data.len() as u32);
-                        set_null_bit(nulls, dst, n);
                     }
-                }
-                (
-                    Self::VarBytes {
-                        data,
-                        offsets,
-                        nulls,
-                        ..
-                    },
-                    ColumnVector::Bytes {
+                    | ColumnVector::Bytes {
+                        offsets: soff,
                         data: sdata,
                         nulls: sn,
                     }
                     | ColumnVector::Jsonb {
+                        offsets: soff,
                         data: sdata,
                         nulls: sn,
                     },
@@ -366,7 +349,7 @@ impl FlatCol {
                         let dst = offsets.len() - 1;
                         let n = has_n && sn.is_null(r);
                         if !n {
-                            data.extend_from_slice(&sdata[r]);
+                            data.extend_from_slice(&sdata[soff[r] as usize..soff[r + 1] as usize]);
                         }
                         offsets.push(data.len() as u32);
                         set_null_bit(nulls, dst, n);
@@ -437,49 +420,42 @@ impl FlatCol {
                     ..
                 },
                 ColumnVector::Text {
+                    offsets: soff,
                     data: sdata,
                     nulls: sn,
-                },
-            ) => {
-                let has_n = sn.has_nulls();
-                let base = offsets.len() - 1;
-                for (r, s) in sdata.iter().enumerate().take(row_count) {
-                    let n = has_n && sn.is_null(r);
-                    if !n {
-                        data.extend_from_slice(s.as_bytes());
-                    }
-                    offsets.push(data.len() as u32);
-                    if n {
-                        set_null_bit(nulls, base + r, true);
-                    }
                 }
-            }
-            (
-                Self::VarBytes {
-                    data,
-                    offsets,
-                    nulls,
-                    ..
-                },
-                ColumnVector::Bytes {
+                | ColumnVector::Bytes {
+                    offsets: soff,
                     data: sdata,
                     nulls: sn,
                 }
                 | ColumnVector::Jsonb {
+                    offsets: soff,
                     data: sdata,
                     nulls: sn,
                 },
             ) => {
-                let has_n = sn.has_nulls();
-                let base = offsets.len() - 1;
-                for (r, s) in sdata.iter().enumerate().take(row_count) {
-                    let n = has_n && sn.is_null(r);
-                    if !n {
-                        data.extend_from_slice(s);
+                let count = row_count.min(soff.len().saturating_sub(1));
+                if !sn.has_nulls() && count > 0 {
+                    let base_off = data.len() as u32;
+                    let start_byte = soff[0] as usize;
+                    let end_byte = soff[count] as usize;
+                    data.extend_from_slice(&sdata[start_byte..end_byte]);
+                    offsets.reserve(count);
+                    for &o in &soff[1..=count] {
+                        offsets.push(base_off + (o - soff[0]));
                     }
-                    offsets.push(data.len() as u32);
-                    if n {
-                        set_null_bit(nulls, base + r, true);
+                } else {
+                    let base = offsets.len() - 1;
+                    for r in 0..count {
+                        let n = sn.is_null(r);
+                        if !n {
+                            data.extend_from_slice(&sdata[soff[r] as usize..soff[r + 1] as usize]);
+                        }
+                        offsets.push(data.len() as u32);
+                        if n {
+                            set_null_bit(nulls, base + r, true);
+                        }
                     }
                 }
             }

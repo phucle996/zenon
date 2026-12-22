@@ -72,11 +72,13 @@ pub enum ColumnVector {
         nulls: NullMask,
     },
     Text {
-        data: Vec<String>,
+        offsets: Vec<u32>,
+        data: Vec<u8>,
         nulls: NullMask,
     },
     Bytes {
-        data: Vec<Vec<u8>>,
+        offsets: Vec<u32>,
+        data: Vec<u8>,
         nulls: NullMask,
     },
     Timestamp {
@@ -92,7 +94,8 @@ pub enum ColumnVector {
         nulls: NullMask,
     },
     Jsonb {
-        data: Vec<Vec<u8>>,
+        offsets: Vec<u32>,
+        data: Vec<u8>,
         nulls: NullMask,
     },
 }
@@ -117,14 +120,28 @@ impl ColumnVector {
                 data: Vec::with_capacity(cap),
                 nulls,
             },
-            ColType::Text => Self::Text {
-                data: Vec::with_capacity(cap),
-                nulls,
-            },
-            ColType::Bytes => Self::Bytes {
-                data: Vec::with_capacity(cap),
-                nulls,
-            },
+            ColType::Text => {
+                let mut offsets = Vec::with_capacity(if cap > 0 { cap + 1 } else { 0 });
+                if cap > 0 {
+                    offsets.push(0);
+                }
+                Self::Text {
+                    offsets,
+                    data: Vec::new(),
+                    nulls,
+                }
+            }
+            ColType::Bytes => {
+                let mut offsets = Vec::with_capacity(if cap > 0 { cap + 1 } else { 0 });
+                if cap > 0 {
+                    offsets.push(0);
+                }
+                Self::Bytes {
+                    offsets,
+                    data: Vec::new(),
+                    nulls,
+                }
+            }
             ColType::Timestamp => Self::Timestamp {
                 data: Vec::with_capacity(cap),
                 nulls,
@@ -137,10 +154,17 @@ impl ColumnVector {
                 data: Vec::with_capacity(cap),
                 nulls,
             },
-            ColType::Jsonb => Self::Jsonb {
-                data: Vec::with_capacity(cap),
-                nulls,
-            },
+            ColType::Jsonb => {
+                let mut offsets = Vec::with_capacity(if cap > 0 { cap + 1 } else { 0 });
+                if cap > 0 {
+                    offsets.push(0);
+                }
+                Self::Jsonb {
+                    offsets,
+                    data: Vec::new(),
+                    nulls,
+                }
+            }
         }
     }
 
@@ -167,12 +191,12 @@ impl ColumnVector {
             Self::Int32 { data, .. } => data.len(),
             Self::Int64 { data, .. } => data.len(),
             Self::Float64 { data, .. } => data.len(),
-            Self::Text { data, .. } => data.len(),
-            Self::Bytes { data, .. } => data.len(),
+            Self::Text { offsets, .. } => offsets.len().saturating_sub(1),
+            Self::Bytes { offsets, .. } => offsets.len().saturating_sub(1),
             Self::Timestamp { data, .. } => data.len(),
             Self::Uuid { data, .. } => data.len(),
             Self::Ulid { data, .. } => data.len(),
-            Self::Jsonb { data, .. } => data.len(),
+            Self::Jsonb { offsets, .. } => offsets.len().saturating_sub(1),
         }
     }
 
@@ -216,12 +240,25 @@ impl ColumnVector {
                 data.push(0.0);
                 nulls.push(true);
             }
-            Self::Text { data, nulls } => {
-                data.push(String::new());
-                nulls.push(true);
+            Self::Text {
+                offsets,
+                data,
+                nulls,
             }
-            Self::Bytes { data, nulls } | Self::Jsonb { data, nulls } => {
-                data.push(Vec::new());
+            | Self::Bytes {
+                offsets,
+                data,
+                nulls,
+            }
+            | Self::Jsonb {
+                offsets,
+                data,
+                nulls,
+            } => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                offsets.push(data.len() as u32);
                 nulls.push(true);
             }
             Self::Uuid { data, nulls } | Self::Ulid { data, nulls } => {
@@ -281,20 +318,66 @@ impl ColumnVector {
                 data.push(*v as f64);
                 nulls.push(false);
             }
-            (Self::Text { data, nulls }, Value::Null) => {
-                data.push(String::new());
+            (
+                Self::Text {
+                    offsets,
+                    data,
+                    nulls,
+                },
+                Value::Null,
+            ) => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                offsets.push(data.len() as u32);
                 nulls.push(true);
             }
-            (Self::Text { data, nulls }, Value::Text(s)) => {
-                data.push(s.clone());
+            (
+                Self::Text {
+                    offsets,
+                    data,
+                    nulls,
+                },
+                Value::Text(s),
+            ) => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                data.extend_from_slice(s.as_bytes());
+                let end = u32::try_from(data.len())
+                    .map_err(|_| ZenonError::InvalidArg("text column exceeds u32::MAX".into()))?;
+                offsets.push(end);
                 nulls.push(false);
             }
-            (Self::Bytes { data, nulls }, Value::Null) => {
-                data.push(Vec::new());
+            (
+                Self::Bytes {
+                    offsets,
+                    data,
+                    nulls,
+                },
+                Value::Null,
+            ) => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                offsets.push(data.len() as u32);
                 nulls.push(true);
             }
-            (Self::Bytes { data, nulls }, Value::Bytes(b)) => {
-                data.push(b.clone());
+            (
+                Self::Bytes {
+                    offsets,
+                    data,
+                    nulls,
+                },
+                Value::Bytes(b),
+            ) => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                data.extend_from_slice(b);
+                let end = u32::try_from(data.len())
+                    .map_err(|_| ZenonError::InvalidArg("bytes column exceeds u32::MAX".into()))?;
+                offsets.push(end);
                 nulls.push(false);
             }
             (Self::Timestamp { data, nulls }, Value::Null) => {
@@ -321,16 +404,52 @@ impl ColumnVector {
                 data.push(*u);
                 nulls.push(false);
             }
-            (Self::Jsonb { data, nulls }, Value::Null) => {
-                data.push(Vec::new());
+            (
+                Self::Jsonb {
+                    offsets,
+                    data,
+                    nulls,
+                },
+                Value::Null,
+            ) => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                offsets.push(data.len() as u32);
                 nulls.push(true);
             }
-            (Self::Jsonb { data, nulls }, Value::Jsonb(b)) => {
-                data.push(b.clone());
+            (
+                Self::Jsonb {
+                    offsets,
+                    data,
+                    nulls,
+                },
+                Value::Jsonb(b),
+            ) => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                data.extend_from_slice(b);
+                let end = u32::try_from(data.len())
+                    .map_err(|_| ZenonError::InvalidArg("jsonb column exceeds u32::MAX".into()))?;
+                offsets.push(end);
                 nulls.push(false);
             }
-            (Self::Jsonb { data, nulls }, Value::Text(s)) => {
-                data.push(s.as_bytes().to_vec());
+            (
+                Self::Jsonb {
+                    offsets,
+                    data,
+                    nulls,
+                },
+                Value::Text(s),
+            ) => {
+                if offsets.is_empty() {
+                    offsets.push(0);
+                }
+                data.extend_from_slice(s.as_bytes());
+                let end = u32::try_from(data.len())
+                    .map_err(|_| ZenonError::InvalidArg("jsonb column exceeds u32::MAX".into()))?;
+                offsets.push(end);
                 nulls.push(false);
             }
             (col, other) => {
@@ -353,12 +472,21 @@ impl ColumnVector {
             Self::Int32 { data, .. } => Value::Int32(data[row_idx]),
             Self::Int64 { data, .. } => Value::Int64(data[row_idx]),
             Self::Float64 { data, .. } => Value::Float64(data[row_idx]),
-            Self::Text { data, .. } => Value::Text(data[row_idx].clone()),
-            Self::Bytes { data, .. } => Value::Bytes(data[row_idx].clone()),
+            Self::Text { offsets, data, .. } => {
+                let slice = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+                Value::Text(String::from_utf8_lossy(slice).into_owned())
+            }
+            Self::Bytes { offsets, data, .. } => {
+                let slice = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+                Value::Bytes(slice.to_vec())
+            }
             Self::Timestamp { data, .. } => Value::Timestamp(data[row_idx]),
             Self::Uuid { data, .. } => Value::Uuid(data[row_idx]),
             Self::Ulid { data, .. } => Value::Ulid(data[row_idx]),
-            Self::Jsonb { data, .. } => Value::Jsonb(data[row_idx].clone()),
+            Self::Jsonb { offsets, data, .. } => {
+                let slice = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
+                Value::Jsonb(slice.to_vec())
+            }
         }
     }
 
@@ -380,11 +508,25 @@ impl ColumnVector {
                 data.clear();
                 nulls.clear();
             }
-            Self::Text { data, nulls } => {
-                data.clear();
-                nulls.clear();
+            Self::Text {
+                offsets,
+                data,
+                nulls,
             }
-            Self::Bytes { data, nulls } => {
+            | Self::Bytes {
+                offsets,
+                data,
+                nulls,
+            }
+            | Self::Jsonb {
+                offsets,
+                data,
+                nulls,
+            } => {
+                offsets.clear();
+                if offsets.capacity() > 0 {
+                    offsets.push(0);
+                }
                 data.clear();
                 nulls.clear();
             }
@@ -397,10 +539,6 @@ impl ColumnVector {
                 nulls.clear();
             }
             Self::Ulid { data, nulls } => {
-                data.clear();
-                nulls.clear();
-            }
-            Self::Jsonb { data, nulls } => {
                 data.clear();
                 nulls.clear();
             }

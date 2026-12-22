@@ -152,31 +152,31 @@ pub(super) fn pax_page_to_batch_projected(
                 nulls,
             },
             (PaxColumn::Bytes { offsets, data, .. }, ColType::Text) => {
-                let out = if let Some(sel_slice) = sel.as_deref() {
-                    let mut v = vec![String::new(); page.row_count];
-                    for &r_u16 in sel_slice {
-                        let r = r_u16 as usize;
-                        let s = &data[offsets[r] as usize..offsets[r + 1] as usize];
-                        v[r] = String::from_utf8_lossy(s).into_owned();
-                    }
-                    v
-                } else {
-                    let mut v = Vec::with_capacity(page.row_count);
-                    for r in 0..page.row_count {
-                        let s = &data[offsets[r] as usize..offsets[r + 1] as usize];
-                        v.push(String::from_utf8_lossy(s).into_owned());
-                    }
-                    v
-                };
-                ColumnVector::Text { data: out, nulls }
+                let (out_offsets, out_data) =
+                    copy_pax_var_column(offsets, data, page.row_count, sel.as_deref());
+                ColumnVector::Text {
+                    offsets: out_offsets,
+                    data: out_data,
+                    nulls,
+                }
             }
             (PaxColumn::Bytes { offsets, data, .. }, ColType::Bytes) => {
-                let out = decode_pax_var_bytes(offsets, data, page.row_count, sel.as_deref());
-                ColumnVector::Bytes { data: out, nulls }
+                let (out_offsets, out_data) =
+                    copy_pax_var_column(offsets, data, page.row_count, sel.as_deref());
+                ColumnVector::Bytes {
+                    offsets: out_offsets,
+                    data: out_data,
+                    nulls,
+                }
             }
             (PaxColumn::Bytes { offsets, data, .. }, ColType::Jsonb) => {
-                let out = decode_pax_var_bytes(offsets, data, page.row_count, sel.as_deref());
-                ColumnVector::Jsonb { data: out, nulls }
+                let (out_offsets, out_data) =
+                    copy_pax_var_column(offsets, data, page.row_count, sel.as_deref());
+                ColumnVector::Jsonb {
+                    offsets: out_offsets,
+                    data: out_data,
+                    nulls,
+                }
             }
             (PaxColumn::Fixed16 { values, .. }, ColType::Uuid) => ColumnVector::Uuid {
                 data: values.clone(),
@@ -313,31 +313,60 @@ pub(super) fn decode_hot_slice_projected(
         } else {
             let dir_pos = fixed_len + (col.var_slot as usize) * 4;
             match (cv, col.col_type) {
-                (ColumnVector::Text { data, nulls }, ColType::Text) => {
+                (
+                    ColumnVector::Text {
+                        offsets,
+                        data,
+                        nulls,
+                    },
+                    ColType::Text,
+                ) => {
+                    if offsets.is_empty() {
+                        offsets.push(0);
+                    }
                     for &raw in entries {
                         if (raw[null_byte] & null_bit) != 0 {
-                            data.push(String::new());
+                            offsets.push(data.len() as u32);
                             nulls.push(true);
                             continue;
                         }
                         let slice = decode_var_slice(raw, dir_pos)?;
-                        let s = std::str::from_utf8(slice).map_err(|_| {
+                        let _ = std::str::from_utf8(slice).map_err(|_| {
                             zenon_core::ZenonError::Corruption("invalid utf8".into())
                         })?;
-                        data.push(s.to_owned());
+                        data.extend_from_slice(slice);
+                        offsets.push(data.len() as u32);
                         nulls.push(false);
                     }
                 }
-                (ColumnVector::Bytes { data, nulls }, ColType::Bytes)
-                | (ColumnVector::Jsonb { data, nulls }, ColType::Jsonb) => {
+                (
+                    ColumnVector::Bytes {
+                        offsets,
+                        data,
+                        nulls,
+                    },
+                    ColType::Bytes,
+                )
+                | (
+                    ColumnVector::Jsonb {
+                        offsets,
+                        data,
+                        nulls,
+                    },
+                    ColType::Jsonb,
+                ) => {
+                    if offsets.is_empty() {
+                        offsets.push(0);
+                    }
                     for &raw in entries {
                         if (raw[null_byte] & null_bit) != 0 {
-                            data.push(Vec::new());
+                            offsets.push(data.len() as u32);
                             nulls.push(true);
                             continue;
                         }
                         let slice = decode_var_slice(raw, dir_pos)?;
-                        data.push(slice.to_vec());
+                        data.extend_from_slice(slice);
+                        offsets.push(data.len() as u32);
                         nulls.push(false);
                     }
                 }
@@ -359,26 +388,35 @@ pub(super) fn decode_hot_slice_projected(
 }
 
 #[inline]
-fn decode_pax_var_bytes(
+fn copy_pax_var_column(
     offsets: &[u32],
     data: &[u8],
     row_count: usize,
     sel: Option<&[u16]>,
-) -> Vec<Vec<u8>> {
-    if let Some(sel_slice) = sel {
-        let mut v = vec![Vec::new(); row_count];
+) -> (Vec<u32>, Vec<u8>) {
+    if let Some(sel_slice) = sel
+        && sel_slice.len() * 2 < row_count
+        && sel_slice.windows(2).all(|w| w[0] < w[1])
+    {
+        let mut total_bytes = 0usize;
         for &r_u16 in sel_slice {
             let r = r_u16 as usize;
-            v[r] = data[offsets[r] as usize..offsets[r + 1] as usize].to_vec();
+            total_bytes += (offsets[r + 1] - offsets[r]) as usize;
         }
-        v
-    } else {
-        let mut v = Vec::with_capacity(row_count);
+        let mut out_offsets = Vec::with_capacity(row_count + 1);
+        out_offsets.push(0);
+        let mut out_data = Vec::with_capacity(total_bytes);
+        let mut sel_pos = 0usize;
         for r in 0..row_count {
-            v.push(data[offsets[r] as usize..offsets[r + 1] as usize].to_vec());
+            if sel_pos < sel_slice.len() && sel_slice[sel_pos] as usize == r {
+                out_data.extend_from_slice(&data[offsets[r] as usize..offsets[r + 1] as usize]);
+                sel_pos += 1;
+            }
+            out_offsets.push(out_data.len() as u32);
         }
-        v
+        return (out_offsets, out_data);
     }
+    (offsets.to_vec(), data.to_vec())
 }
 
 #[inline(always)]

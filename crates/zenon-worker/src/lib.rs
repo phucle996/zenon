@@ -12,7 +12,7 @@ pub mod tx_table;
 
 pub use arena::{
     CHUNK_SLOT_BYTES, DEFAULT_SCRATCH_BYTES, DEFAULT_SLOTS_PER_WORKER, GUARD_PAGE_BYTES,
-    IsolatedWorkerArena,
+    IsolatedWorkerArena, ScratchScope,
 };
 pub use batch::{ColumnVector, NullMask, VectorBatch};
 pub use chunk::{

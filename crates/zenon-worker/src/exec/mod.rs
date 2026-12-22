@@ -415,6 +415,7 @@ fn exec_read_plan<B: QueryBackend>(
                 filter: filter.as_ref(),
                 projection,
                 needed_cols: needed_cols.as_deref(),
+                max_rows: None,
             },
             params,
             ctx,

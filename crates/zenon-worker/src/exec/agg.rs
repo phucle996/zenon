@@ -468,7 +468,42 @@ pub(super) fn exec_limit<B: QueryBackend>(
     params: &[Value],
     ctx: &mut ExecCtx,
 ) -> Result<Vec<Vec<Value>>> {
-    let rows = exec_read_plan(backend, input, params, ctx)?;
+    let mut rows = if let (
+        Some(n),
+        PhysicalPlan::ParallelTableScan {
+            table_id,
+            bucket_prune,
+            zone_predicates,
+            filter,
+            projection,
+            needed_cols,
+            ..
+        },
+    ) = (limit, input)
+    {
+        super::scan::exec_parallel_table_scan(
+            backend,
+            super::scan::TableScanArgs {
+                table_id: *table_id,
+                bucket_prune: bucket_prune.as_deref(),
+                zone_predicates,
+                filter: filter.as_ref(),
+                projection,
+                needed_cols: needed_cols.as_deref(),
+                max_rows: Some(offset.saturating_add(n)),
+            },
+            params,
+            ctx,
+        )?
+    } else {
+        exec_read_plan(backend, input, params, ctx)?
+    };
+    if offset == 0 {
+        if let Some(n) = limit {
+            rows.truncate(n);
+        }
+        return Ok(rows);
+    }
     let iter = rows.into_iter().skip(offset);
     let out = match limit {
         Some(n) => iter.take(n).collect(),

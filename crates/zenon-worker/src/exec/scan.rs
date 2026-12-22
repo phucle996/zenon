@@ -115,7 +115,52 @@ pub(super) fn exec_pk_point_lookup<B: QueryBackend>(
     {
         return Ok(Vec::new());
     }
-    Ok(vec![eval_projection(projection, &row, params)?])
+    Ok(vec![eval_projection_owned(projection, row, params)?])
+}
+
+fn eval_projection_owned(
+    projection: &[BoundExpr],
+    mut row: Vec<Value>,
+    params: &[Value],
+) -> Result<Vec<Value>> {
+    if projection.len() == row.len()
+        && projection
+            .iter()
+            .enumerate()
+            .all(|(i, e)| matches!(e, BoundExpr::Col { idx, .. } if *idx as usize == i))
+    {
+        return Ok(row);
+    }
+    if row.len() <= 64 {
+        let mut seen = 0u64;
+        let mut all_unique_cols = true;
+        for expr in projection {
+            match expr {
+                BoundExpr::Col { idx, .. } if (*idx as usize) < row.len() => {
+                    let bit = 1u64 << (*idx as usize);
+                    if (seen & bit) != 0 {
+                        all_unique_cols = false;
+                        break;
+                    }
+                    seen |= bit;
+                }
+                _ => {
+                    all_unique_cols = false;
+                    break;
+                }
+            }
+        }
+        if all_unique_cols {
+            let mut out = Vec::with_capacity(projection.len());
+            for expr in projection {
+                if let BoundExpr::Col { idx, .. } = expr {
+                    out.push(std::mem::replace(&mut row[*idx as usize], Value::Null));
+                }
+            }
+            return Ok(out);
+        }
+    }
+    eval_projection(projection, &row, params)
 }
 
 pub(super) struct IndexLookupArgs<'a> {
@@ -135,6 +180,7 @@ pub(super) struct TableScanArgs<'a> {
     pub(super) filter: Option<&'a BoundExpr>,
     pub(super) projection: &'a [BoundExpr],
     pub(super) needed_cols: Option<&'a [u16]>,
+    pub(super) max_rows: Option<usize>,
 }
 
 pub(super) fn exec_index_lookup<B: QueryBackend>(
@@ -192,6 +238,7 @@ pub(super) fn exec_parallel_table_scan<B: QueryBackend>(
         filter,
         projection,
         needed_cols,
+        max_rows,
     } = args;
     let schema = backend
         .table_by_id(table_id)
@@ -213,16 +260,22 @@ pub(super) fn exec_parallel_table_scan<B: QueryBackend>(
     }
 
     let mut cursor = backend.open_scan_projected(table_id, bucket, &eval_zps, needed_cols)?;
-    let mut out = Vec::new();
+    let mut out = match max_rows {
+        Some(m) => Vec::with_capacity(m.min(VECTOR_BATCH_SIZE)),
+        None => Vec::new(),
+    };
     let mut sel_scratch = vec![0u16; VECTOR_BATCH_SIZE];
     while let Some(mut batch) = cursor.next_batch()? {
         if let Some(pred) = filter {
             apply_vectorized_filter(&mut batch, pred, params, &mut sel_scratch)?;
         }
         if !batch.is_empty() {
-            project_batch_into(&batch, projection, params, &mut out)?;
+            project_batch_into(&batch, projection, params, max_rows, &mut out)?;
         }
         ctx.batches_yielded += 1;
+        if max_rows.is_some_and(|m| out.len() >= m) {
+            break;
+        }
         backend.cooperative_yield();
     }
     Ok(out)
@@ -463,11 +516,64 @@ fn project_batch_into(
     batch: &VectorBatch,
     projection: &[BoundExpr],
     params: &[Value],
+    max_rows: Option<usize>,
     out: &mut Vec<Vec<Value>>,
 ) -> Result<()> {
+    let remaining = match max_rows {
+        Some(m) => m.saturating_sub(out.len()),
+        None => usize::MAX,
+    };
+    if remaining == 0 {
+        return Ok(());
+    }
+    let all_direct_cols = projection
+        .iter()
+        .all(|e| matches!(e, BoundExpr::Col { idx, .. } if (*idx as usize) < batch.cols.len()));
+    if all_direct_cols {
+        if batch.has_sel {
+            let take_n = batch.sel.len().min(remaining);
+            out.reserve(take_n);
+            for &r_u16 in &batch.sel[..take_n] {
+                let r = r_u16 as usize;
+                let mut row = Vec::with_capacity(projection.len());
+                for expr in projection {
+                    if let BoundExpr::Col { idx, .. } = expr {
+                        let col = &batch.cols[*idx as usize];
+                        row.push(if col.is_empty() {
+                            Value::Null
+                        } else {
+                            col.get_value(r)
+                        });
+                    }
+                }
+                out.push(row);
+            }
+        } else {
+            let take_n = batch.row_count.min(remaining);
+            out.reserve(take_n);
+            for r in 0..take_n {
+                let mut row = Vec::with_capacity(projection.len());
+                for expr in projection {
+                    if let BoundExpr::Col { idx, .. } = expr {
+                        let col = &batch.cols[*idx as usize];
+                        row.push(if col.is_empty() {
+                            Value::Null
+                        } else {
+                            col.get_value(r)
+                        });
+                    }
+                }
+                out.push(row);
+            }
+        }
+        return Ok(());
+    }
+
     let mut row_buf = vec![Value::Null; batch.cols.len()];
     if batch.has_sel {
-        for &r_u16 in &batch.sel {
+        let take_n = batch.sel.len().min(remaining);
+        out.reserve(take_n);
+        for &r_u16 in &batch.sel[..take_n] {
             let r = r_u16 as usize;
             for (ci, col) in batch.cols.iter().enumerate() {
                 if !col.is_empty() {
@@ -477,7 +583,9 @@ fn project_batch_into(
             out.push(eval_projection(projection, &row_buf, params)?);
         }
     } else {
-        for r in 0..batch.row_count {
+        let take_n = batch.row_count.min(remaining);
+        out.reserve(take_n);
+        for r in 0..take_n {
             for (ci, col) in batch.cols.iter().enumerate() {
                 if !col.is_empty() {
                     row_buf[ci] = col.get_value(r);

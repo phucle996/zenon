@@ -5,7 +5,7 @@ use zenon_core::{Result, ZenonError, align_up};
 pub const GUARD_PAGE_BYTES: usize = 4096;
 pub const CHUNK_SLOT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_SLOTS_PER_WORKER: u16 = 32;
-pub const DEFAULT_SCRATCH_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SCRATCH_BYTES: usize = 512 * 1024;
 
 pub struct IsolatedWorkerArena {
     map_ptr: NonNull<u8>,
@@ -226,6 +226,115 @@ impl IsolatedWorkerArena {
         let offset = self.scratch_offset + start;
         // SAFETY: &mut self guarantees exclusive access and offset + len <= usable_bytes.
         Some(unsafe { std::slice::from_raw_parts_mut(self.usable_ptr.as_ptr().add(offset), len) })
+    }
+
+    #[inline(always)]
+    pub fn scratch_scope(&mut self) -> ScratchScope<'_> {
+        let saved_pos = self.scratch_pos;
+        // SAFETY: scratch_offset <= usable_bytes keeps base_ptr within the mapped region.
+        let base_ptr =
+            unsafe { NonNull::new_unchecked(self.usable_ptr.as_ptr().add(self.scratch_offset)) };
+        ScratchScope {
+            base_ptr,
+            scratch_cap: self.scratch_cap,
+            scratch_pos: &mut self.scratch_pos,
+            saved_pos,
+        }
+    }
+
+    #[inline(always)]
+    pub fn slot_and_scratch_scope(
+        &mut self,
+        slot_id: u16,
+    ) -> Result<(&mut [u8], ScratchScope<'_>)> {
+        if slot_id >= self.slot_count {
+            return Err(ZenonError::InvalidArg(format!(
+                "slot_id {} out of range (count {})",
+                slot_id, self.slot_count
+            )));
+        }
+        let slot_offset = (slot_id as usize) * CHUNK_SLOT_BYTES;
+        let saved_pos = self.scratch_pos;
+        // SAFETY: slot_id < slot_count guarantees [slot_offset, slot_offset + CHUNK_SLOT_BYTES) is disjoint from [scratch_offset, usable_bytes).
+        let slot = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.usable_ptr.as_ptr().add(slot_offset),
+                CHUNK_SLOT_BYTES,
+            )
+        };
+        // SAFETY: scratch_offset <= usable_bytes and disjoint from all chunk slots.
+        let base_ptr =
+            unsafe { NonNull::new_unchecked(self.usable_ptr.as_ptr().add(self.scratch_offset)) };
+        let scope = ScratchScope {
+            base_ptr,
+            scratch_cap: self.scratch_cap,
+            scratch_pos: &mut self.scratch_pos,
+            saved_pos,
+        };
+        Ok((slot, scope))
+    }
+}
+
+pub struct ScratchScope<'a> {
+    base_ptr: NonNull<u8>,
+    scratch_cap: usize,
+    scratch_pos: &'a mut usize,
+    saved_pos: usize,
+}
+
+impl ScratchScope<'_> {
+    #[inline(always)]
+    pub fn sub_scope(&mut self) -> ScratchScope<'_> {
+        let saved_pos = *self.scratch_pos;
+        ScratchScope {
+            base_ptr: self.base_ptr,
+            scratch_cap: self.scratch_cap,
+            scratch_pos: self.scratch_pos,
+            saved_pos,
+        }
+    }
+
+    #[inline(always)]
+    pub fn alloc_bytes(&mut self, len: usize, align: usize) -> Option<&mut [u8]> {
+        let start = align_up(*self.scratch_pos, align.max(1));
+        let end = start.checked_add(len)?;
+        if end > self.scratch_cap {
+            return None;
+        }
+        *self.scratch_pos = end;
+        // SAFETY: &mut self guarantees exclusive access and end <= scratch_cap.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.base_ptr.as_ptr().add(start), len) })
+    }
+
+    #[inline(always)]
+    pub fn alloc_zeroed(&mut self, len: usize, align: usize) -> Option<&mut [u8]> {
+        let buf = self.alloc_bytes(len, align)?;
+        buf.fill(0);
+        Some(buf)
+    }
+
+    #[inline(always)]
+    pub fn alloc_slice_copy(&mut self, src: &[u8], align: usize) -> Option<&mut [u8]> {
+        let buf = self.alloc_bytes(src.len(), align)?;
+        buf.copy_from_slice(src);
+        Some(buf)
+    }
+
+    #[inline(always)]
+    pub fn used(&self) -> usize {
+        self.scratch_pos.saturating_sub(self.saved_pos)
+    }
+
+    #[inline(always)]
+    pub fn remaining(&self) -> usize {
+        self.scratch_cap.saturating_sub(*self.scratch_pos)
+    }
+}
+
+impl Drop for ScratchScope<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        *self.scratch_pos = self.saved_pos;
     }
 }
 

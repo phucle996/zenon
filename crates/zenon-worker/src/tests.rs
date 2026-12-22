@@ -50,6 +50,25 @@ fn guard_arena_chunk_codec() {
     arena.reset_scratch();
     assert_eq!(arena.scratch_used(), 0);
 
+    {
+        let (slot, mut outer) = arena.slot_and_scratch_scope(0).unwrap();
+        slot[0] = 0x77;
+        let a = outer.alloc_slice_copy(b"zenon-raii", 64).unwrap();
+        assert_eq!(a, b"zenon-raii");
+        assert_eq!(a.as_ptr() as usize % 64, 0);
+        let outer_used = outer.used();
+        {
+            let mut inner = outer.sub_scope();
+            let b = inner.alloc_zeroed(256, 64).unwrap();
+            assert_eq!(b.len(), 256);
+            assert!(b.iter().all(|&x| x == 0));
+            assert!(inner.used() >= 256);
+        }
+        assert_eq!(outer.used(), outer_used);
+        assert_eq!(slot[0], 0x77);
+    }
+    assert_eq!(arena.scratch_used(), 0);
+
     let payload = vec![0x5Au8; CHUNK_MAX_PAYLOAD];
     let slot0 = arena.slot_mut(0).unwrap();
     assert_eq!(slot0.len(), CHUNK_SLOT_BYTES);
