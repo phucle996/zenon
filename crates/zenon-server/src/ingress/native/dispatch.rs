@@ -437,13 +437,8 @@ fn exec_show_tables_in_ns(target_ns: NamespaceId, ctx: &WorkerCtx<'_>) -> ExecRe
         .iter()
         .filter(|((ns, _), _)| *ns == target_ns)
         .filter_map(|((_, name), tid)| {
-            let tsnap = rsnap.tables.get(tid)?;
-            Some((
-                tid.0,
-                name.clone(),
-                tsnap.schema.cols.len(),
-                tsnap.schema.indexes.len(),
-            ))
+            let schema = rsnap.schema_by_id(*tid)?;
+            Some((tid.0, name.clone(), schema.cols.len(), schema.indexes.len()))
         })
         .collect();
     entries.sort_by_key(|(id, _, _, _)| *id);

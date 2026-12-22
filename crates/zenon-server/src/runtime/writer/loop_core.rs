@@ -506,6 +506,15 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
         }
     }
 
+    if full_snapshot_rebuild {
+        *current_snap = Arc::new(engine.build_read_snapshot());
+        read_snapshot.store(Arc::clone(current_snap));
+    } else if !batch_dirty_keys.is_empty() {
+        *current_snap =
+            Arc::new(engine.apply_dirty_keys_to_snapshot(current_snap, batch_dirty_keys));
+        read_snapshot.store(Arc::clone(current_snap));
+    }
+
     if wal_committed_ok && !wal_changes.is_empty() {
         let wall_ns = CoreClock::wall_ns();
         let base_lsn = engine.wal_checkpoint_lsn().0;
@@ -518,15 +527,6 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
         logistics_wake.signal();
     } else {
         wal_changes.clear();
-    }
-
-    if full_snapshot_rebuild {
-        *current_snap = Arc::new(engine.build_read_snapshot());
-        read_snapshot.store(Arc::clone(current_snap));
-    } else if !batch_dirty_keys.is_empty() {
-        *current_snap =
-            Arc::new(engine.apply_dirty_keys_to_snapshot(current_snap, batch_dirty_keys));
-        read_snapshot.store(Arc::clone(current_snap));
     }
 
     for item in pending_replies.drain(..) {

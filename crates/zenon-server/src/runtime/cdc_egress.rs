@@ -89,7 +89,7 @@ impl SinkRunner {
                     .batch_scratch
                     .iter()
                     .map(|rec| {
-                        let schema = snap.tables.get(&rec.table_id).map(|t| &t.schema);
+                        let schema = snap.schema_by_id(rec.table_id);
                         let namespace = snap.ns_name_by_id(rec.ns_id.0).unwrap_or("unknown");
                         let table = schema.map_or("unknown", |s| s.name.as_str());
                         (

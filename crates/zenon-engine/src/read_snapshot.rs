@@ -462,6 +462,7 @@ pub(crate) struct RollupSnapshot {
 #[derive(Clone)]
 pub struct ReadSnapshot {
     pub by_name: HashMap<(NamespaceId, String), TableId>,
+    pub schemas: HashMap<TableId, TableSchema>,
     pub tables: HashMap<TableId, Arc<TableSnapshot>>,
     pub(crate) rollups: HashMap<(NamespaceId, String), Arc<RollupSnapshot>>,
     pub ns_by_name: HashMap<String, u32>,
@@ -483,6 +484,7 @@ impl ReadSnapshot {
         active_namespaces.insert(SYSTEM_NS_ID);
         Self {
             by_name: HashMap::new(),
+            schemas: HashMap::new(),
             tables: HashMap::new(),
             rollups: HashMap::new(),
             ns_by_name,
@@ -514,7 +516,18 @@ impl ReadSnapshot {
     #[inline]
     pub fn table_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<&TableSchema> {
         let id = lookup_catalog_table_id(&self.by_name, ns_id, name)?;
-        self.tables.get(&id).map(|t| &t.schema)
+        self.tables
+            .get(&id)
+            .map(|t| &t.schema)
+            .or_else(|| self.schemas.get(&id))
+    }
+
+    #[inline]
+    pub fn schema_by_id(&self, id: TableId) -> Option<&TableSchema> {
+        self.tables
+            .get(&id)
+            .map(|t| &t.schema)
+            .or_else(|| self.schemas.get(&id))
     }
 
     #[inline]
@@ -549,7 +562,7 @@ impl CatalogProvider for ReadSnapshot {
     }
 
     fn table_by_id(&self, id: TableId) -> Option<&TableSchema> {
-        self.tables.get(&id).map(|t| &t.schema)
+        self.schema_by_id(id)
     }
 
     fn schema_epoch(&self) -> u64 {
@@ -957,6 +970,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
         ReadSnapshot {
             by_name: self.catalog.by_name.clone(),
+            schemas: self.catalog.by_id.clone(),
             tables,
             rollups,
             ns_by_name,
