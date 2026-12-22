@@ -7,10 +7,10 @@ use zenon_core::{Result, ZenonError, crc32c};
 
 use crate::auth::ScramCredentialRecord;
 use crate::store::{IdentitySnapshot, RoleSlot, TablePermEntry, UserSlot};
-use crate::types::{PermMask, RoleId, UserId};
+use crate::types::{NsOwnerEntry, PermMask, RoleId, UserId};
 
 pub const IDENTITY_MAGIC: [u8; 4] = *b"ZID1";
-pub const IDENTITY_FORMAT_VERSION: u8 = 3;
+pub const IDENTITY_FORMAT_VERSION: u8 = 4;
 
 const OP_CREATE_ROLE: u8 = 1;
 const OP_DROP_ROLE: u8 = 2;
@@ -21,6 +21,10 @@ const OP_DROP_USER: u8 = 6;
 const OP_RESET_PASSWORD: u8 = 7;
 const OP_TRANSFER_NAMESPACE_OWNER: u8 = 8;
 const OP_PURGE_NAMESPACE: u8 = 9;
+const OP_REASSIGN_NAMESPACE_OWNER: u8 = 10;
+const OP_SET_NAMESPACE_SUSPENDED: u8 = 11;
+const OP_GRANT_OWNER_PERM: u8 = 12;
+const OP_REVOKE_OWNER_PERM: u8 = 13;
 
 const SNAPSHOT_HEADER_LEN: usize = 36;
 const SCRAM_BIN_LEN: usize = 16 + 4 + 32 + 32;
@@ -75,6 +79,29 @@ pub enum IdentityOp {
     },
     PurgeNamespace {
         ns_id: u32,
+    },
+    ReassignNamespaceOwner {
+        ns_id: u32,
+        old_owner_user_id: UserId,
+        old_owner_role_id: RoleId,
+        new_owner_user_id: UserId,
+        old_staging_role_id: RoleId,
+        new_role_id: RoleId,
+        role_level: u16,
+        base_mask: PermMask,
+        role_name: String,
+    },
+    SetNamespaceSuspended {
+        ns_id: u32,
+        suspended: bool,
+    },
+    GrantOwnerPerm {
+        ns_id: u32,
+        mask: PermMask,
+    },
+    RevokeOwnerPerm {
+        ns_id: u32,
+        mask: PermMask,
     },
 }
 
@@ -308,6 +335,43 @@ pub fn encode_identity_op(op: &IdentityOp) -> Vec<u8> {
             out.push(OP_PURGE_NAMESPACE);
             out.extend_from_slice(&ns_id.to_le_bytes());
         }
+        IdentityOp::ReassignNamespaceOwner {
+            ns_id,
+            old_owner_user_id,
+            old_owner_role_id,
+            new_owner_user_id,
+            old_staging_role_id,
+            new_role_id,
+            role_level,
+            base_mask,
+            role_name,
+        } => {
+            out.push(OP_REASSIGN_NAMESPACE_OWNER);
+            out.extend_from_slice(&ns_id.to_le_bytes());
+            out.extend_from_slice(&old_owner_user_id.0.to_le_bytes());
+            out.extend_from_slice(&old_owner_role_id.0.to_le_bytes());
+            out.extend_from_slice(&new_owner_user_id.0.to_le_bytes());
+            out.extend_from_slice(&old_staging_role_id.0.to_le_bytes());
+            out.extend_from_slice(&new_role_id.0.to_le_bytes());
+            out.extend_from_slice(&role_level.to_le_bytes());
+            out.extend_from_slice(&base_mask.0.to_le_bytes());
+            push_string(&mut out, role_name);
+        }
+        IdentityOp::SetNamespaceSuspended { ns_id, suspended } => {
+            out.push(OP_SET_NAMESPACE_SUSPENDED);
+            out.extend_from_slice(&ns_id.to_le_bytes());
+            out.push(u8::from(*suspended));
+        }
+        IdentityOp::GrantOwnerPerm { ns_id, mask } => {
+            out.push(OP_GRANT_OWNER_PERM);
+            out.extend_from_slice(&ns_id.to_le_bytes());
+            out.extend_from_slice(&mask.0.to_le_bytes());
+        }
+        IdentityOp::RevokeOwnerPerm { ns_id, mask } => {
+            out.push(OP_REVOKE_OWNER_PERM);
+            out.extend_from_slice(&ns_id.to_le_bytes());
+            out.extend_from_slice(&mask.0.to_le_bytes());
+        }
     }
 
     let crc = crc32c(&out);
@@ -417,6 +481,43 @@ pub fn decode_identity_op(bytes: &[u8]) -> Result<IdentityOp> {
             let ns_id = r.read_u32()?;
             IdentityOp::PurgeNamespace { ns_id }
         }
+        OP_REASSIGN_NAMESPACE_OWNER => {
+            let ns_id = r.read_u32()?;
+            let old_owner_user_id = UserId(r.read_u32()?);
+            let old_owner_role_id = RoleId(r.read_u16()?);
+            let new_owner_user_id = UserId(r.read_u32()?);
+            let old_staging_role_id = RoleId(r.read_u16()?);
+            let new_role_id = RoleId(r.read_u16()?);
+            let role_level = r.read_u16()?;
+            let base_mask = PermMask(r.read_u64()?);
+            let role_name = r.read_string()?;
+            IdentityOp::ReassignNamespaceOwner {
+                ns_id,
+                old_owner_user_id,
+                old_owner_role_id,
+                new_owner_user_id,
+                old_staging_role_id,
+                new_role_id,
+                role_level,
+                base_mask,
+                role_name,
+            }
+        }
+        OP_SET_NAMESPACE_SUSPENDED => {
+            let ns_id = r.read_u32()?;
+            let suspended = r.read_u8()? != 0;
+            IdentityOp::SetNamespaceSuspended { ns_id, suspended }
+        }
+        OP_GRANT_OWNER_PERM => {
+            let ns_id = r.read_u32()?;
+            let mask = PermMask(r.read_u64()?);
+            IdentityOp::GrantOwnerPerm { ns_id, mask }
+        }
+        OP_REVOKE_OWNER_PERM => {
+            let ns_id = r.read_u32()?;
+            let mask = PermMask(r.read_u64()?);
+            IdentityOp::RevokeOwnerPerm { ns_id, mask }
+        }
         _ => {
             return Err(ZenonError::Corruption(format!(
                 "unknown identity op tag: {tag}"
@@ -450,11 +551,17 @@ pub fn encode_snapshot_bin(snap: &IdentitySnapshot) -> Vec<u8> {
     let mut counters: Vec<(u32, u16)> = snap.next_role_idx.iter().map(|(&k, &v)| (k, v)).collect();
     counters.sort_unstable_by_key(|&(tid, _)| tid);
 
+    let mut owners: Vec<(u32, NsOwnerEntry)> =
+        snap.ns_owners.iter().map(|(&k, &v)| (k, v)).collect();
+    owners.sort_unstable_by_key(|&(tid, _)| tid);
+
     let est_size = SNAPSHOT_HEADER_LEN
         + roles.len() * 32
         + snap.table_perms.len() * 18
         + users.len() * (SCRAM_BIN_LEN + 32)
         + counters.len() * 6
+        + 4
+        + owners.len() * 21
         + 4;
     let mut out = Vec::with_capacity(est_size);
 
@@ -496,6 +603,16 @@ pub fn encode_snapshot_bin(snap: &IdentitySnapshot) -> Vec<u8> {
     for (tid, next_idx) in counters {
         out.extend_from_slice(&tid.to_le_bytes());
         out.extend_from_slice(&next_idx.to_le_bytes());
+    }
+
+    out.extend_from_slice(&(owners.len() as u32).to_le_bytes());
+    for (tid, entry) in owners {
+        out.extend_from_slice(&tid.to_le_bytes());
+        out.extend_from_slice(&entry.owner_user_id.0.to_le_bytes());
+        out.extend_from_slice(&entry.owner_role_id.0.to_le_bytes());
+        out.extend_from_slice(&entry.owner_level.to_le_bytes());
+        out.push(entry.suspended);
+        out.extend_from_slice(&entry.owner_mask.0.to_le_bytes());
     }
 
     let crc = crc32c(&out);
@@ -608,6 +725,28 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<IdentitySnapshot> {
         next_role_idx.insert(tid, next_idx);
     }
 
+    let owner_count = r.read_u32()? as usize;
+    let mut ns_owners: HashMap<u32, NsOwnerEntry> = HashMap::with_capacity(owner_count);
+    for _ in 0..owner_count {
+        let tid = r.read_u32()?;
+        let owner_user_id = UserId(r.read_u32()?);
+        let owner_role_id = RoleId(r.read_u16()?);
+        let owner_level = r.read_u16()?;
+        let suspended = r.read_u8()?;
+        let owner_mask = PermMask(r.read_u64()?);
+        ns_owners.insert(
+            tid,
+            NsOwnerEntry {
+                owner_user_id,
+                owner_role_id,
+                owner_level,
+                suspended,
+                _pad: [0; 7],
+                owner_mask,
+            },
+        );
+    }
+
     r.finish()?;
 
     Ok(IdentitySnapshot {
@@ -619,6 +758,7 @@ pub fn decode_snapshot_bin(bytes: &[u8]) -> Result<IdentitySnapshot> {
         role_names,
         role_id_to_name,
         next_role_idx,
+        ns_owners,
         next_user_id,
     })
 }

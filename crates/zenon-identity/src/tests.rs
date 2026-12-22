@@ -626,3 +626,172 @@ fn scram_client_server_roundtrip() {
     let bad_final = bad_client.handle_server_first(&bad_first).unwrap();
     assert!(bad_server.handle_client_final(&bad_final).is_err());
 }
+
+#[test]
+fn feudal_governance_clamp_and_reassign() {
+    let path = temp_identity_path("feudal");
+    let eng = IdentityEngine::new_with_root("root-pw", Some(path.clone())).unwrap();
+    let root = ActorContext::root();
+
+    let (min_lo_r, _) = eng
+        .create_role(
+            &root,
+            "min_lo",
+            Some(400),
+            PermMask::SYSTEM_ADMIN
+                | PermMask::GRANT_PERM
+                | PermMask::REVOKE_PERM
+                | PermMask::RESET_PASSWORD,
+        )
+        .unwrap();
+    let (min_lo_u, _) = eng.create_user(&root, "min_lo", "pw", min_lo_r).unwrap();
+    let min_lo = eng.snapshot().refresh_session(min_lo_u).unwrap().to_actor();
+
+    let (min_hi_r, _) = eng
+        .create_role(
+            &root,
+            "min_hi",
+            Some(900),
+            PermMask::SYSTEM_ADMIN
+                | PermMask::GRANT_PERM
+                | PermMask::REVOKE_PERM
+                | PermMask::RESET_PASSWORD
+                | PermMask::SELECT
+                | PermMask::INSERT
+                | PermMask::DELETE,
+        )
+        .unwrap();
+    let (min_hi_u, _) = eng.create_user(&root, "min_hi", "pw", min_hi_r).unwrap();
+    let min_hi = eng.snapshot().refresh_session(min_hi_u).unwrap().to_actor();
+
+    let owner_mask = PermMask::SELECT
+        | PermMask::INSERT
+        | PermMask::DELETE
+        | PermMask::CREATE_ROLE
+        | PermMask::CREATE_USER
+        | PermMask::GRANT_PERM;
+    let (u_o1, r_o1, actor_o1) = spawn_ns_owner(&eng, "owner1", "r_o1", 500, owner_mask, 10);
+
+    let (dup_r, _) = eng
+        .create_role(&root, "r_dup", Some(500), PermMask::SELECT)
+        .unwrap();
+    eng.create_user(&root, "owner_dup", "pw", dup_r).unwrap();
+    assert!(matches!(
+        eng.transfer_namespace_owner(&root, "owner_dup", 10),
+        Err(ZenonError::AuthFailed(_))
+    ));
+
+    let (app_r, _) = eng
+        .create_role(&actor_o1, "app", Some(200), PermMask::SELECT)
+        .unwrap();
+    eng.grant_perm(&actor_o1, app_r, Some(77), PermMask::INSERT)
+        .unwrap();
+    let (app_u, _) = eng.create_user(&actor_o1, "app", "pw_app", app_r).unwrap();
+
+    assert!(matches!(
+        eng.revoke_owner_perm(&min_lo, 10, PermMask::INSERT),
+        Err(ZenonError::AuthFailed(_))
+    ));
+    assert!(matches!(
+        eng.set_namespace_suspended(&min_lo, 10, true),
+        Err(ZenonError::AuthFailed(_))
+    ));
+    assert!(matches!(
+        eng.reset_owner_password(&min_lo, 10, "nope"),
+        Err(ZenonError::AuthFailed(_))
+    ));
+
+    eng.revoke_owner_perm(&min_hi, 10, PermMask::INSERT)
+        .unwrap();
+    let snap = eng.snapshot();
+    assert_eq!(
+        snap.ns_owner(10).unwrap().owner_mask,
+        owner_mask & !PermMask::INSERT
+    );
+    let o1_cache = snap.refresh_session(u_o1).unwrap();
+    assert!(!check_base_perm_fast(
+        &o1_cache,
+        snap.epoch,
+        PermMask::INSERT
+    ));
+    let app_cache = snap.refresh_session(app_u).unwrap();
+    assert!(check_perm_fast(&app_cache, &snap, PermMask::SELECT, Some(77)).is_ok());
+    assert!(check_perm_fast(&app_cache, &snap, PermMask::INSERT, Some(77)).is_err());
+    assert_eq!(
+        snap.effective_mask(app_r, 10, Some(77)),
+        Some(PermMask::SELECT)
+    );
+
+    assert!(matches!(
+        eng.grant_owner_perm(&min_hi, 10, PermMask::UPDATE),
+        Err(ZenonError::AuthFailed(_))
+    ));
+    assert!(matches!(
+        eng.grant_owner_perm(&root, 10, PermMask::SYSTEM_ADMIN),
+        Err(ZenonError::AuthFailed(_))
+    ));
+    eng.grant_owner_perm(&min_hi, 10, PermMask::INSERT).unwrap();
+    let snap = eng.snapshot();
+    let app_cache = snap.refresh_session(app_u).unwrap();
+    assert!(check_perm_fast(&app_cache, &snap, PermMask::INSERT, Some(77)).is_ok());
+
+    eng.set_namespace_suspended(&min_hi, 10, true).unwrap();
+    let snap = eng.snapshot();
+    assert!(snap.is_ns_suspended(10));
+    assert!(snap.authenticate_user_in_ns(10, "owner1").is_none());
+    assert!(snap.authenticate_user_in_ns(10, "app").is_none());
+    assert!(snap.refresh_session(app_u).is_err());
+    assert!(snap.resolve_session_for_namespace(u_o1, 10).is_err());
+
+    let reloaded = IdentityEngine::new_with_root("ignored", Some(path.clone())).unwrap();
+    let rsnap = reloaded.snapshot();
+    assert!(rsnap.is_ns_suspended(10));
+    assert_eq!(rsnap.ns_owner(10).unwrap().owner_user_id, u_o1);
+
+    eng.set_namespace_suspended(&min_hi, 10, false).unwrap();
+    assert!(eng.snapshot().authenticate_user_in_ns(10, "app").is_some());
+
+    eng.reset_owner_password(&min_hi, 10, "new_owner_pw")
+        .unwrap();
+    assert!(verify_password_direct(
+        "new_owner_pw",
+        eng.snapshot()
+            .authenticate_user_in_ns(10, "owner1")
+            .unwrap()
+            .5
+    ));
+
+    let (too_lo_r, _) = eng
+        .create_role(&root, "r_lo", Some(200), PermMask::SELECT)
+        .unwrap();
+    eng.create_user(&root, "o_lo", "pw", too_lo_r).unwrap();
+    assert!(matches!(
+        eng.reassign_namespace_owner(&min_hi, 10, "o_lo"),
+        Err(ZenonError::AuthFailed(_))
+    ));
+
+    let (o2_r, _) = eng
+        .create_role(&root, "r_o2", Some(600), PermMask::SELECT)
+        .unwrap();
+    let (u_o2, _) = eng.create_user(&root, "owner2", "pw2", o2_r).unwrap();
+    assert!(matches!(
+        eng.reassign_namespace_owner(&min_lo, 10, "owner2"),
+        Err(ZenonError::AuthFailed(_))
+    ));
+    eng.reassign_namespace_owner(&min_hi, 10, "owner2").unwrap();
+
+    let snap = eng.snapshot();
+    assert!(snap.authenticate_user_in_ns(0, "owner1").is_none());
+    assert!(snap.authenticate_user_in_ns(10, "owner1").is_none());
+    assert!(snap.role_slot(r_o1, 10).is_none());
+    assert!(snap.authenticate_user_in_ns(0, "owner2").is_none());
+    assert!(snap.authenticate_user_in_ns(10, "owner2").is_some());
+    assert_eq!(snap.ns_owner(10).unwrap().owner_user_id, u_o2);
+    assert_eq!(snap.ns_owner(10).unwrap().owner_mask, PermMask::SELECT);
+
+    let app_cache = snap.refresh_session(app_u).unwrap();
+    assert!(check_perm_fast(&app_cache, &snap, PermMask::SELECT, Some(77)).is_ok());
+    assert!(check_perm_fast(&app_cache, &snap, PermMask::INSERT, Some(77)).is_err());
+
+    let _ = std::fs::remove_file(&path);
+}

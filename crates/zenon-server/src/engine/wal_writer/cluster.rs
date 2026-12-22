@@ -2,8 +2,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 
 use hashbrown::HashMap;
-use zenon_core::{CoreClock, SpscRing, StorageEnv, TxId, ZenonError};
-use zenon_identity::IdentityEngine;
+use zenon_core::{CoreClock, NamespaceId, SpscRing, StorageEnv, TxId, ZenonError};
+use zenon_identity::{IdentityEngine, IdentityOp, PermMask, decode_identity_op};
+use zenon_planner::AlterNamespaceAction;
 use zenon_pool::ZenonPoolManager;
 
 use crate::engine::{SqlClusterKind, ZenonEngine};
@@ -40,8 +41,22 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
         did_work = true;
         for op_bytes in id_ops {
             let affected_tenant = identity_op_affected_tenant(identity, &op_bytes);
+            let poison_ns = match decode_identity_op(&op_bytes) {
+                Ok(
+                    IdentityOp::SetNamespaceSuspended {
+                        ns_id,
+                        suspended: true,
+                    }
+                    | IdentityOp::ReassignNamespaceOwner { ns_id, .. }
+                    | IdentityOp::PurgeNamespace { ns_id },
+                ) => Some(NamespaceId(ns_id)),
+                _ => None,
+            };
             let apply_res = identity.apply_replicated_op(&op_bytes);
             if let Ok(new_epoch) = apply_res {
+                if let Some(pns) = poison_ns {
+                    forward_pool.poison_namespace(pns);
+                }
                 forward_pool.on_identity_epoch_change(new_epoch, affected_tenant);
             }
             if let Some(pos) = pending_meta_proposals
@@ -356,6 +371,119 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                                 out_efds,
                                 notify_workers,
                             );
+                        }
+                        Err(e) => {
+                            push_reply_to_worker(
+                                worker_id,
+                                WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx: None,
+                                    tx_still_pending: false,
+                                    result: Err(e),
+                                },
+                                out_rings,
+                                out_efds,
+                                notify_workers,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if let zenon_planner::Statement::AlterNamespace {
+                    ref name,
+                    ref action,
+                } = *stmt
+                    && !matches!(action, AlterNamespaceAction::SetQuota { .. })
+                {
+                    let prep_res: zenon_core::Result<Vec<u8>> =
+                        (|| {
+                            if !ns_id.is_system() {
+                                return Err(ZenonError::AuthFailed(
+                                    "ALTER NAMESPACE requires system namespace (ns_id = 0)".into(),
+                                ));
+                            }
+                            if !cfg.auth.is_identity() {
+                                return Err(ZenonError::InvalidSql(
+                                    "ALTER NAMESPACE governance requires identity mode".into(),
+                                ));
+                            }
+                            let target_ns = engine.namespace_id_by_name(name).ok_or_else(|| {
+                                ZenonError::NotFound(format!("namespace '{name}' not found"))
+                            })?;
+                            if target_ns == 0 {
+                                return Err(ZenonError::InvalidArg(
+                                    "cannot alter system namespace".into(),
+                                ));
+                            }
+                            match action {
+                                AlterNamespaceAction::Suspend => identity
+                                    .prepare_set_namespace_suspended(&actor, target_ns, true),
+                                AlterNamespaceAction::Resume => identity
+                                    .prepare_set_namespace_suspended(&actor, target_ns, false),
+                                AlterNamespaceAction::GrantOwner(perms) => {
+                                    let mask = PermMask::parse_perm_list(perms)?;
+                                    identity.prepare_grant_owner_perm(&actor, target_ns, mask)
+                                }
+                                AlterNamespaceAction::RevokeOwner(perms) => {
+                                    let mask = PermMask::parse_perm_list(perms)?;
+                                    identity.prepare_revoke_owner_perm(&actor, target_ns, mask)
+                                }
+                                AlterNamespaceAction::ResetOwnerPassword(pw) => {
+                                    identity.prepare_reset_owner_password(&actor, target_ns, pw)
+                                }
+                                AlterNamespaceAction::TransferOwner(new_owner) => identity
+                                    .prepare_reassign_namespace_owner(&actor, target_ns, new_owner),
+                                AlterNamespaceAction::SetQuota { .. } => unreachable!(),
+                            }
+                        })();
+                    match prep_res {
+                        Ok(op_bytes) => {
+                            let now_coarse_ns = CoreClock::coarse_ns();
+                            let deadline_ns = now_coarse_ns.saturating_add(5_000_000_000);
+                            if cl.is_meta_leader() {
+                                match cl.propose_identity_op(op_bytes.clone(), now_ns) {
+                                    Ok((term, lsn)) => {
+                                        pending_meta_proposals.push(PendingMetaProposal {
+                                            lsn: Some((term, lsn)),
+                                            op_bytes,
+                                            worker_id,
+                                            handle,
+                                            meta,
+                                            command_tag: "ALTER NAMESPACE",
+                                            deadline_ns,
+                                            last_send_ns: now_coarse_ns,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: None,
+                                                tx_still_pending: false,
+                                                result: Err(e),
+                                            },
+                                            out_rings,
+                                            out_efds,
+                                            notify_workers,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let _ = cl.forward_identity_op_to_meta_leader(&op_bytes);
+                                pending_meta_proposals.push(PendingMetaProposal {
+                                    lsn: None,
+                                    op_bytes,
+                                    worker_id,
+                                    handle,
+                                    meta,
+                                    command_tag: "ALTER NAMESPACE",
+                                    deadline_ns,
+                                    last_send_ns: now_coarse_ns,
+                                });
+                            }
                         }
                         Err(e) => {
                             push_reply_to_worker(

@@ -18,8 +18,8 @@ pub use store::{
     VisibleUserSummary, check_base_perm_asm, check_base_perm_fast, check_perm_asm, check_perm_fast,
 };
 pub use types::{
-    ActorContext, PermMask, ROOT_LEVEL, ROOT_ROLE_ID, ROOT_USER_ID, RoleId, SessionIdentityCache,
-    UserId,
+    ActorContext, NsOwnerEntry, PermMask, ROOT_LEVEL, ROOT_ROLE_ID, ROOT_USER_ID, RoleId,
+    SessionIdentityCache, UserId,
 };
 
 #[cfg(test)]

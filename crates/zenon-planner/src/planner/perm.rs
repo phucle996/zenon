@@ -1,7 +1,8 @@
 use zenon_identity::PermMask;
 
 use crate::ast::{
-    CteBody, Expr, InsertSource, InsertStmt, OnConflictAction, QueryStmt, SelectItem, Statement,
+    AlterNamespaceAction, CteBody, Expr, InsertSource, InsertStmt, OnConflictAction, QueryStmt,
+    SelectItem, Statement,
 };
 
 fn insert_perm_mask(ins: &InsertStmt) -> PermMask {
@@ -233,6 +234,15 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         Statement::CreateNamespace(_)
         | Statement::DropNamespace { .. }
         | Statement::CloneNamespace { .. } => (PermMask::SYSTEM_ADMIN, None),
+        Statement::AlterNamespace { action, .. } => match action {
+            AlterNamespaceAction::Suspend
+            | AlterNamespaceAction::Resume
+            | AlterNamespaceAction::TransferOwner(_) => (PermMask::SYSTEM_ADMIN, None),
+            AlterNamespaceAction::SetQuota { .. } => (PermMask::MANAGE_QUOTA, None),
+            AlterNamespaceAction::GrantOwner(_) => (PermMask::GRANT_PERM, None),
+            AlterNamespaceAction::RevokeOwner(_) => (PermMask::REVOKE_PERM, None),
+            AlterNamespaceAction::ResetOwnerPassword(_) => (PermMask::RESET_PASSWORD, None),
+        },
         Statement::SnapshotNamespace { .. }
         | Statement::RollbackSnapshot { .. }
         | Statement::DropSnapshot { .. } => (PermMask::CREATE_TABLE, None),

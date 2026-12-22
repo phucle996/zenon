@@ -178,6 +178,7 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
             | Statement::Revoke(_)
             | Statement::ResetPassword { .. }
             | Statement::CreateNamespace(_)
+            | Statement::AlterNamespace { .. }
             | Statement::DropNamespace { .. } => {
                 return Ok(PreparedPlanInfo {
                     param_oids: Vec::new(),

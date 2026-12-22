@@ -107,6 +107,7 @@ fn plan_statement_inner<C: CatalogProvider>(
             "RBAC DDL statements must be executed by the identity coordinator".into(),
         )),
         Statement::CreateNamespace(_)
+        | Statement::AlterNamespace { .. }
         | Statement::DropNamespace { .. }
         | Statement::ShowNamespaces
         | Statement::ShowTables

@@ -142,7 +142,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .collect_hibernation_candidates(now_ms, idle_evict_ms)
     }
 
-    pub(super) fn effective_ns_quota(&self, ns_id: NamespaceId) -> Result<NamespaceQuota> {
+    pub(crate) fn effective_ns_quota(&self, ns_id: NamespaceId) -> Result<NamespaceQuota> {
         if let Some(&q) = self.quota_overrides.get(&ns_id.0) {
             return Ok(q);
         }

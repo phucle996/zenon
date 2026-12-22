@@ -9,12 +9,12 @@ pub mod program;
 pub mod scatter;
 
 pub use ast::{
-    AggFuncAst, BinOpAst, ColumnDefAst, CopyDirection, CopyStmt, CreateIndexStmt,
-    CreateNamespaceStmt, CreateRoleStmt, CreateRollupStmt, CreateSnapshotStmt, CreateTableStmt,
-    CreateUserStmt, CteBody, CteDef, DeleteStmt, DropIndexStmt, DropRoleStmt, DropTableStmt, Expr,
-    GrantRevokeStmt, InsertSource, InsertStmt, IsolationLevel, JoinClause, JoinType, LiteralAst,
-    OnConflictAction, OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst,
-    SelectItem, Statement, TableRef, UnaryOpAst, UpdateStmt,
+    AggFuncAst, AlterNamespaceAction, BinOpAst, ColumnDefAst, CopyDirection, CopyStmt,
+    CreateIndexStmt, CreateNamespaceStmt, CreateRoleStmt, CreateRollupStmt, CreateSnapshotStmt,
+    CreateTableStmt, CreateUserStmt, CteBody, CteDef, DeleteStmt, DropIndexStmt, DropRoleStmt,
+    DropTableStmt, Expr, GrantRevokeStmt, InsertSource, InsertStmt, IsolationLevel, JoinClause,
+    JoinType, LiteralAst, OnConflictAction, OnConflictClause, OrderByItem, PartitionSpec,
+    QueryStmt, RollupAggAst, SelectItem, Statement, TableRef, UnaryOpAst, UpdateStmt,
 };
 pub use flat_ir::{ExprId, FlatExprArena, FlatExprNode, FlatPlanArena, FlatPlanOp, PlanId};
 pub use ir::{

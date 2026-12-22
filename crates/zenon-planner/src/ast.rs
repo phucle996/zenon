@@ -45,6 +45,10 @@ pub enum Statement {
     ShowRoles,
     ShowUsers,
     CreateNamespace(CreateNamespaceStmt),
+    AlterNamespace {
+        name: String,
+        action: AlterNamespaceAction,
+    },
     DropNamespace {
         name: String,
         if_exists: bool,
@@ -191,6 +195,21 @@ pub struct CreateNamespaceStmt {
     pub max_ram_mb: Option<u64>,
     pub max_disk_mb: Option<u64>,
     pub max_conns: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlterNamespaceAction {
+    Suspend,
+    Resume,
+    SetQuota {
+        max_ram_mb: Option<u64>,
+        max_disk_mb: Option<u64>,
+        max_conns: Option<u32>,
+    },
+    GrantOwner(Vec<String>),
+    RevokeOwner(Vec<String>),
+    ResetOwnerPassword(String),
+    TransferOwner(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

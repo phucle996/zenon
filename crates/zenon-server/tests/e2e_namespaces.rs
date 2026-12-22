@@ -438,3 +438,172 @@ fn ns_hibernate_drop_ctl() {
     server.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn feudal_ns_governance_e2e() {
+    let data_dir = temp_data_dir("feudal_ns_gov");
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        data_dir: data_dir.clone(),
+        cores: 1,
+        auth: AuthMode::Identity {
+            root_password: "root_secret".into(),
+        },
+        wal_config: test_wal_config(),
+        max_slab_conns: 64,
+        seal_threshold: 100_000,
+        shadow_interval: Duration::from_secs(30),
+        ..ServerConfig::default()
+    };
+
+    let server = ZenonServer::start(cfg).unwrap();
+    let addr = server.listen_addr();
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
+
+    for sql in [
+        "CREATE ROLE min_lo LEVEL 400 WITH PERMISSIONS SYSTEM_ADMIN, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD, MANAGE_QUOTA, SELECT, INSERT",
+        "CREATE USER minister_lo PASSWORD 'mlo' ROLE min_lo",
+        "CREATE ROLE min_hi LEVEL 900 WITH PERMISSIONS SYSTEM_ADMIN, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD, MANAGE_QUOTA, SELECT, INSERT, DELETE",
+        "CREATE USER minister_hi PASSWORD 'mhi' ROLE min_hi",
+        "CREATE ROLE o1_role LEVEL 500 WITH PERMISSIONS SELECT, INSERT, DELETE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM",
+        "CREATE USER owner1 PASSWORD 'o1pw' ROLE o1_role",
+        "CREATE NAMESPACE ns_feudal OWNER owner1",
+    ] {
+        let r = root.query(sql);
+        assert!(r.is_ok(), "{sql} -> {:?}", r.error_msg);
+    }
+
+    let mut owner1 = Znw1Client::connect_plain(addr, "owner1", "o1pw", "ns_feudal").unwrap();
+    for sql in [
+        "CREATE TABLE ledger (id BIGINT PRIMARY KEY, note TEXT)",
+        "INSERT INTO ledger (id, note) VALUES (1, 'init')",
+        "CREATE ROLE app_rw LEVEL 100 WITH PERMISSIONS SELECT, INSERT",
+        "CREATE USER app PASSWORD 'apppw' ROLE app_rw",
+    ] {
+        let r = owner1.query(sql);
+        assert!(r.is_ok(), "{sql} -> {:?}", r.error_msg);
+    }
+
+    let mut app = Znw1Client::connect_plain(addr, "app", "apppw", "ns_feudal").unwrap();
+    assert!(
+        app.query("INSERT INTO ledger (id, note) VALUES (2, 'ok')")
+            .is_ok()
+    );
+    assert_eq!(
+        owner1
+            .query("ALTER NAMESPACE ns_feudal SUSPEND")
+            .error_sqlstate
+            .as_deref(),
+        Some("42501")
+    );
+
+    let mut min_lo = Znw1Client::connect_plain(addr, "minister_lo", "mlo", "system").unwrap();
+    for denied in [
+        "ALTER NAMESPACE ns_feudal SUSPEND",
+        "ALTER NAMESPACE ns_feudal REVOKE INSERT",
+        "ALTER NAMESPACE ns_feudal RESET OWNER PASSWORD 'x'",
+        "ALTER NAMESPACE ns_feudal SET MAX_RAM_MB 64",
+        "DROP NAMESPACE ns_feudal",
+    ] {
+        let r = min_lo.query(denied);
+        assert_eq!(r.error_sqlstate.as_deref(), Some("42501"), "{denied}");
+    }
+
+    let mut min_hi = Znw1Client::connect_plain(addr, "minister_hi", "mhi", "system").unwrap();
+    assert!(
+        min_hi
+            .query("ALTER NAMESPACE ns_feudal REVOKE INSERT")
+            .is_ok()
+    );
+    assert_eq!(
+        app.query("INSERT INTO ledger (id, note) VALUES (3, 'clamped')")
+            .error_sqlstate
+            .as_deref(),
+        Some("42501"),
+        "revoking INSERT from owner must O(1) clamp child app immediately"
+    );
+    assert_eq!(app.query("SELECT id FROM ledger").rows.len(), 2);
+
+    assert!(
+        min_hi
+            .query("ALTER NAMESPACE ns_feudal GRANT INSERT")
+            .is_ok()
+    );
+    assert!(
+        app.query("INSERT INTO ledger (id, note) VALUES (3, 'restored')")
+            .is_ok()
+    );
+
+    assert!(min_hi.query("ALTER NAMESPACE ns_feudal SUSPEND").is_ok());
+    let show_sus = min_hi.query("SHOW NAMESPACES");
+    assert!(
+        show_sus
+            .text_rows()
+            .iter()
+            .any(|r| r[1].as_deref() == Some("ns_feudal") && r[2].as_deref() == Some("Suspended"))
+    );
+    assert!(Znw1Client::connect_plain(addr, "app", "apppw", "ns_feudal").is_err());
+    let kicked = app.query("SELECT id FROM ledger");
+    assert_eq!(kicked.error_sqlstate.as_deref(), Some("28P01"));
+    app.close();
+
+    assert!(min_hi.query("ALTER NAMESPACE ns_feudal RESUME").is_ok());
+    assert!(
+        min_hi
+            .query("ALTER NAMESPACE ns_feudal RESET OWNER PASSWORD 'o1pw_new'")
+            .is_ok()
+    );
+    assert!(Znw1Client::connect_plain(addr, "owner1", "o1pw", "ns_feudal").is_err());
+    let mut owner1_new =
+        Znw1Client::connect_plain(addr, "owner1", "o1pw_new", "ns_feudal").unwrap();
+    assert_eq!(owner1_new.query("SELECT id FROM ledger").rows.len(), 3);
+    assert!(
+        min_hi
+            .query("ALTER NAMESPACE ns_feudal SET MAX_RAM_MB 256 MAX_CONNS 32")
+            .is_ok()
+    );
+
+    for sql in [
+        "CREATE ROLE o2_role LEVEL 600 WITH PERMISSIONS SELECT",
+        "CREATE USER owner2 PASSWORD 'o2pw' ROLE o2_role",
+    ] {
+        let r = root.query(sql);
+        assert!(r.is_ok(), "{sql} -> {:?}", r.error_msg);
+    }
+    assert!(
+        min_hi
+            .query("ALTER NAMESPACE ns_feudal TRANSFER OWNER TO owner2")
+            .is_ok()
+    );
+    assert!(Znw1Client::connect_plain(addr, "owner1", "o1pw_new", "ns_feudal").is_err());
+    assert!(Znw1Client::connect_plain(addr, "owner1", "o1pw_new", "system").is_err());
+    assert_eq!(
+        owner1_new
+            .query("SELECT id FROM ledger")
+            .error_sqlstate
+            .as_deref(),
+        Some("28P01")
+    );
+    owner1_new.close();
+
+    let mut owner2 = Znw1Client::connect_plain(addr, "owner2", "o2pw", "ns_feudal").unwrap();
+    assert_eq!(owner2.query("SELECT id FROM ledger").rows.len(), 3);
+    let mut app_after = Znw1Client::connect_plain(addr, "app", "apppw", "ns_feudal").unwrap();
+    assert_eq!(app_after.query("SELECT id FROM ledger").rows.len(), 3);
+    assert_eq!(
+        app_after
+            .query("INSERT INTO ledger (id, note) VALUES (4, 'clamped_by_o2')")
+            .error_sqlstate
+            .as_deref(),
+        Some("42501")
+    );
+
+    app_after.close();
+    owner2.close();
+    owner1.close();
+    min_lo.close();
+    min_hi.close();
+    root.close();
+    server.shutdown();
+    let _ = fs::remove_dir_all(&data_dir);
+}

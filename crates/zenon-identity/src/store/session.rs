@@ -38,7 +38,8 @@ pub fn check_perm_fast(
     }
     if let Some(tid) = table_id
         && let Some(tmask) = snap.table_mask(cache.role_id, cache.tenant_id, tid)
-        && (cache.base_mask | tmask).contains_all(required)
+        && ((cache.base_mask | tmask) & snap.ns_owner_ceiling(cache.tenant_id))
+            .contains_all(required)
     {
         return Ok(());
     }
@@ -60,9 +61,13 @@ impl IdentitySnapshot {
         let user = self
             .user_slot(user_id)
             .ok_or_else(|| ZenonError::AuthFailed("user session revoked".into()))?;
+        if self.is_ns_suspended(user.tenant_id) {
+            return Err(ZenonError::AuthFailed("namespace suspended".into()));
+        }
         let role = self
             .role_slot(user.role_id, user.tenant_id)
             .ok_or_else(|| ZenonError::AuthFailed("role revoked".into()))?;
+        let clamped_mask = role.base_mask & self.ns_owner_ceiling(user.tenant_id);
         Ok(SessionIdentityCache {
             user_id: user.user_id,
             tenant_id: user.tenant_id,
@@ -70,7 +75,7 @@ impl IdentitySnapshot {
             role_level: role.role_level,
             _pad: 0,
             cached_epoch: self.epoch,
-            base_mask: role.base_mask,
+            base_mask: clamped_mask,
         })
     }
 
@@ -85,9 +90,13 @@ impl IdentitySnapshot {
         if user.tenant_id != ns_id {
             return Err(ZenonError::AuthFailed("namespace binding revoked".into()));
         }
+        if self.is_ns_suspended(ns_id) {
+            return Err(ZenonError::AuthFailed("namespace suspended".into()));
+        }
         let role = self
             .role_slot(user.role_id, ns_id)
             .ok_or_else(|| ZenonError::AuthFailed("role revoked".into()))?;
+        let clamped_mask = role.base_mask & self.ns_owner_ceiling(ns_id);
         Ok(SessionIdentityCache {
             user_id,
             tenant_id: ns_id,
@@ -95,7 +104,7 @@ impl IdentitySnapshot {
             role_level: role.role_level,
             _pad: 0,
             cached_epoch: self.epoch,
-            base_mask: role.base_mask,
+            base_mask: clamped_mask,
         })
     }
 
@@ -104,18 +113,22 @@ impl IdentitySnapshot {
         ns_id: u32,
         username: &str,
     ) -> Option<(UserId, u32, RoleId, u16, PermMask, &ScramCredentialRecord)> {
+        if self.is_ns_suspended(ns_id) {
+            return None;
+        }
         let &user_id = self.username_to_id.get(&(ns_id, username.to_owned()))?;
         let user = self.user_slot(user_id)?;
         if user.tenant_id != ns_id {
             return None;
         }
         let role = self.role_slot(user.role_id, ns_id)?;
+        let clamped_mask = role.base_mask & self.ns_owner_ceiling(ns_id);
         Some((
             user.user_id,
             user.tenant_id,
             role.role_id,
             role.role_level,
-            role.base_mask,
+            clamped_mask,
             &user.scram,
         ))
     }
@@ -129,16 +142,20 @@ impl IdentitySnapshot {
                 "actor namespace binding inactive".into(),
             ));
         }
+        if self.is_ns_suspended(actor.tenant_id) {
+            return Err(ZenonError::AuthFailed("namespace suspended".into()));
+        }
         let role = self
             .role_slot(user.role_id, actor.tenant_id)
             .ok_or_else(|| ZenonError::AuthFailed("actor role inactive".into()))?;
+        let clamped_mask = role.base_mask & self.ns_owner_ceiling(actor.tenant_id);
         Ok(ActorContext {
             user_id: user.user_id,
             tenant_id: actor.tenant_id,
             role_id: role.role_id,
             role_level: role.role_level,
             _pad: 0,
-            base_mask: role.base_mask,
+            base_mask: clamped_mask,
         })
     }
 }

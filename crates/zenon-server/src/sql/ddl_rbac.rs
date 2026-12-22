@@ -121,7 +121,11 @@ pub(crate) fn identity_op_affected_tenant(
             .user_slot(user_id)
             .map(|u| u.tenant_id),
         IdentityOp::TransferNamespaceOwner { target_ns_id, .. } => Some(target_ns_id),
-        IdentityOp::PurgeNamespace { ns_id } => Some(ns_id),
+        IdentityOp::ReassignNamespaceOwner { ns_id, .. }
+        | IdentityOp::SetNamespaceSuspended { ns_id, .. }
+        | IdentityOp::GrantOwnerPerm { ns_id, .. }
+        | IdentityOp::RevokeOwnerPerm { ns_id, .. }
+        | IdentityOp::PurgeNamespace { ns_id } => Some(ns_id),
     }
 }
 

@@ -1017,6 +1017,81 @@ fn parse_namespace_ddl() {
 
     assert!(parse_sql("GRANT NAMESPACE ns_alpha ROLE ns_admin TO USER alice").is_err());
     assert!(parse_sql("REVOKE NAMESPACE ns_beta FROM USER alice").is_err());
+
+    let sus = parse_sql("ALTER NAMESPACE acme SUSPEND").unwrap();
+    assert_eq!(
+        sus,
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::Suspend,
+        }
+    );
+    assert_eq!(required_permission(&sus), (PermMask::SYSTEM_ADMIN, None));
+
+    let res = parse_sql("ALTER NAMESPACE acme RESUME").unwrap();
+    assert_eq!(
+        res,
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::Resume,
+        }
+    );
+    assert_eq!(required_permission(&res), (PermMask::SYSTEM_ADMIN, None));
+
+    let quota = parse_sql("ALTER NAMESPACE acme SET MAX_RAM_MB 256, MAX_CONNS 32").unwrap();
+    assert_eq!(
+        quota,
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::SetQuota {
+                max_ram_mb: Some(256),
+                max_disk_mb: None,
+                max_conns: Some(32),
+            },
+        }
+    );
+    assert_eq!(required_permission(&quota), (PermMask::MANAGE_QUOTA, None));
+    assert!(parse_sql("ALTER NAMESPACE acme SET").is_err());
+
+    let gr = parse_sql("ALTER NAMESPACE acme GRANT SELECT, INSERT").unwrap();
+    assert_eq!(
+        gr,
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::GrantOwner(vec!["select".into(), "insert".into()]),
+        }
+    );
+    assert_eq!(required_permission(&gr), (PermMask::GRANT_PERM, None));
+
+    let rv = parse_sql("ALTER NAMESPACE acme REVOKE DELETE").unwrap();
+    assert_eq!(
+        rv,
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::RevokeOwner(vec!["delete".into()]),
+        }
+    );
+    assert_eq!(required_permission(&rv), (PermMask::REVOKE_PERM, None));
+
+    let rp = parse_sql("ALTER NAMESPACE acme RESET OWNER PASSWORD 'newpw'").unwrap();
+    assert_eq!(
+        rp,
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::ResetOwnerPassword("newpw".into()),
+        }
+    );
+    assert_eq!(required_permission(&rp), (PermMask::RESET_PASSWORD, None));
+
+    let tr = parse_sql("ALTER NAMESPACE acme TRANSFER OWNER TO owner_b").unwrap();
+    assert_eq!(
+        tr,
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::TransferOwner("owner_b".into()),
+        }
+    );
+    assert_eq!(required_permission(&tr), (PermMask::SYSTEM_ADMIN, None));
 }
 
 #[test]

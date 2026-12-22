@@ -11,7 +11,7 @@ use zenon_core::{NamespaceId, Result, ZenonError};
 
 use crate::auth::{DEFAULT_SCRAM_ITERATIONS, ScramCredentialRecord, derive_scram_record};
 use crate::codec::{IdentityOp, decode_identity_op, load_identity_file, save_identity_file};
-use crate::types::{ActorContext, PermMask, ROOT_LEVEL, RoleId, UserId};
+use crate::types::{ActorContext, NsOwnerEntry, PermMask, ROOT_LEVEL, RoleId, UserId};
 
 pub use session::{check_base_perm_asm, check_base_perm_fast, check_perm_asm, check_perm_fast};
 
@@ -85,6 +85,7 @@ pub struct IdentitySnapshot {
     pub(crate) role_names: HashMap<(u32, String), RoleId>,
     pub(crate) role_id_to_name: HashMap<u32, Vec<Option<String>>>,
     pub(crate) next_role_idx: HashMap<u32, u16>,
+    pub(crate) ns_owners: HashMap<u32, NsOwnerEntry>,
     pub(crate) next_user_id: u32,
 }
 
@@ -134,6 +135,26 @@ impl IdentitySnapshot {
         self.table_perms.get(idx).map(|e| e.table_mask)
     }
 
+    #[inline(always)]
+    pub fn ns_owner(&self, ns_id: u32) -> Option<NsOwnerEntry> {
+        self.ns_owners.get(&ns_id).copied()
+    }
+
+    #[inline(always)]
+    pub fn ns_owner_ceiling(&self, ns_id: u32) -> PermMask {
+        if ns_id == 0 {
+            return PermMask::ALL;
+        }
+        self.ns_owners
+            .get(&ns_id)
+            .map_or(PermMask::ALL, |o| o.owner_mask)
+    }
+
+    #[inline(always)]
+    pub fn is_ns_suspended(&self, ns_id: u32) -> bool {
+        ns_id != 0 && self.ns_owners.get(&ns_id).is_some_and(|o| o.suspended != 0)
+    }
+
     #[inline]
     pub fn effective_mask(
         &self,
@@ -148,7 +169,7 @@ impl IdentitySnapshot {
         {
             mask |= tmask;
         }
-        Some(mask)
+        Some(mask & self.ns_owner_ceiling(tenant_id))
     }
 
     #[inline]
@@ -417,6 +438,11 @@ impl IdentitySnapshot {
                 if user.tenant_id == target_ns_id && user.role_id == new_role_id {
                     return Ok(false);
                 }
+                if self.ns_owners.contains_key(&target_ns_id) {
+                    return Err(ZenonError::AuthFailed(
+                        "namespace already has an owner".into(),
+                    ));
+                }
                 if user.tenant_id != 0 {
                     return Err(ZenonError::AuthFailed(
                         "owner user already belongs to a namespace".into(),
@@ -450,27 +476,19 @@ impl IdentitySnapshot {
                     .insert((target_ns_id, user.username.clone()), user_id);
                 user.tenant_id = target_ns_id;
                 user.role_id = new_role_id;
+                self.ns_owners.insert(
+                    target_ns_id,
+                    NsOwnerEntry {
+                        owner_user_id: user_id,
+                        owner_role_id: new_role_id,
+                        owner_level: role_level,
+                        suspended: 0,
+                        _pad: [0; 7],
+                        owner_mask: base_mask,
+                    },
+                );
 
-                let old_still_used = self
-                    .users
-                    .iter()
-                    .flatten()
-                    .any(|u| u.active != 0 && u.tenant_id == 0 && u.role_id == old_role_id);
-                if !old_still_used && old_role_id != RoleId::ROOT_ROLE_ID {
-                    let old_idx = old_role_id.slot_index();
-                    if let Some(Some(old_slot)) =
-                        self.roles.get_mut(&0).and_then(|v| v.get_mut(old_idx))
-                    {
-                        old_slot.active = 0;
-                    }
-                    if let Some(Some(old_name)) =
-                        self.role_id_to_name.get(&0).and_then(|v| v.get(old_idx))
-                    {
-                        self.role_names.remove(&(0, old_name.to_owned()));
-                    }
-                    self.table_perms
-                        .retain(|e| !(e.role_id == old_role_id && e.tenant_id == 0));
-                }
+                self.cleanup_unused_staging_role(old_role_id);
                 Ok(true)
             }
             IdentityOp::PurgeNamespace { ns_id } => {
@@ -486,6 +504,9 @@ impl IdentitySnapshot {
                         self.username_to_id.remove(&(ns_id, user.username.clone()));
                         changed = true;
                     }
+                }
+                if self.ns_owners.remove(&ns_id).is_some() {
+                    changed = true;
                 }
                 if self.roles.remove(&ns_id).is_some() {
                     changed = true;
@@ -508,7 +529,200 @@ impl IdentitySnapshot {
                 }
                 Ok(changed)
             }
+            IdentityOp::ReassignNamespaceOwner {
+                ns_id,
+                old_owner_user_id,
+                old_owner_role_id,
+                new_owner_user_id,
+                old_staging_role_id,
+                new_role_id,
+                role_level,
+                base_mask,
+                role_name,
+            } => {
+                if ns_id == 0 {
+                    return Err(ZenonError::InvalidArg(
+                        "cannot reassign owner of system namespace".into(),
+                    ));
+                }
+                if new_owner_user_id == UserId::ROOT_USER_ID
+                    || old_owner_user_id == UserId::ROOT_USER_ID
+                {
+                    return Err(ZenonError::AuthFailed(
+                        "root user cannot participate in owner reassignment".into(),
+                    ));
+                }
+                let Some(&current_owner) = self.ns_owners.get(&ns_id) else {
+                    return Err(ZenonError::NotFound("namespace owner not found".into()));
+                };
+                if current_owner.owner_user_id == new_owner_user_id
+                    && current_owner.owner_role_id == new_role_id
+                {
+                    return Ok(false);
+                }
+                let new_u_idx = new_owner_user_id.0 as usize;
+                let Some(Some(new_user)) = self.users.get(new_u_idx) else {
+                    return Err(ZenonError::NotFound("new owner user not found".into()));
+                };
+                if new_user.active == 0 || new_user.tenant_id != 0 {
+                    return Err(ZenonError::AuthFailed(
+                        "new owner user must be active in system namespace".into(),
+                    ));
+                }
+
+                let old_u_idx = old_owner_user_id.0 as usize;
+                if let Some(Some(old_user)) = self.users.get_mut(old_u_idx)
+                    && old_user.active != 0
+                {
+                    old_user.active = 0;
+                    self.username_to_id
+                        .remove(&(old_user.tenant_id, old_user.username.clone()));
+                }
+                let old_r_idx = old_owner_role_id.slot_index();
+                if let Some(Some(old_slot)) = self
+                    .roles
+                    .get_mut(&ns_id)
+                    .and_then(|v| v.get_mut(old_r_idx))
+                {
+                    old_slot.active = 0;
+                }
+                if let Some(Some(old_name)) = self
+                    .role_id_to_name
+                    .get(&ns_id)
+                    .and_then(|v| v.get(old_r_idx))
+                {
+                    self.role_names.remove(&(ns_id, old_name.to_owned()));
+                }
+                self.table_perms
+                    .retain(|e| !(e.role_id == old_owner_role_id && e.tenant_id == ns_id));
+
+                let r_idx = new_role_id.slot_index();
+                let next_idx = u16::try_from(r_idx + 1).unwrap_or(u16::MAX);
+                let slots = self.roles.entry(ns_id).or_default();
+                let names = self.role_id_to_name.entry(ns_id).or_default();
+                if slots.len() <= r_idx {
+                    slots.resize(r_idx + 1, None);
+                    names.resize(r_idx + 1, None);
+                }
+                slots[r_idx] = Some(RoleSlot {
+                    role_id: new_role_id,
+                    role_level,
+                    tenant_id: ns_id,
+                    base_mask,
+                    active: 1,
+                });
+                self.role_names
+                    .insert((ns_id, role_name.clone()), new_role_id);
+                names[r_idx] = Some(role_name);
+                let entry = self.next_role_idx.entry(ns_id).or_insert(0);
+                *entry = (*entry).max(next_idx);
+
+                let new_user = self.users[new_u_idx].as_mut().expect("checked above");
+                self.username_to_id.remove(&(0, new_user.username.clone()));
+                self.username_to_id
+                    .insert((ns_id, new_user.username.clone()), new_owner_user_id);
+                new_user.tenant_id = ns_id;
+                new_user.role_id = new_role_id;
+
+                self.ns_owners.insert(
+                    ns_id,
+                    NsOwnerEntry {
+                        owner_user_id: new_owner_user_id,
+                        owner_role_id: new_role_id,
+                        owner_level: role_level,
+                        suspended: current_owner.suspended,
+                        _pad: [0; 7],
+                        owner_mask: base_mask,
+                    },
+                );
+
+                self.cleanup_unused_staging_role(old_staging_role_id);
+                Ok(true)
+            }
+            IdentityOp::SetNamespaceSuspended { ns_id, suspended } => {
+                if ns_id == 0 {
+                    return Err(ZenonError::AuthFailed(
+                        "cannot suspend system namespace".into(),
+                    ));
+                }
+                let Some(entry) = self.ns_owners.get_mut(&ns_id) else {
+                    return Err(ZenonError::NotFound("namespace owner not found".into()));
+                };
+                let flag = u8::from(suspended);
+                if entry.suspended == flag {
+                    return Ok(false);
+                }
+                entry.suspended = flag;
+                Ok(true)
+            }
+            IdentityOp::GrantOwnerPerm { ns_id, mask } => {
+                if ns_id == 0 {
+                    return Err(ZenonError::InvalidArg("invalid namespace target".into()));
+                }
+                let Some(entry) = self.ns_owners.get_mut(&ns_id) else {
+                    return Err(ZenonError::NotFound("namespace owner not found".into()));
+                };
+                let new_mask = entry.owner_mask | mask;
+                if new_mask == entry.owner_mask {
+                    return Ok(false);
+                }
+                entry.owner_mask = new_mask;
+                let owner_rid = entry.owner_role_id;
+                if let Some(Some(slot)) = self
+                    .roles
+                    .get_mut(&ns_id)
+                    .and_then(|v| v.get_mut(owner_rid.slot_index()))
+                {
+                    slot.base_mask = new_mask;
+                }
+                Ok(true)
+            }
+            IdentityOp::RevokeOwnerPerm { ns_id, mask } => {
+                if ns_id == 0 {
+                    return Err(ZenonError::InvalidArg("invalid namespace target".into()));
+                }
+                let Some(entry) = self.ns_owners.get_mut(&ns_id) else {
+                    return Err(ZenonError::NotFound("namespace owner not found".into()));
+                };
+                let new_mask = entry.owner_mask & !mask;
+                if new_mask == entry.owner_mask {
+                    return Ok(false);
+                }
+                entry.owner_mask = new_mask;
+                let owner_rid = entry.owner_role_id;
+                if let Some(Some(slot)) = self
+                    .roles
+                    .get_mut(&ns_id)
+                    .and_then(|v| v.get_mut(owner_rid.slot_index()))
+                {
+                    slot.base_mask = new_mask;
+                }
+                Ok(true)
+            }
         }
+    }
+
+    fn cleanup_unused_staging_role(&mut self, old_role_id: RoleId) {
+        if old_role_id == RoleId::ROOT_ROLE_ID {
+            return;
+        }
+        let still_used = self
+            .users
+            .iter()
+            .flatten()
+            .any(|u| u.active != 0 && u.tenant_id == 0 && u.role_id == old_role_id);
+        if still_used {
+            return;
+        }
+        let old_idx = old_role_id.slot_index();
+        if let Some(Some(old_slot)) = self.roles.get_mut(&0).and_then(|v| v.get_mut(old_idx)) {
+            old_slot.active = 0;
+        }
+        if let Some(Some(old_name)) = self.role_id_to_name.get(&0).and_then(|v| v.get(old_idx)) {
+            self.role_names.remove(&(0, old_name.to_owned()));
+        }
+        self.table_perms
+            .retain(|e| !(e.role_id == old_role_id && e.tenant_id == 0));
     }
 }
 
@@ -584,6 +798,7 @@ impl IdentityEngine {
             role_names,
             role_id_to_name,
             next_role_idx,
+            ns_owners: HashMap::new(),
             next_user_id: 1,
         };
 

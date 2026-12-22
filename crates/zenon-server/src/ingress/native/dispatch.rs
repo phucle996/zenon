@@ -211,6 +211,7 @@ pub(super) fn dispatch_native_sql(
         let is_control_plane_ddl = matches!(
             stmt,
             Statement::CreateNamespace(_)
+                | Statement::AlterNamespace { .. }
                 | Statement::DropNamespace { .. }
                 | Statement::CloneNamespace { .. }
                 | Statement::CreateBackupProfile { .. }
@@ -288,6 +289,7 @@ pub(super) fn dispatch_native_sql(
                 }
             }
             Statement::CreateNamespace(_)
+            | Statement::AlterNamespace { .. }
             | Statement::DropNamespace { .. }
             | Statement::SnapshotNamespace { .. }
             | Statement::ShowSnapshots { .. }
@@ -488,6 +490,12 @@ fn check_native_stmt_perm(
     if is_backup_profile {
         return target_ns.is_system()
             && (check_base_perm_fast(identity, id_snap.epoch, PermMask::BACKUP_ADMIN)
+                || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN));
+    }
+    if matches!(stmt, Statement::AlterNamespace { .. }) {
+        let req_mask = perms.first().map_or(PermMask::SYSTEM_ADMIN, |&(m, _)| m);
+        return target_ns.is_system()
+            && (check_base_perm_fast(identity, id_snap.epoch, req_mask)
                 || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN));
     }
     if is_snap_ddl {

@@ -159,14 +159,20 @@ pub(crate) fn exec_system_view_for_user(
                     col_type: ColType::Int64,
                 },
             ];
+            let id_snap = ctx.identity.snapshot_guard();
             let rows = rsnap
                 .namespaces
                 .iter()
                 .map(|n| {
+                    let state = if id_snap.is_ns_suspended(n.ns_id) {
+                        "Suspended".to_owned()
+                    } else {
+                        n.state.clone()
+                    };
                     vec![
                         Value::Int64(i64::from(n.ns_id)),
                         Value::Text(n.name.clone()),
-                        Value::Text(n.state.clone()),
+                        Value::Text(state),
                         Value::Int64(n.ram_bytes as i64),
                         Value::Int64(n.pax_disk_bytes as i64),
                     ]

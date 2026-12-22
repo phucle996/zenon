@@ -29,6 +29,19 @@ impl UserId {
     pub const ROOT_USER_ID: Self = ROOT_USER_ID;
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NsOwnerEntry {
+    pub owner_user_id: UserId,
+    pub owner_role_id: RoleId,
+    pub owner_level: u16,
+    pub suspended: u8,
+    pub _pad: [u8; 7],
+    pub owner_mask: PermMask,
+}
+
+const _: () = assert!(std::mem::size_of::<NsOwnerEntry>() == 24);
+
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PermMask(pub u64);

@@ -195,10 +195,87 @@ impl Parser {
 
     pub(super) fn parse_alter(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Alter)?;
-        self.expect_kw(Keyword::User)?;
-        let username = self.expect_ident()?;
-        self.expect_kw(Keyword::Password)?;
-        let password = self.expect_string()?;
-        Ok(Statement::ResetPassword { username, password })
+        if self.consume_kw(Keyword::User) {
+            let username = self.expect_ident()?;
+            self.expect_kw(Keyword::Password)?;
+            let password = self.expect_string()?;
+            return Ok(Statement::ResetPassword { username, password });
+        }
+        if self.consume_kw(Keyword::Namespace) {
+            return self.parse_alter_namespace();
+        }
+        Err(ZenonError::InvalidSql(
+            "ALTER supports USER or NAMESPACE".into(),
+        ))
+    }
+
+    fn parse_alter_namespace(&mut self) -> Result<Statement> {
+        let name = self.expect_ident()?;
+        let action = if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("suspend"))
+        {
+            self.advance();
+            AlterNamespaceAction::Suspend
+        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("resume"))
+        {
+            self.advance();
+            AlterNamespaceAction::Resume
+        } else if self.consume_kw(Keyword::Set) {
+            let mut max_ram_mb = None;
+            let mut max_disk_mb = None;
+            let mut max_conns = None;
+            loop {
+                if self.consume_kw(Keyword::MaxRamMb) {
+                    max_ram_mb = Some(self.expect_u64()?);
+                } else if self.consume_kw(Keyword::MaxDiskMb) {
+                    max_disk_mb = Some(self.expect_u64()?);
+                } else if self.consume_kw(Keyword::MaxConns) {
+                    max_conns = Some(self.expect_u32()?);
+                } else {
+                    break;
+                }
+                self.consume_kind(&TokenKind::Comma);
+            }
+            if max_ram_mb.is_none() && max_disk_mb.is_none() && max_conns.is_none() {
+                return Err(ZenonError::InvalidSql(
+                    "ALTER NAMESPACE SET requires MAX_RAM_MB, MAX_DISK_MB, or MAX_CONNS".into(),
+                ));
+            }
+            AlterNamespaceAction::SetQuota {
+                max_ram_mb,
+                max_disk_mb,
+                max_conns,
+            }
+        } else if self.consume_kw(Keyword::Grant) {
+            AlterNamespaceAction::GrantOwner(self.parse_perm_list()?)
+        } else if self.consume_kw(Keyword::Revoke) {
+            AlterNamespaceAction::RevokeOwner(self.parse_perm_list()?)
+        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("reset"))
+        {
+            self.advance();
+            if !matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("owner")) {
+                return Err(ZenonError::InvalidSql(
+                    "expected OWNER after ALTER NAMESPACE ... RESET".into(),
+                ));
+            }
+            self.advance();
+            self.expect_kw(Keyword::Password)?;
+            AlterNamespaceAction::ResetOwnerPassword(self.expect_string()?)
+        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("transfer"))
+        {
+            self.advance();
+            if !matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("owner")) {
+                return Err(ZenonError::InvalidSql(
+                    "expected OWNER after ALTER NAMESPACE ... TRANSFER".into(),
+                ));
+            }
+            self.advance();
+            self.expect_kw(Keyword::To)?;
+            AlterNamespaceAction::TransferOwner(self.expect_ident()?)
+        } else {
+            return Err(ZenonError::InvalidSql(
+                "expected SUSPEND, RESUME, SET, GRANT, REVOKE, RESET OWNER PASSWORD, or TRANSFER OWNER TO".into(),
+            ));
+        };
+        Ok(Statement::AlterNamespace { name, action })
     }
 }
