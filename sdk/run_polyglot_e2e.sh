@@ -47,6 +47,9 @@ export ZENON_RO_PASSWORD="SdkRoPassword1!"
 export ZENON_LIB_PATH="${LIBZENON_DIR}/libzenon.so"
 export LD_LIBRARY_PATH="${LIBZENON_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
+OWNER_PERMS="SELECT, INSERT, UPDATE, DELETE, TRUNCATE, COPY, EXPLAIN, USE_INDEX, USE_ROLLUP, READ_REPLICA, ANALYZE, PERF, WATCH, LISTEN, NOTIFY, CREATE_TABLE, DROP_TABLE, ALTER_TABLE, CREATE_INDEX, DROP_INDEX, CREATE_ROLLUP, CREATE_SNAPSHOT, CREATE_USER, DROP_USER, CREATE_ROLE, DROP_ROLE, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD"
+RW_PERMS="SELECT, INSERT, UPDATE, DELETE, TRUNCATE, COPY, EXPLAIN, USE_INDEX, USE_ROLLUP, READ_REPLICA, ANALYZE, PERF, WATCH, LISTEN, NOTIFY, CREATE_TABLE, DROP_TABLE, ALTER_TABLE, CREATE_INDEX, DROP_INDEX, CREATE_ROLLUP, CREATE_SNAPSHOT"
+
 python3 - <<PYEOF
 import sys
 sys.path.insert(0, "${SDK_DIR}/python")
@@ -59,14 +62,21 @@ with zenon.Pool(zenon.Config(
     password="${ROOT_PASS}",
     max_conns=2,
 )) as pool:
-    pool.query("CREATE NAMESPACE ${ZENON_NS}").close()
-    pool.query("USE NAMESPACE ${ZENON_NS}").close()
-    pool.query("CREATE NAMESPACE ROLE sdk_rw_role WITH PERMISSIONS ALL").close()
-    pool.query("CREATE USER ${ZENON_USER} PASSWORD '${ZENON_PASSWORD}' ROLE NAMESPACE sdk_rw_role").close()
-    pool.query("GRANT NAMESPACE ${ZENON_NS} ROLE sdk_rw_role TO USER ${ZENON_USER}").close()
-    pool.query("CREATE NAMESPACE ROLE sdk_ro_role WITH PERMISSIONS SELECT").close()
-    pool.query("CREATE USER ${ZENON_RO_USER} PASSWORD '${ZENON_RO_PASSWORD}' ROLE NAMESPACE sdk_ro_role").close()
-    pool.query("GRANT NAMESPACE ${ZENON_NS} ROLE sdk_ro_role TO USER ${ZENON_RO_USER}").close()
+    pool.query("CREATE ROLE sdk_owner_role LEVEL 500 WITH PERMISSIONS ${OWNER_PERMS}").close()
+    pool.query("CREATE USER sdk_owner PASSWORD 'SdkOwnerPassword1!' ROLE sdk_owner_role").close()
+    pool.query("CREATE NAMESPACE ${ZENON_NS} OWNER sdk_owner").close()
+
+with zenon.Pool(zenon.Config(
+    addr="${ZENON_ADDR}",
+    ns_name="${ZENON_NS}",
+    user="sdk_owner",
+    password="SdkOwnerPassword1!",
+    max_conns=2,
+)) as pool:
+    pool.query("CREATE ROLE sdk_rw_role LEVEL 200 WITH PERMISSIONS ${RW_PERMS}").close()
+    pool.query("CREATE USER ${ZENON_USER} PASSWORD '${ZENON_PASSWORD}' ROLE sdk_rw_role").close()
+    pool.query("CREATE ROLE sdk_ro_role LEVEL 100 WITH PERMISSIONS SELECT").close()
+    pool.query("CREATE USER ${ZENON_RO_USER} PASSWORD '${ZENON_RO_PASSWORD}' ROLE sdk_ro_role").close()
 PYEOF
 
 RESULTS=()

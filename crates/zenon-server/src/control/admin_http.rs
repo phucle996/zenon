@@ -92,7 +92,7 @@ pub(crate) fn run_admin_http(ctx: AdminHttpCtx) {
                         "{{\"epoch\":{},\"users\":{},\"global_roles\":{}}}",
                         snap.epoch,
                         snap.active_user_count(),
-                        snap.active_global_role_count(),
+                        snap.active_role_count(0),
                     ),
                 )
             }

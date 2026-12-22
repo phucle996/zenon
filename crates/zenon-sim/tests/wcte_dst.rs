@@ -517,24 +517,45 @@ fn wcte_atomicity_dst() {
 
     let id_engine = IdentityEngine::new_with_root("root_p14", None).unwrap();
     let root = ActorContext::root();
-    let (limited_role, _) = id_engine
+    let (owner_r, _) = id_engine
         .create_role(
             &root,
+            "ns1_owner",
+            Some(200),
+            PermMask::CREATE_ROLE
+                | PermMask::CREATE_USER
+                | PermMask::GRANT_PERM
+                | PermMask::SELECT
+                | PermMask::INSERT,
+        )
+        .unwrap();
+    let (owner_u, _) = id_engine
+        .create_user(&root, "owner1", "pw", owner_r)
+        .unwrap();
+    id_engine
+        .transfer_namespace_owner(&root, "owner1", 1)
+        .unwrap();
+    let owner1 = id_engine
+        .snapshot()
+        .resolve_session_for_namespace(owner_u, 1)
+        .unwrap()
+        .to_actor();
+    let (limited_role, _) = id_engine
+        .create_role(
+            &owner1,
             "order_writer_no_audit",
-            true,
-            1,
             Some(100),
             PermMask::SELECT,
         )
         .unwrap();
     id_engine
-        .grant_perm(&root, limited_role, 1, Some(1), PermMask::INSERT)
+        .grant_perm(&owner1, limited_role, Some(1), PermMask::INSERT)
         .unwrap();
     id_engine
-        .grant_perm(&root, limited_role, 1, Some(2), PermMask::INSERT)
+        .grant_perm(&owner1, limited_role, Some(2), PermMask::INSERT)
         .unwrap();
     let (u_limited, _) = id_engine
-        .create_user(&root, "limited_worker", "pw", limited_role, 1)
+        .create_user(&owner1, "limited_worker", "pw", limited_role)
         .unwrap();
     let id_snap = id_engine.snapshot();
     let limited_sess = id_snap.resolve_session_for_namespace(u_limited, 1).unwrap();

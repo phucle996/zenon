@@ -41,8 +41,6 @@ mod tests {
             .create_role(
                 &root,
                 "ns1_stream_role",
-                true,
-                1,
                 Some(100),
                 PermMask::SELECT | PermMask::WATCH | PermMask::LISTEN | PermMask::NOTIFY,
             )
@@ -51,18 +49,14 @@ mod tests {
             .create_role(
                 &root,
                 "ns2_stream_role",
-                true,
-                2,
                 Some(100),
                 PermMask::SELECT | PermMask::WATCH | PermMask::LISTEN | PermMask::NOTIFY,
             )
             .unwrap();
-        let (u_a, _) = engine
-            .create_user(&root, "user_a", "pass_a", r1, 1)
-            .unwrap();
-        let (u_b, _) = engine
-            .create_user(&root, "user_b", "pass_b", r2, 2)
-            .unwrap();
+        let (u_a, _) = engine.create_user(&root, "user_a", "pass_a", r1).unwrap();
+        let (u_b, _) = engine.create_user(&root, "user_b", "pass_b", r2).unwrap();
+        engine.transfer_namespace_owner(&root, "user_a", 1).unwrap();
+        engine.transfer_namespace_owner(&root, "user_b", 2).unwrap();
         let _ = RoleId::ROOT;
         (engine, u_a, u_b)
     }
@@ -478,9 +472,7 @@ mod tests {
         }
 
         out.clear();
-        id_eng
-            .unbind_user_namespace(&ActorContext::root(), u_a, 1)
-            .unwrap();
+        id_eng.purge_namespace(1).unwrap();
         let snap2 = id_eng.snapshot();
         assert_eq!(watch.reconcile_identity_epoch(&snap2, &mut out), 1);
         assert!(matches!(out[0], WatchOutbound::Revoked { .. }));

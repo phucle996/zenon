@@ -230,15 +230,11 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         Statement::Grant(_) => (PermMask::GRANT_PERM, None),
         Statement::Revoke(_) => (PermMask::REVOKE_PERM, None),
         Statement::ResetPassword { .. } => (PermMask::RESET_PASSWORD, None),
-        Statement::CreateNamespace(_) | Statement::DropNamespace { .. } => {
-            (PermMask::SYSTEM_ADMIN, None)
-        }
-        Statement::BindUserNamespace { .. } | Statement::UnbindUserNamespace { .. } => {
-            (PermMask::USER_ADMIN, None)
-        }
+        Statement::CreateNamespace(_)
+        | Statement::DropNamespace { .. }
+        | Statement::CloneNamespace { .. } => (PermMask::SYSTEM_ADMIN, None),
         Statement::SnapshotNamespace { .. }
         | Statement::RollbackSnapshot { .. }
-        | Statement::CloneNamespace { .. }
         | Statement::DropSnapshot { .. } => (PermMask::CREATE_TABLE, None),
         Statement::CreateBackupProfile { .. } | Statement::DropBackupProfile { .. } => {
             (PermMask::BACKUP_ADMIN, None)
@@ -247,7 +243,6 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         | Statement::ShowTables
         | Statement::DescribeTable { .. }
         | Statement::ShowSnapshots { .. }
-        | Statement::UseNamespace { .. }
         | Statement::ShowRoles
         | Statement::ShowUsers
         | Statement::Begin { .. }

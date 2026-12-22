@@ -15,28 +15,30 @@ fn temp_identity_path(tag: &str) -> PathBuf {
     p
 }
 
+fn spawn_ns_owner(
+    eng: &IdentityEngine,
+    owner_name: &str,
+    role_name: &str,
+    level: u16,
+    mask: PermMask,
+    target_ns: u32,
+) -> (UserId, RoleId, ActorContext) {
+    let root = ActorContext::root();
+    let (r, _) = eng
+        .create_role(&root, role_name, Some(level), mask)
+        .unwrap();
+    let (u, _) = eng.create_user(&root, owner_name, "pw", r).unwrap();
+    eng.transfer_namespace_owner(&root, owner_name, target_ns)
+        .unwrap();
+    let snap = eng.snapshot();
+    let cache = snap.resolve_session_for_namespace(u, target_ns).unwrap();
+    (u, cache.role_id, cache.to_actor())
+}
+
 #[test]
-fn role_id_bit_packing() {
-    let g = RoleId::new_global(42).unwrap();
-    assert!(g.is_global());
-    assert!(!g.is_tenant());
-    assert_eq!(g.slot_index(), 42);
-    assert_eq!(g.0, 42);
-
-    let t = RoleId::new_namespaced(42).unwrap();
-    assert!(t.is_ns_scoped());
-    assert!(role_id_is_ns_scoped_asm(t));
-    assert!(!role_id_is_ns_scoped_asm(g));
-    assert!(t.is_tenant());
-    assert!(!t.is_global());
-    assert_eq!(t.slot_index(), 42);
-    assert_eq!(t.0, NS_SCOPE_BIT | 42);
-    assert_eq!(RoleId::new_tenant(42), Some(t));
-
-    assert!(RoleId::new_global(0x7FFF).is_some());
-    assert!(RoleId::new_tenant(0x7FFF).is_some());
-    assert!(RoleId::new_global(0x8000).is_none());
-    assert!(RoleId::new_tenant(0x8000).is_none());
+fn role_id_and_perm_mask() {
+    let r = RoleId(42);
+    assert_eq!(r.slot_index(), 42);
 
     let m = PermMask::parse_perm_list(&[
         "select".into(),
@@ -65,7 +67,7 @@ fn role_id_bit_packing() {
 }
 
 #[test]
-fn peer_invisibility() {
+fn peer_and_cross_ns_invisibility() {
     let eng = IdentityEngine::new_with_root("root-pw", None).unwrap();
     let root = ActorContext::root();
     let admin_perms = PermMask::CREATE_ROLE
@@ -77,86 +79,93 @@ fn peer_invisibility() {
         | PermMask::RESET_PASSWORD
         | PermMask::SELECT;
 
-    let (g_peer_a, _) = eng
-        .create_role(&root, "g_peer_a", false, 0, Some(100), admin_perms)
+    let (sys_a, _) = eng
+        .create_role(&root, "sys_a", Some(100), admin_perms)
         .unwrap();
-    let (g_peer_b, _) = eng
-        .create_role(&root, "g_peer_b", false, 0, Some(100), admin_perms)
+    let (sys_b, _) = eng
+        .create_role(&root, "sys_b", Some(100), admin_perms)
         .unwrap();
-    let (g_sub, _) = eng
-        .create_role(&root, "g_sub", false, 0, Some(50), PermMask::SELECT)
+    let (sys_sub, _) = eng
+        .create_role(&root, "sys_sub", Some(50), PermMask::SELECT)
         .unwrap();
+    let (u_sa, _) = eng.create_user(&root, "u_sa", "pw1", sys_a).unwrap();
+    let (u_sb, _) = eng.create_user(&root, "u_sb", "pw2", sys_b).unwrap();
 
-    let (u_ga, _) = eng.create_user(&root, "u_ga", "pw1", g_peer_a, 0).unwrap();
-    let (u_gb, _) = eng.create_user(&root, "u_gb", "pw2", g_peer_b, 0).unwrap();
+    let (_, _, owner1) = spawn_ns_owner(&eng, "owner1", "o1", 200, admin_perms, 1);
+    let (_, _, owner2) = spawn_ns_owner(&eng, "owner2", "o2", 200, admin_perms, 2);
 
     let (t1_peer_a, _) = eng
-        .create_role(&root, "t1_a", true, 1, Some(100), admin_perms)
+        .create_role(&owner1, "t1_a", Some(100), admin_perms)
         .unwrap();
     let (t1_peer_b, _) = eng
-        .create_role(&root, "t1_b", true, 1, Some(100), admin_perms)
+        .create_role(&owner1, "t1_b", Some(100), admin_perms)
         .unwrap();
     let (t1_sub, _) = eng
-        .create_role(&root, "t1_sub", true, 1, Some(50), PermMask::SELECT)
+        .create_role(&owner1, "t1_sub", Some(50), PermMask::SELECT)
         .unwrap();
     let (t2_sub, _) = eng
-        .create_role(&root, "t2_sub", true, 2, Some(50), PermMask::SELECT)
+        .create_role(&owner2, "t2_sub", Some(50), PermMask::SELECT)
         .unwrap();
 
-    let (u_t1a, _) = eng
-        .create_user(&root, "u_t1a", "pw3", t1_peer_a, 1)
-        .unwrap();
-    let (u_t1b, _) = eng
-        .create_user(&root, "u_t1b", "pw4", t1_peer_b, 1)
-        .unwrap();
-    let (u_t2s, _) = eng.create_user(&root, "u_t2s", "pw5", t2_sub, 2).unwrap();
+    let (u_t1a, _) = eng.create_user(&owner1, "u_t1a", "pw3", t1_peer_a).unwrap();
+    let (u_t1b, _) = eng.create_user(&owner1, "u_t1b", "pw4", t1_peer_b).unwrap();
+    let (u_t2s, _) = eng.create_user(&owner2, "u_t2s", "pw5", t2_sub).unwrap();
 
     let snap = eng.snapshot();
-    let actor_ga = snap.refresh_session(u_ga).unwrap().to_actor();
+    let actor_sa = snap.refresh_session(u_sa).unwrap().to_actor();
     let actor_t1a = snap.refresh_session(u_t1a).unwrap().to_actor();
 
     assert!(matches!(
-        eng.get_visible_role(&actor_ga, g_peer_b, 0),
+        eng.get_visible_role(&actor_sa, sys_b, 0),
         Err(ZenonError::NotFound(_))
     ));
     assert!(matches!(
-        eng.get_visible_role(&actor_ga, RoleId::ROOT_ROLE_ID, 0),
+        eng.get_visible_role(&actor_sa, RoleId::ROOT_ROLE_ID, 0),
         Err(ZenonError::NotFound(_))
     ));
     assert!(matches!(
-        eng.grant_perm(&actor_ga, g_peer_b, 0, None, PermMask::SELECT),
+        eng.grant_perm(&actor_sa, sys_b, None, PermMask::SELECT),
         Err(ZenonError::NotFound(_))
     ));
     assert!(matches!(
-        eng.drop_user(&actor_ga, u_gb),
+        eng.drop_user(&actor_sa, u_sb),
         Err(ZenonError::NotFound(_))
     ));
     assert!(matches!(
-        eng.reset_password(&actor_ga, u_gb, "hacked"),
+        eng.reset_password(&actor_sa, u_sb, "hacked"),
+        Err(ZenonError::NotFound(_))
+    ));
+    assert!(matches!(
+        eng.reset_password(&root, u_t1a, "outside_in_denied"),
+        Err(ZenonError::NotFound(_))
+    ));
+    assert!(matches!(
+        eng.drop_user(&root, u_t1a),
         Err(ZenonError::NotFound(_))
     ));
 
-    let ga_roles: Vec<(u32, RoleId)> = eng
-        .list_visible_roles(&actor_ga)
+    let sa_roles: Vec<(u32, RoleId)> = eng
+        .list_visible_roles(&actor_sa)
         .unwrap()
         .into_iter()
         .map(|r| (r.tenant_id, r.role_id))
         .collect();
-    assert!(ga_roles.contains(&(0, g_sub)));
-    assert!(ga_roles.contains(&(1, t1_sub)));
-    assert!(ga_roles.contains(&(2, t2_sub)));
-    assert!(!ga_roles.contains(&(0, g_peer_a)));
-    assert!(!ga_roles.contains(&(0, g_peer_b)));
-    assert!(!ga_roles.contains(&(1, t1_peer_a)));
-    assert!(!ga_roles.contains(&(1, t1_peer_b)));
-    assert!(!ga_roles.contains(&(0, RoleId::ROOT_ROLE_ID)));
+    assert_eq!(sa_roles, vec![(0, sys_sub)]);
+
+    let root_roles: Vec<u32> = eng
+        .list_visible_roles(&root)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.tenant_id)
+        .collect();
+    assert!(root_roles.iter().all(|&tid| tid == 0));
 
     assert!(matches!(
         eng.get_visible_role(&actor_t1a, t1_peer_b, 1),
         Err(ZenonError::NotFound(_))
     ));
     assert!(matches!(
-        eng.get_visible_role(&actor_t1a, g_sub, 0),
+        eng.get_visible_role(&actor_t1a, sys_sub, 0),
         Err(ZenonError::NotFound(_))
     ));
     assert!(matches!(
@@ -187,22 +196,15 @@ fn subordinate_hierarchy() {
     let root = ActorContext::root();
 
     assert!(matches!(
-        eng.create_role(
-            &root,
-            "clone_root",
-            false,
-            0,
-            Some(ROOT_LEVEL),
-            PermMask::ALL
-        ),
+        eng.create_role(&root, "clone_root", Some(ROOT_LEVEL), PermMask::ALL),
         Err(ZenonError::AuthFailed(_))
     ));
     assert!(matches!(
-        eng.drop_role(&root, RoleId::ROOT_ROLE_ID, 0),
+        eng.drop_role(&root, RoleId::ROOT_ROLE_ID),
         Err(ZenonError::AuthFailed(_))
     ));
     assert!(matches!(
-        eng.revoke_perm(&root, RoleId::ROOT_ROLE_ID, 0, None, PermMask::SELECT),
+        eng.revoke_perm(&root, RoleId::ROOT_ROLE_ID, None, PermMask::SELECT),
         Err(ZenonError::AuthFailed(_))
     ));
     assert!(matches!(
@@ -214,8 +216,6 @@ fn subordinate_hierarchy() {
         .create_role(
             &root,
             "mgr",
-            false,
-            0,
             None,
             PermMask::CREATE_ROLE
                 | PermMask::DROP_ROLE
@@ -229,22 +229,15 @@ fn subordinate_hierarchy() {
         ROOT_LEVEL - 1
     );
 
-    let (mgr_uid, _) = eng.create_user(&root, "mgr_u", "pw", mgr_role, 0).unwrap();
+    let (mgr_uid, _) = eng.create_user(&root, "mgr_u", "pw", mgr_role).unwrap();
     let mgr_actor = eng.snapshot().refresh_session(mgr_uid).unwrap().to_actor();
 
     assert!(matches!(
-        eng.create_role(
-            &mgr_actor,
-            "eq_mgr",
-            false,
-            0,
-            Some(ROOT_LEVEL - 1),
-            PermMask::SELECT
-        ),
+        eng.create_role(&mgr_actor, "eq_mgr", Some(ROOT_LEVEL - 1), PermMask::SELECT),
         Err(ZenonError::AuthFailed(_))
     ));
     assert!(matches!(
-        eng.drop_role(&mgr_actor, RoleId::ROOT_ROLE_ID, 0),
+        eng.drop_role(&mgr_actor, RoleId::ROOT_ROLE_ID),
         Err(ZenonError::NotFound(_))
     ));
     assert!(matches!(
@@ -256,83 +249,69 @@ fn subordinate_hierarchy() {
         .create_role(
             &mgr_actor,
             "leaf",
-            false,
-            0,
             Some(0),
             PermMask::CREATE_ROLE | PermMask::SELECT,
         )
         .unwrap();
     let (leaf_uid, _) = eng
-        .create_user(&mgr_actor, "leaf_u", "pw", leaf_role, 0)
+        .create_user(&mgr_actor, "leaf_u", "pw", leaf_role)
         .unwrap();
     let leaf_actor = eng.snapshot().refresh_session(leaf_uid).unwrap().to_actor();
 
     assert!(matches!(
-        eng.create_role(&leaf_actor, "under_leaf", false, 0, None, PermMask::SELECT),
+        eng.create_role(&leaf_actor, "under_leaf", None, PermMask::SELECT),
         Err(ZenonError::AuthFailed(_))
     ));
 
     assert!(matches!(
-        eng.drop_role(&mgr_actor, leaf_role, 0),
+        eng.drop_role(&mgr_actor, leaf_role),
         Err(ZenonError::InvalidArg(_))
     ));
     eng.drop_user(&mgr_actor, leaf_uid).unwrap();
-    eng.drop_role(&mgr_actor, leaf_role, 0).unwrap();
+    eng.drop_role(&mgr_actor, leaf_role).unwrap();
     assert!(eng.snapshot().role_slot(leaf_role, 0).is_none());
 }
 
 #[test]
 fn bitmask_subset_conservation() {
     let eng = IdentityEngine::new_with_root("root-pw", None).unwrap();
-    let root = ActorContext::root();
+    let owner_mask = PermMask::CREATE_ROLE
+        | PermMask::CREATE_USER
+        | PermMask::GRANT_PERM
+        | PermMask::SELECT
+        | PermMask::INSERT;
+    let (_, _, owner) = spawn_ns_owner(&eng, "owner7", "owner7_r", 100, owner_mask, 7);
 
     let (mgr_role, _) = eng
         .create_role(
-            &root,
+            &owner,
             "mgr",
-            true,
-            7,
             Some(10),
-            PermMask::CREATE_ROLE | PermMask::GRANT_PERM | PermMask::SELECT,
+            PermMask::CREATE_ROLE | PermMask::CREATE_USER | PermMask::GRANT_PERM | PermMask::SELECT,
         )
         .unwrap();
-    eng.grant_perm(&root, mgr_role, 7, Some(42), PermMask::INSERT)
+    eng.grant_perm(&owner, mgr_role, Some(42), PermMask::INSERT)
         .unwrap();
-    let (mgr_uid, _) = eng.create_user(&root, "mgr7", "pw", mgr_role, 7).unwrap();
+    let (mgr_uid, _) = eng.create_user(&owner, "mgr7", "pw", mgr_role).unwrap();
     let mgr_actor = eng.snapshot().refresh_session(mgr_uid).unwrap().to_actor();
 
     assert!(matches!(
-        eng.create_role(
-            &mgr_actor,
-            "esc",
-            true,
-            7,
-            None,
-            PermMask::SELECT | PermMask::DELETE
-        ),
-        Err(ZenonError::AuthFailed(_))
-    ));
-    assert!(matches!(
-        eng.create_role(&mgr_actor, "global_esc", false, 0, None, PermMask::SELECT),
-        Err(ZenonError::AuthFailed(_))
-    ));
-    assert!(matches!(
-        eng.create_role(&mgr_actor, "other_tenant", true, 8, None, PermMask::SELECT),
+        eng.create_role(&mgr_actor, "esc", None, PermMask::SELECT | PermMask::DELETE),
         Err(ZenonError::AuthFailed(_))
     ));
 
     let (sub_role, _) = eng
-        .create_role(&mgr_actor, "sub", true, 7, None, PermMask::SELECT)
+        .create_role(&mgr_actor, "sub", None, PermMask::SELECT)
         .unwrap();
 
     assert!(matches!(
-        eng.grant_perm(&mgr_actor, sub_role, 7, None, PermMask::INSERT),
+        eng.grant_perm(&mgr_actor, sub_role, None, PermMask::INSERT),
         Err(ZenonError::AuthFailed(_))
     ));
-    eng.grant_perm(&mgr_actor, sub_role, 7, Some(42), PermMask::INSERT)
+    eng.grant_perm(&mgr_actor, sub_role, Some(42), PermMask::INSERT)
         .unwrap();
 
-    let (sub_uid, _) = eng.create_user(&root, "sub7", "pw", sub_role, 7).unwrap();
+    let (sub_uid, _) = eng.create_user(&mgr_actor, "sub7", "pw", sub_role).unwrap();
     let snap = eng.snapshot();
     let sub_cache = snap.refresh_session(sub_uid).unwrap();
 
@@ -395,13 +374,18 @@ fn binary_persistence_and_tamper() {
 
     let (role_id, user_id, epoch) = {
         let eng = IdentityEngine::new_with_root(secret, Some(path.clone())).unwrap();
-        let root = ActorContext::root();
+        let owner_mask = PermMask::CREATE_ROLE
+            | PermMask::CREATE_USER
+            | PermMask::GRANT_PERM
+            | PermMask::SELECT
+            | PermMask::EXPLAIN;
+        let (_, _, owner) = spawn_ns_owner(&eng, "owner3", "o3", 100, owner_mask, 3);
         let (rid, _) = eng
-            .create_role(&root, "analyst", true, 3, Some(20), PermMask::SELECT)
+            .create_role(&owner, "analyst", Some(20), PermMask::SELECT)
             .unwrap();
-        eng.grant_perm(&root, rid, 3, Some(100), PermMask::EXPLAIN)
+        eng.grant_perm(&owner, rid, Some(100), PermMask::EXPLAIN)
             .unwrap();
-        let (uid, ep) = eng.create_user(&root, "bob", user_pw, rid, 3).unwrap();
+        let (uid, ep) = eng.create_user(&owner, "bob", user_pw, rid).unwrap();
         (rid, uid, ep)
     };
 
@@ -413,7 +397,8 @@ fn binary_persistence_and_tamper() {
     let reloaded = IdentityEngine::new_with_root("ignored", Some(path.clone())).unwrap();
     assert_eq!(reloaded.epoch(), epoch);
     let snap = reloaded.snapshot();
-    let (uid, tid, rid, lvl, mask, scram) = snap.authenticate_user_lookup("bob").unwrap();
+    assert!(snap.authenticate_user_in_ns(0, "bob").is_none());
+    let (uid, tid, rid, lvl, mask, scram) = snap.authenticate_user_in_ns(3, "bob").unwrap();
     assert_eq!(
         (uid, tid, rid, lvl, mask),
         (user_id, 3, role_id, 20, PermMask::SELECT)
@@ -440,25 +425,16 @@ fn epoch_live_revocation() {
     let root = ActorContext::root();
 
     let (rid, _) = eng
-        .create_role(
-            &root,
-            "rw",
-            false,
-            0,
-            Some(10),
-            PermMask::SELECT | PermMask::INSERT,
-        )
+        .create_role(&root, "rw", Some(10), PermMask::SELECT | PermMask::INSERT)
         .unwrap();
-    let (uid, ep0) = eng.create_user(&root, "dave", "pw", rid, 0).unwrap();
+    let (uid, ep0) = eng.create_user(&root, "dave", "pw", rid).unwrap();
 
     let snap0 = eng.snapshot();
     let cache0 = snap0.refresh_session(uid).unwrap();
     assert!(check_base_perm_asm(&cache0, ep0, PermMask::INSERT));
     assert!(check_perm_asm(&cache0, &snap0, PermMask::INSERT, None).is_ok());
 
-    let ep1 = eng
-        .revoke_perm(&root, rid, 0, None, PermMask::INSERT)
-        .unwrap();
+    let ep1 = eng.revoke_perm(&root, rid, None, PermMask::INSERT).unwrap();
     assert!(ep1 > ep0);
     let snap1 = eng.snapshot();
 
@@ -488,10 +464,10 @@ fn cluster_prepare_and_replay() {
 
     let ep_before = leader.epoch();
     let (rid, role_op) = leader
-        .prepare_create_role(&root, "reader", true, 5, Some(15), PermMask::SELECT)
+        .prepare_create_role(&root, "reader", Some(15), PermMask::SELECT)
         .unwrap();
     assert_eq!(leader.epoch(), ep_before);
-    assert!(leader.snapshot().role_slot(rid, 5).is_none());
+    assert!(leader.snapshot().role_slot(rid, 0).is_none());
 
     let ep_l1 = leader.apply_replicated_op(&role_op).unwrap();
     let ep_f1 = follower.apply_replicated_op(&role_op).unwrap();
@@ -500,7 +476,7 @@ fn cluster_prepare_and_replay() {
 
     let user_pw = "ClusterPass_42";
     let (uid, user_op) = leader
-        .prepare_create_user(&root, "carol", user_pw, rid, 5)
+        .prepare_create_user(&root, "carol", user_pw, rid)
         .unwrap();
     assert!(
         !user_op
@@ -513,10 +489,10 @@ fn cluster_prepare_and_replay() {
 
     let f_snap = follower.snapshot();
     let (f_uid, f_tid, f_rid, _, f_mask, f_scram) =
-        f_snap.authenticate_user_lookup("carol").unwrap();
+        f_snap.authenticate_user_in_ns(0, "carol").unwrap();
     assert_eq!(
         (f_uid, f_tid, f_rid, f_mask),
-        (uid, 5, rid, PermMask::SELECT)
+        (uid, 0, rid, PermMask::SELECT)
     );
     assert!(verify_password_direct(user_pw, f_scram));
 
@@ -529,224 +505,100 @@ fn cluster_prepare_and_replay() {
 }
 
 #[test]
-fn bind_user_multi_namespace() {
+fn owner_transfer_moves_role_and_purge() {
     let eng = IdentityEngine::new_with_root("root-pw", None).unwrap();
     let root = ActorContext::root();
 
-    let (alpha_admin, _) = eng
+    let snap0 = eng.snapshot();
+    assert!(snap0.can_access_system(UserId::ROOT_USER_ID));
+    assert!(
+        snap0
+            .resolve_session_for_namespace(UserId::ROOT_USER_ID, 0)
+            .is_ok()
+    );
+    assert!(
+        snap0
+            .resolve_session_for_namespace(UserId::ROOT_USER_ID, 1)
+            .is_err()
+    );
+
+    let (sys_bad_r, _) = eng
         .create_role(
             &root,
-            "alpha_admin",
-            true,
-            2,
-            Some(200),
-            PermMask::SELECT | PermMask::INSERT | PermMask::USER_ADMIN,
-        )
-        .unwrap();
-    let (alpha_ro, _) = eng
-        .create_role(&root, "alpha_ro", true, 2, Some(50), PermMask::SELECT)
-        .unwrap();
-    let (beta_ro, _) = eng
-        .create_role(&root, "beta_ro", true, 3, Some(50), PermMask::SELECT)
-        .unwrap();
-
-    let (alice, ep0) = eng
-        .create_user(&root, "alice", "pw", alpha_admin, 2)
-        .unwrap();
-    let ep1 = eng.bind_user_namespace(&root, alice, 3, beta_ro).unwrap();
-    assert!(ep1 > ep0);
-
-    let snap = eng.snapshot();
-    assert_eq!(
-        snap.list_user_namespaces(alice),
-        vec![(2, alpha_admin), (3, beta_ro)]
-    );
-    assert!(!snap.can_access_system(alice));
-    assert!(snap.can_access_system(UserId::ROOT_USER_ID));
-
-    let c_alpha = snap.resolve_session_for_namespace(alice, 2).unwrap();
-    assert_eq!(c_alpha.tenant_id, 2);
-    assert_eq!(c_alpha.role_id, alpha_admin);
-    assert_eq!(c_alpha.role_level, 200);
-    assert!(c_alpha.base_mask.contains_all(PermMask::INSERT));
-
-    let c_beta = snap.resolve_session_for_namespace(alice, 3).unwrap();
-    assert_eq!(c_beta.tenant_id, 3);
-    assert_eq!(c_beta.role_id, beta_ro);
-    assert_eq!(c_beta.role_level, 50);
-    assert!(!c_beta.base_mask.contains_all(PermMask::INSERT));
-    assert!(matches!(
-        snap.resolve_session_for_namespace(alice, 9),
-        Err(ZenonError::NotFound(_))
-    ));
-
-    let ep2 = eng.bind_user_namespace(&root, alice, 2, alpha_ro).unwrap();
-    assert!(ep2 > ep1);
-    let snap2 = eng.snapshot();
-    assert_eq!(
-        snap2.list_user_namespaces(alice),
-        vec![(2, alpha_ro), (3, beta_ro)]
-    );
-    assert_eq!(
-        snap2
-            .resolve_session_for_namespace(alice, 2)
-            .unwrap()
-            .role_id,
-        alpha_ro
-    );
-
-    let ep3 = eng.unbind_user_namespace(&root, alice, 3).unwrap();
-    assert!(ep3 > ep2);
-    let snap3 = eng.snapshot();
-    assert_eq!(snap3.list_user_namespaces(alice), vec![(2, alpha_ro)]);
-    assert!(matches!(
-        snap3.resolve_session_for_namespace(alice, 3),
-        Err(ZenonError::NotFound(_))
-    ));
-}
-
-#[test]
-fn resolve_session_for_namespace_hierarchy() {
-    let eng = IdentityEngine::new_with_root("root-pw", None).unwrap();
-    let root = ActorContext::root();
-
-    let (sys_mgr, _) = eng
-        .create_role(
-            &root,
-            "sys_mgr",
-            false,
-            0,
+            "sys_bad",
             Some(500),
-            PermMask::SELECT | PermMask::USER_ADMIN,
+            PermMask::SELECT | PermMask::BACKUP_ADMIN,
         )
         .unwrap();
-    let (ns2_admin, _) = eng
-        .create_role(
-            &root,
-            "ns2_admin",
-            true,
-            2,
-            Some(100),
-            PermMask::SELECT | PermMask::USER_ADMIN,
-        )
+    eng.create_user(&root, "bad_owner", "pw", sys_bad_r)
         .unwrap();
-    let (ns2_peer, _) = eng
-        .create_role(&root, "ns2_peer", true, 2, Some(100), PermMask::SELECT)
-        .unwrap();
-    let (ns2_sub, _) = eng
-        .create_role(&root, "ns2_sub", true, 2, Some(50), PermMask::SELECT)
-        .unwrap();
-    let (ns3_sub, _) = eng
-        .create_role(&root, "ns3_sub", true, 3, Some(50), PermMask::SELECT)
-        .unwrap();
-
-    let (sys_u, _) = eng.create_user(&root, "sys_u", "pw", sys_mgr, 0).unwrap();
-    let (admin2_u, _) = eng
-        .create_user(&root, "admin2_u", "pw", ns2_admin, 2)
-        .unwrap();
-    let (peer2_u, _) = eng
-        .create_user(&root, "peer2_u", "pw", ns2_peer, 2)
-        .unwrap();
-    let (sub2_u, _) = eng.create_user(&root, "sub2_u", "pw", ns2_sub, 2).unwrap();
-
-    let snap = eng.snapshot();
-    assert!(snap.can_access_system(sys_u));
-    assert!(snap.resolve_session_for_namespace(sys_u, 0).is_ok());
     assert!(matches!(
-        snap.resolve_session_for_namespace(sys_u, 2),
-        Err(ZenonError::NotFound(_))
+        eng.validate_transfer_namespace_owner(&root, "bad_owner"),
+        Err(ZenonError::AuthFailed(_))
     ));
     assert!(matches!(
-        snap.resolve_session_for_namespace(UserId::ROOT_USER_ID, 2),
+        eng.validate_transfer_namespace_owner(&root, "root"),
+        Err(ZenonError::AuthFailed(_))
+    ));
+
+    let owner_mask = PermMask::SELECT
+        | PermMask::INSERT
+        | PermMask::CREATE_TABLE
+        | PermMask::CREATE_ROLE
+        | PermMask::CREATE_USER
+        | PermMask::RESET_PASSWORD;
+    let (u_a, r_a, actor_a) = spawn_ns_owner(&eng, "owner_a", "ns_owner_a", 500, owner_mask, 2);
+    let (_, _, actor_b) = spawn_ns_owner(&eng, "owner_b", "ns_owner_b", 500, owner_mask, 3);
+
+    let snap1 = eng.snapshot();
+    assert!(snap1.resolve_role_id(0, "ns_owner_a").is_none());
+    assert_eq!(snap1.resolve_role_id(2, "ns_owner_a"), Some(r_a));
+    assert!(!snap1.can_access_system(u_a));
+    assert!(snap1.authenticate_user_in_ns(0, "owner_a").is_none());
+    assert!(snap1.authenticate_user_in_ns(2, "owner_a").is_some());
+    assert!(snap1.resolve_session_for_namespace(u_a, 0).is_err());
+    assert!(snap1.resolve_session_for_namespace(u_a, 3).is_err());
+    let ca = snap1.resolve_session_for_namespace(u_a, 2).unwrap();
+    assert_eq!(
+        (ca.role_id, ca.role_level, ca.base_mask),
+        (r_a, 500, owner_mask)
+    );
+    assert!(matches!(
+        eng.transfer_namespace_owner(&root, "owner_a", 4),
         Err(ZenonError::NotFound(_))
     ));
 
-    let admin2_actor = snap
-        .resolve_session_for_namespace(admin2_u, 2)
-        .unwrap()
-        .to_actor();
-    assert!(matches!(
-        eng.bind_user_namespace(&admin2_actor, sub2_u, 3, ns3_sub),
-        Err(ZenonError::AuthFailed(_))
-    ));
-    assert!(matches!(
-        eng.bind_user_namespace(&admin2_actor, sub2_u, 2, sys_mgr),
-        Err(ZenonError::AuthFailed(_))
-    ));
-    assert!(matches!(
-        eng.bind_user_namespace(&admin2_actor, peer2_u, 2, ns2_sub),
-        Err(ZenonError::AuthFailed(_))
-    ));
-    assert!(matches!(
-        eng.bind_user_namespace(&admin2_actor, sub2_u, 2, ns2_peer),
-        Err(ZenonError::AuthFailed(_))
-    ));
-    assert!(matches!(
-        eng.bind_user_namespace(&root, sub2_u, 2, RoleId::ROOT),
-        Err(ZenonError::AuthFailed(_))
-    ));
-
-    eng.bind_user_namespace(&admin2_actor, sub2_u, 2, ns2_sub)
+    let (app_r2, _) = eng
+        .create_role(&actor_a, "app", Some(100), PermMask::SELECT)
         .unwrap();
-    eng.bind_user_namespace(&root, sys_u, 2, ns2_sub).unwrap();
-    assert_eq!(
-        eng.snapshot()
-            .resolve_session_for_namespace(sys_u, 2)
-            .unwrap()
-            .role_id,
-        ns2_sub
-    );
-}
+    let (app_r3, _) = eng
+        .create_role(&actor_b, "app", Some(100), PermMask::SELECT)
+        .unwrap();
+    let (app_u2, _) = eng.create_user(&actor_a, "app", "pw2", app_r2).unwrap();
+    let (app_u3, _) = eng.create_user(&actor_b, "app", "pw3", app_r3).unwrap();
+    assert_ne!(app_u2, app_u3);
 
-#[test]
-fn zid1_roundtrip_with_bindings() {
-    let path = temp_identity_path("bindings_roundtrip");
-    let secret = "Zid1RootSecret!9";
-
-    let (uid, r_a, r_b) = {
-        let eng = IdentityEngine::new_with_root(secret, Some(path.clone())).unwrap();
-        let root = ActorContext::root();
-        let (ra, _) = eng
-            .create_role(
-                &root,
-                "ra",
-                true,
-                10,
-                Some(80),
-                PermMask::SELECT | PermMask::INSERT,
-            )
-            .unwrap();
-        let (rb, _) = eng
-            .create_role(&root, "rb", true, 11, Some(40), PermMask::SELECT)
-            .unwrap();
-        let (u, _) = eng
-            .create_user(&root, "multi", "user_pw_42", ra, 10)
-            .unwrap();
-        eng.bind_user_namespace(&root, u, 11, rb).unwrap();
-        (u, ra, rb)
-    };
-
-    let raw = std::fs::read(&path).unwrap();
-    assert_eq!(&raw[0..4], &IDENTITY_MAGIC);
-    assert!(!raw.windows(secret.len()).any(|w| w == secret.as_bytes()));
-
-    let reloaded = IdentityEngine::new_with_root("ignored", Some(path.clone())).unwrap();
-    let snap = reloaded.snapshot();
-    assert_eq!(snap.list_user_namespaces(uid), vec![(10, r_a), (11, r_b)]);
-    assert_eq!(
-        snap.resolve_session_for_namespace(uid, 10).unwrap().role_id,
-        r_a
-    );
-    assert_eq!(
-        snap.resolve_session_for_namespace(uid, 11).unwrap().role_id,
-        r_b
-    );
+    eng.reset_password(&actor_a, app_u2, "new_pw2").unwrap();
     assert!(matches!(
-        snap.resolve_session_for_namespace(uid, 0),
+        eng.reset_password(&actor_a, app_u3, "cross_hack"),
         Err(ZenonError::NotFound(_))
     ));
+    assert!(matches!(
+        eng.reset_password(&root, app_u2, "sys_hack"),
+        Err(ZenonError::NotFound(_))
+    ));
+    let snap2 = eng.snapshot();
+    assert!(verify_password_direct(
+        "new_pw2",
+        snap2.authenticate_user_in_ns(2, "app").unwrap().5
+    ));
 
-    let _ = std::fs::remove_file(&path);
+    eng.purge_namespace(2).unwrap();
+    let snap3 = eng.snapshot();
+    assert!(snap3.authenticate_user_in_ns(2, "owner_a").is_none());
+    assert!(snap3.authenticate_user_in_ns(2, "app").is_none());
+    assert!(snap3.role_slot(app_r2, 2).is_none());
+    assert!(snap3.authenticate_user_in_ns(3, "app").is_some());
 }
 
 #[test]

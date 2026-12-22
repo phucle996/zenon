@@ -18,10 +18,9 @@ use crate::sql::ddl_namespace::exec_show_namespaces_for_user;
 use crate::sql::ddl_rbac::{exec_show_roles, exec_show_users};
 use crate::sql::system_views::{exec_system_view_for_user, match_system_view_query};
 
-use super::auth::resolve_ns_id_from_str;
 use super::wire::{
     FrameBufs, WireHeader, col_type_to_wire, convert_wire_params, send_error_resp,
-    send_exec_result, send_ok_ack, send_zenon_error, send_znw1_frame,
+    send_exec_result, send_zenon_error, send_znw1_frame,
 };
 use super::{NativeConn, PreparedNativeStmt};
 
@@ -209,6 +208,26 @@ pub(super) fn dispatch_native_sql(
             return (close, false);
         }
 
+        let is_control_plane_ddl = matches!(
+            stmt,
+            Statement::CreateNamespace(_)
+                | Statement::DropNamespace { .. }
+                | Statement::CloneNamespace { .. }
+                | Statement::CreateBackupProfile { .. }
+                | Statement::DropBackupProfile { .. }
+        );
+        if is_control_plane_ddl && !target_ns.is_system() {
+            let close = send_error_resp(
+                conn,
+                target,
+                *b"42501",
+                403,
+                "control-plane DDL requires system namespace (ns_id = 0)",
+                bufs,
+            );
+            return (close, false);
+        }
+
         if !check_native_stmt_perm(stmt, target_ns, &req_identity, ctx) {
             let close = send_error_resp(conn, target, *b"42501", 403, "permission denied", bufs);
             return (close, false);
@@ -232,7 +251,7 @@ pub(super) fn dispatch_native_sql(
                 return (close, false);
             }
             Statement::ShowNamespaces => {
-                let res = exec_show_namespaces_for_user(req_identity.user_id, ctx);
+                let res = exec_show_namespaces_for_user(target_ns, ctx);
                 let close = match res {
                     Ok(exec) => send_exec_result(conn, target, hdr.flags, &exec, bufs),
                     Err(e) => send_zenon_error(conn, target, &e, bufs),
@@ -267,10 +286,6 @@ pub(super) fn dispatch_native_sql(
                     };
                     return (close, false);
                 }
-            }
-            Statement::UseNamespace { name } => {
-                let close = handle_use_namespace(conn, target, name, bufs, ctx);
-                return (close, false);
             }
             Statement::CreateNamespace(_)
             | Statement::DropNamespace { .. }
@@ -308,9 +323,7 @@ pub(super) fn dispatch_native_sql(
             | Statement::DropUser { .. }
             | Statement::Grant(_)
             | Statement::Revoke(_)
-            | Statement::ResetPassword { .. }
-            | Statement::BindUserNamespace { .. }
-            | Statement::UnbindUserNamespace { .. } => {
+            | Statement::ResetPassword { .. } => {
                 push_to_writer_ring(
                     ctx.to_writer,
                     WriteReq::RbacDdl {
@@ -414,45 +427,6 @@ pub(super) fn dispatch_native_sql(
     (false, true)
 }
 
-fn handle_use_namespace(
-    conn: &mut NativeConn,
-    target: WireHeader,
-    name: &str,
-    bufs: &mut FrameBufs<'_>,
-    ctx: &WorkerCtx<'_>,
-) -> bool {
-    if !conn.active_txs.is_empty() {
-        return send_error_resp(
-            conn,
-            target,
-            *b"25001",
-            400,
-            "cannot switch namespace with open transactions",
-            bufs,
-        );
-    }
-    let rsnap = ctx.read_snapshot.load();
-    let Some(target_ns_id) = resolve_ns_id_from_str(&rsnap, name) else {
-        return send_error_resp(conn, target, *b"42P01", 404, "namespace not found", bufs);
-    };
-    if ctx.cfg.auth.is_identity() {
-        let id_snap = ctx.identity.snapshot_guard();
-        match id_snap.resolve_session_for_namespace(conn.identity.user_id, target_ns_id) {
-            Ok(new_cache) => conn.identity = new_cache,
-            Err(_) => {
-                return send_error_resp(conn, target, *b"42P01", 404, "namespace not found", bufs);
-            }
-        }
-    }
-    conn.ns_id = NamespaceId(target_ns_id);
-    conn.prepared_stmts.clear();
-    let ok_target = WireHeader {
-        ns_id: target_ns_id,
-        ..target
-    };
-    send_ok_ack(conn, ok_target, 0, "USE NAMESPACE", bufs)
-}
-
 fn exec_show_tables_in_ns(target_ns: NamespaceId, ctx: &WorkerCtx<'_>) -> ExecResult {
     let rsnap = ctx.read_snapshot.load();
     let mut entries: Vec<(u32, String, usize, usize)> = rsnap
@@ -501,10 +475,6 @@ fn check_native_stmt_perm(
         return true;
     }
     let id_snap = ctx.identity.snapshot_guard();
-    let is_ns_bind = matches!(
-        stmt,
-        Statement::BindUserNamespace { .. } | Statement::UnbindUserNamespace { .. }
-    );
     let is_backup_profile = matches!(
         stmt,
         Statement::CreateBackupProfile { .. } | Statement::DropBackupProfile { .. }
@@ -513,7 +483,6 @@ fn check_native_stmt_perm(
         stmt,
         Statement::SnapshotNamespace { .. }
             | Statement::RollbackSnapshot { .. }
-            | Statement::CloneNamespace { .. }
             | Statement::DropSnapshot { .. }
     );
     if is_backup_profile {
@@ -523,10 +492,6 @@ fn check_native_stmt_perm(
     }
     if is_snap_ddl {
         return check_base_perm_fast(identity, id_snap.epoch, PermMask::CREATE_TABLE)
-            || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN);
-    }
-    if is_ns_bind {
-        return check_base_perm_fast(identity, id_snap.epoch, PermMask::USER_ADMIN)
             || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN);
     }
     let rsnap = ctx.read_snapshot.load();

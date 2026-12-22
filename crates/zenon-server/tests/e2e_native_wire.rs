@@ -749,18 +749,15 @@ fn znw1_tls_ktls_ns_rbac() {
     root_cli.auth_scram("root_secret").unwrap();
 
     for sql in [
-        "CREATE NAMESPACE ns_alpha",
-        "CREATE NAMESPACE ns_beta",
-        "CREATE NAMESPACE ns_gamma",
-        "USE NAMESPACE ns_alpha",
-        "CREATE TABLE secrets (id BIGINT PRIMARY KEY, body TEXT)",
-        "INSERT INTO secrets (id, body) VALUES (1, 'alpha-only')",
-        "USE NAMESPACE ns_beta",
-        "CREATE TABLE secrets (id BIGINT PRIMARY KEY, body TEXT)",
-        "INSERT INTO secrets (id, body) VALUES (2, 'beta-only')",
-        "USE NAMESPACE ns_gamma",
-        "CREATE TABLE secrets (id BIGINT PRIMARY KEY, body TEXT)",
-        "INSERT INTO secrets (id, body) VALUES (3, 'gamma-secret')",
+        "CREATE ROLE alpha_rw LEVEL 200 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER alice PASSWORD 'alice_pw' ROLE alpha_rw",
+        "CREATE NAMESPACE ns_alpha OWNER alice",
+        "CREATE ROLE beta_rw LEVEL 200 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER beta_owner PASSWORD 'beta_pw' ROLE beta_rw",
+        "CREATE NAMESPACE ns_beta OWNER beta_owner",
+        "CREATE ROLE gamma_rw LEVEL 200 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER gamma_owner PASSWORD 'gamma_pw' ROLE gamma_rw",
+        "CREATE NAMESPACE ns_gamma OWNER gamma_owner",
     ] {
         root_cli.exec_ok(1, 0, 0, sql).unwrap();
     }
@@ -770,20 +767,6 @@ fn znw1_tls_ktls_ns_rbac() {
     let beta_id = ns_list.iter().find(|n| n.name == "ns_beta").unwrap().ns_id;
     let gamma_id = ns_list.iter().find(|n| n.name == "ns_gamma").unwrap().ns_id;
 
-    for sql in [
-        "USE NAMESPACE system".into(),
-        format!(
-            "CREATE NAMESPACE {alpha_id} ROLE alpha_rw LEVEL 200 WITH PERMISSIONS SELECT, INSERT"
-        ),
-        format!("CREATE NAMESPACE {beta_id} ROLE beta_ro LEVEL 50 WITH PERMISSIONS SELECT"),
-        "CREATE GLOBAL ROLE sys_auditor LEVEL 100 WITH PERMISSIONS SELECT".into(),
-        format!("CREATE USER alice PASSWORD 'alice_pw' ROLE NAMESPACE {alpha_id} alpha_rw"),
-        "GRANT NAMESPACE ns_beta ROLE beta_ro TO USER alice".into(),
-        "GRANT NAMESPACE system ROLE sys_auditor TO USER alice".into(),
-    ] {
-        root_cli.exec_ok(2, 0, 0, &sql).unwrap();
-    }
-
     let (mut alice_alpha, alpn_a, _) = NativeClient::connect_tls(native_addr, &alice_cli_tls);
     assert_eq!(alpn_a.as_deref(), Some(ALPN_ZENON_NATIVE));
     let a_hello = alice_alpha.hello("alice", "ns_alpha").unwrap();
@@ -792,6 +775,23 @@ fn znw1_tls_ktls_ns_rbac() {
     alice_alpha.auth_scram("alice_pw").unwrap();
     let init_id_epoch = a_hello.identity_epoch;
 
+    alice_alpha
+        .exec_ok(
+            5,
+            alpha_id,
+            0,
+            "CREATE TABLE secrets (id BIGINT PRIMARY KEY, body TEXT)",
+        )
+        .unwrap();
+    alice_alpha
+        .exec_ok(
+            6,
+            alpha_id,
+            0,
+            "INSERT INTO secrets (id, body) VALUES (1, 'alpha-only')",
+        )
+        .unwrap();
+
     let alpha_res = alice_alpha
         .query_rows(10, alpha_id, 0, "SELECT id, body FROM secrets")
         .unwrap();
@@ -799,24 +799,24 @@ fn znw1_tls_ktls_ns_rbac() {
     assert_eq!(alpha_res.rows.len(), 1);
     assert_eq!(alpha_res.rows[0][1], WireValue::Text("alpha-only".into()));
 
-    let beta_via_hdr = alice_alpha
+    let beta_hdr_err = alice_alpha
         .query_rows(11, beta_id, 0, "SELECT id, body FROM secrets")
-        .unwrap();
-    assert_eq!(beta_via_hdr.rows.len(), 1);
-    assert_eq!(beta_via_hdr.rows[0][1], WireValue::Text("beta-only".into()));
+        .err()
+        .expect("cross-namespace frame to ns_beta must be forbidden");
+    assert_eq!(&beta_hdr_err.sqlstate, b"42501");
 
     let gamma_hdr_err = alice_alpha
         .query_rows(12, gamma_id, 0, "SELECT id, body FROM secrets")
         .err()
-        .expect("unbound ns_gamma must be rejected on multiplexed frame");
-    assert_eq!(&gamma_hdr_err.sqlstate, b"28P01");
+        .expect("cross-namespace frame to ns_gamma must be forbidden");
+    assert_eq!(&gamma_hdr_err.sqlstate, b"42501");
 
     let (mut alice_gamma, _, _) = NativeClient::connect_tls(native_addr, &alice_cli_tls);
     let g_hello = alice_gamma.hello("alice", "ns_gamma").unwrap();
     assert_eq!(g_hello.auth_required, AUTH_REQUIRED_SCRAM);
     let g_err = alice_gamma
         .auth_scram("alice_pw")
-        .expect_err("alice must be rejected on unbound ns_gamma even when bound to system");
+        .expect_err("alice must be rejected on unbound ns_gamma");
     assert!(
         &g_err.sqlstate == b"28P01" || &g_err.sqlstate == b"42P01",
         "unexpected sqlstate {:?}",
@@ -828,7 +828,7 @@ fn znw1_tls_ktls_ns_rbac() {
             20,
             0,
             0,
-            "CREATE GLOBAL ROLE hint_bump_role LEVEL 10 WITH PERMISSIONS SELECT",
+            "CREATE ROLE hint_bump_role LEVEL 10 WITH PERMISSIONS SELECT",
         )
         .unwrap();
 

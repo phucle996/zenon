@@ -244,13 +244,6 @@ impl ZenonPool {
         res
     }
 
-    pub fn query_in_ns(&self, ns_id: u32, sql: &str) -> Result<QueryResult> {
-        let mut conn = self.acquire()?;
-        let res = conn.query_in_ns(ns_id, sql);
-        self.release(conn);
-        res
-    }
-
     pub(crate) fn is_stale_stmt_error(err: &ZenonError) -> bool {
         match err {
             ZenonError::NotFound(msg) | ZenonError::WireProtocol(msg) => {

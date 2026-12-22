@@ -8,6 +8,7 @@ use zenon_backup::{
     verify_backup,
 };
 use zenon_core::{CoreClock, NamespaceId, Result, ZenonError};
+use zenon_identity::ActorContext;
 use zenon_storage::{NamespaceQuota, decode_registry_bin, namespace_dir};
 use zenon_transport::CtlStatus;
 
@@ -47,6 +48,8 @@ struct RestoreNamespaceCtlReq {
     namespace: String,
     #[serde(default)]
     base_archive: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
 }
 
 fn next_backup_id() -> u64 {
@@ -514,6 +517,13 @@ pub(super) fn handle_uds_restore_namespace(
             false,
         );
     };
+    if let Some(owner) = req.owner.as_deref()
+        && let Err(e) = ctl
+            .identity
+            .validate_transfer_namespace_owner(&ActorContext::root(), owner)
+    {
+        return map_zenon_err_to_ctl(e);
+    }
 
     let target = TargetBackend::from_kind(&profile.target, ctl.cores);
     let stage_id = next_backup_id();
@@ -621,6 +631,15 @@ pub(super) fn handle_uds_restore_namespace(
 
     match mount_res {
         Ok(Ok(mounted_ns_id)) => {
+            if let Some(owner) = req.owner.as_deref()
+                && let Err(e) = ctl.identity.transfer_namespace_owner(
+                    &ActorContext::root(),
+                    owner,
+                    mounted_ns_id.0,
+                )
+            {
+                return map_zenon_err_to_ctl(e);
+            }
             let body = serde_json::json!({
                 "archive_name": report.archive_name,
                 "namespace": resolved_name,

@@ -3,8 +3,7 @@ use zenon_core::{Result, ZenonError};
 use crate::auth::ScramCredentialRecord;
 use crate::types::{ActorContext, PermMask, RoleId, SessionIdentityCache, UserId};
 
-use super::users::resolve_ns_binding_binary_search_asm;
-use super::{IdentitySnapshot, normalize_role_tenant};
+use super::IdentitySnapshot;
 
 #[inline(always)]
 pub const fn check_base_perm_fast(
@@ -37,13 +36,11 @@ pub fn check_perm_fast(
     if cache.base_mask.contains_all(required) {
         return Ok(());
     }
-    if let Some(tid) = table_id {
-        let lookup_tenant = normalize_role_tenant(cache.role_id, cache.tenant_id);
-        if let Some(tmask) = snap.table_mask(cache.role_id, lookup_tenant, tid)
-            && (cache.base_mask | tmask).contains_all(required)
-        {
-            return Ok(());
-        }
+    if let Some(tid) = table_id
+        && let Some(tmask) = snap.table_mask(cache.role_id, cache.tenant_id, tid)
+        && (cache.base_mask | tmask).contains_all(required)
+    {
+        return Ok(());
     }
     Err(ZenonError::AuthFailed("permission denied".into()))
 }
@@ -63,9 +60,8 @@ impl IdentitySnapshot {
         let user = self
             .user_slot(user_id)
             .ok_or_else(|| ZenonError::AuthFailed("user session revoked".into()))?;
-        let role_tenant = normalize_role_tenant(user.role_id, user.tenant_id);
         let role = self
-            .role_slot(user.role_id, role_tenant)
+            .role_slot(user.role_id, user.tenant_id)
             .ok_or_else(|| ZenonError::AuthFailed("role revoked".into()))?;
         Ok(SessionIdentityCache {
             user_id: user.user_id,
@@ -83,14 +79,14 @@ impl IdentitySnapshot {
         user_id: UserId,
         ns_id: u32,
     ) -> Result<SessionIdentityCache> {
-        if self.user_slot(user_id).is_none() {
-            return Err(ZenonError::AuthFailed("user session revoked".into()));
+        let user = self
+            .user_slot(user_id)
+            .ok_or_else(|| ZenonError::AuthFailed("user session revoked".into()))?;
+        if user.tenant_id != ns_id {
+            return Err(ZenonError::AuthFailed("namespace binding revoked".into()));
         }
-        let role_id = resolve_ns_binding_binary_search_asm(&self.ns_bindings, user_id, ns_id)
-            .ok_or_else(|| ZenonError::AuthFailed("namespace binding revoked".into()))?;
-        let role_tenant = normalize_role_tenant(role_id, ns_id);
         let role = self
-            .role_slot(role_id, role_tenant)
+            .role_slot(user.role_id, ns_id)
             .ok_or_else(|| ZenonError::AuthFailed("role revoked".into()))?;
         Ok(SessionIdentityCache {
             user_id,
@@ -103,14 +99,17 @@ impl IdentitySnapshot {
         })
     }
 
-    pub fn authenticate_user_lookup(
+    pub fn authenticate_user_in_ns(
         &self,
+        ns_id: u32,
         username: &str,
     ) -> Option<(UserId, u32, RoleId, u16, PermMask, &ScramCredentialRecord)> {
-        let &user_id = self.username_to_id.get(username)?;
+        let &user_id = self.username_to_id.get(&(ns_id, username.to_owned()))?;
         let user = self.user_slot(user_id)?;
-        let role_tenant = normalize_role_tenant(user.role_id, user.tenant_id);
-        let role = self.role_slot(user.role_id, role_tenant)?;
+        if user.tenant_id != ns_id {
+            return None;
+        }
+        let role = self.role_slot(user.role_id, ns_id)?;
         Some((
             user.user_id,
             user.tenant_id,
@@ -125,12 +124,13 @@ impl IdentitySnapshot {
         let user = self
             .user_slot(actor.user_id)
             .ok_or_else(|| ZenonError::AuthFailed("actor user inactive".into()))?;
-        let role_id =
-            resolve_ns_binding_binary_search_asm(&self.ns_bindings, user.user_id, actor.tenant_id)
-                .ok_or_else(|| ZenonError::AuthFailed("actor namespace binding inactive".into()))?;
-        let role_tenant = normalize_role_tenant(role_id, actor.tenant_id);
+        if user.tenant_id != actor.tenant_id {
+            return Err(ZenonError::AuthFailed(
+                "actor namespace binding inactive".into(),
+            ));
+        }
         let role = self
-            .role_slot(role_id, role_tenant)
+            .role_slot(user.role_id, actor.tenant_id)
             .ok_or_else(|| ZenonError::AuthFailed("actor role inactive".into()))?;
         Ok(ActorContext {
             user_id: user.user_id,

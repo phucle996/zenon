@@ -54,18 +54,6 @@ pub enum Statement {
     DescribeTable {
         name: String,
     },
-    UseNamespace {
-        name: String,
-    },
-    BindUserNamespace {
-        ns_name: String,
-        role_name: String,
-        username: String,
-    },
-    UnbindUserNamespace {
-        ns_name: String,
-        username: String,
-    },
     SnapshotNamespace {
         ns_name: String,
         snap_name: String,
@@ -81,6 +69,7 @@ pub enum Statement {
         src_ns: String,
         snap_name: String,
         dst_ns: String,
+        owner: Option<String>,
     },
     DropSnapshot {
         ns_name: String,
@@ -197,6 +186,7 @@ pub struct CopyStmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateNamespaceStmt {
     pub name: String,
+    pub owner: Option<String>,
     pub ns_id: Option<u32>,
     pub max_ram_mb: Option<u64>,
     pub max_disk_mb: Option<u64>,
@@ -206,8 +196,6 @@ pub struct CreateNamespaceStmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRoleStmt {
     pub name: String,
-    pub is_tenant: bool,
-    pub tenant_id: Option<u32>,
     pub level: Option<u16>,
     pub perms: Vec<String>,
 }
@@ -215,8 +203,6 @@ pub struct CreateRoleStmt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropRoleStmt {
     pub name: String,
-    pub is_tenant: bool,
-    pub tenant_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,8 +210,6 @@ pub struct CreateUserStmt {
     pub username: String,
     pub password: String,
     pub role_name: String,
-    pub is_tenant: bool,
-    pub tenant_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,8 +217,6 @@ pub struct GrantRevokeStmt {
     pub perms: Vec<String>,
     pub table: Option<String>,
     pub role_name: String,
-    pub is_tenant: bool,
-    pub tenant_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

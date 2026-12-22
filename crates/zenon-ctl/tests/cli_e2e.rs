@@ -249,7 +249,26 @@ fn zenonctl_connect_sql_and_stream() {
     };
     let srv = zenon_server::ZenonServer::start(cfg).unwrap();
 
-    let uri = format!("zenon://root:ctl_root_pw@{addr}/default");
+    let sys_uri = format!("zenon://root:ctl_root_pw@{addr}/system");
+    let owner_perms =
+        "SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE, DROP_TABLE, WATCH, LISTEN, NOTIFY";
+    for sql in [
+        format!("CREATE ROLE demo_owner_role LEVEL 500 WITH PERMISSIONS {owner_perms}"),
+        "CREATE USER demo_owner PASSWORD 'demo_pw' ROLE demo_owner_role".into(),
+        "CREATE NAMESPACE demo OWNER demo_owner".into(),
+    ] {
+        let out = Command::new(zenonctl_bin())
+            .args(["connect", &sys_uri, "-c", &sql])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "seed '{sql}' stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let uri = format!("zenon://demo_owner:demo_pw@{addr}/demo");
     let oneshot = Command::new(zenonctl_bin())
         .args([
             "connect",
@@ -266,7 +285,7 @@ fn zenonctl_connect_sql_and_stream() {
     );
 
     let mut shell = Command::new(zenonctl_bin())
-        .args(["connect", &uri])
+        .args(["connect", &sys_uri])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -276,7 +295,8 @@ fn zenonctl_connect_sql_and_stream() {
         let mut stdin = shell.stdin.take().unwrap();
         stdin
             .write_all(
-                b"INSERT INTO items VALUES (1, 'alpha');\n\
+                b"/c demo demo_owner demo_pw\n\
+                  INSERT INTO items VALUES (1, 'alpha');\n\
                   /dt\n\
                   /d items\n\
                   SELECT id, name FROM items;\n\

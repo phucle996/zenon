@@ -995,48 +995,32 @@ fn validate_authed_request(
     }
 
     let enforce = ctx.cfg.auth.is_identity();
-    if hdr.ns_id == 0 || hdr.ns_id == conn.ns_id.0 {
-        if enforce {
-            let id_snap = ctx.identity.snapshot_guard();
-            if conn.identity.cached_epoch != id_snap.epoch {
-                match id_snap.refresh_session_for_namespace(conn.identity.user_id, conn.ns_id.0) {
-                    Ok(refreshed) => conn.identity = refreshed,
-                    Err(_) => {
-                        ctx.forward_pool
-                            .on_identity_epoch_change(id_snap.epoch, Some(conn.ns_id.0));
-                        conn.closing = true;
-                        let close =
-                            send_error_resp(conn, target, *b"28P01", 401, "session revoked", bufs);
-                        return Err(close);
-                    }
-                }
-            }
-        }
-        return Ok((conn.ns_id, conn.identity));
-    }
-
-    let rsnap = ctx.read_snapshot.load();
-    if !rsnap.namespaces.iter().any(|n| n.ns_id == hdr.ns_id) {
-        let close = send_error_resp(conn, target, *b"42P01", 404, "namespace not found", bufs);
+    if hdr.ns_id != 0 && hdr.ns_id != conn.ns_id.0 {
+        let close = send_error_resp(
+            conn,
+            target,
+            *b"42501",
+            403,
+            "cross-namespace frame forbidden; reconnect to target namespace",
+            bufs,
+        );
         return Err(close);
     }
     if enforce {
         let id_snap = ctx.identity.snapshot_guard();
-        match id_snap.resolve_session_for_namespace(conn.identity.user_id, hdr.ns_id) {
-            Ok(ns_cache) => Ok((NamespaceId(hdr.ns_id), ns_cache)),
-            Err(_) => {
-                let close = send_error_resp(
-                    conn,
-                    target,
-                    *b"28P01",
-                    401,
-                    "namespace access denied",
-                    bufs,
-                );
-                Err(close)
+        if conn.identity.cached_epoch != id_snap.epoch {
+            match id_snap.refresh_session_for_namespace(conn.identity.user_id, conn.ns_id.0) {
+                Ok(refreshed) => conn.identity = refreshed,
+                Err(_) => {
+                    ctx.forward_pool
+                        .on_identity_epoch_change(id_snap.epoch, Some(conn.ns_id.0));
+                    conn.closing = true;
+                    let close =
+                        send_error_resp(conn, target, *b"28P01", 401, "session revoked", bufs);
+                    return Err(close);
+                }
             }
         }
-    } else {
-        Ok((NamespaceId(hdr.ns_id), conn.identity))
     }
+    Ok((conn.ns_id, conn.identity))
 }

@@ -2,9 +2,6 @@ use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
 use zenon_core::{NamespaceId, Result, ZenonError};
 
-pub const NS_SCOPE_BIT: u16 = 0x8000;
-pub const TENANT_SCOPE_BIT: u16 = NS_SCOPE_BIT;
-pub const INDEX_MASK: u16 = 0x7FFF;
 pub const ROOT_ROLE_ID: RoleId = RoleId(0);
 pub const ROOT_LEVEL: u16 = u16::MAX;
 pub const ROOT_USER_ID: UserId = UserId(0);
@@ -14,58 +11,14 @@ pub const ROOT_USER_ID: UserId = UserId(0);
 pub struct RoleId(pub u16);
 
 impl RoleId {
-    pub const NS_SCOPE_BIT: u16 = NS_SCOPE_BIT;
-    pub const TENANT_SCOPE_BIT: u16 = TENANT_SCOPE_BIT;
-    pub const INDEX_MASK: u16 = INDEX_MASK;
     pub const ROOT: Self = ROOT_ROLE_ID;
     pub const ROOT_ROLE_ID: Self = ROOT_ROLE_ID;
     pub const ROOT_LEVEL: u16 = ROOT_LEVEL;
 
     #[inline(always)]
-    pub const fn new_global(idx: u16) -> Option<Self> {
-        if idx > Self::INDEX_MASK {
-            return None;
-        }
-        Some(Self(idx))
-    }
-
-    #[inline(always)]
-    pub const fn new_namespaced(idx: u16) -> Option<Self> {
-        if idx > Self::INDEX_MASK {
-            return None;
-        }
-        Some(Self(idx | Self::NS_SCOPE_BIT))
-    }
-
-    #[inline(always)]
-    pub const fn new_tenant(idx: u16) -> Option<Self> {
-        Self::new_namespaced(idx)
-    }
-
-    #[inline(always)]
-    pub const fn is_ns_scoped(self) -> bool {
-        (self.0 & Self::NS_SCOPE_BIT) != 0
-    }
-
-    #[inline(always)]
-    pub const fn is_tenant(self) -> bool {
-        self.is_ns_scoped()
-    }
-
-    #[inline(always)]
-    pub const fn is_global(self) -> bool {
-        (self.0 & Self::NS_SCOPE_BIT) == 0
-    }
-
-    #[inline(always)]
     pub const fn slot_index(self) -> usize {
-        (self.0 & Self::INDEX_MASK) as usize
+        self.0 as usize
     }
-}
-
-#[inline(never)]
-pub fn role_id_is_ns_scoped_asm(role: RoleId) -> bool {
-    role.is_ns_scoped()
 }
 
 #[repr(transparent)]
@@ -74,13 +27,6 @@ pub struct UserId(pub u32);
 
 impl UserId {
     pub const ROOT_USER_ID: Self = ROOT_USER_ID;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserNsBinding {
-    pub user_id: UserId,
-    pub ns_id: u32,
-    pub role_id: RoleId,
 }
 
 #[repr(transparent)]
@@ -134,6 +80,18 @@ impl PermMask {
     pub const MAINTENANCE: Self = Self(1 << 53);
     pub const PEER_REPLICATE: Self = Self(1 << 54);
     pub const SYSTEM_ADMIN: Self = Self(1 << 55);
+
+    pub const SYSTEM_ONLY: Self = Self(
+        Self::BACKUP_ADMIN.0
+            | Self::VIEW_TOPOLOGY.0
+            | Self::TRANSFER_LEADER.0
+            | Self::MANAGE_REPLICAS.0
+            | Self::MANAGE_QUOTA.0
+            | Self::SEAL_TABLET.0
+            | Self::MAINTENANCE.0
+            | Self::PEER_REPLICATE.0
+            | Self::SYSTEM_ADMIN.0,
+    );
 
     #[inline(always)]
     pub const fn contains_all(self, req: Self) -> bool {

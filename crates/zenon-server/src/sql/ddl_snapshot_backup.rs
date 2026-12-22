@@ -5,7 +5,7 @@ use zenon_backup::{
     DEFAULT_CHUNK_SIZE_BYTES,
 };
 use zenon_core::{ColType, CoreClock, NamespaceId, Result, StorageEnv, Value, ZenonError};
-use zenon_identity::{ActorContext, IdentityEngine, PermMask, RoleId, UserId};
+use zenon_identity::{ActorContext, IdentityEngine, PermMask};
 use zenon_planner::{OutputCol, Statement};
 use zenon_storage::SYSTEM_NS_ID;
 use zenon_worker::ExecResult;
@@ -154,13 +154,13 @@ fn check_backup_profile_admin(
     session_ns: NamespaceId,
     actor: &ActorContext,
 ) -> Result<()> {
-    if !auth_is_identity {
-        return Ok(());
-    }
     if !session_ns.is_system() {
         return Err(ZenonError::AuthFailed(
-            "backup profiles require system namespace".into(),
+            "backup profiles require system namespace (ns_id = 0)".into(),
         ));
+    }
+    if !auth_is_identity {
+        return Ok(());
     }
     let id_snap = identity.snapshot_guard();
     let sys_cache = id_snap
@@ -282,27 +282,32 @@ pub(crate) fn exec_snapshot_backup_ddl<E: StorageEnv>(
             src_ns,
             snap_name,
             dst_ns,
+            owner,
         } => {
+            if !session_ns.is_system() {
+                return Err(ZenonError::AuthFailed(
+                    "CLONE NAMESPACE requires system namespace (ns_id = 0)".into(),
+                ));
+            }
             let src_ns_id = engine
                 .namespace_id_by_name(src_ns)
                 .ok_or_else(|| ZenonError::NotFound(format!("namespace '{src_ns}' not found")))?;
-            check_snapshot_ns_access(
-                identity,
-                auth_is_identity,
-                session_ns,
-                actor,
-                src_ns_id,
-                true,
-            )?;
+            let owner_name = if auth_is_identity {
+                let name = owner.as_deref().ok_or_else(|| {
+                    ZenonError::InvalidSql(
+                        "CLONE NAMESPACE requires OWNER <user> in identity mode".into(),
+                    )
+                })?;
+                identity.validate_transfer_namespace_owner(actor, name)?;
+                Some(name)
+            } else {
+                None
+            };
             let dst_ns_id =
                 engine.clone_namespace_snapshot(NamespaceId(src_ns_id), snap_name, dst_ns)?;
-            if auth_is_identity {
-                let bind_role = if actor.user_id == UserId::ROOT_USER_ID {
-                    RoleId::ROOT
-                } else {
-                    actor.role_id
-                };
-                let ep = identity.bind_namespace_creator(actor.user_id, dst_ns_id.0, bind_role)?;
+            if let Some(name) = owner_name {
+                let ep = identity.transfer_namespace_owner(actor, name, dst_ns_id.0)?;
+                pool.on_identity_epoch_change(ep, Some(0));
                 pool.on_identity_epoch_change(ep, Some(dst_ns_id.0));
             }
             Ok((rbac_ok_result("CLONE NAMESPACE"), true))

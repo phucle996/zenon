@@ -98,7 +98,6 @@ impl PoolableResource for PoolConn {
 struct TrackedRole {
     role_id: RoleId,
     tenant_id: u32,
-    is_tenant: bool,
     level: u16,
     active: bool,
 }
@@ -112,6 +111,20 @@ struct TrackedUser {
     password: String,
 }
 
+fn pick_target_role(roles: &[TrackedRole], actor: &ActorContext, rng: &mut SimRng) -> TrackedRole {
+    if rng.range(100) < 70 {
+        let sub_ns: Vec<TrackedRole> = roles
+            .iter()
+            .copied()
+            .filter(|r| r.active && r.tenant_id == actor.tenant_id && r.level < actor.role_level)
+            .collect();
+        if !sub_ns.is_empty() {
+            return sub_ns[rng.range(sub_ns.len())];
+        }
+    }
+    roles[rng.range(roles.len())]
+}
+
 fn rand_perm_mask(rng: &mut SimRng) -> PermMask {
     let mut mask = PermMask::NONE;
     let count = 1 + rng.range(6);
@@ -122,16 +135,7 @@ fn rand_perm_mask(rng: &mut SimRng) -> PermMask {
 }
 
 fn expected_visible(actor: &ActorContext, target: &TrackedRole) -> bool {
-    if !target.active {
-        return false;
-    }
-    if target.level >= actor.role_level {
-        return false;
-    }
-    if actor.role_id.is_global() {
-        return true;
-    }
-    target.is_tenant && target.tenant_id == actor.tenant_id
+    target.active && target.tenant_id == actor.tenant_id && target.level < actor.role_level
 }
 
 fn assert_root_indestructible(eng: &IdentityEngine, actors: &[ActorContext]) {
@@ -140,7 +144,6 @@ fn assert_root_indestructible(eng: &IdentityEngine, actors: &[ActorContext]) {
     assert_eq!(root_role.role_level, ROOT_LEVEL);
     assert_eq!(root_role.base_mask, PermMask::ALL);
     assert_eq!(root_role.tenant_id, 0);
-    assert!(root_role.role_id.is_global());
 
     let root_user = snap.user_slot(ROOT_USER_ID).expect("root user active");
     assert_eq!(root_user.role_id, ROOT_ROLE_ID);
@@ -148,7 +151,7 @@ fn assert_root_indestructible(eng: &IdentityEngine, actors: &[ActorContext]) {
 
     let mut checked_non_root_reset = false;
     for actor in actors {
-        let is_root = actor.role_id == ROOT_ROLE_ID;
+        let is_root = actor.tenant_id == 0 && actor.role_id == ROOT_ROLE_ID;
         let expected_err = |r: Result<u64, ZenonError>| {
             if is_root {
                 assert!(matches!(r, Err(ZenonError::AuthFailed(_))));
@@ -156,11 +159,11 @@ fn assert_root_indestructible(eng: &IdentityEngine, actors: &[ActorContext]) {
                 assert!(matches!(r, Err(ZenonError::NotFound(_))));
             }
         };
-        if actor.base_mask.contains_all(PermMask::DROP_ROLE) {
-            expected_err(eng.drop_role(actor, ROOT_ROLE_ID, 0));
+        if actor.tenant_id == 0 && actor.base_mask.contains_all(PermMask::DROP_ROLE) {
+            expected_err(eng.drop_role(actor, ROOT_ROLE_ID));
         }
-        if actor.base_mask.contains_all(PermMask::REVOKE_PERM) {
-            expected_err(eng.revoke_perm(actor, ROOT_ROLE_ID, 0, None, PermMask::SELECT));
+        if actor.tenant_id == 0 && actor.base_mask.contains_all(PermMask::REVOKE_PERM) {
+            expected_err(eng.revoke_perm(actor, ROOT_ROLE_ID, None, PermMask::SELECT));
         }
         if actor.base_mask.contains_all(PermMask::DROP_USER) {
             expected_err(eng.drop_user(actor, ROOT_USER_ID));
@@ -175,14 +178,7 @@ fn assert_root_indestructible(eng: &IdentityEngine, actors: &[ActorContext]) {
         }
         if actor.base_mask.contains_all(PermMask::CREATE_ROLE) {
             assert!(matches!(
-                eng.create_role(
-                    actor,
-                    "clone_root_attempt",
-                    false,
-                    0,
-                    Some(ROOT_LEVEL),
-                    PermMask::ALL
-                ),
+                eng.create_role(actor, "clone_root_attempt", Some(ROOT_LEVEL), PermMask::ALL),
                 Err(ZenonError::AuthFailed(_))
             ));
         }
@@ -209,7 +205,7 @@ fn assert_visibility_invariants(
     for u in users.iter().filter(|u| u.active) {
         let cache = snap.refresh_session(u.user_id).unwrap();
         let actor = cache.to_actor();
-        if actor.role_id != ROOT_ROLE_ID {
+        if !(actor.tenant_id == 0 && actor.role_id == ROOT_ROLE_ID) {
             assert!(actor.role_level < ROOT_LEVEL);
         }
         active_actors.push(actor);
@@ -223,11 +219,7 @@ fn assert_visibility_invariants(
             .collect();
 
         for target in roles {
-            let norm_t = if target.is_tenant {
-                target.tenant_id
-            } else {
-                0
-            };
+            let norm_t = target.tenant_id;
             let should_see = expected_visible(actor, target);
             assert_eq!(
                 listed_role_set.contains(&(norm_t, target.role_id)),
@@ -243,15 +235,8 @@ fn assert_visibility_invariants(
             }
             if target.active && target.level == actor.role_level {
                 assert!(!should_see);
-                assert!(matches!(
-                    eng.get_visible_role(actor, target.role_id, norm_t),
-                    Err(ZenonError::NotFound(_))
-                ));
             }
-            if target.active
-                && actor.role_id.is_tenant()
-                && (!target.is_tenant || target.tenant_id != actor.tenant_id)
-            {
+            if target.active && target.tenant_id != actor.tenant_id {
                 assert!(!should_see);
             }
         }
@@ -261,10 +246,7 @@ fn assert_visibility_invariants(
         for target_u in users {
             let target_role = roles
                 .iter()
-                .find(|r| {
-                    r.role_id == target_u.role_id
-                        && (!r.is_tenant || r.tenant_id == target_u.tenant_id)
-                })
+                .find(|r| r.role_id == target_u.role_id && r.tenant_id == target_u.tenant_id)
                 .unwrap();
             let should_see = target_u.active && expected_visible(actor, target_role);
             assert_eq!(listed_user_set.contains(&target_u.user_id), should_see);
@@ -278,7 +260,7 @@ fn assert_visibility_invariants(
     }
 
     for r in roles.iter().filter(|r| r.active) {
-        if r.role_id != ROOT_ROLE_ID {
+        if !(r.tenant_id == 0 && r.role_id == ROOT_ROLE_ID) {
             assert!(r.level < ROOT_LEVEL);
         }
     }
@@ -351,7 +333,6 @@ fn identity_rbac_dst() {
         let mut roles = vec![TrackedRole {
             role_id: ROOT_ROLE_ID,
             tenant_id: 0,
-            is_tenant: false,
             level: ROOT_LEVEL,
             active: true,
         }];
@@ -362,11 +343,59 @@ fn identity_rbac_dst() {
             active: true,
             password: secrets[0].clone(),
         }];
+        let root_actor = ActorContext::root();
+        let ns_owner_mask = PermMask::CREATE_ROLE
+            | PermMask::DROP_ROLE
+            | PermMask::CREATE_USER
+            | PermMask::DROP_USER
+            | PermMask::GRANT_PERM
+            | PermMask::REVOKE_PERM
+            | PermMask::RESET_PASSWORD
+            | PermMask::SELECT
+            | PermMask::INSERT
+            | PermMask::UPDATE
+            | PermMask::DELETE;
+        for ns in 1..=2u32 {
+            let owner_pw = format!("OwnerPass_s{seed}_ns{ns}!");
+            let (tmp_r, _) = eng
+                .create_role(
+                    &root_actor,
+                    &format!("owner_r_{ns}"),
+                    Some(500),
+                    ns_owner_mask,
+                )
+                .unwrap();
+            let (owner_u, _) = eng
+                .create_user(&root_actor, &format!("owner_{ns}"), &owner_pw, tmp_r)
+                .unwrap();
+            eng.transfer_namespace_owner(&root_actor, &format!("owner_{ns}"), ns)
+                .unwrap();
+            let owner_cache = eng
+                .snapshot()
+                .resolve_session_for_namespace(owner_u, ns)
+                .unwrap();
+            secrets.push(owner_pw.clone());
+            roles.push(TrackedRole {
+                role_id: owner_cache.role_id,
+                tenant_id: ns,
+                level: owner_cache.role_level,
+                active: true,
+            });
+            users.push(TrackedUser {
+                user_id: owner_u,
+                tenant_id: ns,
+                role_id: owner_cache.role_id,
+                active: true,
+                password: owner_pw,
+            });
+        }
         let mut cached_sessions: BTreeMap<UserId, SessionIdentityCache> = BTreeMap::new();
-        cached_sessions.insert(
-            ROOT_USER_ID,
-            eng.snapshot().refresh_session(ROOT_USER_ID).unwrap(),
-        );
+        for u in &users {
+            cached_sessions.insert(
+                u.user_id,
+                eng.snapshot().refresh_session(u.user_id).unwrap(),
+            );
+        }
 
         let mut seq = 0u32;
         let steps = 14 + rng.range(8);
@@ -392,20 +421,6 @@ fn identity_rbac_dst() {
             let mut mutated_scope: Option<Option<u32>> = None;
 
             if op_kind < 30 {
-                let is_tenant = if actor.role_id.is_tenant() {
-                    rng.range(100) < 80
-                } else {
-                    rng.range(100) < 60
-                };
-                let tenant_id = if is_tenant {
-                    if actor.role_id.is_tenant() && rng.range(100) < 80 {
-                        actor.tenant_id
-                    } else {
-                        1 + rng.range(3) as u32
-                    }
-                } else {
-                    0
-                };
                 let req_level = match rng.range(5) {
                     0 => None,
                     1 => Some(actor.role_level),
@@ -420,102 +435,76 @@ fn identity_rbac_dst() {
                 };
                 let name = format!("r_{seed}_{seq}");
 
-                let res =
-                    eng.create_role(&actor, &name, is_tenant, tenant_id, req_level, want_mask);
+                let res = eng.create_role(&actor, &name, req_level, want_mask);
                 let rank_ok =
                     actor.role_level > 0 && req_level.is_none_or(|lvl| lvl < actor.role_level);
-                let scope_ok =
-                    !actor.role_id.is_tenant() || (is_tenant && tenant_id == actor.tenant_id);
                 let mask_ok = want_mask.is_subset_of(actor.base_mask);
                 let perm_ok = actor.base_mask.contains_all(PermMask::CREATE_ROLE);
 
                 match res {
                     Ok((rid, new_ep)) => {
-                        assert!(perm_ok && rank_ok && scope_ok && mask_ok);
+                        assert!(perm_ok && rank_ok && mask_ok);
                         assert_eq!(new_ep, epoch_before + 1);
                         let new_snap = eng.snapshot();
-                        let norm_t = if is_tenant { tenant_id } else { 0 };
-                        let slot = new_snap.role_slot(rid, norm_t).unwrap();
+                        let slot = new_snap.role_slot(rid, actor.tenant_id).unwrap();
                         assert!(slot.role_level < actor.role_level);
                         assert!(slot.role_level < ROOT_LEVEL);
                         assert!(slot.base_mask.is_subset_of(actor.base_mask));
                         roles.push(TrackedRole {
                             role_id: rid,
-                            tenant_id: norm_t,
-                            is_tenant,
+                            tenant_id: actor.tenant_id,
                             level: slot.role_level,
                             active: true,
                         });
                         total_roles_created += 1;
-                        mutated_scope = Some(if is_tenant { Some(norm_t) } else { None });
+                        mutated_scope = Some(Some(actor.tenant_id));
                     }
                     Err(e) => {
-                        assert!(
-                            !(perm_ok && rank_ok && scope_ok && mask_ok),
-                            "unexpected err: {e}"
-                        );
+                        assert!(!(perm_ok && rank_ok && mask_ok), "unexpected err: {e}");
                         assert_eq!(eng.epoch(), epoch_before);
                         total_escalations_blocked += 1;
                     }
                 }
             } else if op_kind < 50 {
-                let target_r = roles[rng.range(roles.len())];
+                let target_r = pick_target_role(&roles, &actor, &mut rng);
                 let username = format!("u_{seed}_{seq}");
                 let pw = format!("UserPass_{seed}_{seq}_X!");
-                let target_tid = if target_r.is_tenant {
-                    target_r.tenant_id
-                } else if actor.role_id.is_tenant() && rng.range(2) == 0 {
-                    actor.tenant_id
-                } else {
-                    0
-                };
+                let same_ns = target_r.tenant_id == actor.tenant_id;
 
                 if rng.range(3) == 0 {
-                    let prep = eng.prepare_create_user(
-                        &actor,
-                        &username,
-                        &pw,
-                        target_r.role_id,
-                        target_tid,
-                    );
+                    let prep = eng.prepare_create_user(&actor, &username, &pw, target_r.role_id);
                     if let Ok((uid, op_bytes)) = prep {
                         assert_no_plaintext_secrets(&op_bytes, std::slice::from_ref(&pw));
                         assert!(decode_identity_op(&op_bytes).is_ok());
                         let new_ep = eng.apply_replicated_op(&op_bytes).unwrap();
                         assert_eq!(new_ep, epoch_before + 1);
-                        assert!(expected_visible(&actor, &target_r));
                         secrets.push(pw.clone());
                         users.push(TrackedUser {
                             user_id: uid,
-                            tenant_id: target_tid,
+                            tenant_id: actor.tenant_id,
                             role_id: target_r.role_id,
                             active: true,
                             password: pw,
                         });
                         cached_sessions.insert(uid, eng.snapshot().refresh_session(uid).unwrap());
                         total_users_created += 1;
-                        mutated_scope = Some(if target_r.is_tenant {
-                            Some(target_r.tenant_id)
-                        } else {
-                            None
-                        });
+                        mutated_scope = Some(Some(actor.tenant_id));
                     } else {
                         assert_eq!(eng.epoch(), epoch_before);
                         total_escalations_blocked += 1;
                     }
                 } else {
-                    let res = eng.create_user(&actor, &username, &pw, target_r.role_id, target_tid);
-                    let can_see = expected_visible(&actor, &target_r);
-                    let scope_ok = !actor.role_id.is_tenant() || target_tid == actor.tenant_id;
+                    let res = eng.create_user(&actor, &username, &pw, target_r.role_id);
+                    let can_see = same_ns && expected_visible(&actor, &target_r);
                     let perm_ok = actor.base_mask.contains_all(PermMask::CREATE_USER);
                     match res {
                         Ok((uid, new_ep)) => {
-                            assert!(perm_ok && scope_ok && can_see);
+                            assert!(perm_ok);
                             assert_eq!(new_ep, epoch_before + 1);
                             secrets.push(pw.clone());
                             users.push(TrackedUser {
                                 user_id: uid,
-                                tenant_id: target_tid,
+                                tenant_id: actor.tenant_id,
                                 role_id: target_r.role_id,
                                 active: true,
                                 password: pw,
@@ -523,21 +512,17 @@ fn identity_rbac_dst() {
                             cached_sessions
                                 .insert(uid, eng.snapshot().refresh_session(uid).unwrap());
                             total_users_created += 1;
-                            mutated_scope = Some(if target_r.is_tenant {
-                                Some(target_r.tenant_id)
-                            } else {
-                                None
-                            });
+                            mutated_scope = Some(Some(actor.tenant_id));
                         }
                         Err(_) => {
-                            assert!(!(perm_ok && scope_ok && can_see));
+                            assert!(!(perm_ok && can_see));
                             assert_eq!(eng.epoch(), epoch_before);
                             total_escalations_blocked += 1;
                         }
                     }
                 }
             } else if op_kind < 68 {
-                let target_r = roles[rng.range(roles.len())];
+                let target_r = pick_target_role(&roles, &actor, &mut rng);
                 let table_id = if rng.range(2) == 0 {
                     None
                 } else {
@@ -552,44 +537,31 @@ fn identity_rbac_dst() {
                     rand_perm_mask(&mut rng)
                 };
 
-                let res = eng.grant_perm(
-                    &actor,
-                    target_r.role_id,
-                    target_r.tenant_id,
-                    table_id,
-                    grant_mask,
-                );
+                let res = eng.grant_perm(&actor, target_r.role_id, table_id, grant_mask);
                 let can_see = expected_visible(&actor, &target_r);
                 let perm_ok = actor.base_mask.contains_all(PermMask::GRANT_PERM);
                 let subset_ok = grant_mask.is_subset_of(actor_eff);
 
                 match res {
                     Ok(new_ep) => {
-                        assert!(perm_ok && can_see && subset_ok);
+                        assert!(perm_ok && subset_ok);
                         assert_eq!(new_ep, epoch_before + 1);
                         let after_eff = eng
                             .snapshot()
-                            .effective_mask(target_r.role_id, target_r.tenant_id, table_id)
+                            .effective_mask(target_r.role_id, actor.tenant_id, table_id)
                             .unwrap();
                         assert!(after_eff.contains_all(grant_mask));
                         total_grants += 1;
-                        mutated_scope = Some(if target_r.is_tenant {
-                            Some(target_r.tenant_id)
-                        } else {
-                            None
-                        });
+                        mutated_scope = Some(Some(actor.tenant_id));
                     }
-                    Err(err) => {
-                        if perm_ok && !can_see {
-                            assert!(matches!(err, ZenonError::NotFound(_)));
-                        }
+                    Err(_) => {
                         assert!(!(perm_ok && can_see && subset_ok));
                         assert_eq!(eng.epoch(), epoch_before);
                         total_escalations_blocked += 1;
                     }
                 }
             } else if op_kind < 80 {
-                let target_r = roles[rng.range(roles.len())];
+                let target_r = pick_target_role(&roles, &actor, &mut rng);
                 let table_id = if rng.range(2) == 0 {
                     None
                 } else {
@@ -597,30 +569,19 @@ fn identity_rbac_dst() {
                 };
                 let rev_mask = rand_perm_mask(&mut rng);
                 let before_eff =
-                    snap_before.effective_mask(target_r.role_id, target_r.tenant_id, table_id);
-                let res = eng.revoke_perm(
-                    &actor,
-                    target_r.role_id,
-                    target_r.tenant_id,
-                    table_id,
-                    rev_mask,
-                );
+                    snap_before.effective_mask(target_r.role_id, actor.tenant_id, table_id);
+                let res = eng.revoke_perm(&actor, target_r.role_id, table_id, rev_mask);
                 match res {
                     Ok(new_ep) => {
-                        assert_ne!(target_r.role_id, ROOT_ROLE_ID);
-                        assert!(expected_visible(&actor, &target_r));
+                        assert!(!(actor.tenant_id == 0 && target_r.role_id == ROOT_ROLE_ID));
                         assert_eq!(new_ep, epoch_before + 1);
                         let after_eff = eng
                             .snapshot()
-                            .effective_mask(target_r.role_id, target_r.tenant_id, table_id)
+                            .effective_mask(target_r.role_id, actor.tenant_id, table_id)
                             .unwrap();
                         assert!(after_eff.is_subset_of(before_eff.unwrap()));
                         total_revokes += 1;
-                        mutated_scope = Some(if target_r.is_tenant {
-                            Some(target_r.tenant_id)
-                        } else {
-                            None
-                        });
+                        mutated_scope = Some(Some(actor.tenant_id));
                     }
                     Err(_) => {
                         assert_eq!(eng.epoch(), epoch_before);
@@ -635,6 +596,7 @@ fn identity_rbac_dst() {
                 match res {
                     Ok(op_bytes) => {
                         assert_ne!(target_u.user_id, ROOT_USER_ID);
+                        assert_eq!(target_u.tenant_id, actor.tenant_id);
                         assert_no_plaintext_secrets(&op_bytes, std::slice::from_ref(&new_pw));
                         let new_ep = eng.apply_replicated_op(&op_bytes).unwrap();
                         assert_eq!(new_ep, epoch_before + 1);
@@ -642,11 +604,7 @@ fn identity_rbac_dst() {
                         assert!(verify_password_direct(&new_pw, &scram));
                         secrets.push(new_pw.clone());
                         users[target_u_idx].password = new_pw;
-                        mutated_scope = Some(if target_u.role_id.is_tenant() {
-                            Some(target_u.tenant_id)
-                        } else {
-                            None
-                        });
+                        mutated_scope = Some(Some(target_u.tenant_id));
                     }
                     Err(_) => {
                         assert_eq!(eng.epoch(), epoch_before);
@@ -660,14 +618,11 @@ fn identity_rbac_dst() {
                 match res {
                     Ok(new_ep) => {
                         assert_ne!(target_u.user_id, ROOT_USER_ID);
+                        assert_eq!(target_u.tenant_id, actor.tenant_id);
                         assert_eq!(new_ep, epoch_before + 1);
                         users[target_u_idx].active = false;
                         assert!(eng.snapshot().refresh_session(target_u.user_id).is_err());
-                        mutated_scope = Some(if target_u.role_id.is_tenant() {
-                            Some(target_u.tenant_id)
-                        } else {
-                            None
-                        });
+                        mutated_scope = Some(Some(target_u.tenant_id));
                     }
                     Err(_) => {
                         assert_eq!(eng.epoch(), epoch_before);
@@ -677,21 +632,19 @@ fn identity_rbac_dst() {
             } else {
                 let target_r_idx = rng.range(roles.len());
                 let target_r = roles[target_r_idx];
-                let res = eng.drop_role(&actor, target_r.role_id, target_r.tenant_id);
-                match res {
-                    Ok(new_ep) => {
-                        assert_ne!(target_r.role_id, ROOT_ROLE_ID);
-                        assert_eq!(new_ep, epoch_before + 1);
-                        roles[target_r_idx].active = false;
-                        mutated_scope = Some(if target_r.is_tenant {
-                            Some(target_r.tenant_id)
-                        } else {
-                            None
-                        });
-                    }
-                    Err(_) => {
-                        assert_eq!(eng.epoch(), epoch_before);
-                        total_escalations_blocked += 1;
+                if target_r.tenant_id == actor.tenant_id {
+                    let res = eng.drop_role(&actor, target_r.role_id);
+                    match res {
+                        Ok(new_ep) => {
+                            assert!(!(actor.tenant_id == 0 && target_r.role_id == ROOT_ROLE_ID));
+                            assert_eq!(new_ep, epoch_before + 1);
+                            roles[target_r_idx].active = false;
+                            mutated_scope = Some(Some(target_r.tenant_id));
+                        }
+                        Err(_) => {
+                            assert_eq!(eng.epoch(), epoch_before);
+                            total_escalations_blocked += 1;
+                        }
                     }
                 }
             }
@@ -723,7 +676,7 @@ fn identity_rbac_dst() {
                 verify_pool_epoch_drain(&pool, new_snap.epoch, affected_tenant, now_ms);
             }
 
-            if actor.role_id != ROOT_ROLE_ID {
+            if !(actor.tenant_id == 0 && actor.role_id == ROOT_ROLE_ID) {
                 let forged = ActorContext {
                     user_id: actor.user_id,
                     tenant_id: 0,
@@ -733,14 +686,7 @@ fn identity_rbac_dst() {
                     base_mask: PermMask::ALL,
                 };
                 assert!(matches!(
-                    eng.create_role(
-                        &forged,
-                        "forged_esc",
-                        false,
-                        0,
-                        Some(ROOT_LEVEL - 1),
-                        PermMask::ALL
-                    ),
+                    eng.create_role(&forged, "forged_esc", Some(ROOT_LEVEL - 1), PermMask::ALL),
                     Err(ZenonError::AuthFailed(_))
                 ));
                 assert!(matches!(

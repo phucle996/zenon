@@ -213,7 +213,23 @@ fn wcte_toggle_like_guard() {
 fn wcte_rollback_and_rbac() {
     let server = start_identity_server("wcte_atomic_rbac", "root_secret");
     let addr = server.listen_addr();
-    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
+    let mut sys = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
+    assert!(
+        sys.query(
+            "CREATE ROLE wcte_owner_role LEVEL 500 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM"
+        )
+        .is_ok()
+    );
+    assert!(
+        sys.query("CREATE USER wcte_owner PASSWORD 'owner_pw' ROLE wcte_owner_role")
+            .is_ok()
+    );
+    assert!(
+        sys.query("CREATE NAMESPACE wcte_ns OWNER wcte_owner")
+            .is_ok()
+    );
+
+    let mut root = Znw1Client::connect_plain(addr, "wcte_owner", "owner_pw", "wcte_ns").unwrap();
 
     assert!(
         root.query("CREATE TABLE posts (id BIGINT PRIMARY KEY, body TEXT)")
@@ -248,7 +264,7 @@ fn wcte_rollback_and_rbac() {
     );
 
     assert!(
-        root.query("CREATE GLOBAL ROLE partial_writer WITH PERMISSIONS SELECT")
+        root.query("CREATE ROLE partial_writer LEVEL 100 WITH PERMISSIONS SELECT")
             .is_ok()
     );
     assert!(
@@ -256,11 +272,11 @@ fn wcte_rollback_and_rbac() {
             .is_ok()
     );
     assert!(
-        root.query("CREATE USER bob PASSWORD 'bob_pw' ROLE GLOBAL partial_writer")
+        root.query("CREATE USER bob PASSWORD 'bob_pw' ROLE partial_writer")
             .is_ok()
     );
 
-    let mut bob = Znw1Client::connect_plain(addr, "bob", "bob_pw", "").unwrap();
+    let mut bob = Znw1Client::connect_plain(addr, "bob", "bob_pw", "wcte_ns").unwrap();
     let unauth_wcte = "\
         WITH ins AS (\
           INSERT INTO posts (id, body) VALUES (888, 'must not run') RETURNING id\

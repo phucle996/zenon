@@ -453,9 +453,6 @@ impl Znw1Client {
                 if !body.is_empty()
                     && let Ok(ack) = OkAckPayload::decode(&body)
                 {
-                    if ack.tag == "USE NAMESPACE" {
-                        self.ns_id = hdr.ns_id;
-                    }
                     reply.rows_affected = ack.rows_affected;
                     reply.tag = ack.tag;
                 }

@@ -232,6 +232,149 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                 stmt,
                 meta,
             } => {
+                if let zenon_planner::Statement::CreateNamespace(ref s) = *stmt {
+                    let create_res: zenon_core::Result<(u32, Option<Vec<u8>>)> = (|| {
+                        if !ns_id.is_system() {
+                            return Err(ZenonError::AuthFailed(
+                                "CREATE NAMESPACE requires system namespace (ns_id = 0)".into(),
+                            ));
+                        }
+                        let owner = if cfg.auth.is_identity() {
+                            let name = s.owner.as_deref().ok_or_else(|| {
+                                ZenonError::InvalidSql(
+                                    "CREATE NAMESPACE requires OWNER <user> in identity mode"
+                                        .into(),
+                                )
+                            })?;
+                            identity.validate_transfer_namespace_owner(&actor, name)?;
+                            Some(name)
+                        } else {
+                            None
+                        };
+                        let default_q = zenon_storage::NamespaceQuota::default();
+                        let quota = zenon_storage::NamespaceQuota {
+                            max_ram_bytes: s.max_ram_mb.map_or(default_q.max_ram_bytes, |mb| {
+                                mb.saturating_mul(1024 * 1024)
+                            }),
+                            max_disk_bytes: s.max_disk_mb.map_or(default_q.max_disk_bytes, |mb| {
+                                mb.saturating_mul(1024 * 1024)
+                            }),
+                            max_conns: s.max_conns.unwrap_or(default_q.max_conns),
+                            _pad: 0,
+                            max_wal_bytes_per_sec: default_q.max_wal_bytes_per_sec,
+                        };
+                        let ns_meta = engine.create_namespace(&s.name, s.ns_id, quota)?;
+                        *current_snap = Arc::new(engine.build_read_snapshot());
+                        read_snapshot.store(Arc::clone(current_snap));
+                        if cl.is_data_leader() {
+                            let commit_ts = engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
+                            let repl = ReplicatedSqlOp {
+                                commit_ts,
+                                ns_id: 0,
+                                stmts: vec![ReplicatedStmt {
+                                    sql: format!(
+                                        "CREATE NAMESPACE {} ID {}",
+                                        s.name, ns_meta.ns_id
+                                    ),
+                                    params: Vec::new(),
+                                }],
+                            };
+                            let _ = cl.propose_sql(&repl, now_ns);
+                        }
+                        let id_op = match owner {
+                            Some(name) => Some(identity.prepare_transfer_namespace_owner(
+                                &actor,
+                                name,
+                                ns_meta.ns_id,
+                            )?),
+                            None => None,
+                        };
+                        Ok((ns_meta.ns_id, id_op))
+                    })(
+                    );
+                    match create_res {
+                        Ok((_, Some(op_bytes))) => {
+                            let now_coarse_ns = CoreClock::coarse_ns();
+                            let deadline_ns = now_coarse_ns.saturating_add(5_000_000_000);
+                            if cl.is_meta_leader() {
+                                match cl.propose_identity_op(op_bytes.clone(), now_ns) {
+                                    Ok((term, lsn)) => {
+                                        pending_meta_proposals.push(PendingMetaProposal {
+                                            lsn: Some((term, lsn)),
+                                            op_bytes,
+                                            worker_id,
+                                            handle,
+                                            meta,
+                                            command_tag: "CREATE NAMESPACE",
+                                            deadline_ns,
+                                            last_send_ns: now_coarse_ns,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: None,
+                                                tx_still_pending: false,
+                                                result: Err(e),
+                                            },
+                                            out_rings,
+                                            out_efds,
+                                            notify_workers,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let _ = cl.forward_identity_op_to_meta_leader(&op_bytes);
+                                pending_meta_proposals.push(PendingMetaProposal {
+                                    lsn: None,
+                                    op_bytes,
+                                    worker_id,
+                                    handle,
+                                    meta,
+                                    command_tag: "CREATE NAMESPACE",
+                                    deadline_ns,
+                                    last_send_ns: now_coarse_ns,
+                                });
+                            }
+                        }
+                        Ok((_, None)) => {
+                            push_reply_to_worker(
+                                worker_id,
+                                WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx: None,
+                                    tx_still_pending: false,
+                                    result: Ok(crate::sql::ddl_rbac::rbac_ok_result(
+                                        "CREATE NAMESPACE",
+                                    )),
+                                },
+                                out_rings,
+                                out_efds,
+                                notify_workers,
+                            );
+                        }
+                        Err(e) => {
+                            push_reply_to_worker(
+                                worker_id,
+                                WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx: None,
+                                    tx_still_pending: false,
+                                    result: Err(e),
+                                },
+                                out_rings,
+                                out_efds,
+                                notify_workers,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 let ddl_ctx = NamespaceDdlCtx {
                     identity,
                     pool: forward_pool,
@@ -323,7 +466,11 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             } else {
                                 let commit_ts =
                                     engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
-                                let op = ReplicatedSqlOp { commit_ts, stmts };
+                                let op = ReplicatedSqlOp {
+                                    commit_ts,
+                                    ns_id: ns_id.0,
+                                    stmts,
+                                };
                                 match cl.propose_sql(&op, now_ns) {
                                     Ok((term, lsn)) => {
                                         pending_proposals.push_back(PendingProposal {
@@ -632,6 +779,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             let commit_ts = engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
                             let op = ReplicatedSqlOp {
                                 commit_ts,
+                                ns_id: ns_id.0,
                                 stmts: vec![ReplicatedStmt { sql, params }],
                             };
                             match cl.propose_sql(&op, now_ns) {

@@ -239,50 +239,50 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
     let server = ZenonServer::start(cfg).expect("server start");
     let addr = server.listen_addr();
 
-    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "default").unwrap();
-    assert!(root.query("CREATE NAMESPACE ns_alpha").is_ok());
-    assert!(root.query("CREATE NAMESPACE ns_beta").is_ok());
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
+    let stream_perms = "SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE, WATCH, LISTEN, NOTIFY";
+    assert!(
+        root.query(&format!(
+            "CREATE ROLE r_alpha LEVEL 50 WITH PERMISSIONS {stream_perms}"
+        ))
+        .is_ok()
+    );
+    assert!(
+        root.query("CREATE USER user_a PASSWORD 'pass_a' ROLE r_alpha")
+            .is_ok()
+    );
+    assert!(root.query("CREATE NAMESPACE ns_alpha OWNER user_a").is_ok());
+    assert!(
+        root.query(&format!(
+            "CREATE ROLE r_beta LEVEL 50 WITH PERMISSIONS {stream_perms}"
+        ))
+        .is_ok()
+    );
+    assert!(
+        root.query("CREATE USER user_b PASSWORD 'pass_b' ROLE r_beta")
+            .is_ok()
+    );
+    assert!(root.query("CREATE NAMESPACE ns_beta OWNER user_b").is_ok());
     let ns_list = server.list_namespaces().unwrap();
     let alpha_id = ns_list.iter().find(|n| n.name == "ns_alpha").unwrap().ns_id;
     let beta_id = ns_list.iter().find(|n| n.name == "ns_beta").unwrap().ns_id;
     assert_eq!(alpha_id, 2);
     assert_eq!(beta_id, 3);
 
-    assert!(root.query("USE NAMESPACE ns_alpha").is_ok());
+    let mut owner_a = Znw1Client::connect_plain(addr, "user_a", "pass_a", "ns_alpha").unwrap();
     assert!(
-        root.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)")
+        owner_a
+            .query("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)")
             .is_ok()
     );
-    assert!(root.query("USE NAMESPACE ns_beta").is_ok());
+    let mut owner_b = Znw1Client::connect_plain(addr, "user_b", "pass_b", "ns_beta").unwrap();
     assert!(
-        root.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)")
+        owner_b
+            .query("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)")
             .is_ok()
     );
-    assert!(root.query("USE NAMESPACE system").is_ok());
-    assert!(
-        root.query(&format!(
-            "CREATE NAMESPACE {alpha_id} ROLE r_alpha LEVEL 50 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, WATCH, LISTEN, NOTIFY"
-        ))
-        .is_ok()
-    );
-    assert!(
-        root.query(&format!(
-            "CREATE USER user_a PASSWORD 'pass_a' ROLE NAMESPACE {alpha_id} r_alpha"
-        ))
-        .is_ok()
-    );
-    assert!(
-        root.query(&format!(
-            "CREATE NAMESPACE {beta_id} ROLE r_beta LEVEL 50 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, WATCH, LISTEN, NOTIFY"
-        ))
-        .is_ok()
-    );
-    assert!(
-        root.query(&format!(
-            "CREATE USER user_b PASSWORD 'pass_b' ROLE NAMESPACE {beta_id} r_beta"
-        ))
-        .is_ok()
-    );
+    owner_a.close();
+    owner_b.close();
 
     let mut pod_a1 =
         RawStreamClient::connect_scram(addr, "user_a", "pass_a", "ns_alpha", "pod-a-1");

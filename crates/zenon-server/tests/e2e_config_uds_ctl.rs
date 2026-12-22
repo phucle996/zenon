@@ -209,19 +209,26 @@ fn uds_ctl_and_tls_revoke() {
     let alice_cli_tls = mk_client_engine(&alice_cert);
 
     let mut root_conn =
-        Znw1Client::connect_tls(addr, &root_cli_tls, "localhost", "root", "", "").unwrap();
+        Znw1Client::connect_tls(addr, &root_cli_tls, "localhost", "root", "", "system").unwrap();
     for sql in [
-        "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT",
-        "CREATE USER alice PASSWORD 'unused' ROLE GLOBAL reader",
-        "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
-        "INSERT INTO items (id, val) VALUES (1, 777)",
+        "CREATE ROLE reader LEVEL 100 WITH PERMISSIONS SELECT, CREATE_TABLE, INSERT",
+        "CREATE USER alice PASSWORD 'unused' ROLE reader",
+        "CREATE NAMESPACE app_mtls OWNER alice",
     ] {
         let r = root_conn.query(sql);
         assert!(r.is_ok(), "sql failed: {sql} -> {:?}", r.error_msg);
     }
 
     let mut alice_conn =
-        Znw1Client::connect_tls(addr, &alice_cli_tls, "localhost", "alice", "", "").unwrap();
+        Znw1Client::connect_tls(addr, &alice_cli_tls, "localhost", "alice", "", "app_mtls")
+            .unwrap();
+    for sql in [
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
+        "INSERT INTO items (id, val) VALUES (1, 777)",
+    ] {
+        let r = alice_conn.query(sql);
+        assert!(r.is_ok(), "sql failed: {sql} -> {:?}", r.error_msg);
+    }
     let sel = alice_conn.query("SELECT id, val FROM items WHERE id = 1");
     assert!(sel.is_ok(), "{:?}", sel.error_msg);
     assert_eq!(

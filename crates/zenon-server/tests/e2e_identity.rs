@@ -42,24 +42,44 @@ fn scram_rbac_revoke() {
     assert_eq!(ep_json["users"].as_u64(), Some(1));
     assert_eq!(ep_json["global_roles"].as_u64(), Some(1));
 
-    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
+    let mut sys_root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
+    let owner_perms = "CREATE_TABLE, DROP_TABLE, CREATE_ROLE, DROP_ROLE, CREATE_USER, DROP_USER, GRANT_PERM, REVOKE_PERM, RESET_PASSWORD, SELECT, INSERT, UPDATE, DELETE";
+    assert!(
+        sys_root
+            .query(&format!(
+                "CREATE ROLE app_owner_r LEVEL 50000 WITH PERMISSIONS {owner_perms}"
+            ))
+            .is_ok()
+    );
+    assert!(
+        sys_root
+            .query("CREATE USER app_owner PASSWORD 'owner_pw' ROLE app_owner_r")
+            .is_ok()
+    );
+    assert!(
+        sys_root
+            .query("CREATE NAMESPACE app_ns OWNER app_owner")
+            .is_ok()
+    );
+
+    let mut root = Znw1Client::connect_plain(addr, "app_owner", "owner_pw", "app_ns").unwrap();
     let r = root.query("CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT)");
     assert!(r.is_ok(), "create table err: {:?}", r.error_msg);
 
     let r = root.query(
-        "CREATE GLOBAL ROLE admin_a WITH PERMISSIONS CREATE_ROLE, DROP_ROLE, CREATE_USER, DROP_USER, GRANT_PERM, REVOKE_PERM, SELECT, INSERT",
+        "CREATE ROLE admin_a LEVEL 1000 WITH PERMISSIONS CREATE_ROLE, DROP_ROLE, CREATE_USER, DROP_USER, GRANT_PERM, REVOKE_PERM, SELECT, INSERT",
     );
     assert!(r.is_ok(), "{:?}", r.error_msg);
     let r = root.query(
-        "CREATE GLOBAL ROLE admin_b WITH PERMISSIONS CREATE_ROLE, DROP_ROLE, CREATE_USER, DROP_USER, GRANT_PERM, REVOKE_PERM, SELECT, INSERT",
+        "CREATE ROLE admin_b LEVEL 1000 WITH PERMISSIONS CREATE_ROLE, DROP_ROLE, CREATE_USER, DROP_USER, GRANT_PERM, REVOKE_PERM, SELECT, INSERT",
     );
     assert!(r.is_ok(), "{:?}", r.error_msg);
-    let r = root.query("CREATE USER alice PASSWORD 'alice_pw' ROLE GLOBAL admin_a");
+    let r = root.query("CREATE USER alice PASSWORD 'alice_pw' ROLE admin_a");
     assert!(r.is_ok(), "{:?}", r.error_msg);
-    let r = root.query("CREATE USER bob PASSWORD 'bob_pw' ROLE GLOBAL admin_b");
+    let r = root.query("CREATE USER bob PASSWORD 'bob_pw' ROLE admin_b");
     assert!(r.is_ok(), "{:?}", r.error_msg);
 
-    let mut alice = Znw1Client::connect_plain(addr, "alice", "alice_pw", "").unwrap();
+    let mut alice = Znw1Client::connect_plain(addr, "alice", "alice_pw", "app_ns").unwrap();
 
     let roles_res = alice.query("SHOW ROLES");
     assert!(roles_res.is_ok());
@@ -93,8 +113,8 @@ fn scram_rbac_revoke() {
         "DROP ROLE admin_b",
         "GRANT SELECT TO ROLE admin_b",
         "DROP USER bob",
-        "DROP USER root",
-        "DROP ROLE root",
+        "DROP USER app_owner",
+        "DROP ROLE app_owner_r",
     ] {
         let res = alice.query(denied_sql);
         assert_eq!(
@@ -107,7 +127,7 @@ fn scram_rbac_revoke() {
     }
 
     for rank_sql in [
-        "CREATE ROLE cloned LEVEL 65534 WITH PERMISSIONS SELECT",
+        "CREATE ROLE cloned LEVEL 1000 WITH PERMISSIONS SELECT",
         "CREATE ROLE super_clone LEVEL 65535 WITH PERMISSIONS SELECT",
     ] {
         let res = alice.query(rank_sql);
@@ -123,17 +143,17 @@ fn scram_rbac_revoke() {
     let esc = alice.query("CREATE ROLE escalated WITH PERMISSIONS DROP_TABLE");
     assert_eq!(esc.error_sqlstate.as_deref(), Some("42501"));
 
-    let r = alice.query("CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT");
+    let r = alice.query("CREATE ROLE reader WITH PERMISSIONS SELECT");
     assert!(r.is_ok(), "{:?}", r.error_msg);
-    let r = alice.query("CREATE USER charlie PASSWORD 'charlie_pw' ROLE GLOBAL reader");
+    let r = alice.query("CREATE USER charlie PASSWORD 'charlie_pw' ROLE reader");
     assert!(r.is_ok(), "{:?}", r.error_msg);
 
     let alice_roles = alice.query("SHOW ROLES");
     let alice_role_rows = alice_roles.text_rows();
     assert_eq!(alice_role_rows.len(), 1);
-    assert_eq!(alice_role_rows[0][3].as_deref(), Some("reader"));
+    assert_eq!(alice_role_rows[0][2].as_deref(), Some("reader"));
 
-    let mut charlie = Znw1Client::connect_plain(addr, "charlie", "charlie_pw", "").unwrap();
+    let mut charlie = Znw1Client::connect_plain(addr, "charlie", "charlie_pw", "app_ns").unwrap();
     let sel = charlie.query("SELECT * FROM items");
     assert!(sel.is_ok(), "{:?}", sel.error_msg);
 
@@ -172,7 +192,7 @@ fn scram_rbac_revoke() {
 
     let mut saw_rate_limit = false;
     for _ in 0..8 {
-        let err = Znw1Client::connect_plain(addr, "alice", "wrong_pw", "")
+        let err = Znw1Client::connect_plain(addr, "alice", "wrong_pw", "app_ns")
             .err()
             .unwrap();
         assert_eq!(err.0, "28P01");
@@ -188,6 +208,7 @@ fn scram_rbac_revoke() {
 
     alice.close();
     root.close();
+    sys_root.close();
     server.shutdown();
 
     let raw_bin = std::fs::read(data_dir.join("identity.bin")).unwrap();
@@ -202,14 +223,15 @@ fn scram_rbac_revoke() {
 
     let restarted = ZenonServer::start(cfg).unwrap();
     let restart_addr = restarted.listen_addr();
-    let mut alice2 = Znw1Client::connect_plain(restart_addr, "alice", "alice_pw", "").unwrap();
+    let mut alice2 =
+        Znw1Client::connect_plain(restart_addr, "alice", "alice_pw", "app_ns").unwrap();
     let rows = alice2.query("SELECT id, val FROM items");
     assert!(rows.is_ok());
     assert_eq!(
         rows.text_rows(),
         vec![vec![Some("1".into()), Some("100".into())]]
     );
-    assert!(Znw1Client::connect_plain(restart_addr, "charlie", "charlie_pw", "").is_err());
+    assert!(Znw1Client::connect_plain(restart_addr, "charlie", "charlie_pw", "app_ns").is_err());
 
     alice2.close();
     restarted.shutdown();
@@ -236,7 +258,21 @@ fn password_auth_revoke() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
+    let mut sys = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
+    assert!(
+        sys.query(
+            "CREATE ROLE pw_owner_r LEVEL 500 WITH PERMISSIONS SELECT, INSERT, UPDATE, CREATE_TABLE, CREATE_ROLE, CREATE_USER, DROP_USER"
+        )
+        .is_ok()
+    );
+    assert!(
+        sys.query("CREATE USER pw_owner PASSWORD 'owner_pw' ROLE pw_owner_r")
+            .is_ok()
+    );
+    assert!(sys.query("CREATE NAMESPACE pw_ns OWNER pw_owner").is_ok());
+    sys.close();
+
+    let mut root = Znw1Client::connect_plain(addr, "pw_owner", "owner_pw", "pw_ns").unwrap();
     assert!(
         root.query("CREATE TABLE metrics_t (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)")
             .is_ok()
@@ -246,16 +282,16 @@ fn password_auth_revoke() {
             .is_ok()
     );
     assert!(
-        root.query("CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT")
+        root.query("CREATE ROLE reader LEVEL 100 WITH PERMISSIONS SELECT")
             .is_ok()
     );
     assert!(
-        root.query("CREATE USER reader_user PASSWORD 'reader_pass' ROLE GLOBAL reader")
+        root.query("CREATE USER reader_user PASSWORD 'reader_pass' ROLE reader")
             .is_ok()
     );
 
     let mut raw = Znw1Client::connect_plain_raw(addr).unwrap();
-    raw.hello("reader_user", "").unwrap();
+    raw.hello("reader_user", "pw_ns").unwrap();
     let unauth = raw.query("SELECT id, val FROM metrics_t WHERE id = 1");
     assert!(!unauth.is_ok());
     assert!(
@@ -267,11 +303,11 @@ fn password_auth_revoke() {
     );
 
     let mut bad_pw = Znw1Client::connect_plain_raw(addr).unwrap();
-    bad_pw.hello("reader_user", "").unwrap();
+    bad_pw.hello("reader_user", "pw_ns").unwrap();
     assert!(bad_pw.auth_password("wrong_pass").is_err());
 
     let mut pw_cli = Znw1Client::connect_plain_raw(addr).unwrap();
-    pw_cli.hello("reader_user", "").unwrap();
+    pw_cli.hello("reader_user", "pw_ns").unwrap();
     pw_cli.auth_password("reader_pass").unwrap();
 
     let sel = pw_cli.query("SELECT id, val FROM metrics_t WHERE id = 1");
@@ -396,8 +432,31 @@ fn cluster_meta_raft_identity() {
     assert!(elected, "3-node quorum cluster failed to elect leader");
     let follower_idx = (leader_idx + 1) % 3;
 
-    let mut root =
-        Znw1Client::connect_plain(client_addrs[leader_idx], "root", "cluster_root", "").unwrap();
+    let mut sys =
+        Znw1Client::connect_plain(client_addrs[leader_idx], "root", "cluster_root", "system")
+            .unwrap();
+    assert!(
+        sys.query(
+            "CREATE ROLE edge_owner_r LEVEL 500 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, CREATE_USER, DROP_USER"
+        )
+        .is_ok()
+    );
+    assert!(
+        sys.query("CREATE USER edge_owner PASSWORD 'owner_pw' ROLE edge_owner_r")
+            .is_ok()
+    );
+    assert!(
+        sys.query("CREATE NAMESPACE edge_ns OWNER edge_owner")
+            .is_ok()
+    );
+
+    let mut root = Znw1Client::connect_plain(
+        client_addrs[leader_idx],
+        "edge_owner",
+        "owner_pw",
+        "edge_ns",
+    )
+    .unwrap();
     assert!(
         root.query("CREATE TABLE edge_items (id BIGINT PRIMARY KEY, val BIGINT)")
             .is_ok()
@@ -406,15 +465,15 @@ fn cluster_meta_raft_identity() {
         root.query("INSERT INTO edge_items (id, val) VALUES (7, 77)")
             .is_ok()
     );
-    let r = root.query("CREATE GLOBAL ROLE edge_reader WITH PERMISSIONS SELECT");
+    let r = root.query("CREATE ROLE edge_reader LEVEL 100 WITH PERMISSIONS SELECT");
     assert!(r.is_ok(), "{:?}", r.error_msg);
-    let r = root.query("CREATE USER dave PASSWORD 'dave_pw' ROLE GLOBAL edge_reader");
+    let r = root.query("CREATE USER dave PASSWORD 'dave_pw' ROLE edge_reader");
     assert!(r.is_ok(), "{:?}", r.error_msg);
 
     let (_, leader_ep_body) = http_request(admin_addrs[leader_idx], "GET", "/identity/epoch");
     let leader_ep: JsonValue = serde_json::from_str(&leader_ep_body).unwrap();
     let target_epoch = leader_ep["epoch"].as_u64().unwrap();
-    assert!(target_epoch >= 3);
+    assert!(target_epoch >= 5);
 
     let replicated = wait_until(Duration::from_secs(5), || {
         let (st, body) = http_request(admin_addrs[follower_idx], "GET", "/identity/epoch");
@@ -424,9 +483,7 @@ fn cluster_meta_raft_identity() {
         assert!(!body.contains("role_level"));
         assert!(!body.contains("cluster_root"));
         let v: JsonValue = serde_json::from_str(&body).unwrap();
-        v["epoch"].as_u64() == Some(target_epoch)
-            && v["users"].as_u64() == Some(2)
-            && v["global_roles"].as_u64() == Some(2)
+        v["epoch"].as_u64() == Some(target_epoch) && v["users"].as_u64() == Some(3)
     });
     assert!(
         replicated,
@@ -434,7 +491,8 @@ fn cluster_meta_raft_identity() {
     );
 
     let mut dave =
-        Znw1Client::connect_plain(client_addrs[follower_idx], "dave", "dave_pw", "").unwrap();
+        Znw1Client::connect_plain(client_addrs[follower_idx], "dave", "dave_pw", "edge_ns")
+            .unwrap();
     let data_ready = wait_until(Duration::from_secs(5), || {
         let res = dave.query("SELECT id, val FROM edge_items");
         res.is_ok() && res.text_rows() == vec![vec![Some("7".into()), Some("77".into())]]

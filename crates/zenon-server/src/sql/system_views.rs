@@ -182,10 +182,6 @@ pub(crate) fn exec_system_view_for_user(
                     col_type: ColType::Int64,
                 },
                 OutputCol {
-                    name: "scope".into(),
-                    col_type: ColType::Text,
-                },
-                OutputCol {
                     name: "ns_id".into(),
                     col_type: ColType::Int64,
                 },
@@ -203,7 +199,6 @@ pub(crate) fn exec_system_view_for_user(
                 .map(|r| {
                     vec![
                         Value::Int64(i64::from(r.role_id.0)),
-                        Value::Text(if r.is_tenant { "namespace" } else { "global" }.into()),
                         Value::Int64(i64::from(r.tenant_id)),
                         Value::Text(r.role_name),
                         Value::Text(format!("0x{:016x}", r.base_mask.0)),

@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use zenon_core::{
     BucketId, CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError,
 };
-use zenon_identity::{RoleId, UserId};
 use zenon_stream::{CommitOpKind, CommitTapEvent};
 use zenon_topology::{EntryPayload, LogEntry};
 use zenon_wal::TX_FLAG_DURABLE;
@@ -35,7 +34,6 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
     ctx: &mut CmdCtx<'_>,
 ) -> bool {
     let cfg = ctx.svc.cfg;
-    let identity = ctx.svc.identity;
     let forward_pool = ctx.svc.forward_pool;
     let worker_metrics = ctx.telemetry.worker_metrics;
     let logistics_tx = ctx.logistics.tx;
@@ -244,16 +242,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             reply,
         } => {
             let res = engine.clone_namespace_snapshot(src_ns_id, &snap_name, &dst_ns_name);
-            if let Ok(dst_ns) = res {
-                if cfg.auth.is_identity()
-                    && let Ok(ep) = identity.bind_namespace_creator(
-                        UserId::ROOT_USER_ID,
-                        dst_ns.0,
-                        RoleId::ROOT,
-                    )
-                {
-                    forward_pool.on_identity_epoch_change(ep, Some(dst_ns.0));
-                }
+            if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
                 read_snapshot.store(Arc::clone(current_snap));
             }
@@ -286,16 +275,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
         } => {
             let res =
                 engine.mount_restored_namespace(&ns_name, archived_ns_id, quota, &staged_ns_dir);
-            if let Ok(mounted_ns) = res {
-                if cfg.auth.is_identity()
-                    && let Ok(ep) = identity.bind_namespace_creator(
-                        UserId::ROOT_USER_ID,
-                        mounted_ns.0,
-                        RoleId::ROOT,
-                    )
-                {
-                    forward_pool.on_identity_epoch_change(ep, Some(mounted_ns.0));
-                }
+            if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
                 read_snapshot.store(Arc::clone(current_snap));
             }
@@ -594,7 +574,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                     if let Some(stmt) = op.stmts.first() {
                         let mut local_tx = None;
                         match engine.execute_sql_statement_deferred(
-                            NamespaceId::DEFAULT,
+                            NamespaceId(op.ns_id),
                             &mut local_tx,
                             &stmt.sql,
                             &stmt.params,
@@ -637,10 +617,49 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                     }
                 }
                 None => {
-                    if op.stmts.len() == 1 {
+                    if op.ns_id == 0
+                        && op.stmts.len() == 1
+                        && let Ok(parsed) = zenon_planner::parse_sql(&op.stmts[0].sql)
+                    {
+                        match parsed {
+                            zenon_planner::Statement::CreateNamespace(s) => {
+                                let default_q = zenon_storage::NamespaceQuota::default();
+                                let quota = zenon_storage::NamespaceQuota {
+                                    max_ram_bytes: s
+                                        .max_ram_mb
+                                        .map_or(default_q.max_ram_bytes, |mb| {
+                                            mb.saturating_mul(1024 * 1024)
+                                        }),
+                                    max_disk_bytes: s
+                                        .max_disk_mb
+                                        .map_or(default_q.max_disk_bytes, |mb| {
+                                            mb.saturating_mul(1024 * 1024)
+                                        }),
+                                    max_conns: s.max_conns.unwrap_or(default_q.max_conns),
+                                    _pad: 0,
+                                    max_wal_bytes_per_sec: default_q.max_wal_bytes_per_sec,
+                                };
+                                if engine.namespace_id_by_name(&s.name).is_none()
+                                    && engine.create_namespace(&s.name, s.ns_id, quota).is_ok()
+                                {
+                                    full_snapshot_rebuild = true;
+                                }
+                            }
+                            zenon_planner::Statement::DropNamespace { name, if_exists }
+                                if engine
+                                    .drop_namespace(&name, if_exists)
+                                    .ok()
+                                    .flatten()
+                                    .is_some() =>
+                            {
+                                full_snapshot_rebuild = true;
+                            }
+                            _ => {}
+                        }
+                    } else if op.stmts.len() == 1 {
                         let mut local_tx = None;
                         if let Ok(outcome) = engine.execute_sql_statement_deferred(
-                            NamespaceId::DEFAULT,
+                            NamespaceId(op.ns_id),
                             &mut local_tx,
                             &op.stmts[0].sql,
                             &op.stmts[0].params,
@@ -652,7 +671,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                     } else if op.stmts.len() > 1 {
                         let mut local_tx = None;
                         let _ = engine.execute_sql_statement_deferred(
-                            NamespaceId::DEFAULT,
+                            NamespaceId(op.ns_id),
                             &mut local_tx,
                             "BEGIN",
                             &[],
@@ -661,7 +680,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                         for stmt in &op.stmts {
                             if engine
                                 .execute_sql_statement_deferred(
-                                    NamespaceId::DEFAULT,
+                                    NamespaceId(op.ns_id),
                                     &mut local_tx,
                                     &stmt.sql,
                                     &stmt.params,
@@ -674,7 +693,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                         }
                         if ok {
                             if let Ok(outcome) = engine.execute_sql_statement_deferred(
-                                NamespaceId::DEFAULT,
+                                NamespaceId(op.ns_id),
                                 &mut local_tx,
                                 "COMMIT",
                                 &[],

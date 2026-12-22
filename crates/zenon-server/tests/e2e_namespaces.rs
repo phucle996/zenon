@@ -30,39 +30,47 @@ fn ns_isolation_quota() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut cli = Znw1Client::connect_trust(addr);
-    assert!(cli.query("CREATE NAMESPACE ns_alpha").is_ok());
-    assert!(cli.query("CREATE NAMESPACE ns_beta").is_ok());
+    let mut default_cli = Znw1Client::connect_trust(addr);
+    let non_sys_create = default_cli.query("CREATE NAMESPACE forbidden_from_default");
+    assert_eq!(non_sys_create.error_sqlstate.as_deref(), Some("42501"));
+    default_cli.close();
 
-    assert!(cli.query("USE NAMESPACE ns_alpha").is_ok());
-    assert!(
-        cli.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, note TEXT)")
-            .is_ok()
-    );
-    assert!(
-        cli.query("INSERT INTO orders (id, note) VALUES (1, 'alpha-one'), (2, 'alpha-two')")
-            .is_ok()
-    );
+    let mut sys = Znw1Client::connect_plain(addr, "zenon", "", "system").unwrap();
+    assert!(sys.query("CREATE NAMESPACE ns_alpha").is_ok());
+    assert!(sys.query("CREATE NAMESPACE ns_beta").is_ok());
 
-    assert!(cli.query("USE NAMESPACE ns_beta").is_ok());
+    let mut alpha_cli = Znw1Client::connect_plain(addr, "zenon", "", "ns_alpha").unwrap();
     assert!(
-        cli.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, note TEXT)")
+        alpha_cli
+            .query("CREATE TABLE orders (id BIGINT PRIMARY KEY, note TEXT)")
             .is_ok()
     );
     assert!(
-        cli.query("INSERT INTO orders (id, note) VALUES (1, 'beta-only')")
+        alpha_cli
+            .query("INSERT INTO orders (id, note) VALUES (1, 'alpha-one'), (2, 'alpha-two')")
             .is_ok()
     );
 
-    let beta_rows = cli.query("SELECT id, note FROM orders ORDER BY id");
+    let mut beta_cli = Znw1Client::connect_plain(addr, "zenon", "", "ns_beta").unwrap();
+    assert!(
+        beta_cli
+            .query("CREATE TABLE orders (id BIGINT PRIMARY KEY, note TEXT)")
+            .is_ok()
+    );
+    assert!(
+        beta_cli
+            .query("INSERT INTO orders (id, note) VALUES (1, 'beta-only')")
+            .is_ok()
+    );
+
+    let beta_rows = beta_cli.query("SELECT id, note FROM orders ORDER BY id");
     assert!(beta_rows.is_ok());
     assert_eq!(
         beta_rows.text_rows(),
         vec![vec![Some("1".into()), Some("beta-only".into())]]
     );
 
-    assert!(cli.query("USE NAMESPACE ns_alpha").is_ok());
-    let alpha_rows = cli.query("SELECT id, note FROM orders ORDER BY id");
+    let alpha_rows = alpha_cli.query("SELECT id, note FROM orders ORDER BY id");
     assert!(alpha_rows.is_ok());
     assert_eq!(
         alpha_rows.text_rows(),
@@ -94,7 +102,8 @@ fn ns_isolation_quota() {
         )
         .unwrap();
 
-    let quota_err = cli.query("INSERT INTO orders (id, note) VALUES (3, 'overflow-payload-xyz')");
+    let quota_err =
+        alpha_cli.query("INSERT INTO orders (id, note) VALUES (3, 'overflow-payload-xyz')");
     assert_eq!(quota_err.error_sqlstate.as_deref(), Some("53300"));
     assert!(
         quota_err
@@ -104,23 +113,24 @@ fn ns_isolation_quota() {
             .contains("quota exceeded")
     );
 
-    assert!(cli.query("USE NAMESPACE ns_beta").is_ok());
-    let beta_ok = cli.query("INSERT INTO orders (id, note) VALUES (2, 'beta-unaffected')");
+    let beta_ok = beta_cli.query("INSERT INTO orders (id, note) VALUES (2, 'beta-unaffected')");
     assert!(
         beta_ok.is_ok(),
         "beta must be unaffected by alpha quota: {:?}",
         beta_ok.error_msg
     );
-    let beta_after = cli.query("SELECT id, note FROM orders ORDER BY id");
+    let beta_after = beta_cli.query("SELECT id, note FROM orders ORDER BY id");
     assert_eq!(beta_after.rows.len(), 2);
 
-    cli.close();
+    alpha_cli.close();
+    beta_cli.close();
+    sys.close();
     server.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }
 
 #[test]
-fn ns_user_binding_switch() {
+fn ns_user_isolation_and_owner_transfer() {
     let data_dir = temp_data_dir("ns_uniform_rbac");
     let cfg = ServerConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -139,88 +149,129 @@ fn ns_user_binding_switch() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
+    assert!(
+        Znw1Client::connect_plain(addr, "root", "root_secret", "default").is_err(),
+        "root must only log into system (ns=0)"
+    );
+
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
+    assert!(!root.query("CREATE NAMESPACE missing_owner_ns").is_ok());
+
     for sql in [
-        "CREATE NAMESPACE ns_alpha",
-        "CREATE NAMESPACE ns_beta",
-        "CREATE NAMESPACE ns_gamma",
-        "USE NAMESPACE ns_alpha",
-        "CREATE TABLE orders (id BIGINT PRIMARY KEY, val BIGINT)",
-        "INSERT INTO orders (id, val) VALUES (10, 100)",
-        "USE NAMESPACE ns_beta",
-        "CREATE TABLE orders (id BIGINT PRIMARY KEY, val BIGINT)",
-        "INSERT INTO orders (id, val) VALUES (20, 200)",
+        "CREATE ROLE bad_sys_role LEVEL 500 WITH PERMISSIONS SELECT, BACKUP_ADMIN",
+        "CREATE USER bad_owner PASSWORD 'pw' ROLE bad_sys_role",
     ] {
         let r = root.query(sql);
         assert!(r.is_ok(), "{sql} -> {:?}", r.error_msg);
     }
+    let bad_ns = root.query("CREATE NAMESPACE fail_fast_ns OWNER bad_owner");
+    assert_eq!(bad_ns.error_sqlstate.as_deref(), Some("42501"));
+    assert!(
+        !server
+            .list_namespaces()
+            .unwrap()
+            .iter()
+            .any(|n| n.name == "fail_fast_ns"),
+        "fail-fast check must reject before creating namespace on disk"
+    );
 
-    let ns_list = server.list_namespaces().unwrap();
-    let alpha_id = ns_list.iter().find(|n| n.name == "ns_alpha").unwrap().ns_id;
-    let beta_id = ns_list.iter().find(|n| n.name == "ns_beta").unwrap().ns_id;
-
+    let owner_perms =
+        "SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, DROP_ROLE, CREATE_USER, DROP_USER, GRANT_PERM";
     for sql in [
-        format!(
-            "CREATE NAMESPACE {alpha_id} ROLE alpha_admin LEVEL 200 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE"
-        ),
-        format!("CREATE NAMESPACE {alpha_id} ROLE alpha_ro LEVEL 50 WITH PERMISSIONS SELECT"),
-        format!("CREATE NAMESPACE {beta_id} ROLE beta_ro LEVEL 50 WITH PERMISSIONS SELECT"),
-        "CREATE GLOBAL ROLE sys_auditor LEVEL 100 WITH PERMISSIONS SELECT".into(),
-        format!("CREATE USER alice PASSWORD 'alice_pw' ROLE NAMESPACE {alpha_id} alpha_admin"),
-        "GRANT NAMESPACE ns_beta ROLE beta_ro TO USER alice".into(),
-        "USE NAMESPACE system".into(),
-        "CREATE USER sys_only PASSWORD 'sys_pw' ROLE GLOBAL sys_auditor".into(),
+        format!("CREATE ROLE alpha_owner_r LEVEL 200 WITH PERMISSIONS {owner_perms}"),
+        "CREATE USER owner_a PASSWORD 'alpha_pw' ROLE alpha_owner_r".into(),
+        "CREATE NAMESPACE ns_alpha OWNER owner_a".into(),
+        format!("CREATE ROLE beta_owner_r LEVEL 200 WITH PERMISSIONS {owner_perms}"),
+        "CREATE USER owner_b PASSWORD 'beta_pw' ROLE beta_owner_r".into(),
+        "CREATE NAMESPACE ns_beta OWNER owner_b".into(),
+        "CREATE ROLE sys_auditor LEVEL 100 WITH PERMISSIONS SELECT".into(),
+        "CREATE USER sys_only PASSWORD 'sys_pw' ROLE sys_auditor".into(),
     ] {
         let r = root.query(&sql);
         assert!(r.is_ok(), "{sql} -> {:?}", r.error_msg);
     }
 
-    let mut alice = Znw1Client::connect_plain(addr, "alice", "alice_pw", "ns_alpha").unwrap();
     assert!(
-        alice
-            .query("INSERT INTO orders (id, val) VALUES (11, 110)")
-            .is_ok()
+        Znw1Client::connect_plain(addr, "owner_a", "alpha_pw", "system").is_err(),
+        "transferred owner_a must not log back into system"
     );
-    let a_sel = alice.query("SELECT id, val FROM orders ORDER BY id");
+    assert!(
+        Znw1Client::connect_plain(addr, "owner_a", "alpha_pw", "ns_beta").is_err(),
+        "owner_a must not access ns_beta"
+    );
+    assert!(
+        Znw1Client::connect_plain(addr, "root", "root_secret", "ns_alpha").is_err(),
+        "root must not enter tenant namespace ns_alpha"
+    );
+
+    let mut owner_a = Znw1Client::connect_plain(addr, "owner_a", "alpha_pw", "ns_alpha").unwrap();
+    for sql in [
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, val BIGINT)",
+        "INSERT INTO orders (id, val) VALUES (10, 100), (11, 110)",
+        "CREATE ROLE ro LEVEL 50 WITH PERMISSIONS SELECT",
+        "CREATE USER app PASSWORD 'app_alpha_pw' ROLE ro",
+    ] {
+        let r = owner_a.query(sql);
+        assert!(r.is_ok(), "{sql} -> {:?}", r.error_msg);
+    }
+
+    let mut owner_b = Znw1Client::connect_plain(addr, "owner_b", "beta_pw", "ns_beta").unwrap();
+    for sql in [
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, val BIGINT)",
+        "INSERT INTO orders (id, val) VALUES (20, 200)",
+        "CREATE ROLE ro LEVEL 50 WITH PERMISSIONS SELECT",
+        "CREATE USER app PASSWORD 'app_beta_pw' ROLE ro",
+    ] {
+        let r = owner_b.query(sql);
+        assert!(r.is_ok(), "{sql} -> {:?}", r.error_msg);
+    }
+
+    assert!(!owner_a.query("USE NAMESPACE ns_beta").is_ok());
     assert_eq!(
-        a_sel.text_rows(),
-        vec![
-            vec![Some("10".into()), Some("100".into())],
-            vec![Some("11".into()), Some("110".into())],
-        ]
+        owner_a
+            .query("CREATE NAMESPACE rogue_ns OWNER owner_a")
+            .error_sqlstate
+            .as_deref(),
+        Some("42501")
     );
-
-    let show_ns = alice.query("SHOW NAMESPACES");
-    assert!(show_ns.is_ok());
-    let show_rows = show_ns.text_rows();
-    let visible_names: Vec<&str> = show_rows.iter().filter_map(|r| r[1].as_deref()).collect();
-    assert_eq!(visible_names, vec!["ns_alpha", "ns_beta"]);
-
-    let gamma_denied = alice.query("USE NAMESPACE ns_gamma");
-    assert_eq!(gamma_denied.error_sqlstate.as_deref(), Some("42P01"));
-    let sys_denied = alice.query("SELECT * FROM system.namespaces");
-    assert_eq!(sys_denied.error_sqlstate.as_deref(), Some("42P01"));
-
-    assert!(alice.query("USE NAMESPACE ns_beta").is_ok());
-    let b_sel = alice.query("SELECT id, val FROM orders");
-    assert!(b_sel.is_ok());
     assert_eq!(
-        b_sel.text_rows(),
-        vec![vec![Some("20".into()), Some("200".into())]]
+        owner_a
+            .query("SELECT * FROM system.namespaces")
+            .error_sqlstate
+            .as_deref(),
+        Some("42P01")
     );
-    let b_ins = alice.query("INSERT INTO orders (id, val) VALUES (21, 210)");
-    assert_eq!(b_ins.error_sqlstate.as_deref(), Some("42501"));
+
+    let show_ns_a = owner_a.query("SHOW NAMESPACES");
+    assert!(show_ns_a.is_ok());
+    let show_rows_a = show_ns_a.text_rows();
+    let visible_a: Vec<&str> = show_rows_a.iter().filter_map(|r| r[1].as_deref()).collect();
+    assert_eq!(visible_a, vec!["ns_alpha"]);
+
+    let mut app_a = Znw1Client::connect_plain(addr, "app", "app_alpha_pw", "ns_alpha").unwrap();
+    let mut app_b = Znw1Client::connect_plain(addr, "app", "app_beta_pw", "ns_beta").unwrap();
+    assert!(Znw1Client::connect_plain(addr, "app", "app_alpha_pw", "ns_beta").is_err());
+    assert_eq!(app_a.query("SELECT id FROM orders").rows.len(), 2);
+    assert_eq!(app_b.query("SELECT id FROM orders").rows.len(), 1);
+    assert_eq!(
+        app_b
+            .query("INSERT INTO orders (id, val) VALUES (21, 210)")
+            .error_sqlstate
+            .as_deref(),
+        Some("42501")
+    );
 
     assert!(Znw1Client::connect_plain(addr, "sys_only", "sys_pw", "ns_alpha").is_err());
     let mut sys_only = Znw1Client::connect_plain(addr, "sys_only", "sys_pw", "system").unwrap();
     let s_ns = sys_only.query("SELECT * FROM system.namespaces");
     assert!(s_ns.is_ok(), "{:?}", s_ns.error_msg);
-    assert!(s_ns.rows.len() >= 5);
-    let s_hw = sys_only.query("SELECT * FROM system.hardware");
-    assert!(s_hw.is_ok(), "{:?}", s_hw.error_msg);
-    assert_eq!(s_hw.rows.len(), 1);
+    assert!(s_ns.rows.len() >= 4);
+    assert_eq!(
+        sys_only.query("SELECT * FROM system.hardware").rows.len(),
+        1
+    );
     let s_roles = sys_only.query("SELECT * FROM system.roles");
-    assert!(s_roles.is_ok(), "{:?}", s_roles.error_msg);
+    assert!(s_roles.is_ok());
     assert!(
         !s_roles
             .col_names()
@@ -228,65 +279,25 @@ fn ns_user_binding_switch() {
             .any(|c| c.eq_ignore_ascii_case("role_level"))
     );
     let s_users = sys_only.query("SELECT * FROM system.users");
-    assert!(s_users.is_ok(), "{:?}", s_users.error_msg);
+    assert!(s_users.is_ok());
     assert!(
         !s_users
             .col_names()
             .iter()
             .any(|c| c.eq_ignore_ascii_case("role_level") || c.eq_ignore_ascii_case("scram"))
     );
-    let s_wal = sys_only.query("SELECT * FROM system.wal");
-    assert!(s_wal.is_ok());
-    let s_nodes = sys_only.query("SELECT * FROM system.nodes");
-    assert!(s_nodes.is_ok());
+    assert!(sys_only.query("SELECT * FROM system.wal").is_ok());
+    assert!(sys_only.query("SELECT * FROM system.nodes").is_ok());
 
-    let no_fallback = sys_only.query("USE NAMESPACE ns_alpha");
-    assert_eq!(no_fallback.error_sqlstate.as_deref(), Some("42P01"));
+    assert!(root.query("DROP NAMESPACE ns_beta").is_ok());
+    assert!(Znw1Client::connect_plain(addr, "owner_b", "beta_pw", "ns_beta").is_err());
+    assert!(Znw1Client::connect_plain(addr, "app", "app_beta_pw", "ns_beta").is_err());
+    assert_eq!(app_a.query("SELECT id FROM orders").rows.len(), 2);
 
-    assert!(
-        root.query("GRANT NAMESPACE ns_alpha ROLE alpha_ro TO USER sys_only")
-            .is_ok()
-    );
-    assert!(sys_only.query("USE NAMESPACE ns_alpha").is_ok());
-    assert_eq!(sys_only.query("SELECT id FROM orders").rows.len(), 2);
-
-    assert!(
-        root.query("GRANT NAMESPACE system ROLE sys_auditor TO USER alice")
-            .is_ok()
-    );
-    let alice_sys_ns = alice.query("SELECT * FROM system.namespaces");
-    assert!(alice_sys_ns.is_ok(), "{:?}", alice_sys_ns.error_msg);
-    let alice_sys_hw = alice.query("SELECT * FROM system.hardware");
-    assert!(alice_sys_hw.is_ok());
-    let alice_sys_roles = alice.query("SELECT * FROM system.roles");
-    assert!(alice_sys_roles.is_ok());
-    assert!(
-        !alice_sys_roles
-            .col_names()
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case("role_level"))
-    );
-
-    assert!(
-        root.query("REVOKE NAMESPACE ns_beta FROM USER alice")
-            .is_ok()
-    );
-    let kicked = alice.query("SELECT * FROM orders");
-    assert_eq!(kicked.error_sqlstate.as_deref(), Some("28P01"));
-    let after_kick = alice.query("SELECT * FROM orders");
-    assert!(after_kick.closed);
-    assert!(Znw1Client::connect_plain(addr, "alice", "alice_pw", "ns_beta").is_err());
-
-    let mut alice2 = Znw1Client::connect_plain(addr, "alice", "alice_pw", "ns_alpha").unwrap();
-    assert_eq!(
-        alice2
-            .query("USE NAMESPACE ns_beta")
-            .error_sqlstate
-            .as_deref(),
-        Some("42P01")
-    );
-
-    alice2.close();
+    app_a.close();
+    app_b.close();
+    owner_a.close();
+    owner_b.close();
     sys_only.close();
     root.close();
     server.shutdown();
@@ -313,9 +324,10 @@ fn ns_hibernate_drop_ctl() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut cli = Znw1Client::connect_trust(addr);
-    assert!(cli.query("CREATE NAMESPACE ns_alpha").is_ok());
-    assert!(cli.query("USE NAMESPACE ns_alpha").is_ok());
+    let mut sys = Znw1Client::connect_plain(addr, "zenon", "", "system").unwrap();
+    assert!(sys.query("CREATE NAMESPACE ns_alpha").is_ok());
+
+    let mut cli = Znw1Client::connect_plain(addr, "zenon", "", "ns_alpha").unwrap();
     assert!(
         cli.query("CREATE TABLE events (id BIGINT PRIMARY KEY, payload TEXT)")
             .is_ok()
@@ -401,8 +413,8 @@ fn ns_hibernate_drop_ctl() {
     assert_eq!(alpha_after["state"].as_str(), Some("Active"));
     assert!(alpha_after["ram_bytes"].as_u64().unwrap() > 0);
 
-    assert!(cli.query("USE NAMESPACE default").is_ok());
-    let drop_res = cli.query("DROP NAMESPACE ns_alpha");
+    cli.close();
+    let drop_res = sys.query("DROP NAMESPACE ns_alpha");
     assert!(drop_res.is_ok(), "{:?}", drop_res.error_msg);
     assert!(
         !alpha_dir.exists(),
@@ -422,7 +434,7 @@ fn ns_hibernate_drop_ctl() {
             .any(|e| e["name"].as_str() == Some("ns_alpha"))
     );
 
-    cli.close();
+    sys.close();
     server.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }

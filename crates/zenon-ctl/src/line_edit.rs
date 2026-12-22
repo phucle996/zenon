@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 
 const SLASH_CMDS: &[&str] = &[
-    "/d", "/dn", "/dt", "/help", "/listen", "/notify", "/q", "/timing", "/watch",
+    "/c", "/d", "/dn", "/dt", "/help", "/listen", "/notify", "/q", "/timing", "/watch",
 ];
 
 const SQL_KEYWORDS: &[&str] = &[
@@ -45,6 +45,7 @@ const SQL_KEYWORDS: &[&str] = &[
     "ON",
     "OR",
     "ORDER",
+    "OWNER",
     "PERMISSIONS",
     "PRIMARY KEY",
     "RETURNING",
@@ -63,7 +64,6 @@ const SQL_KEYWORDS: &[&str] = &[
     "TRUE",
     "ULID",
     "UPDATE",
-    "USE",
     "USER",
     "USERS",
     "UUID4",

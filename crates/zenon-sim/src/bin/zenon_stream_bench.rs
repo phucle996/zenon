@@ -172,16 +172,6 @@ impl StreamClient {
                 "SQL failed '{sql}': {:?}",
                 String::from_utf8_lossy(&body)
             );
-            if hdr.op == NativeOp::OkAck as u8
-                && (hdr.flags & NativeFlags::EOS) != 0
-                && hdr.ns_id != 0
-                && sql
-                    .trim_start()
-                    .to_ascii_uppercase()
-                    .starts_with("USE NAMESPACE")
-            {
-                self.ns_id = hdr.ns_id;
-            }
             if (hdr.flags & NativeFlags::EOS) != 0 {
                 return;
             }
@@ -357,30 +347,28 @@ fn main() {
         server_addr,
         "root",
         "kvm_root_secret",
-        "default",
+        "system",
         "kvm-admin",
     );
-    root.query_ok("CREATE NAMESPACE ns_alpha");
-    root.query_ok("CREATE NAMESPACE ns_beta");
-    root.query_ok("USE NAMESPACE ns_alpha");
-    root.query_ok("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)");
-    root.query_ok("USE NAMESPACE ns_beta");
-    root.query_ok("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)");
-    root.query_ok("USE NAMESPACE system");
-    root.query_ok(
-        "CREATE NAMESPACE 2 ROLE r_alpha LEVEL 50 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, WATCH, LISTEN, NOTIFY",
-    );
-    root.query_ok("CREATE USER user_a PASSWORD 'pass_a' ROLE NAMESPACE 2 r_alpha");
-    root.query_ok(
-        "CREATE NAMESPACE 3 ROLE r_beta LEVEL 50 WITH PERMISSIONS SELECT, INSERT, UPDATE, DELETE, WATCH, LISTEN, NOTIFY",
-    );
-    root.query_ok("CREATE USER user_b PASSWORD 'pass_b' ROLE NAMESPACE 3 r_beta");
+    let perms = "SELECT, INSERT, UPDATE, DELETE, CREATE_TABLE, WATCH, LISTEN, NOTIFY";
+    root.query_ok(&format!(
+        "CREATE ROLE r_alpha LEVEL 50 WITH PERMISSIONS {perms}"
+    ));
+    root.query_ok("CREATE USER user_a PASSWORD 'pass_a' ROLE r_alpha");
+    root.query_ok("CREATE NAMESPACE ns_alpha OWNER user_a");
+    root.query_ok(&format!(
+        "CREATE ROLE r_beta LEVEL 50 WITH PERMISSIONS {perms}"
+    ));
+    root.query_ok("CREATE USER user_b PASSWORD 'pass_b' ROLE r_beta");
+    root.query_ok("CREATE NAMESPACE ns_beta OWNER user_b");
 
     let mut pod_a1 = StreamClient::connect(server_addr, "user_a", "pass_a", "ns_alpha", "pod-a-1");
+    pod_a1.query_ok("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)");
     let mut pod_a2 = StreamClient::connect(server_addr, "user_a", "pass_a", "ns_alpha", "pod-a-2");
     let mut edge_coalesce =
         StreamClient::connect(server_addr, "user_a", "pass_a", "ns_alpha", "edge-cache-1");
     let mut pod_b1 = StreamClient::connect(server_addr, "user_b", "pass_b", "ns_beta", "pod-b-1");
+    pod_b1.query_ok("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)");
 
     let mut oltp_pool: Vec<StreamClient> = (0..8)
         .map(|_| StreamClient::connect(server_addr, "user_a", "pass_a", "ns_alpha", "pod-a-1"))

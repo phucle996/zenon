@@ -239,14 +239,34 @@ fn tls_der_mtls_fuzz() {
 
     let id_eng = Arc::new(IdentityEngine::new_with_root("root-p6-pw", None).unwrap());
     let root = ActorContext::root();
+    let (owner_r, _) = id_eng
+        .create_role(
+            &root,
+            "ns5_owner",
+            Some(200),
+            PermMask::CREATE_ROLE
+                | PermMask::CREATE_USER
+                | PermMask::REVOKE_PERM
+                | PermMask::SELECT,
+        )
+        .unwrap();
+    let (owner_u, _) = id_eng
+        .create_user(&root, "owner5", "owner-pw", owner_r)
+        .unwrap();
+    id_eng.transfer_namespace_owner(&root, "owner5", 5).unwrap();
+    let owner5_actor = id_eng
+        .snapshot()
+        .resolve_session_for_namespace(owner_u, 5)
+        .unwrap()
+        .to_actor();
     let (viewer_rid, _) = id_eng
-        .create_role(&root, "viewer", true, 5, Some(50), PermMask::SELECT)
+        .create_role(&owner5_actor, "viewer", Some(50), PermMask::SELECT)
         .unwrap();
     let (peer_rid, _) = id_eng
-        .create_role(&root, "peer_viewer", true, 5, Some(50), PermMask::SELECT)
+        .create_role(&owner5_actor, "peer_viewer", Some(50), PermMask::SELECT)
         .unwrap();
     let (alice_uid, _) = id_eng
-        .create_user(&root, "alice", "alice-pw", viewer_rid, 5)
+        .create_user(&owner5_actor, "alice", "alice-pw", viewer_rid)
         .unwrap();
 
     let alice_cert = pki_gen::issue_leaf(
@@ -305,7 +325,7 @@ fn tls_der_mtls_fuzz() {
         let uname = parsed_a.extract_identity_username().unwrap();
         assert_eq!(uname, "alice");
         let snap = id_eng_ref.snapshot();
-        let (uid, tid, rid, lvl, mask, _) = snap.authenticate_user_lookup(uname).unwrap();
+        let (uid, tid, rid, lvl, mask, _) = snap.authenticate_user_in_ns(5, uname).unwrap();
         assert_eq!((uid, tid, rid), (alice_uid, 5, viewer_rid));
         assert!(lvl < ROOT_LEVEL);
         assert_eq!(mask, PermMask::SELECT);
@@ -319,7 +339,7 @@ fn tls_der_mtls_fuzz() {
         ));
 
         id_eng_ref
-            .revoke_perm(&root, viewer_rid, 5, None, PermMask::SELECT)
+            .revoke_perm(&owner5_actor, viewer_rid, None, PermMask::SELECT)
             .unwrap();
         let snap2 = id_eng_ref.snapshot();
         assert!(check_perm_fast(&cache, &snap2, PermMask::SELECT, None).is_err());
@@ -338,7 +358,7 @@ fn tls_der_mtls_fuzz() {
         assert!(
             id_eng_ref
                 .snapshot()
-                .authenticate_user_lookup(g_name)
+                .authenticate_user_in_ns(5, g_name)
                 .is_none()
         );
 
@@ -354,7 +374,7 @@ fn tls_der_mtls_fuzz() {
         assert!(
             id_eng_ref
                 .snapshot()
-                .authenticate_user_lookup(s_name)
+                .authenticate_user_in_ns(5, s_name)
                 .is_none()
         );
     });

@@ -111,9 +111,6 @@ fn plan_statement_inner<C: CatalogProvider>(
         | Statement::ShowNamespaces
         | Statement::ShowTables
         | Statement::DescribeTable { .. }
-        | Statement::UseNamespace { .. }
-        | Statement::BindUserNamespace { .. }
-        | Statement::UnbindUserNamespace { .. }
         | Statement::SnapshotNamespace { .. }
         | Statement::ShowSnapshots { .. }
         | Statement::RollbackSnapshot { .. }

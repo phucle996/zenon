@@ -220,7 +220,7 @@ pub(crate) fn handle_uds_ctl_op(
                 "{{\"epoch\":{},\"users\":{},\"global_roles\":{}}}",
                 snap.epoch,
                 snap.active_user_count(),
-                snap.active_global_role_count(),
+                snap.active_role_count(0),
             )
             .into_bytes();
             (CtlStatus::Ok, body, false)

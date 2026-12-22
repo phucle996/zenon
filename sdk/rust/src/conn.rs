@@ -719,14 +719,10 @@ impl ZenonConn {
     }
 
     pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        self.query_in_ns(self.ns_id, sql)
-    }
-
-    pub fn query_in_ns(&mut self, ns_id: u32, sql: &str) -> Result<QueryResult> {
         let stream_id = self.alloc_stream_id();
         self.send_frame(
             stream_id,
-            ns_id,
+            self.ns_id,
             NativeOp::Query,
             NativeFlags::EOS,
             0,

@@ -102,7 +102,7 @@ pub(in crate::ingress) struct NativeConn {
     use_crc: bool,
     identity: SessionIdentityCache,
     scram: Option<ScramServer>,
-    pending_scram_user: Option<(UserId, String)>,
+    pending_scram_user: Option<(UserId, u32, String)>,
     next_stmt_id: u32,
     prepared_stmts: HashMap<u32, PreparedNativeStmt>,
     next_tx_id: u64,

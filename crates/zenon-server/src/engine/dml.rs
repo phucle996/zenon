@@ -81,9 +81,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     | Statement::Revoke(_)
                     | Statement::ResetPassword { .. }
                     | Statement::CreateNamespace(_)
-                    | Statement::DropNamespace { .. }
-                    | Statement::BindUserNamespace { .. }
-                    | Statement::UnbindUserNamespace { .. },
+                    | Statement::DropNamespace { .. },
                 ) => SqlClusterKind::Mutating,
                 _ if looks_like_write_sql(trimmed) => SqlClusterKind::Mutating,
                 _ => SqlClusterKind::ReadOnly,

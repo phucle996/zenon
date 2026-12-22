@@ -144,12 +144,17 @@ pub(super) fn handle_hello(
         }
         if ctx.cfg.auth.is_identity() {
             let id_snap = ctx.identity.snapshot_guard();
-            let resolved = match id_snap.authenticate_user_lookup(&cert_user) {
-                Some((uid, _, _, _, _, _)) => {
-                    resolve_login_session(&id_snap, &rsnap, uid, conn.requested_ns.as_deref())
-                }
-                None => Err(ZenonError::AuthFailed("authentication failed".into())),
-            };
+            let resolved = resolve_identity_user_login(
+                &id_snap,
+                &rsnap,
+                &cert_user,
+                conn.requested_ns.as_deref(),
+                0,
+            )
+            .and_then(|(uid, ns_id, _)| {
+                let cache = id_snap.resolve_session_for_namespace(uid, ns_id)?;
+                Ok((NamespaceId(ns_id), cache))
+            });
             match resolved {
                 Ok((resolved_ns, cache)) => {
                     conn.ns_id = resolved_ns;
@@ -188,7 +193,13 @@ pub(super) fn handle_hello(
                         );
                     }
                 },
-                None => NamespaceId(DEFAULT_TENANT_ID),
+                None => {
+                    if ctx.cfg.auth.is_identity() {
+                        NamespaceId(0)
+                    } else {
+                        NamespaceId(DEFAULT_TENANT_ID)
+                    }
+                }
             };
             conn.ns_id = resolved_ns;
             conn.identity = SessionIdentityCache::root(id_epoch);
@@ -233,7 +244,13 @@ pub(super) fn handle_hello(
                 NamespaceId(DEFAULT_TENANT_ID)
             }
         },
-        None => NamespaceId(DEFAULT_TENANT_ID),
+        None => {
+            if ctx.cfg.auth.is_identity() {
+                NamespaceId(0)
+            } else {
+                NamespaceId(DEFAULT_TENANT_ID)
+            }
+        }
     };
     conn.ns_id = resolved_ns;
 
@@ -376,20 +393,33 @@ pub(super) fn handle_auth_password(
             }
             let id_snap = ctx.identity.snapshot_guard();
             let rsnap = ctx.read_snapshot.load();
-            let Some((uid, _, _, _, _, scram)) = id_snap.authenticate_user_lookup(&username) else {
-                ctx.rate_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_failure(&username, conn.peer_ip, now_ms);
-                conn.closing = true;
-                return send_error_resp(
-                    conn,
-                    req_target,
-                    *b"28P01",
-                    401,
-                    "authentication failed",
-                    &mut bufs,
-                );
+            let (uid, target_ns, scram) = match resolve_identity_user_login(
+                &id_snap,
+                &rsnap,
+                &username,
+                conn.requested_ns.as_deref(),
+                hdr.ns_id,
+            ) {
+                Ok(found) => found,
+                Err(ZenonError::NotFound(msg)) => {
+                    conn.closing = true;
+                    return send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs);
+                }
+                Err(_) => {
+                    ctx.rate_limiter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_failure(&username, conn.peer_ip, now_ms);
+                    conn.closing = true;
+                    return send_error_resp(
+                        conn,
+                        req_target,
+                        *b"28P01",
+                        401,
+                        "authentication failed",
+                        &mut bufs,
+                    );
+                }
             };
             if !verify_password_direct(&password, scram) {
                 ctx.rate_limiter
@@ -406,19 +436,18 @@ pub(super) fn handle_auth_password(
                     &mut bufs,
                 );
             }
-            let resolved = resolve_native_identity_login(&id_snap, &rsnap, uid, conn, hdr.ns_id);
-            match resolved {
-                Ok((resolved_ns, cache)) => {
+            match id_snap.resolve_session_for_namespace(uid, target_ns) {
+                Ok(cache) => {
                     ctx.rate_limiter
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .record_success(&username, conn.peer_ip);
-                    conn.ns_id = resolved_ns;
+                    conn.ns_id = NamespaceId(target_ns);
                     conn.identity = cache;
                     conn.authenticated = true;
                     conn.last_identity_epoch = id_snap.epoch;
                     let ok_target = WireHeader {
-                        ns_id: resolved_ns.0,
+                        ns_id: target_ns,
                         ..req_target
                     };
                     send_ok_ack(conn, ok_target, 0, "AUTH OK", &mut bufs)
@@ -506,24 +535,38 @@ pub(super) fn handle_auth_scram_start(
                 );
             }
             let id_snap = ctx.identity.snapshot_guard();
-            let Some((uid, _, _, _, _, scram)) = id_snap.authenticate_user_lookup(&username) else {
-                ctx.rate_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_failure(&username, conn.peer_ip, now_ms);
-                conn.closing = true;
-                return send_error_resp(
-                    conn,
-                    req_target,
-                    *b"28P01",
-                    401,
-                    "authentication failed",
-                    &mut bufs,
-                );
+            let rsnap = ctx.read_snapshot.load();
+            let (uid, target_ns, scram) = match resolve_identity_user_login(
+                &id_snap,
+                &rsnap,
+                &username,
+                conn.requested_ns.as_deref(),
+                hdr.ns_id,
+            ) {
+                Ok(found) => found,
+                Err(ZenonError::NotFound(msg)) => {
+                    conn.closing = true;
+                    return send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs);
+                }
+                Err(_) => {
+                    ctx.rate_limiter
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_failure(&username, conn.peer_ip, now_ms);
+                    conn.closing = true;
+                    return send_error_resp(
+                        conn,
+                        req_target,
+                        *b"28P01",
+                        401,
+                        "authentication failed",
+                        &mut bufs,
+                    );
+                }
             };
             (
                 ScramServer::new(ScramCredentials::from_identity_record(scram)),
-                Some((uid, username)),
+                Some((uid, target_ns, username)),
             )
         }
         AuthMode::Trust | AuthMode::Cleartext { .. } => {
@@ -542,7 +585,7 @@ pub(super) fn handle_auth_scram_start(
     let server_first = match server.handle_client_first(&sasl_payload) {
         Ok(s) => s,
         Err(e) => {
-            if let Some((_, uname)) = pending_user {
+            if let Some((_, _, uname)) = pending_user {
                 ctx.rate_limiter
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -603,7 +646,7 @@ pub(super) fn handle_auth_scram_continue(
     let server_final = match server.handle_client_final(payload) {
         Ok(v) => v,
         Err(_) => {
-            if let Some((_, uname)) = conn.pending_scram_user.take() {
+            if let Some((_, _, uname)) = conn.pending_scram_user.take() {
                 ctx.rate_limiter
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -621,21 +664,20 @@ pub(super) fn handle_auth_scram_continue(
         }
     };
 
-    if let Some((uid, uname)) = conn.pending_scram_user.take() {
+    if let Some((uid, target_ns, uname)) = conn.pending_scram_user.take() {
         ctx.rate_limiter
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record_success(&uname, conn.peer_ip);
         let id_snap = ctx.identity.snapshot_guard();
-        let rsnap = ctx.read_snapshot.load();
-        match resolve_native_identity_login(&id_snap, &rsnap, uid, conn, hdr.ns_id) {
-            Ok((resolved_ns, cache)) => {
-                conn.ns_id = resolved_ns;
+        match id_snap.resolve_session_for_namespace(uid, target_ns) {
+            Ok(cache) => {
+                conn.ns_id = NamespaceId(target_ns);
                 conn.identity = cache;
                 conn.authenticated = true;
                 conn.last_identity_epoch = id_snap.epoch;
                 let ok_target = WireHeader {
-                    ns_id: resolved_ns.0,
+                    ns_id: target_ns,
                     ..req_target
                 };
                 send_ok_ack(conn, ok_target, 0, &server_final, &mut bufs)
@@ -672,52 +714,31 @@ pub(super) fn resolve_ns_id_from_str(rsnap: &ReadSnapshot, raw: &str) -> Option<
     None
 }
 
-fn resolve_login_session(
-    id_snap: &zenon_identity::IdentitySnapshot,
+fn resolve_identity_user_login<'a>(
+    id_snap: &'a zenon_identity::IdentitySnapshot,
     rsnap: &ReadSnapshot,
-    user_id: UserId,
+    username: &str,
     requested_ns: Option<&str>,
-) -> Result<(NamespaceId, SessionIdentityCache)> {
-    if let Some(req) = requested_ns {
-        let target_ns = resolve_ns_id_from_str(rsnap, req)
-            .ok_or_else(|| ZenonError::NotFound("namespace not found".into()))?;
-        let cache = id_snap.resolve_session_for_namespace(user_id, target_ns)?;
-        return Ok((NamespaceId(target_ns), cache));
-    }
-    if let Ok(cache) = id_snap.resolve_session_for_namespace(user_id, DEFAULT_TENANT_ID) {
-        return Ok((NamespaceId(DEFAULT_TENANT_ID), cache));
-    }
-    if let Some(user) = id_snap.user_slot(user_id)
-        && let Ok(cache) = id_snap.resolve_session_for_namespace(user_id, user.tenant_id)
-    {
-        return Ok((NamespaceId(user.tenant_id), cache));
-    }
-    for (ns_id, _) in id_snap.list_user_namespaces(user_id) {
-        if let Ok(cache) = id_snap.resolve_session_for_namespace(user_id, ns_id) {
-            return Ok((NamespaceId(ns_id), cache));
-        }
-    }
-    Err(ZenonError::AuthFailed("no namespace binding".into()))
-}
-
-fn resolve_native_identity_login(
-    id_snap: &zenon_identity::IdentitySnapshot,
-    rsnap: &ReadSnapshot,
-    user_id: UserId,
-    conn: &NativeConn,
     hdr_ns_id: u32,
-) -> Result<(NamespaceId, SessionIdentityCache)> {
-    if conn.requested_ns.is_some() {
-        return resolve_login_session(id_snap, rsnap, user_id, conn.requested_ns.as_deref());
-    }
-    if hdr_ns_id != 0 {
+) -> Result<(UserId, u32, &'a zenon_identity::ScramCredentialRecord)> {
+    let target_ns = if let Some(req) = requested_ns {
+        resolve_ns_id_from_str(rsnap, req)
+            .ok_or_else(|| ZenonError::NotFound("namespace not found".into()))?
+    } else if hdr_ns_id != 0 {
         if !rsnap.namespaces.iter().any(|n| n.ns_id == hdr_ns_id) {
             return Err(ZenonError::NotFound("namespace not found".into()));
         }
-        let cache = id_snap.resolve_session_for_namespace(user_id, hdr_ns_id)?;
-        return Ok((NamespaceId(hdr_ns_id), cache));
-    }
-    resolve_login_session(id_snap, rsnap, user_id, None)
+        hdr_ns_id
+    } else if id_snap.authenticate_user_in_ns(0, username).is_some() {
+        0
+    } else {
+        DEFAULT_TENANT_ID
+    };
+    let Some((uid, _, _, _, _, scram)) = id_snap.authenticate_user_in_ns(target_ns, username)
+    else {
+        return Err(ZenonError::AuthFailed("authentication failed".into()));
+    };
+    Ok((uid, target_ns, scram))
 }
 
 fn extract_scram_user(sasl_payload: &[u8]) -> Option<String> {

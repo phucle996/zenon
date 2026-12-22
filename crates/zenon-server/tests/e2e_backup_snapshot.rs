@@ -44,37 +44,44 @@ fn cow_snapshot_clone() {
 
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
-    let mut cli = Znw1Client::connect_trust(addr);
+    let mut sys = Znw1Client::connect_plain(addr, "zenon", "", "system").unwrap();
 
+    for sql in ["CREATE NAMESPACE ns_alpha", "CREATE NAMESPACE ns_beta"] {
+        assert_ok(&sys.query(sql), sql);
+    }
+
+    let mut alpha = Znw1Client::connect_plain(addr, "zenon", "", "ns_alpha").unwrap();
     for sql in [
-        "CREATE NAMESPACE ns_alpha",
-        "CREATE NAMESPACE ns_beta",
-        "USE NAMESPACE ns_alpha",
         "CREATE TABLE items (id BIGINT PRIMARY KEY, label TEXT)",
         "INSERT INTO items (id, label) VALUES (1, 'v1-one'), (2, 'v1-two')",
-        "USE NAMESPACE ns_beta",
-        "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount BIGINT)",
-        "INSERT INTO ledger (id, amount) VALUES (10, 500), (20, 900)",
-        "USE NAMESPACE ns_alpha",
         "SNAPSHOT NAMESPACE ns_alpha AS pre_mig",
     ] {
-        assert_ok(&cli.query(sql), sql);
+        assert_ok(&alpha.query(sql), sql);
+    }
+
+    let mut beta = Znw1Client::connect_plain(addr, "zenon", "", "ns_beta").unwrap();
+    for sql in [
+        "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount BIGINT)",
+        "INSERT INTO ledger (id, amount) VALUES (10, 500), (20, 900)",
+    ] {
+        assert_ok(&beta.query(sql), sql);
     }
 
     for sql in [
         "INSERT INTO items (id, label) VALUES (3, 'bad-three'), (4, 'bad-four')",
         "UPDATE items SET label = 'corrupted' WHERE id = 1",
     ] {
-        assert_ok(&cli.query(sql), sql);
+        assert_ok(&alpha.query(sql), sql);
     }
     assert_eq!(
-        cli.query("SELECT id, label FROM items ORDER BY id")
+        alpha
+            .query("SELECT id, label FROM items ORDER BY id")
             .rows
             .len(),
         4
     );
 
-    let show = cli.query("SHOW SNAPSHOTS ON ns_alpha");
+    let show = alpha.query("SHOW SNAPSHOTS ON ns_alpha");
     assert_ok(&show, "SHOW SNAPSHOTS ON ns_alpha");
     let show_rows = show.text_rows();
     assert_eq!(show_rows.len(), 1);
@@ -82,10 +89,10 @@ fn cow_snapshot_clone() {
     assert_eq!(show_rows[0][1].as_deref(), Some("pre_mig"));
 
     assert_ok(
-        &cli.query("ROLLBACK NAMESPACE ns_alpha TO pre_mig"),
+        &alpha.query("ROLLBACK NAMESPACE ns_alpha TO pre_mig"),
         "ROLLBACK NAMESPACE ns_alpha TO pre_mig",
     );
-    let after_rb = cli.query("SELECT id, label FROM items ORDER BY id");
+    let after_rb = alpha.query("SELECT id, label FROM items ORDER BY id");
     assert_ok(&after_rb, "SELECT after rollback");
     assert_eq!(
         after_rb.text_rows(),
@@ -95,8 +102,7 @@ fn cow_snapshot_clone() {
         ]
     );
 
-    assert_ok(&cli.query("USE NAMESPACE ns_beta"), "USE NAMESPACE ns_beta");
-    let beta_rows = cli.query("SELECT id, amount FROM ledger ORDER BY id");
+    let beta_rows = beta.query("SELECT id, amount FROM ledger ORDER BY id");
     assert_ok(&beta_rows, "SELECT ns_beta");
     assert_eq!(
         beta_rows.text_rows(),
@@ -107,14 +113,11 @@ fn cow_snapshot_clone() {
     );
 
     assert_ok(
-        &cli.query("CLONE NAMESPACE ns_alpha FROM pre_mig AS ns_staging"),
+        &sys.query("CLONE NAMESPACE ns_alpha FROM pre_mig AS ns_staging"),
         "CLONE NAMESPACE",
     );
-    assert_ok(
-        &cli.query("USE NAMESPACE ns_staging"),
-        "USE NAMESPACE ns_staging",
-    );
-    let stage_initial = cli.query("SELECT id, label FROM items ORDER BY id");
+    let mut staging = Znw1Client::connect_plain(addr, "zenon", "", "ns_staging").unwrap();
+    let stage_initial = staging.query("SELECT id, label FROM items ORDER BY id");
     assert_ok(&stage_initial, "SELECT ns_staging initial");
     assert_eq!(
         stage_initial.text_rows(),
@@ -125,21 +128,18 @@ fn cow_snapshot_clone() {
     );
 
     assert_ok(
-        &cli.query("INSERT INTO items (id, label) VALUES (99, 'staging-only')"),
+        &staging.query("INSERT INTO items (id, label) VALUES (99, 'staging-only')"),
         "INSERT ns_staging",
     );
     assert_eq!(
-        cli.query("SELECT id, label FROM items ORDER BY id")
+        staging
+            .query("SELECT id, label FROM items ORDER BY id")
             .rows
             .len(),
         3
     );
 
-    assert_ok(
-        &cli.query("USE NAMESPACE ns_alpha"),
-        "USE NAMESPACE ns_alpha",
-    );
-    let alpha_still_clean = cli.query("SELECT id, label FROM items ORDER BY id");
+    let alpha_still_clean = alpha.query("SELECT id, label FROM items ORDER BY id");
     assert_ok(&alpha_still_clean, "SELECT ns_alpha after clone mutation");
     assert_eq!(
         alpha_still_clean.text_rows(),
@@ -150,25 +150,23 @@ fn cow_snapshot_clone() {
     );
 
     assert_ok(
-        &cli.query("DROP SNAPSHOT pre_mig ON ns_alpha"),
+        &alpha.query("DROP SNAPSHOT pre_mig ON ns_alpha"),
         "DROP SNAPSHOT",
     );
-    let show_after_drop = cli.query("SHOW SNAPSHOTS ON ns_alpha");
+    let show_after_drop = alpha.query("SHOW SNAPSHOTS ON ns_alpha");
     assert_ok(&show_after_drop, "SHOW SNAPSHOTS after drop");
     assert!(show_after_drop.rows.is_empty());
 
     assert_eq!(
-        cli.query("SELECT id, label FROM items ORDER BY id")
+        alpha
+            .query("SELECT id, label FROM items ORDER BY id")
             .rows
             .len(),
         2
     );
-    assert_ok(
-        &cli.query("USE NAMESPACE ns_staging"),
-        "USE ns_staging after snap drop",
-    );
     assert_eq!(
-        cli.query("SELECT id, label FROM items ORDER BY id")
+        staging
+            .query("SELECT id, label FROM items ORDER BY id")
             .rows
             .len(),
         3
@@ -193,7 +191,10 @@ fn cow_snapshot_clone() {
     assert_eq!(list_json["snapshots"].as_array().unwrap().len(), 1);
     assert_eq!(list_json["snapshots"][0]["name"], "uds_snap");
 
-    cli.close();
+    alpha.close();
+    beta.close();
+    staging.close();
+    sys.close();
     server.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }
@@ -229,36 +230,36 @@ fn backup_zbk_dr_restore() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
     for sql in [
-        "CREATE NAMESPACE ns_alpha",
-        "CREATE NAMESPACE ns_beta",
-        "USE NAMESPACE ns_alpha",
-        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer TEXT, total BIGINT)",
-        "INSERT INTO orders (id, customer, total) VALUES (1, 'acme', 1000), (2, 'globex', 2500)",
-        "USE NAMESPACE ns_beta",
-        "CREATE TABLE events (id BIGINT PRIMARY KEY, kind TEXT)",
-        "INSERT INTO events (id, kind) VALUES (100, 'login'), (200, 'checkout')",
+        "CREATE ROLE alpha_rw LEVEL 100 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER bob PASSWORD 'bob_pw' ROLE alpha_rw",
+        "CREATE NAMESPACE ns_alpha OWNER bob",
+        "CREATE ROLE beta_rw LEVEL 100 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER beta_owner PASSWORD 'beta_pw' ROLE beta_rw",
+        "CREATE NAMESPACE ns_beta OWNER beta_owner",
+        "CREATE ROLE backup_ops LEVEL 150 WITH PERMISSIONS BACKUP_ADMIN",
+        "CREATE USER ops PASSWORD 'ops_pw' ROLE backup_ops",
     ] {
         assert_ok(&root.query(sql), sql);
     }
 
-    let ns_list = server.list_namespaces().unwrap();
-    let alpha_id = ns_list.iter().find(|n| n.name == "ns_alpha").unwrap().ns_id;
-
-    for sql in [
-        format!(
-            "CREATE NAMESPACE {alpha_id} ROLE alpha_rw LEVEL 100 WITH PERMISSIONS SELECT, INSERT"
-        ),
-        format!("CREATE USER bob PASSWORD 'bob_pw' ROLE NAMESPACE {alpha_id} alpha_rw"),
-        "CREATE GLOBAL ROLE backup_ops LEVEL 150 WITH PERMISSIONS BACKUP_ADMIN".into(),
-        "USE NAMESPACE system".into(),
-        "CREATE USER ops PASSWORD 'ops_pw' ROLE GLOBAL backup_ops".into(),
-    ] {
-        assert_ok(&root.query(&sql), &sql);
-    }
-
     let mut bob = Znw1Client::connect_plain(addr, "bob", "bob_pw", "ns_alpha").unwrap();
+    for sql in [
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer TEXT, total BIGINT)",
+        "INSERT INTO orders (id, customer, total) VALUES (1, 'acme', 1000), (2, 'globex', 2500)",
+    ] {
+        assert_ok(&bob.query(sql), sql);
+    }
+    let mut beta_cli = Znw1Client::connect_plain(addr, "beta_owner", "beta_pw", "ns_beta").unwrap();
+    for sql in [
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, kind TEXT)",
+        "INSERT INTO events (id, kind) VALUES (100, 'login'), (200, 'checkout')",
+    ] {
+        assert_ok(&beta_cli.query(sql), sql);
+    }
+    beta_cli.close();
+
     let bob_create = bob.query(&format!(
         "CREATE BACKUP PROFILE rogue TARGET '{}' KEY '{key_hex}'",
         backup_dir.display()
@@ -380,10 +381,10 @@ fn backup_zbk_dr_restore() {
     );
     bob_restored.close();
 
-    let mut root_restored =
-        Znw1Client::connect_plain(r_addr, "root", "root_secret", "ns_beta").unwrap();
-    let beta_res = root_restored.query("SELECT id, kind FROM events ORDER BY id");
-    assert_ok(&beta_res, "root SELECT ns_beta after DR");
+    let mut beta_restored =
+        Znw1Client::connect_plain(r_addr, "beta_owner", "beta_pw", "ns_beta").unwrap();
+    let beta_res = beta_restored.query("SELECT id, kind FROM events ORDER BY id");
+    assert_ok(&beta_res, "beta_owner SELECT ns_beta after DR");
     assert_eq!(
         beta_res.text_rows(),
         vec![
@@ -391,7 +392,7 @@ fn backup_zbk_dr_restore() {
             vec![Some("200".into()), Some("checkout".into())],
         ]
     );
-    root_restored.close();
+    beta_restored.close();
 
     let mut ops_restored = Znw1Client::connect_plain(r_addr, "ops", "ops_pw", "system").unwrap();
     let bp_restored = ops_restored.query("SELECT name, encrypted FROM system.backup_profiles");
@@ -627,19 +628,34 @@ fn s3_mpu_selective_restore() {
     let server = ZenonServer::start(cfg).unwrap();
     let addr = server.listen_addr();
 
-    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "").unwrap();
+    let mut root = Znw1Client::connect_plain(addr, "root", "root_secret", "system").unwrap();
     for sql in [
-        "CREATE NAMESPACE ns_alpha",
-        "CREATE NAMESPACE ns_beta",
-        "USE NAMESPACE ns_alpha",
-        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT, balance BIGINT)",
-        "INSERT INTO accounts (id, name, balance) VALUES (1, 'alice', 4200), (2, 'charlie', 8800)",
-        "USE NAMESPACE ns_beta",
-        "CREATE TABLE metrics (id BIGINT PRIMARY KEY, val BIGINT)",
-        "INSERT INTO metrics (id, val) VALUES (1, 10), (2, 20)",
-        "USE NAMESPACE system",
+        "CREATE ROLE alpha_owner_r LEVEL 200 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER alpha_owner PASSWORD 'alpha_pw' ROLE alpha_owner_r",
+        "CREATE NAMESPACE ns_alpha OWNER alpha_owner",
+        "CREATE ROLE beta_owner_r LEVEL 200 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER beta_owner PASSWORD 'beta_pw' ROLE beta_owner_r",
+        "CREATE NAMESPACE ns_beta OWNER beta_owner",
     ] {
         assert_ok(&root.query(sql), sql);
+    }
+
+    let mut alpha_cli =
+        Znw1Client::connect_plain(addr, "alpha_owner", "alpha_pw", "ns_alpha").unwrap();
+    for sql in [
+        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, name TEXT, balance BIGINT)",
+        "INSERT INTO accounts (id, name, balance) VALUES (1, 'alice', 4200), (2, 'charlie', 8800)",
+    ] {
+        assert_ok(&alpha_cli.query(sql), sql);
+    }
+    alpha_cli.close();
+
+    let mut beta_cli = Znw1Client::connect_plain(addr, "beta_owner", "beta_pw", "ns_beta").unwrap();
+    for sql in [
+        "CREATE TABLE metrics (id BIGINT PRIMARY KEY, val BIGINT)",
+        "INSERT INTO metrics (id, val) VALUES (1, 10), (2, 20)",
+    ] {
+        assert_ok(&beta_cli.query(sql), sql);
     }
 
     let create_s3_sql = format!(
@@ -672,16 +688,11 @@ fn s3_mpu_selective_restore() {
         assert_eq!(st_guard.objects.len(), 1);
     }
 
-    let mut beta_cli = Znw1Client::connect_plain(addr, "root", "root_secret", "ns_beta").unwrap();
     assert_ok(
         &root.query("DROP NAMESPACE ns_alpha"),
         "DROP NAMESPACE ns_alpha",
     );
-    assert!(
-        root.query("USE NAMESPACE ns_alpha")
-            .error_sqlstate
-            .is_some()
-    );
+    assert!(Znw1Client::connect_plain(addr, "alpha_owner", "alpha_pw", "ns_alpha").is_err());
 
     assert_ok(
         &beta_cli.query("INSERT INTO metrics (id, val) VALUES (3, 30)"),
@@ -695,10 +706,19 @@ fn s3_mpu_selective_restore() {
         3
     );
 
+    assert_ok(
+        &root.query("CREATE ROLE alpha_restored_r LEVEL 200 WITH PERMISSIONS SELECT, INSERT"),
+        "create restored alpha role",
+    );
+    assert_ok(
+        &root.query("CREATE USER alpha_restored PASSWORD 'alpha_pw2' ROLE alpha_restored_r"),
+        "create restored alpha owner",
+    );
     let restore_req = serde_json::json!({
         "profile": "s3_prod",
         "archive": archive_name,
         "namespace": "ns_alpha",
+        "owner": "alpha_restored",
     })
     .to_string();
     let (rst, rbody) = ctl
@@ -709,11 +729,9 @@ fn s3_mpu_selective_restore() {
     assert_eq!(rjson["namespace"], "ns_alpha");
     assert!(rjson["restored_chunks"].as_u64().unwrap() >= 2);
 
-    assert_ok(
-        &root.query("USE NAMESPACE ns_alpha"),
-        "USE restored ns_alpha",
-    );
-    let restored_alpha = root.query("SELECT id, name, balance FROM accounts ORDER BY id");
+    let mut alpha_restored =
+        Znw1Client::connect_plain(addr, "alpha_restored", "alpha_pw2", "ns_alpha").unwrap();
+    let restored_alpha = alpha_restored.query("SELECT id, name, balance FROM accounts ORDER BY id");
     assert_ok(&restored_alpha, "SELECT restored ns_alpha");
     assert_eq!(
         restored_alpha.text_rows(),
@@ -726,6 +744,7 @@ fn s3_mpu_selective_restore() {
             ],
         ]
     );
+    alpha_restored.close();
 
     assert_ok(
         &beta_cli.query("INSERT INTO metrics (id, val) VALUES (4, 40)"),

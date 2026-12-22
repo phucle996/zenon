@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,9 +7,7 @@ use zenon_core::{
     ColDef, ColType, DbId, Lsn, NamespaceId, TableId, TableSchema, TabletId, TxId, Value,
     ZenonError, encode_key_into, encode_tuple_into,
 };
-use zenon_identity::{
-    ActorContext, IdentityEngine, PermMask, RoleId, UserId, check_base_perm_fast,
-};
+use zenon_identity::{ActorContext, IdentityEngine, PermMask, check_base_perm_fast};
 use zenon_planner::{CatalogProvider, PhysicalPlan, PlanCache, plan_sql_cached};
 use zenon_sim::SimRng;
 use zenon_storage::{
@@ -286,14 +283,12 @@ fn namespace_dst_200() {
         .create_role(
             &root,
             "sys_global_admin",
-            false,
-            0,
             Some(5000),
             PermMask::USER_ADMIN | PermMask::SELECT | PermMask::INSERT,
         )
         .unwrap();
     let (u_global, _) = id_engine
-        .create_user(&root, "u_global_sys", "pw_g", g_admin_role, 0)
+        .create_user(&root, "u_global_sys", "pw_g", g_admin_role)
         .unwrap();
 
     for seed in 0..SEEDS {
@@ -382,55 +377,94 @@ fn namespace_dst_200() {
         let low_lvl = 1 + (rng.next_u64() % u64::from(high_lvl - 1)) as u16;
         let b_lvl = 10 + (rng.next_u64() % 400) as u16;
 
-        let (r_a_high, _) = id_engine
+        let owner_mask = PermMask::CREATE_ROLE
+            | PermMask::CREATE_USER
+            | PermMask::DROP_USER
+            | PermMask::USER_ADMIN
+            | PermMask::SELECT
+            | PermMask::INSERT;
+        let (oa_r, _) = id_engine
             .create_role(
                 &root,
+                &format!("oa_r_{seed}"),
+                Some(high_lvl + 10),
+                owner_mask,
+            )
+            .unwrap();
+        let (u_a_owner, _) = id_engine
+            .create_user(&root, &format!("oa_{seed}"), "pw", oa_r)
+            .unwrap();
+        id_engine
+            .transfer_namespace_owner(&root, &format!("oa_{seed}"), ns_a_id_scope)
+            .unwrap();
+        let actor_a_owner = id_engine
+            .snapshot()
+            .resolve_session_for_namespace(u_a_owner, ns_a_id_scope)
+            .unwrap()
+            .to_actor();
+
+        let (ob_r, _) = id_engine
+            .create_role(&root, &format!("ob_r_{seed}"), Some(b_lvl + 10), owner_mask)
+            .unwrap();
+        let (u_b_owner, _) = id_engine
+            .create_user(&root, &format!("ob_{seed}"), "pw", ob_r)
+            .unwrap();
+        id_engine
+            .transfer_namespace_owner(&root, &format!("ob_{seed}"), ns_b_id_scope)
+            .unwrap();
+        let actor_b_owner = id_engine
+            .snapshot()
+            .resolve_session_for_namespace(u_b_owner, ns_b_id_scope)
+            .unwrap()
+            .to_actor();
+
+        let (r_a_high, _) = id_engine
+            .create_role(
+                &actor_a_owner,
                 &format!("a_high_{seed}"),
-                true,
-                ns_a_id_scope,
                 Some(high_lvl),
-                PermMask::USER_ADMIN | PermMask::SELECT | PermMask::INSERT,
+                PermMask::CREATE_ROLE
+                    | PermMask::CREATE_USER
+                    | PermMask::DROP_USER
+                    | PermMask::SELECT,
             )
             .unwrap();
         let (r_a_peer, _) = id_engine
             .create_role(
-                &root,
+                &actor_a_owner,
                 &format!("a_peer_{seed}"),
-                true,
-                ns_a_id_scope,
                 Some(high_lvl),
-                PermMask::USER_ADMIN | PermMask::SELECT,
+                PermMask::DROP_USER | PermMask::SELECT,
             )
             .unwrap();
         let (r_a_low, _) = id_engine
             .create_role(
-                &root,
+                &actor_a_owner,
                 &format!("a_low_{seed}"),
-                true,
-                ns_a_id_scope,
                 Some(low_lvl),
                 PermMask::SELECT,
             )
             .unwrap();
         let (r_b_role, _) = id_engine
             .create_role(
-                &root,
+                &actor_b_owner,
                 &format!("b_role_{seed}"),
-                true,
-                ns_b_id_scope,
                 Some(b_lvl),
                 PermMask::USER_ADMIN | PermMask::SELECT,
             )
             .unwrap();
 
         let (u_a_high, _) = id_engine
-            .create_user(&root, &format!("uh_{seed}"), "pw", r_a_high, ns_a_id_scope)
+            .create_user(&actor_a_owner, &format!("uh_{seed}"), "pw", r_a_high)
             .unwrap();
         let (u_a_peer, _) = id_engine
-            .create_user(&root, &format!("up_{seed}"), "pw", r_a_peer, ns_a_id_scope)
+            .create_user(&actor_a_owner, &format!("up_{seed}"), "pw", r_a_peer)
             .unwrap();
         let (u_target, _) = id_engine
-            .create_user(&root, &format!("ut_{seed}"), "pw", r_a_low, ns_a_id_scope)
+            .create_user(&actor_a_owner, &format!("ut_{seed}"), "pw", r_a_low)
+            .unwrap();
+        let (u_b_target, _) = id_engine
+            .create_user(&actor_b_owner, &format!("ut_{seed}"), "pw", r_b_role)
             .unwrap();
 
         let snap = id_engine.snapshot();
@@ -464,62 +498,45 @@ fn namespace_dst_200() {
             .to_actor();
 
         assert!(matches!(
-            id_engine.bind_user_namespace(&actor_peer, u_a_high, ns_a_id_scope, r_a_low),
-            Err(ZenonError::AuthFailed(_))
+            id_engine.drop_user(&actor_peer, u_a_high),
+            Err(ZenonError::NotFound(_))
         ));
         assert!(matches!(
-            id_engine.unbind_user_namespace(&actor_peer, u_a_high, ns_a_id_scope),
-            Err(ZenonError::AuthFailed(_))
+            id_engine.drop_user(&actor_high, u_b_target),
+            Err(ZenonError::NotFound(_))
         ));
         assert!(matches!(
-            id_engine.bind_user_namespace(&actor_high, u_target, ns_b_id_scope, r_b_role),
-            Err(ZenonError::AuthFailed(_))
+            id_engine.drop_user(&actor_high, u_global),
+            Err(ZenonError::NotFound(_))
         ));
         assert!(matches!(
-            id_engine.bind_user_namespace(&actor_high, u_target, 0, g_admin_role),
-            Err(ZenonError::AuthFailed(_))
+            id_engine.drop_user(&root, u_target),
+            Err(ZenonError::NotFound(_))
         ));
         assert!(matches!(
-            id_engine.bind_user_namespace(&actor_high, u_target, ns_a_id_scope, r_a_peer),
-            Err(ZenonError::AuthFailed(_))
-        ));
-        assert!(matches!(
-            id_engine.bind_user_namespace(&actor_high, u_target, ns_a_id_scope, RoleId::ROOT),
-            Err(ZenonError::AuthFailed(_))
-        ));
-        assert!(matches!(
-            id_engine.unbind_user_namespace(&root, UserId::ROOT_USER_ID, 0),
+            id_engine.transfer_namespace_owner(&actor_high, &format!("uh_{seed}"), ns_b_id_scope),
             Err(ZenonError::AuthFailed(_))
         ));
 
-        id_engine
-            .bind_user_namespace(&root, u_target, ns_b_id_scope, r_b_role)
-            .unwrap();
-        let snap2 = id_engine.snapshot();
-        let target_bindings = snap2.list_user_namespaces(u_target);
-        let unique_ns: HashSet<u32> = target_bindings.iter().map(|&(n, _)| n).collect();
-        assert_eq!(unique_ns.len(), target_bindings.len());
-        assert_eq!(target_bindings.len(), 2);
-
-        let sess_a = snap2
+        let sess_a = snap
             .resolve_session_for_namespace(u_target, ns_a_id_scope)
             .unwrap();
-        let sess_b = snap2
-            .resolve_session_for_namespace(u_target, ns_b_id_scope)
+        let sess_b = snap
+            .resolve_session_for_namespace(u_b_target, ns_b_id_scope)
             .unwrap();
         assert_eq!(sess_a.role_id, r_a_low);
         assert_eq!(sess_a.role_level, low_lvl);
         assert!(!check_base_perm_fast(
             &sess_a,
-            snap2.epoch,
+            snap.epoch,
             PermMask::USER_ADMIN
         ));
-        assert!(check_base_perm_fast(&sess_a, snap2.epoch, PermMask::SELECT));
+        assert!(check_base_perm_fast(&sess_a, snap.epoch, PermMask::SELECT));
         assert_eq!(sess_b.role_id, r_b_role);
         assert_eq!(sess_b.role_level, b_lvl);
         assert!(check_base_perm_fast(
             &sess_b,
-            snap2.epoch,
+            snap.epoch,
             PermMask::USER_ADMIN
         ));
 
@@ -551,20 +568,24 @@ fn namespace_dst_200() {
             }
         ));
 
-        let epoch_after_unbind = id_engine
-            .unbind_user_namespace(&root, u_target, ns_b_id_scope)
-            .unwrap();
+        let epoch_after_purge = id_engine.purge_namespace(ns_b_id_scope).unwrap();
         assert!(!check_base_perm_fast(
             &sess_b,
-            epoch_after_unbind,
+            epoch_after_purge,
             PermMask::SELECT
         ));
         assert!(matches!(
             id_engine
                 .snapshot()
-                .resolve_session_for_namespace(u_target, ns_b_id_scope),
+                .resolve_session_for_namespace(u_b_target, ns_b_id_scope),
             Err(ZenonError::NotFound(_))
         ));
+        assert!(
+            id_engine
+                .snapshot()
+                .resolve_session_for_namespace(u_target, ns_a_id_scope)
+                .is_ok()
+        );
         binding_checks += 12;
 
         mgr.activate_lazy(ns_a, 300).unwrap();

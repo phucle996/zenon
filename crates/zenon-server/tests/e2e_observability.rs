@@ -130,23 +130,47 @@ fn rbac_analyze_and_perf_permissions() {
     assert!(server.metrics_addr().is_none());
 
     let mut root =
-        Znw1Client::connect_plain(server.listen_addr(), "root", "root_pw", "default").unwrap();
+        Znw1Client::connect_plain(server.listen_addr(), "root", "root_pw", "system").unwrap();
     assert!(
-        root.query("CREATE TABLE items (id BIGINT PRIMARY KEY, v BIGINT)")
-            .is_ok()
-    );
-    assert!(root.query("INSERT INTO items VALUES (1,10),(2,20)").is_ok());
-    assert!(
-        root.query("CREATE GLOBAL ROLE analyst LEVEL 10 WITH PERMISSIONS select, explain")
-            .is_ok()
+        root.query(
+            "CREATE ROLE obs_owner_role LEVEL 500 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE, CREATE_ROLE, CREATE_USER, GRANT_PERM, EXPLAIN, ANALYZE, PERF"
+        )
+        .is_ok()
     );
     assert!(
-        root.query("CREATE USER bob PASSWORD 'bob_pw' ROLE GLOBAL analyst")
+        root.query("CREATE USER obs_owner PASSWORD 'owner_pw' ROLE obs_owner_role")
+            .is_ok()
+    );
+    assert!(
+        root.query("CREATE NAMESPACE obs_ns OWNER obs_owner")
+            .is_ok()
+    );
+
+    let mut owner =
+        Znw1Client::connect_plain(server.listen_addr(), "obs_owner", "owner_pw", "obs_ns").unwrap();
+    assert!(
+        owner
+            .query("CREATE TABLE items (id BIGINT PRIMARY KEY, v BIGINT)")
+            .is_ok()
+    );
+    assert!(
+        owner
+            .query("INSERT INTO items VALUES (1,10),(2,20)")
+            .is_ok()
+    );
+    assert!(
+        owner
+            .query("CREATE ROLE analyst LEVEL 10 WITH PERMISSIONS select, explain")
+            .is_ok()
+    );
+    assert!(
+        owner
+            .query("CREATE USER bob PASSWORD 'bob_pw' ROLE analyst")
             .is_ok()
     );
 
     let mut bob =
-        Znw1Client::connect_plain(server.listen_addr(), "bob", "bob_pw", "default").unwrap();
+        Znw1Client::connect_plain(server.listen_addr(), "bob", "bob_pw", "obs_ns").unwrap();
     assert!(bob.query("EXPLAIN SELECT id, v FROM items").is_ok());
 
     let denied_analyze = bob.query("EXPLAIN ANALYZE SELECT id, v FROM items");
@@ -156,12 +180,12 @@ fn rbac_analyze_and_perf_permissions() {
     assert!(!denied_perf.is_ok(), "PERF must require PERF perm");
 
     assert!(
-        root.query("GRANT ANALYZE TO GLOBAL ROLE analyst").is_ok(),
+        owner.query("GRANT ANALYZE TO ROLE analyst").is_ok(),
         "grant analyze failed"
     );
 
     let mut bob2 =
-        Znw1Client::connect_plain(server.listen_addr(), "bob", "bob_pw", "default").unwrap();
+        Znw1Client::connect_plain(server.listen_addr(), "bob", "bob_pw", "obs_ns").unwrap();
     let ok_analyze = bob2.query("EXPLAIN ANALYZE SELECT id, v FROM items");
     assert!(
         ok_analyze.is_ok(),
@@ -175,12 +199,12 @@ fn rbac_analyze_and_perf_permissions() {
     );
 
     assert!(
-        root.query("GRANT PERF TO GLOBAL ROLE analyst").is_ok(),
+        owner.query("GRANT PERF TO ROLE analyst").is_ok(),
         "grant perf failed"
     );
 
     let mut bob3 =
-        Znw1Client::connect_plain(server.listen_addr(), "bob", "bob_pw", "default").unwrap();
+        Znw1Client::connect_plain(server.listen_addr(), "bob", "bob_pw", "obs_ns").unwrap();
     let ok_perf = bob3.query("EXPLAIN (ANALYZE, PERF) SELECT id, v FROM items");
     assert!(
         ok_perf.is_ok(),
@@ -193,6 +217,7 @@ fn rbac_analyze_and_perf_permissions() {
 
     bob.close();
     bob2.close();
+    owner.close();
     bob3.close();
     root.close();
     server.shutdown();

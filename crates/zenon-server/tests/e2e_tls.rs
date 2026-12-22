@@ -121,27 +121,33 @@ fn mtls_cert_reload_revoke() {
 
     let mut root_conn = Znw1Client::connect_tls_raw(addr, &root_cli, "localhost").unwrap();
     assert_eq!(root_conn.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
-    let root_ack = root_conn.hello("root", "").unwrap();
+    let root_ack = root_conn.hello("root", "system").unwrap();
     assert_eq!(root_ack.auth_required, AUTH_REQUIRED_CERT_IDENTITY);
 
     for sql in [
-        "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT",
-        "CREATE USER alice PASSWORD 'unused-pw' ROLE GLOBAL reader",
-        "CREATE TABLE docs (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
-        "INSERT INTO docs (id, val) VALUES (1, 100)",
+        "CREATE ROLE reader LEVEL 100 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER alice PASSWORD 'unused-pw' ROLE reader",
+        "CREATE NAMESPACE tls_ns OWNER alice",
     ] {
         let r = root_conn.query(sql);
         assert!(r.is_ok(), "sql failed: {sql} -> {:?}", r.error_msg);
     }
 
     assert!(
-        Znw1Client::connect_tls(addr, &rogue_cli, "localhost", "alice", "", "").is_err(),
+        Znw1Client::connect_tls(addr, &rogue_cli, "localhost", "alice", "", "tls_ns").is_err(),
         "untrusted CA client must be rejected"
     );
 
     let mut alice_conn =
-        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "").unwrap();
+        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "tls_ns").unwrap();
     assert_eq!(alice_conn.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+    for sql in [
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
+        "INSERT INTO docs (id, val) VALUES (1, 100)",
+    ] {
+        let r = alice_conn.query(sql);
+        assert!(r.is_ok(), "sql failed: {sql} -> {:?}", r.error_msg);
+    }
 
     let sel = alice_conn.query("SELECT id, val FROM docs WHERE id = 1");
     assert!(sel.is_ok(), "{:?}", sel.error_msg);
@@ -180,7 +186,7 @@ fn mtls_cert_reload_revoke() {
     );
 
     let mut fresh_alice =
-        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "").unwrap();
+        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "tls_ns").unwrap();
     assert_eq!(fresh_alice.peer_cert_serial, Some(srv2.serial));
     let sel3 = fresh_alice.query("SELECT id, val FROM docs WHERE id = 1");
     assert!(sel3.is_ok());
@@ -211,7 +217,7 @@ fn mtls_cert_reload_revoke() {
     );
 
     assert!(
-        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "").is_err(),
+        Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "tls_ns").is_err(),
         "revoked client cert reconnect must fail"
     );
 
@@ -293,26 +299,32 @@ fn mtls_scram_2fa_revoke() {
     let root_cli = mk_client_engine(&root_cert);
     let alice_cli = mk_client_engine(&alice_cert);
 
-    let mut root_conn =
-        Znw1Client::connect_tls(addr, &root_cli, "localhost", "root", "root-2fa-pw", "").unwrap();
+    let mut root_conn = Znw1Client::connect_tls(
+        addr,
+        &root_cli,
+        "localhost",
+        "root",
+        "root-2fa-pw",
+        "system",
+    )
+    .unwrap();
     for sql in [
-        "CREATE GLOBAL ROLE reader WITH PERMISSIONS SELECT",
-        "CREATE USER alice PASSWORD 'alice-2fa-pw' ROLE GLOBAL reader",
-        "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
-        "INSERT INTO items (id, val) VALUES (7, 777)",
+        "CREATE ROLE reader LEVEL 100 WITH PERMISSIONS SELECT, INSERT, CREATE_TABLE",
+        "CREATE USER alice PASSWORD 'alice-2fa-pw' ROLE reader",
+        "CREATE NAMESPACE tls2fa_ns OWNER alice",
     ] {
         let r = root_conn.query(sql);
         assert!(r.is_ok(), "setup sql failed: {sql} -> {:?}", r.error_msg);
     }
 
     assert!(
-        Znw1Client::connect_plain(addr, "alice", "alice-2fa-pw", "").is_err(),
+        Znw1Client::connect_plain(addr, "alice", "alice-2fa-pw", "tls2fa_ns").is_err(),
         "plaintext TCP must fail against TLS-enabled listener"
     );
 
     let mut mismatch = Znw1Client::connect_tls_raw(addr, &alice_cli, "localhost").unwrap();
     let mismatch_err = mismatch
-        .hello("root", "")
+        .hello("root", "system")
         .expect_err("cert identity mismatch must be rejected in 2-factor mTLS");
     assert!(
         mismatch_err.1.contains("certificate identity mismatch"),
@@ -320,7 +332,7 @@ fn mtls_scram_2fa_revoke() {
     );
 
     let mut alice_2fa = Znw1Client::connect_tls_raw(addr, &alice_cli, "localhost").unwrap();
-    let ack = alice_2fa.hello("alice", "").unwrap();
+    let ack = alice_2fa.hello("alice", "tls2fa_ns").unwrap();
     assert_eq!(ack.auth_required, AUTH_REQUIRED_SCRAM);
 
     let unauth = alice_2fa.query("SELECT id, val FROM items WHERE id = 7");
@@ -336,6 +348,13 @@ fn mtls_scram_2fa_revoke() {
     );
 
     alice_2fa.auth_scram("alice-2fa-pw").unwrap();
+    for sql in [
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
+        "INSERT INTO items (id, val) VALUES (7, 777)",
+    ] {
+        let r = alice_2fa.query(sql);
+        assert!(r.is_ok(), "setup sql failed: {sql} -> {:?}", r.error_msg);
+    }
 
     let sel = alice_2fa.query("SELECT id, val FROM items WHERE id = 7");
     assert!(sel.is_ok(), "{:?}", sel.error_msg);
@@ -344,7 +363,7 @@ fn mtls_scram_2fa_revoke() {
         vec![vec![WireValue::Int64(7), WireValue::Int64(777)]]
     );
 
-    let denied = alice_2fa.query("INSERT INTO items (id, val) VALUES (8, 888)");
+    let denied = alice_2fa.query("DELETE FROM items WHERE id = 7");
     assert_eq!(denied.error_sqlstate.as_deref(), Some("42501"));
 
     server

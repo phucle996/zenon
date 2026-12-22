@@ -29,39 +29,19 @@ impl Parser {
         Ok(perms)
     }
 
-    #[inline]
-    pub(super) fn is_namespace_role_scope(&self) -> bool {
-        if !self.is_kw(Keyword::Namespace) {
-            return false;
-        }
-        matches!(self.peek_at(1), TokenKind::Keyword(Keyword::Role))
-            || (matches!(self.peek_at(1), TokenKind::IntLit(_))
-                && matches!(self.peek_at(2), TokenKind::Keyword(Keyword::Role)))
-    }
-
-    pub(super) fn parse_role_scope(&mut self) -> Result<(bool, Option<u32>)> {
-        if self.consume_kw(Keyword::Global) {
-            Ok((false, None))
-        } else if self.consume_kw(Keyword::Tenant) || self.consume_kw(Keyword::Namespace) {
-            let tenant_id = if matches!(self.peek_kind(), TokenKind::IntLit(_)) {
-                Some(self.expect_u32()?)
-            } else {
-                None
-            };
-            Ok((true, tenant_id))
-        } else {
-            Ok((false, None))
-        }
-    }
-
     pub(super) fn parse_create_namespace(&mut self) -> Result<CreateNamespaceStmt> {
         let name = self.expect_ident()?;
+        let mut owner = None;
         let mut ns_id = None;
         let mut max_ram_mb = None;
         let mut max_disk_mb = None;
         let mut max_conns = None;
         loop {
-            if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("id")) {
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("owner")) {
+                self.advance();
+                owner = Some(self.expect_ident()?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("id"))
+            {
                 self.advance();
                 ns_id = Some(self.expect_u32()?);
             } else if self.consume_kw(Keyword::MaxRamMb) {
@@ -76,6 +56,7 @@ impl Parser {
         }
         Ok(CreateNamespaceStmt {
             name,
+            owner,
             ns_id,
             max_ram_mb,
             max_disk_mb,
@@ -151,7 +132,6 @@ impl Parser {
     }
 
     pub(super) fn parse_create_role(&mut self) -> Result<CreateRoleStmt> {
-        let (is_tenant, tenant_id) = self.parse_role_scope()?;
         self.expect_kw(Keyword::Role)?;
         let name = self.expect_ident()?;
         let level = if self.consume_kw(Keyword::Level) {
@@ -165,13 +145,7 @@ impl Parser {
         } else {
             Vec::new()
         };
-        Ok(CreateRoleStmt {
-            name,
-            is_tenant,
-            tenant_id,
-            level,
-            perms,
-        })
+        Ok(CreateRoleStmt { name, level, perms })
     }
 
     pub(super) fn parse_create_user(&mut self) -> Result<CreateUserStmt> {
@@ -179,44 +153,21 @@ impl Parser {
         self.expect_kw(Keyword::Password)?;
         let password = self.expect_string()?;
         self.expect_kw(Keyword::Role)?;
-        let (is_tenant, tenant_id) = self.parse_role_scope()?;
         let role_name = self.expect_ident()?;
         Ok(CreateUserStmt {
             username,
             password,
             role_name,
-            is_tenant,
-            tenant_id,
         })
     }
 
-    pub(super) fn parse_grant_or_bind(&mut self) -> Result<Statement> {
+    pub(super) fn parse_grant(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Grant)?;
-        if self.consume_kw(Keyword::Namespace) {
-            let ns_name = self.expect_ident()?;
-            self.expect_kw(Keyword::Role)?;
-            let role_name = self.expect_ident()?;
-            self.expect_kw(Keyword::To)?;
-            self.expect_kw(Keyword::User)?;
-            let username = self.expect_ident()?;
-            return Ok(Statement::BindUserNamespace {
-                ns_name,
-                role_name,
-                username,
-            });
-        }
         Ok(Statement::Grant(self.parse_grant_revoke_body(true)?))
     }
 
-    pub(super) fn parse_revoke_or_unbind(&mut self) -> Result<Statement> {
+    pub(super) fn parse_revoke(&mut self) -> Result<Statement> {
         self.expect_kw(Keyword::Revoke)?;
-        if self.consume_kw(Keyword::Namespace) {
-            let ns_name = self.expect_ident()?;
-            self.expect_kw(Keyword::From)?;
-            self.expect_kw(Keyword::User)?;
-            let username = self.expect_ident()?;
-            return Ok(Statement::UnbindUserNamespace { ns_name, username });
-        }
         Ok(Statement::Revoke(self.parse_grant_revoke_body(false)?))
     }
 
@@ -233,15 +184,12 @@ impl Parser {
         } else {
             self.expect_kw(Keyword::From)?;
         }
-        let (is_tenant, tenant_id) = self.parse_role_scope()?;
         self.expect_kw(Keyword::Role)?;
         let role_name = self.expect_ident()?;
         Ok(GrantRevokeStmt {
             perms,
             table,
             role_name,
-            is_tenant,
-            tenant_id,
         })
     }
 

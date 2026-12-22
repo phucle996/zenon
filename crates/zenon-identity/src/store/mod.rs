@@ -11,10 +11,9 @@ use zenon_core::{NamespaceId, Result, ZenonError};
 
 use crate::auth::{DEFAULT_SCRAM_ITERATIONS, ScramCredentialRecord, derive_scram_record};
 use crate::codec::{IdentityOp, decode_identity_op, load_identity_file, save_identity_file};
-use crate::types::{ActorContext, PermMask, ROOT_LEVEL, RoleId, UserId, UserNsBinding};
+use crate::types::{ActorContext, PermMask, ROOT_LEVEL, RoleId, UserId};
 
 pub use session::{check_base_perm_asm, check_base_perm_fast, check_perm_asm, check_perm_fast};
-pub use users::resolve_ns_binding_binary_search_asm;
 
 const MAX_NAME_LEN: usize = 255;
 
@@ -50,7 +49,6 @@ pub struct UserSlot {
 pub struct VisibleRoleSummary {
     pub role_id: RoleId,
     pub tenant_id: u32,
-    pub is_tenant: bool,
     pub role_name: String,
     pub base_mask: PermMask,
 }
@@ -80,38 +78,21 @@ impl VisibleUserSummary {
 #[derive(Debug, Clone)]
 pub struct IdentitySnapshot {
     pub epoch: u64,
-    pub ns_bindings: Vec<UserNsBinding>,
-    pub(crate) global_roles: Vec<Option<RoleSlot>>,
-    pub(crate) tenant_roles: HashMap<u32, Vec<Option<RoleSlot>>>,
+    pub(crate) roles: HashMap<u32, Vec<Option<RoleSlot>>>,
     pub(crate) table_perms: Vec<TablePermEntry>,
     pub(crate) users: Vec<Option<UserSlot>>,
-    pub(crate) username_to_id: HashMap<String, UserId>,
-    pub(crate) global_role_names: HashMap<String, RoleId>,
-    pub(crate) global_role_id_to_name: Vec<Option<String>>,
-    pub(crate) tenant_role_names: HashMap<(u32, String), RoleId>,
-    pub(crate) tenant_role_id_to_name: HashMap<u32, Vec<Option<String>>>,
-    pub(crate) next_global_role_idx: u16,
-    pub(crate) tenant_next_role_idx: HashMap<u32, u16>,
+    pub(crate) username_to_id: HashMap<(u32, String), UserId>,
+    pub(crate) role_names: HashMap<(u32, String), RoleId>,
+    pub(crate) role_id_to_name: HashMap<u32, Vec<Option<String>>>,
+    pub(crate) next_role_idx: HashMap<u32, u16>,
     pub(crate) next_user_id: u32,
 }
 
 #[inline(always)]
 fn is_target_role_visible(actor: &ActorContext, target: &RoleSlot) -> bool {
-    if target.active == 0 {
-        return false;
-    }
-    if target.role_level >= actor.role_level {
-        return false;
-    }
-    if actor.role_id.is_global() {
-        return true;
-    }
-    target.role_id.is_tenant() && target.tenant_id == actor.tenant_id
-}
-
-#[inline(always)]
-fn normalize_role_tenant(role_id: RoleId, tenant_id: u32) -> u32 {
-    if role_id.is_global() { 0 } else { tenant_id }
+    target.active != 0
+        && target.tenant_id == actor.tenant_id
+        && target.role_level < actor.role_level
 }
 
 fn validate_identifier(name: &str, kind: &str) -> Result<()> {
@@ -126,12 +107,8 @@ fn validate_identifier(name: &str, kind: &str) -> Result<()> {
 impl IdentitySnapshot {
     #[inline(always)]
     pub fn role_slot(&self, role_id: RoleId, tenant_id: u32) -> Option<RoleSlot> {
-        let idx = role_id.slot_index();
-        let slot = if role_id.is_global() {
-            *self.global_roles.get(idx)?
-        } else {
-            *self.tenant_roles.get(&tenant_id)?.get(idx)?
-        }?;
+        let slot = *self.roles.get(&tenant_id)?.get(role_id.slot_index())?;
+        let slot = slot?;
         if slot.active == 0 {
             return None;
         }
@@ -164,11 +141,10 @@ impl IdentitySnapshot {
         tenant_id: u32,
         table_id: Option<u32>,
     ) -> Option<PermMask> {
-        let lookup_tenant = normalize_role_tenant(role_id, tenant_id);
-        let slot = self.role_slot(role_id, lookup_tenant)?;
+        let slot = self.role_slot(role_id, tenant_id)?;
         let mut mask = slot.base_mask;
         if let Some(tid) = table_id
-            && let Some(tmask) = self.table_mask(role_id, slot.tenant_id, tid)
+            && let Some(tmask) = self.table_mask(role_id, tenant_id, tid)
         {
             mask |= tmask;
         }
@@ -181,8 +157,11 @@ impl IdentitySnapshot {
     }
 
     #[inline]
-    pub fn active_global_role_count(&self) -> usize {
-        self.global_role_names.len()
+    pub fn active_role_count(&self, ns_id: u32) -> usize {
+        self.role_names
+            .keys()
+            .filter(|(tid, _)| *tid == ns_id)
+            .count()
     }
 
     fn apply_op_in_place(&mut self, op: IdentityOp) -> Result<bool> {
@@ -194,119 +173,69 @@ impl IdentitySnapshot {
                 base_mask,
                 role_name,
             } => {
-                if role_id == RoleId::ROOT_ROLE_ID || role_level == RoleId::ROOT_LEVEL {
+                if (tenant_id == 0 && role_id == RoleId::ROOT_ROLE_ID)
+                    || role_level == RoleId::ROOT_LEVEL
+                {
                     return Err(ZenonError::AuthFailed("cannot overwrite root role".into()));
                 }
-                let norm_tenant = normalize_role_tenant(role_id, tenant_id);
                 let idx = role_id.slot_index();
-                let next_idx = u16::try_from(idx + 1).unwrap_or(RoleId::INDEX_MASK);
-
-                if role_id.is_global() {
-                    if let Some(Some(existing)) = self.global_roles.get(idx)
-                        && existing.active != 0
-                    {
-                        let same_name = self
-                            .global_role_id_to_name
-                            .get(idx)
-                            .and_then(|s| s.as_deref())
-                            == Some(role_name.as_str());
-                        if same_name && existing.role_level == role_level {
-                            return Ok(false);
-                        }
-                        return Err(ZenonError::DuplicateKey("role slot already active".into()));
+                let next_idx = u16::try_from(idx + 1).unwrap_or(u16::MAX);
+                if let Some(Some(existing)) = self.roles.get(&tenant_id).and_then(|v| v.get(idx))
+                    && existing.active != 0
+                {
+                    let same_name = self
+                        .role_id_to_name
+                        .get(&tenant_id)
+                        .and_then(|v| v.get(idx))
+                        .and_then(|s| s.as_deref())
+                        == Some(role_name.as_str());
+                    if same_name && existing.role_level == role_level {
+                        return Ok(false);
                     }
-                    if self.global_roles.len() <= idx {
-                        self.global_roles.resize(idx + 1, None);
-                        self.global_role_id_to_name.resize(idx + 1, None);
-                    }
-                    self.global_roles[idx] = Some(RoleSlot {
-                        role_id,
-                        role_level,
-                        tenant_id: 0,
-                        base_mask,
-                        active: 1,
-                    });
-                    self.global_role_names.insert(role_name.clone(), role_id);
-                    self.global_role_id_to_name[idx] = Some(role_name);
-                    self.next_global_role_idx = self.next_global_role_idx.max(next_idx);
-                    Ok(true)
-                } else {
-                    if let Some(Some(existing)) =
-                        self.tenant_roles.get(&norm_tenant).and_then(|v| v.get(idx))
-                        && existing.active != 0
-                    {
-                        let same_name = self
-                            .tenant_role_id_to_name
-                            .get(&norm_tenant)
-                            .and_then(|v| v.get(idx))
-                            .and_then(|s| s.as_deref())
-                            == Some(role_name.as_str());
-                        if same_name && existing.role_level == role_level {
-                            return Ok(false);
-                        }
-                        return Err(ZenonError::DuplicateKey("role slot already active".into()));
-                    }
-                    let slots = self.tenant_roles.entry(norm_tenant).or_default();
-                    let names = self.tenant_role_id_to_name.entry(norm_tenant).or_default();
-                    if slots.len() <= idx {
-                        slots.resize(idx + 1, None);
-                        names.resize(idx + 1, None);
-                    }
-                    slots[idx] = Some(RoleSlot {
-                        role_id,
-                        role_level,
-                        tenant_id: norm_tenant,
-                        base_mask,
-                        active: 1,
-                    });
-                    self.tenant_role_names
-                        .insert((norm_tenant, role_name.clone()), role_id);
-                    names[idx] = Some(role_name);
-                    let entry = self.tenant_next_role_idx.entry(norm_tenant).or_insert(0);
-                    *entry = (*entry).max(next_idx);
-                    Ok(true)
+                    return Err(ZenonError::DuplicateKey("role slot already active".into()));
                 }
+                let slots = self.roles.entry(tenant_id).or_default();
+                let names = self.role_id_to_name.entry(tenant_id).or_default();
+                if slots.len() <= idx {
+                    slots.resize(idx + 1, None);
+                    names.resize(idx + 1, None);
+                }
+                slots[idx] = Some(RoleSlot {
+                    role_id,
+                    role_level,
+                    tenant_id,
+                    base_mask,
+                    active: 1,
+                });
+                self.role_names
+                    .insert((tenant_id, role_name.clone()), role_id);
+                names[idx] = Some(role_name);
+                let entry = self.next_role_idx.entry(tenant_id).or_insert(0);
+                *entry = (*entry).max(next_idx);
+                Ok(true)
             }
             IdentityOp::DropRole { role_id, tenant_id } => {
-                if role_id == RoleId::ROOT_ROLE_ID {
+                if tenant_id == 0 && role_id == RoleId::ROOT_ROLE_ID {
                     return Err(ZenonError::AuthFailed("root role cannot be dropped".into()));
                 }
-                let norm_tenant = normalize_role_tenant(role_id, tenant_id);
                 let idx = role_id.slot_index();
-                if role_id.is_global() {
-                    let Some(Some(slot)) = self.global_roles.get_mut(idx) else {
-                        return Ok(false);
-                    };
-                    if slot.active == 0 {
-                        return Ok(false);
-                    }
-                    slot.active = 0;
-                    if let Some(Some(name)) = self.global_role_id_to_name.get(idx) {
-                        self.global_role_names.remove(name);
-                    }
-                } else {
-                    let Some(Some(slot)) = self
-                        .tenant_roles
-                        .get_mut(&norm_tenant)
-                        .and_then(|v| v.get_mut(idx))
-                    else {
-                        return Ok(false);
-                    };
-                    if slot.active == 0 {
-                        return Ok(false);
-                    }
-                    slot.active = 0;
-                    if let Some(Some(name)) = self
-                        .tenant_role_id_to_name
-                        .get(&norm_tenant)
-                        .and_then(|v| v.get(idx))
-                    {
-                        self.tenant_role_names
-                            .remove(&(norm_tenant, name.to_owned()));
-                    }
+                let Some(Some(slot)) = self.roles.get_mut(&tenant_id).and_then(|v| v.get_mut(idx))
+                else {
+                    return Ok(false);
+                };
+                if slot.active == 0 {
+                    return Ok(false);
+                }
+                slot.active = 0;
+                if let Some(Some(name)) = self
+                    .role_id_to_name
+                    .get(&tenant_id)
+                    .and_then(|v| v.get(idx))
+                {
+                    self.role_names.remove(&(tenant_id, name.to_owned()));
                 }
                 self.table_perms
-                    .retain(|e| !(e.role_id == role_id && e.tenant_id == norm_tenant));
+                    .retain(|e| !(e.role_id == role_id && e.tenant_id == tenant_id));
                 Ok(true)
             }
             IdentityOp::GrantPerm {
@@ -315,18 +244,14 @@ impl IdentitySnapshot {
                 table_id,
                 mask,
             } => {
-                let norm_tenant = normalize_role_tenant(role_id, tenant_id);
                 let idx = role_id.slot_index();
-                let slot = if role_id.is_global() {
-                    self.global_roles.get_mut(idx).and_then(|s| s.as_mut())
-                } else {
-                    self.tenant_roles
-                        .get_mut(&norm_tenant)
-                        .and_then(|v| v.get_mut(idx))
-                        .and_then(|s| s.as_mut())
-                }
-                .filter(|s| s.active != 0)
-                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+                let slot = self
+                    .roles
+                    .get_mut(&tenant_id)
+                    .and_then(|v| v.get_mut(idx))
+                    .and_then(|s| s.as_mut())
+                    .filter(|s| s.active != 0)
+                    .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
 
                 match table_id {
                     None => {
@@ -334,7 +259,7 @@ impl IdentitySnapshot {
                     }
                     Some(tid) => {
                         if mask.0 != 0 {
-                            let key = (role_id.0, norm_tenant, tid);
+                            let key = (role_id.0, tenant_id, tid);
                             match self.table_perms.binary_search_by_key(&key, |e| {
                                 (e.role_id.0, e.tenant_id, e.table_id)
                             }) {
@@ -343,7 +268,7 @@ impl IdentitySnapshot {
                                     pos,
                                     TablePermEntry {
                                         role_id,
-                                        tenant_id: norm_tenant,
+                                        tenant_id,
                                         table_id: tid,
                                         table_mask: mask,
                                     },
@@ -360,30 +285,26 @@ impl IdentitySnapshot {
                 table_id,
                 mask,
             } => {
-                if role_id == RoleId::ROOT_ROLE_ID {
+                if tenant_id == 0 && role_id == RoleId::ROOT_ROLE_ID {
                     return Err(ZenonError::AuthFailed(
                         "root role cannot be downgraded".into(),
                     ));
                 }
-                let norm_tenant = normalize_role_tenant(role_id, tenant_id);
                 let idx = role_id.slot_index();
-                let slot = if role_id.is_global() {
-                    self.global_roles.get_mut(idx).and_then(|s| s.as_mut())
-                } else {
-                    self.tenant_roles
-                        .get_mut(&norm_tenant)
-                        .and_then(|v| v.get_mut(idx))
-                        .and_then(|s| s.as_mut())
-                }
-                .filter(|s| s.active != 0)
-                .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+                let slot = self
+                    .roles
+                    .get_mut(&tenant_id)
+                    .and_then(|v| v.get_mut(idx))
+                    .and_then(|s| s.as_mut())
+                    .filter(|s| s.active != 0)
+                    .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
 
                 match table_id {
                     None => {
                         slot.base_mask &= !mask;
                     }
                     Some(tid) => {
-                        let key = (role_id.0, norm_tenant, tid);
+                        let key = (role_id.0, tenant_id, tid);
                         if let Ok(pos) = self
                             .table_perms
                             .binary_search_by_key(&key, |e| (e.role_id.0, e.tenant_id, e.table_id))
@@ -411,7 +332,10 @@ impl IdentitySnapshot {
                 if let Some(Some(existing)) = self.users.get(idx)
                     && existing.active != 0
                 {
-                    if existing.username == username && existing.role_id == role_id {
+                    if existing.username == username
+                        && existing.tenant_id == tenant_id
+                        && existing.role_id == role_id
+                    {
                         return Ok(false);
                     }
                     return Err(ZenonError::DuplicateKey("user slot already active".into()));
@@ -419,7 +343,8 @@ impl IdentitySnapshot {
                 if self.users.len() <= idx {
                     self.users.resize(idx + 1, None);
                 }
-                self.username_to_id.insert(username.clone(), user_id);
+                self.username_to_id
+                    .insert((tenant_id, username.clone()), user_id);
                 self.users[idx] = Some(UserSlot {
                     user_id,
                     tenant_id,
@@ -428,7 +353,6 @@ impl IdentitySnapshot {
                     username,
                     scram,
                 });
-                self.upsert_ns_binding(user_id, tenant_id, role_id);
                 self.next_user_id = self.next_user_id.max(user_id.0.saturating_add(1));
                 Ok(true)
             }
@@ -444,8 +368,8 @@ impl IdentitySnapshot {
                     return Ok(false);
                 }
                 user.active = 0;
-                self.username_to_id.remove(&user.username);
-                self.ns_bindings.retain(|b| b.user_id != user_id);
+                self.username_to_id
+                    .remove(&(user.tenant_id, user.username.clone()));
                 Ok(true)
             }
             IdentityOp::ResetPassword { user_id, scram } => {
@@ -464,52 +388,125 @@ impl IdentitySnapshot {
                 user.scram = scram;
                 Ok(true)
             }
-            IdentityOp::BindUserNamespace {
+            IdentityOp::TransferNamespaceOwner {
                 user_id,
-                ns_id,
-                role_id,
+                old_role_id,
+                target_ns_id,
+                new_role_id,
+                role_level,
+                base_mask,
+                role_name,
             } => {
-                if role_id == RoleId::ROOT_ROLE_ID && user_id != UserId::ROOT_USER_ID {
-                    return Err(ZenonError::AuthFailed(
-                        "cannot bind root role to non-root user".into(),
+                if target_ns_id == 0 {
+                    return Err(ZenonError::InvalidArg(
+                        "cannot transfer owner into system namespace".into(),
                     ));
                 }
-                if self.user_slot(user_id).is_none() {
-                    return Err(ZenonError::NotFound("user not found".into()));
-                }
-                let norm_tenant = normalize_role_tenant(role_id, ns_id);
-                if self.role_slot(role_id, norm_tenant).is_none() {
-                    return Err(ZenonError::NotFound("role not found".into()));
-                }
-                Ok(self.upsert_ns_binding(user_id, ns_id, role_id))
-            }
-            IdentityOp::UnbindUserNamespace { user_id, ns_id } => {
-                if user_id == UserId::ROOT_USER_ID && ns_id == 0 {
+                if user_id == UserId::ROOT_USER_ID {
                     return Err(ZenonError::AuthFailed(
-                        "cannot unbind root from system namespace".into(),
+                        "root user cannot be transferred out of system namespace".into(),
                     ));
                 }
-                let key = (user_id.0, ns_id);
-                match self
-                    .ns_bindings
-                    .binary_search_by_key(&key, |b| (b.user_id.0, b.ns_id))
-                {
-                    Ok(pos) => {
-                        self.ns_bindings.remove(pos);
-                        Ok(true)
+                let u_idx = user_id.0 as usize;
+                let Some(Some(user)) = self.users.get(u_idx) else {
+                    return Err(ZenonError::NotFound("owner user not found".into()));
+                };
+                if user.active == 0 {
+                    return Err(ZenonError::NotFound("owner user not found".into()));
+                }
+                if user.tenant_id == target_ns_id && user.role_id == new_role_id {
+                    return Ok(false);
+                }
+                if user.tenant_id != 0 {
+                    return Err(ZenonError::AuthFailed(
+                        "owner user already belongs to a namespace".into(),
+                    ));
+                }
+
+                let r_idx = new_role_id.slot_index();
+                let next_idx = u16::try_from(r_idx + 1).unwrap_or(u16::MAX);
+                let slots = self.roles.entry(target_ns_id).or_default();
+                let names = self.role_id_to_name.entry(target_ns_id).or_default();
+                if slots.len() <= r_idx {
+                    slots.resize(r_idx + 1, None);
+                    names.resize(r_idx + 1, None);
+                }
+                slots[r_idx] = Some(RoleSlot {
+                    role_id: new_role_id,
+                    role_level,
+                    tenant_id: target_ns_id,
+                    base_mask,
+                    active: 1,
+                });
+                self.role_names
+                    .insert((target_ns_id, role_name.clone()), new_role_id);
+                names[r_idx] = Some(role_name);
+                let entry = self.next_role_idx.entry(target_ns_id).or_insert(0);
+                *entry = (*entry).max(next_idx);
+
+                let user = self.users[u_idx].as_mut().expect("checked above");
+                self.username_to_id.remove(&(0, user.username.clone()));
+                self.username_to_id
+                    .insert((target_ns_id, user.username.clone()), user_id);
+                user.tenant_id = target_ns_id;
+                user.role_id = new_role_id;
+
+                let old_still_used = self
+                    .users
+                    .iter()
+                    .flatten()
+                    .any(|u| u.active != 0 && u.tenant_id == 0 && u.role_id == old_role_id);
+                if !old_still_used && old_role_id != RoleId::ROOT_ROLE_ID {
+                    let old_idx = old_role_id.slot_index();
+                    if let Some(Some(old_slot)) =
+                        self.roles.get_mut(&0).and_then(|v| v.get_mut(old_idx))
+                    {
+                        old_slot.active = 0;
                     }
-                    Err(_) => Ok(false),
+                    if let Some(Some(old_name)) =
+                        self.role_id_to_name.get(&0).and_then(|v| v.get(old_idx))
+                    {
+                        self.role_names.remove(&(0, old_name.to_owned()));
+                    }
+                    self.table_perms
+                        .retain(|e| !(e.role_id == old_role_id && e.tenant_id == 0));
                 }
+                Ok(true)
             }
-            IdentityOp::PurgeNamespaceBindings { ns_id } => {
+            IdentityOp::PurgeNamespace { ns_id } => {
                 if ns_id == 0 {
                     return Err(ZenonError::AuthFailed(
-                        "cannot purge system namespace bindings".into(),
+                        "cannot purge system namespace".into(),
                     ));
                 }
-                let before = self.ns_bindings.len();
-                self.ns_bindings.retain(|b| b.ns_id != ns_id);
-                Ok(self.ns_bindings.len() != before)
+                let mut changed = false;
+                for user in self.users.iter_mut().flatten() {
+                    if user.active != 0 && user.tenant_id == ns_id {
+                        user.active = 0;
+                        self.username_to_id.remove(&(ns_id, user.username.clone()));
+                        changed = true;
+                    }
+                }
+                if self.roles.remove(&ns_id).is_some() {
+                    changed = true;
+                }
+                if self.role_id_to_name.remove(&ns_id).is_some() {
+                    changed = true;
+                }
+                if self.next_role_idx.remove(&ns_id).is_some() {
+                    changed = true;
+                }
+                let before_names = self.role_names.len();
+                self.role_names.retain(|(tid, _), _| *tid != ns_id);
+                if self.role_names.len() != before_names {
+                    changed = true;
+                }
+                let before_tp = self.table_perms.len();
+                self.table_perms.retain(|e| e.tenant_id != ns_id);
+                if self.table_perms.len() != before_tp {
+                    changed = true;
+                }
+                Ok(changed)
             }
         }
     }
@@ -548,34 +545,32 @@ impl IdentityEngine {
         }
 
         let scram = derive_scram_record(root_password, DEFAULT_SCRAM_ITERATIONS)?;
-        let mut global_role_names = HashMap::new();
-        global_role_names.insert("root".to_owned(), RoleId::ROOT_ROLE_ID);
-
-        let mut username_to_id = HashMap::new();
-        username_to_id.insert("root".to_owned(), UserId::ROOT_USER_ID);
-
-        let snap = IdentitySnapshot {
-            epoch: 1,
-            ns_bindings: vec![
-                UserNsBinding {
-                    user_id: UserId::ROOT_USER_ID,
-                    ns_id: 0,
-                    role_id: RoleId::ROOT_ROLE_ID,
-                },
-                UserNsBinding {
-                    user_id: UserId::ROOT_USER_ID,
-                    ns_id: 1,
-                    role_id: RoleId::ROOT_ROLE_ID,
-                },
-            ],
-            global_roles: vec![Some(RoleSlot {
+        let mut roles = HashMap::new();
+        roles.insert(
+            0,
+            vec![Some(RoleSlot {
                 role_id: RoleId::ROOT_ROLE_ID,
                 role_level: ROOT_LEVEL,
                 tenant_id: 0,
                 base_mask: PermMask::ALL,
                 active: 1,
             })],
-            tenant_roles: HashMap::new(),
+        );
+        let mut role_names = HashMap::new();
+        role_names.insert((0, "root".to_owned()), RoleId::ROOT_ROLE_ID);
+
+        let mut role_id_to_name = HashMap::new();
+        role_id_to_name.insert(0, vec![Some("root".to_owned())]);
+
+        let mut next_role_idx = HashMap::new();
+        next_role_idx.insert(0, 1);
+
+        let mut username_to_id = HashMap::new();
+        username_to_id.insert((0, "root".to_owned()), UserId::ROOT_USER_ID);
+
+        let snap = IdentitySnapshot {
+            epoch: 1,
+            roles,
             table_perms: Vec::new(),
             users: vec![Some(UserSlot {
                 user_id: UserId::ROOT_USER_ID,
@@ -586,12 +581,9 @@ impl IdentityEngine {
                 scram,
             })],
             username_to_id,
-            global_role_names,
-            global_role_id_to_name: vec![Some("root".to_owned())],
-            tenant_role_names: HashMap::new(),
-            tenant_role_id_to_name: HashMap::new(),
-            next_global_role_idx: 1,
-            tenant_next_role_idx: HashMap::new(),
+            role_names,
+            role_id_to_name,
+            next_role_idx,
             next_user_id: 1,
         };
 
@@ -622,24 +614,18 @@ impl IdentityEngine {
     }
 
     fn commit_locked(&self, op: IdentityOp) -> Result<u64> {
-        let current = self.snap.load_full();
-        let mut next = (*current).clone();
-        let mutated = next.apply_op_in_place(op)?;
-        if !mutated {
-            return Ok(current.epoch);
+        let mut next = (**self.snap.load()).clone();
+        let changed = next.apply_op_in_place(op)?;
+        if !changed {
+            return Ok(next.epoch);
         }
-        next.epoch = current.epoch.saturating_add(1);
-        let new_epoch = next.epoch;
+        next.epoch = next.epoch.saturating_add(1);
         if let Some(ref path) = self.data_path {
             save_identity_file(path, &next)?;
         }
+        let ep = next.epoch;
         self.snap.store(Arc::new(next));
-        Ok(new_epoch)
-    }
-
-    pub fn apply_op_local(&self, op: IdentityOp) -> Result<u64> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.commit_locked(op)
+        Ok(ep)
     }
 
     pub fn apply_replicated_op(&self, op_bytes: &[u8]) -> Result<u64> {

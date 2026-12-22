@@ -333,9 +333,15 @@ pub(crate) struct ReplicatedStmt {
     pub(crate) params: Vec<Value>,
 }
 
+const fn default_replicated_ns_id() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ReplicatedSqlOp {
     pub(crate) commit_ts: TxId,
+    #[serde(default = "default_replicated_ns_id")]
+    pub(crate) ns_id: u32,
     pub(crate) stmts: Vec<ReplicatedStmt>,
 }
 

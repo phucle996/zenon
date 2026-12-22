@@ -64,6 +64,7 @@ fn shell_help() -> &'static str {
      \x20 <SQL>;                                              Run query (multiline until ';')\n\
      \x20 SHOW TABLES; / DESCRIBE <table>; / SHOW NAMESPACES; Inspect catalog\n\
      \x20 BEGIN / COMMIT / ROLLBACK                           Manage interactive transaction\n\
+     \x20 /c <namespace> [user]                               Reconnect to another namespace (fresh TCP + auth)\n\
      \x20 /dt                                                 List tables in current namespace\n\
      \x20 /d <table>                                          Describe table schema\n\
      \x20 /dn                                                 List accessible namespaces\n\
@@ -209,7 +210,14 @@ fn read_hidden_password(prompt: &str) -> io::Result<String> {
     Ok(line.trim_end_matches(&['\r', '\n'][..]).to_owned())
 }
 
+enum SlashOutcome {
+    Continue,
+    Reconnected,
+    Quit,
+}
+
 struct Session {
+    cfg: ClientConfig,
     pool: ZenonPool,
     conn: ZenonConn,
     user: String,
@@ -222,14 +230,14 @@ impl Session {
     fn connect(mut cfg: ClientConfig, force_prompt: bool) -> Result<Self, String> {
         let is_tty = io::stdin().is_terminal();
         if force_prompt && cfg.password.is_none() && is_tty {
-            let prompt = format!("Password for {}@{}: ", cfg.user, cfg.addr);
+            let prompt = format!("Password for {}@{}/{}: ", cfg.user, cfg.addr, cfg.ns_name);
             let pw = read_hidden_password(&prompt).map_err(|e| e.to_string())?;
             cfg.password = Some(pw);
         }
         let pool = match ZenonPool::connect(cfg.clone()) {
             Ok(p) => p,
             Err(ZenonError::AuthFailed(_)) if cfg.password.is_none() && is_tty => {
-                let prompt = format!("Password for {}@{}: ", cfg.user, cfg.addr);
+                let prompt = format!("Password for {}@{}/{}: ", cfg.user, cfg.addr, cfg.ns_name);
                 let pw = read_hidden_password(&prompt).map_err(|e| e.to_string())?;
                 cfg.password = Some(pw);
                 ZenonPool::connect(cfg.clone()).map_err(|e| e.to_string())?
@@ -237,14 +245,54 @@ impl Session {
             Err(e) => return Err(e.to_string()),
         };
         let conn = pool.acquire().map_err(|e| e.to_string())?;
+        let user = cfg.user.clone();
+        let ns_name = cfg.ns_name.clone();
         Ok(Self {
+            cfg,
             pool,
             conn,
-            user: cfg.user,
-            ns_name: cfg.ns_name,
+            user,
+            ns_name,
             active_tx: None,
             timing: true,
         })
+    }
+
+    fn reconnect(&mut self, args: &[&str]) -> Result<(), String> {
+        let Some(&target_ns) = args.first() else {
+            return Err("usage: /c <namespace> [user]".into());
+        };
+        let mut next_cfg = self.cfg.clone();
+        next_cfg.ns_name = target_ns.to_owned();
+        let mut force_prompt = false;
+        if let Some(&new_user) = args.get(1) {
+            if new_user != self.user {
+                next_cfg.user = new_user.to_owned();
+                next_cfg.password = args.get(2).map(|p| (*p).to_owned());
+                force_prompt = next_cfg.password.is_none();
+            } else if let Some(&pw) = args.get(2) {
+                next_cfg.password = Some(pw.to_owned());
+            }
+        }
+        let next = Self::connect(next_cfg, force_prompt)?;
+        if let Some(tx_id) = self.active_tx.take() {
+            let _ = self.conn.rollback_tx(tx_id);
+        }
+        let mut old_conn = std::mem::replace(&mut self.conn, next.conn);
+        let old_pool = std::mem::replace(&mut self.pool, next.pool);
+        old_conn.close();
+        old_pool.close();
+        self.cfg = next.cfg;
+        self.user = next.user;
+        self.ns_name = next.ns_name;
+        println!(
+            "Connected to {} (ns={}, user={}, producer={})",
+            self.cfg.addr,
+            self.ns_name,
+            self.user,
+            self.pool.producer_id()
+        );
+        Ok(())
     }
 
     fn fetch_table_names(&mut self) -> Vec<String> {
@@ -260,14 +308,18 @@ impl Session {
             .collect()
     }
 
-    fn exec_slash(&mut self, line: &str) -> Result<bool, String> {
+    fn exec_slash(&mut self, line: &str) -> Result<SlashOutcome, String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let Some(&cmd) = parts.first() else {
-            return Ok(false);
+            return Ok(SlashOutcome::Continue);
         };
         match cmd {
-            "/q" | "/quit" | "exit" | "quit" => return Ok(true),
+            "/q" | "/quit" | "exit" | "quit" => return Ok(SlashOutcome::Quit),
             "/help" | "/?" => println!("{}", shell_help()),
+            "/c" | "/connect" => {
+                self.reconnect(&parts[1..])?;
+                return Ok(SlashOutcome::Reconnected);
+            }
             "/timing" => {
                 self.timing = !self.timing;
                 println!("Timing is {}.", if self.timing { "on" } else { "off" });
@@ -285,7 +337,7 @@ impl Session {
             "/notify" => self.run_notify(line)?,
             _ => return Err(format!("unknown command: {cmd} (try /help)")),
         }
-        Ok(false)
+        Ok(SlashOutcome::Continue)
     }
 
     fn run_watch(&self, args: &[&str]) -> Result<(), String> {
@@ -499,15 +551,6 @@ impl Session {
         }
         .map_err(|e| e.to_string())?;
 
-        if let Some(new_ns) = upper.strip_prefix("USE NAMESPACE ") {
-            let ns_token = trimmed[trimmed.len() - new_ns.len()..]
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-            if !ns_token.is_empty() {
-                self.ns_name = ns_token.to_owned();
-            }
-        }
         print_result(&res, t0, self.timing);
         Ok(())
     }
@@ -652,7 +695,7 @@ pub fn run_connect(args: &[String]) -> i32 {
             sess.pool.producer_id()
         );
         println!(
-            "Type SQL ending with ';', or /dt, /d <table>, /watch <table>, /listen <ch>, /notify <ch> <msg>, /help, /q"
+            "Type SQL ending with ';', or /c <ns> [user], /dt, /d <table>, /watch <table>, /listen <ch>, /notify <ch> <msg>, /help, /q"
         );
     }
 
@@ -687,8 +730,11 @@ pub fn run_connect(args: &[String]) -> i32 {
             editor.push_history(trimmed);
             if sql_buf.is_empty() && is_slash_cmd(trimmed) {
                 match sess.exec_slash(trimmed) {
-                    Ok(true) => break,
-                    Ok(false) => {}
+                    Ok(SlashOutcome::Quit) => break,
+                    Ok(SlashOutcome::Reconnected) => {
+                        editor.set_tables(sess.fetch_table_names());
+                    }
+                    Ok(SlashOutcome::Continue) => {}
                     Err(msg) => eprintln!("error: {msg}"),
                 }
                 continue;
@@ -728,8 +774,8 @@ pub fn run_connect(args: &[String]) -> i32 {
             }
             if sql_buf.is_empty() && is_slash_cmd(trimmed) {
                 match sess.exec_slash(trimmed) {
-                    Ok(true) => break,
-                    Ok(false) => {}
+                    Ok(SlashOutcome::Quit) => break,
+                    Ok(SlashOutcome::Continue | SlashOutcome::Reconnected) => {}
                     Err(msg) => {
                         eprintln!("error: {msg}");
                         exit_code = 1;
@@ -781,5 +827,5 @@ fn is_sql_ready(trimmed: &str) -> bool {
 
 fn may_change_catalog(stmt: &str) -> bool {
     let up = stmt.trim_start().to_ascii_uppercase();
-    up.starts_with("CREATE ") || up.starts_with("DROP ") || up.starts_with("USE NAMESPACE")
+    up.starts_with("CREATE ") || up.starts_with("DROP ")
 }
