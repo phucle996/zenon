@@ -92,7 +92,110 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 }
 
+pub(crate) fn format_show_tables_result(entries: Vec<(u32, String, usize, usize)>) -> ExecResult {
+    let rows: Vec<Vec<Value>> = entries
+        .into_iter()
+        .map(|(id, name, cols, idxs)| {
+            vec![
+                Value::Int64(i64::from(id)),
+                Value::Text(name),
+                Value::Int64(cols as i64),
+                Value::Int64(idxs as i64),
+            ]
+        })
+        .collect();
+    let count = rows.len() as u64;
+    ExecResult {
+        columns: vec![
+            OutputCol {
+                name: "table_id".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "name".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "columns".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "indexes".into(),
+                col_type: ColType::Int64,
+            },
+        ],
+        rows,
+        rows_affected: count,
+        command_tag: "SHOW TABLES".into(),
+        batches_yielded: 0,
+    }
+}
+
+pub(crate) fn format_describe_table_result(schema: &TableSchema) -> ExecResult {
+    let rows: Vec<Vec<Value>> = schema
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            let is_pk = schema.layout.pk_cols.contains(&(idx as u16));
+            vec![
+                Value::Text(col.name.clone()),
+                Value::Text(format!("{:?}", col.col_type)),
+                Value::Bool(col.nullable),
+                Value::Bool(is_pk),
+            ]
+        })
+        .collect();
+    let count = rows.len() as u64;
+    ExecResult {
+        columns: vec![
+            OutputCol {
+                name: "column".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "type".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "nullable".into(),
+                col_type: ColType::Bool,
+            },
+            OutputCol {
+                name: "primary_key".into(),
+                col_type: ColType::Bool,
+            },
+        ],
+        rows,
+        rows_affected: count,
+        command_tag: "DESCRIBE".into(),
+        batches_yielded: 0,
+    }
+}
+
 impl<E: StorageEnv + Send> ZenonEngine<E> {
+    fn exec_show_tables_catalog(&self, ns_id: NamespaceId) -> ExecResult {
+        let mut entries: Vec<(u32, String, usize, usize)> = self
+            .catalog
+            .by_name
+            .iter()
+            .filter(|((ns, _), _)| *ns == ns_id)
+            .filter_map(|((_, name), tid)| {
+                let schema = self.catalog.by_id.get(tid)?;
+                Some((tid.0, name.clone(), schema.cols.len(), schema.indexes.len()))
+            })
+            .collect();
+        entries.sort_by_key(|(id, _, _, _)| *id);
+        format_show_tables_result(entries)
+    }
+
+    fn exec_describe_table_catalog(&self, ns_id: NamespaceId, name: &str) -> Result<ExecResult> {
+        let Some(schema) = self.catalog.table_by_name_in_ns(ns_id, name) else {
+            return Err(ZenonError::NotFound(format!("table not found: {name}")));
+        };
+        Ok(format_describe_table_result(schema))
+    }
+
     pub fn execute_sql_statement(
         &mut self,
         conn_tx: &mut Option<TxId>,
@@ -156,6 +259,23 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         } else {
             false
         };
+
+        if let Ok(Statement::ShowTables) = parse_sql(trimmed) {
+            return Ok(DeferredExecOutcome {
+                result: self.exec_show_tables_catalog(ns_id),
+                wal_dirty: false,
+                full_snapshot_rebuild: reactivated,
+                dirty_keys: Vec::new(),
+            });
+        }
+        if let Ok(Statement::DescribeTable { name }) = parse_sql(trimmed) {
+            return Ok(DeferredExecOutcome {
+                result: self.exec_describe_table_catalog(ns_id, &name)?,
+                wal_dirty: false,
+                full_snapshot_rebuild: reactivated,
+                dirty_keys: Vec::new(),
+            });
+        }
 
         if let Some(rollup_res) = self.try_select_rollup(ns_id, trimmed) {
             return Ok(DeferredExecOutcome {
