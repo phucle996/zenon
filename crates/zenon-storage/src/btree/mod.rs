@@ -738,10 +738,16 @@ impl HotBTree {
     #[inline(always)]
     fn descend_to_leaf(&self, key: &[u8]) -> NodeIdx {
         let mut cur = self.root;
-        for _ in 0..self.height {
+        let height = self.height as usize;
+        for depth in 0..height {
             let internal = &self.internals[cur as usize];
             let child_pos = internal.route_child(&self.arena, key);
             cur = internal.children[child_pos];
+            if depth + 1 < height {
+                zenon_core::prefetch_read_l1(self.internals.as_ptr().wrapping_add(cur as usize));
+            } else {
+                zenon_core::prefetch_read_l1(self.leaves.as_ptr().wrapping_add(cur as usize));
+            }
         }
         cur
     }
@@ -1120,6 +1126,11 @@ impl<'a> Iterator for HotBTreeScanIter<'a, '_> {
             let len = leaf.len_usize();
             if self.slot < len {
                 let s = self.slot;
+                if s == 0 && leaf.next != NODE_NONE {
+                    zenon_core::prefetch_read_l1(
+                        self.tree.leaves.as_ptr().wrapping_add(leaf.next as usize),
+                    );
+                }
                 let key = self.tree.arena.get(leaf.keys[s]);
                 if let Some(end) = self.end_key
                     && key >= end

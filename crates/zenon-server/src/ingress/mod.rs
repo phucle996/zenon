@@ -157,6 +157,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     let mut native_payload_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
     let mut native_frame_copy_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
     let mut stream_push_scratch: Vec<StreamPushMsg> = Vec::with_capacity(32);
+    let mut ready_indices: Vec<usize> = Vec::with_capacity(64);
     let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(72);
     let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
     let mut last_hint_topo_epoch = topology_watch.current().epoch.0;
@@ -184,13 +185,9 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
 
         let native_poll_start = poll_fds.len();
         for &h in &native_active_handles {
-            if let Some(conn) = native_slab.get(h) {
-                let mut ev = libc::POLLIN;
-                if conn.has_pending_write() {
-                    ev |= libc::POLLOUT;
-                }
+            if let Some((fd, ev)) = native_slab.poll_entry(h) {
                 poll_fds.push(libc::pollfd {
-                    fd: conn.io.as_raw_fd(),
+                    fd,
                     events: ev,
                     revents: 0,
                 });
@@ -279,13 +276,33 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
             }
             stream_push_scratch.clear();
             stream_hub.drain_worker_pushes(worker_id, &mut stream_push_scratch);
-            for push in stream_push_scratch.drain(..) {
+            let push_len = stream_push_scratch.len();
+            for idx in 0..push_len {
+                if idx + 1 < push_len {
+                    native_slab.prefetch_conn_l1(stream_push_scratch[idx + 1].handle);
+                }
+                let push = std::mem::replace(
+                    &mut stream_push_scratch[idx],
+                    StreamPushMsg {
+                        handle: ConnHandle {
+                            index: 0,
+                            generation: 0,
+                        },
+                        stream_id: 0,
+                        ns_id: 0,
+                        bucket_id: 0,
+                        op: zenon_transport::NativeOp::Ping,
+                        flags: 0,
+                        payload: Vec::new(),
+                    },
+                );
                 let h = push.handle;
                 let frame_slot = worker_arena.slot_mut(0).expect("native push slot 0");
                 if deliver_stream_push(push, &mut native_slab, frame_slot) {
                     native_to_close.push(h);
                 }
             }
+            stream_push_scratch.clear();
         }
 
         if (poll_fds[1].revents & libc::POLLIN) != 0 {
@@ -305,19 +322,24 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
 
         if native_poll_count > 0 {
             let native_count = native_active_handles.len().min(native_poll_count);
+            ready_indices.clear();
             for i in 0..native_count {
                 let handle = native_active_handles[i];
-                let revents = poll_fds[native_poll_start + i].revents;
-                let force_close = native_slab
-                    .get(handle)
-                    .is_some_and(|c| c.closing && !c.awaiting_writer && !c.has_pending_write());
-                if force_close {
+                if native_slab.should_force_close(handle) {
                     native_to_close.push(handle);
                     continue;
                 }
-                if revents == 0 {
-                    continue;
+                if poll_fds[native_poll_start + i].revents != 0 {
+                    ready_indices.push(i);
                 }
+            }
+            for k in 0..ready_indices.len() {
+                if k + 1 < ready_indices.len() {
+                    native_slab.prefetch_conn_l1(native_active_handles[ready_indices[k + 1]]);
+                }
+                let i = ready_indices[k];
+                let handle = native_active_handles[i];
+                let revents = poll_fds[native_poll_start + i].revents;
                 let close_now = drive_native_connection(
                     handle,
                     revents,

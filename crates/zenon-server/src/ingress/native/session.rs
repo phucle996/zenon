@@ -55,15 +55,13 @@ pub(in crate::ingress) fn deliver_stream_push(
         payload_len: push.payload.len() as u32,
         crc32c: 0,
     };
-    if send_znw1_frame(conn, &hdr, &push.payload, frame_slot) {
-        conn.closing = true;
-        return true;
+    let close =
+        send_znw1_frame(conn, &hdr, &push.payload, frame_slot) || flush_native_conn(conn).is_err();
+    if close {
+        conn.set_closing(true);
     }
-    if flush_native_conn(conn).is_err() {
-        conn.closing = true;
-        return true;
-    }
-    false
+    native_slab.sync_poll_meta(push.handle);
+    close
 }
 
 pub(in crate::ingress) fn close_native_connection(
@@ -77,7 +75,7 @@ pub(in crate::ingress) fn close_native_connection(
     };
     stream_hub.detach_connection(conn.session_id, CoreClock::coarse_ns());
     let mut sent_abort = false;
-    for (_, active_tx) in conn.active_txs.drain() {
+    for (_, active_tx) in conn.cold.active_txs.drain() {
         stream_hub.notify_rollback_tx(active_tx.engine_tx_id);
         push_to_writer_ring(
             to_writer,
@@ -128,7 +126,7 @@ pub(in crate::ingress) fn drive_native_connection(
         }
     }
 
-    if !conn.closing && !conn.awaiting_writer {
+    if !conn.is_closing() && !conn.is_awaiting_writer() {
         let frame_slot = worker_arena.slot_mut(0).expect("native frame slot 0");
         if process_native_frames(
             handle,
@@ -138,23 +136,26 @@ pub(in crate::ingress) fn drive_native_connection(
             frame_copy_scratch,
             ctx,
         ) {
+            conn.set_closing(true);
+            native_slab.sync_poll_meta(handle);
             return true;
         }
     }
 
     if (conn.has_pending_write() || conn.io.is_tls()) && flush_native_conn(conn).is_err() {
+        conn.set_closing(true);
+        native_slab.sync_poll_meta(handle);
         return true;
     }
 
-    if conn.closing && !conn.awaiting_writer && !conn.has_pending_write() {
-        return true;
-    }
-
-    peer_eof
-        && !conn.awaiting_writer
-        && conn.pending_batch.is_empty()
-        && conn.unread().is_empty()
-        && !conn.has_pending_write()
+    let close_now = (conn.is_closing() && !conn.is_awaiting_writer() && !conn.has_pending_write())
+        || (peer_eof
+            && !conn.is_awaiting_writer()
+            && !conn.has_pending_batch()
+            && conn.unread().is_empty()
+            && !conn.has_pending_write());
+    native_slab.sync_poll_meta(handle);
+    close_now
 }
 
 pub(in crate::ingress) fn handle_native_writer_reply(
@@ -180,12 +181,12 @@ pub(in crate::ingress) fn handle_native_writer_reply(
         }
         return false;
     };
-    conn.awaiting_writer = false;
+    conn.set_awaiting_writer(false);
 
     let mut close_now = false;
     let topo_snap = ctx.topology_watch.current();
     let id_epoch = ctx.identity.epoch();
-    if conn.authenticated
+    if conn.is_authenticated()
         && (conn.last_topology_epoch != topo_snap.epoch.0 || conn.last_identity_epoch != id_epoch)
     {
         close_now =
@@ -212,14 +213,14 @@ pub(in crate::ingress) fn handle_native_writer_reply(
             Some(NativeOp::BeginTx) => match reply.result {
                 Ok(_) => {
                     if let Some(engine_tx_id) = reply.conn_tx {
-                        let wire_tx_id = conn.next_tx_id;
-                        conn.next_tx_id = conn.next_tx_id.wrapping_add(1).max(1);
+                        let wire_tx_id = conn.cold.next_tx_id;
+                        conn.cold.next_tx_id = conn.cold.next_tx_id.wrapping_add(1).max(1);
                         let tx_ns = if ns_id != 0 {
                             NamespaceId(ns_id)
                         } else {
                             conn.ns_id
                         };
-                        conn.active_txs.insert(
+                        conn.cold.active_txs.insert(
                             wire_tx_id,
                             ActiveNativeTx {
                                 engine_tx_id,
@@ -247,7 +248,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                 }
             },
             Some(NativeOp::CommitTx) => {
-                let removed = conn.active_txs.remove(&req_tx_id);
+                let removed = conn.cold.active_txs.remove(&req_tx_id);
                 match reply.result {
                     Ok(_) => {
                         if let Some(active) = removed {
@@ -270,7 +271,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                 }
             }
             Some(NativeOp::RollbackTx) => {
-                if let Some(active) = conn.active_txs.remove(&req_tx_id) {
+                if let Some(active) = conn.cold.active_txs.remove(&req_tx_id) {
                     ctx.stream_hub.notify_rollback_tx(active.engine_tx_id);
                 }
                 match reply.result {
@@ -285,13 +286,13 @@ pub(in crate::ingress) fn handle_native_writer_reply(
             _ => match reply.result {
                 Ok(exec) => {
                     if req_tx_id != 0 && reply.conn_tx.is_none() {
-                        conn.active_txs.remove(&req_tx_id);
+                        conn.cold.active_txs.remove(&req_tx_id);
                     }
                     close_now = send_exec_result(conn, req_target, req_flags, &exec, &mut bufs);
                 }
                 Err(e) => {
                     if req_tx_id != 0 && (!reply.tx_still_pending || reply.conn_tx.is_none()) {
-                        conn.active_txs.remove(&req_tx_id);
+                        conn.cold.active_txs.remove(&req_tx_id);
                     }
                     close_now = send_zenon_error(conn, req_target, &e, &mut bufs);
                 }
@@ -300,12 +301,13 @@ pub(in crate::ingress) fn handle_native_writer_reply(
     }
 
     if close_now {
-        conn.closing = true;
+        conn.set_closing(true);
+        native_slab.sync_poll_meta(reply.handle);
         return true;
     }
 
-    if !conn.closing
-        && !conn.awaiting_writer
+    if !conn.is_closing()
+        && !conn.is_awaiting_writer()
         && process_native_frames(
             reply.handle,
             conn,
@@ -315,14 +317,17 @@ pub(in crate::ingress) fn handle_native_writer_reply(
             ctx,
         )
     {
-        conn.closing = true;
+        conn.set_closing(true);
+        native_slab.sync_poll_meta(reply.handle);
         return true;
     }
 
     if (conn.has_pending_write() || conn.io.is_tls()) && flush_native_conn(conn).is_err() {
-        conn.closing = true;
+        conn.set_closing(true);
+        native_slab.sync_poll_meta(reply.handle);
         return true;
     }
+    native_slab.sync_poll_meta(reply.handle);
     false
 }
 
@@ -339,41 +344,51 @@ fn process_native_frames(
         payload_scratch,
     };
     loop {
-        if conn.closing || conn.awaiting_writer {
+        if conn.is_closing() || conn.is_awaiting_writer() {
             return false;
         }
 
-        if let Some(sub_frame) = conn.pending_batch.pop_front() {
-            let (hdr, payload) = match decode_znw1_frame(&sub_frame) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let target = WireHeader {
-                        stream_id: 0,
-                        ns_id: conn.ns_id.0,
-                        tx_id: 0,
-                        crc_flag: conn.crc_flag(),
-                    };
-                    let _ =
-                        send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), &mut bufs);
-                    conn.closing = true;
+        if conn.has_pending_batch() {
+            if let Some(sub_frame) = conn.cold.pending_batch.pop_front() {
+                conn.set_has_pending_batch(!conn.cold.pending_batch.is_empty());
+                let (hdr, payload) = match decode_znw1_frame(&sub_frame) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let target = WireHeader {
+                            stream_id: 0,
+                            ns_id: conn.ns_id.0,
+                            tx_id: 0,
+                            crc_flag: conn.crc_flag(),
+                        };
+                        let _ = send_error_resp(
+                            conn,
+                            target,
+                            *b"08P01",
+                            400,
+                            &e.to_string(),
+                            &mut bufs,
+                        );
+                        conn.set_closing(true);
+                        return false;
+                    }
+                };
+                let frame = FrameDispatch {
+                    handle,
+                    hdr,
+                    payload,
+                    in_batch: true,
+                };
+                let (close_now, dispatched) = handle_single_frame(conn, frame, &mut bufs, ctx);
+                if close_now {
+                    return true;
+                }
+                if dispatched {
+                    conn.set_awaiting_writer(true);
                     return false;
                 }
-            };
-            let frame = FrameDispatch {
-                handle,
-                hdr,
-                payload,
-                in_batch: true,
-            };
-            let (close_now, dispatched) = handle_single_frame(conn, frame, &mut bufs, ctx);
-            if close_now {
-                return true;
+                continue;
             }
-            if dispatched {
-                conn.awaiting_writer = true;
-                return false;
-            }
-            continue;
+            conn.set_has_pending_batch(false);
         }
 
         let unread = conn.unread();
@@ -396,7 +411,7 @@ fn process_native_frames(
                 &format!("invalid znw1 magic: 0x{magic:08X}"),
                 &mut bufs,
             );
-            conn.closing = true;
+            conn.set_closing(true);
             return false;
         }
         let payload_len =
@@ -416,7 +431,7 @@ fn process_native_frames(
                 "znw1 payload exceeds max 32 KiB frame limit",
                 &mut bufs,
             );
-            conn.closing = true;
+            conn.set_closing(true);
             return false;
         }
         let frame_len = ZNW1_HEADER_SIZE + payload_len;
@@ -437,7 +452,7 @@ fn process_native_frames(
                     crc_flag: conn.crc_flag(),
                 };
                 let _ = send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), &mut bufs);
-                conn.closing = true;
+                conn.set_closing(true);
                 return false;
             }
         };
@@ -453,7 +468,7 @@ fn process_native_frames(
             return true;
         }
         if dispatched {
-            conn.awaiting_writer = true;
+            conn.set_awaiting_writer(true);
             return false;
         }
     }
@@ -484,12 +499,14 @@ fn handle_single_frame(
     };
 
     if let Some(client_tls) = &ctx.cfg.client_tls
-        && client_tls.check_tls_session(&mut conn.tls_meta).is_err()
+        && client_tls
+            .check_tls_session(&mut conn.cold.tls_meta)
+            .is_err()
     {
         ctx.forward_pool
             .on_identity_epoch_change(ctx.identity.epoch(), Some(conn.identity.tenant_id));
         let close = send_error_resp(conn, target, *b"28P01", 401, "certificate revoked", bufs);
-        conn.closing = true;
+        conn.set_closing(true);
         return (close, false);
     }
 
@@ -544,7 +561,7 @@ fn handle_single_frame(
         }
         NativeOp::CreditAck => (false, false),
         NativeOp::Close => {
-            conn.closing = true;
+            conn.set_closing(true);
             (false, false)
         }
         NativeOp::BatchExec => {
@@ -613,7 +630,7 @@ fn handle_single_frame(
                             handle,
                             ns_id: target_ns,
                             conn_tx: None,
-                            producer: conn.producer_id,
+                            producer: conn.cold.producer_id,
                             sql: String::from("BEGIN"),
                             params: Vec::new(),
                             meta: ReplyMeta {
@@ -622,7 +639,7 @@ fn handle_single_frame(
                                 req_tx_id: 0,
                                 op: NativeOp::BeginTx as u8,
                                 req_flags: hdr.flags,
-                                use_crc: conn.use_crc,
+                                use_crc: conn.use_crc(),
                             },
                         },
                     );
@@ -630,7 +647,7 @@ fn handle_single_frame(
                     (false, true)
                 }
                 NativeOp::CommitTx => {
-                    let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
+                    let Some(active) = conn.cold.active_txs.get(&hdr.tx_id) else {
                         let close = send_error_resp(
                             conn,
                             target,
@@ -648,7 +665,7 @@ fn handle_single_frame(
                             handle,
                             ns_id: active.ns_id,
                             conn_tx: Some(active.engine_tx_id),
-                            producer: conn.producer_id,
+                            producer: conn.cold.producer_id,
                             sql: String::from("COMMIT"),
                             params: Vec::new(),
                             meta: ReplyMeta {
@@ -657,7 +674,7 @@ fn handle_single_frame(
                                 req_tx_id: hdr.tx_id,
                                 op: NativeOp::CommitTx as u8,
                                 req_flags: hdr.flags,
-                                use_crc: conn.use_crc,
+                                use_crc: conn.use_crc(),
                             },
                         },
                     );
@@ -665,7 +682,7 @@ fn handle_single_frame(
                     (false, true)
                 }
                 NativeOp::RollbackTx => {
-                    let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
+                    let Some(active) = conn.cold.active_txs.get(&hdr.tx_id) else {
                         let close = send_error_resp(
                             conn,
                             target,
@@ -683,7 +700,7 @@ fn handle_single_frame(
                             handle,
                             ns_id: active.ns_id,
                             conn_tx: Some(active.engine_tx_id),
-                            producer: conn.producer_id,
+                            producer: conn.cold.producer_id,
                             sql: String::from("ROLLBACK"),
                             params: Vec::new(),
                             meta: ReplyMeta {
@@ -692,7 +709,7 @@ fn handle_single_frame(
                                 req_tx_id: hdr.tx_id,
                                 op: NativeOp::RollbackTx as u8,
                                 req_flags: hdr.flags,
-                                use_crc: conn.use_crc,
+                                use_crc: conn.use_crc(),
                             },
                         },
                     );
@@ -738,7 +755,7 @@ fn handle_single_frame(
                     let open_req = WatchOpenReq {
                         ns_id: target_ns,
                         user_id: req_identity.user_id,
-                        producer_id: conn.producer_id,
+                        producer_id: conn.cold.producer_id,
                         target: ConnStreamTarget {
                             conn_id: conn.session_id,
                             stream_id: hdr.stream_id,
@@ -782,8 +799,11 @@ fn handle_single_frame(
                             return (close, false);
                         }
                     };
-                    let sess =
-                        session_key_for_conn(target_ns, req_identity.user_id, conn.producer_id);
+                    let sess = session_key_for_conn(
+                        target_ns,
+                        req_identity.user_id,
+                        conn.cold.producer_id,
+                    );
                     let ok = ctx
                         .stream_hub
                         .watch_ack(sess, ack.table_id, ack.mode, ack.lsn);
@@ -810,7 +830,7 @@ fn handle_single_frame(
                     let open_req = ListenOpenReq {
                         ns_id: target_ns,
                         user_id: req_identity.user_id,
-                        producer_id: conn.producer_id,
+                        producer_id: conn.cold.producer_id,
                         target: ConnStreamTarget {
                             conn_id: conn.session_id,
                             stream_id: hdr.stream_id,
@@ -838,7 +858,7 @@ fn handle_single_frame(
                     };
                     let id_snap = ctx.identity.snapshot_guard();
                     let close = if hdr.tx_id != 0 {
-                        let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
+                        let Some(active) = conn.cold.active_txs.get(&hdr.tx_id) else {
                             let close = send_error_resp(
                                 conn,
                                 target,
@@ -865,7 +885,7 @@ fn handle_single_frame(
                                 tx_id: active.engine_tx_id,
                                 ns_id: target_ns,
                                 user_id: req_identity.user_id,
-                                producer: conn.producer_id,
+                                producer: conn.cold.producer_id,
                                 channel: &req.channel,
                                 payload: &req.payload,
                             },
@@ -881,7 +901,7 @@ fn handle_single_frame(
                                 tx_id: synth_tx,
                                 ns_id: target_ns,
                                 user_id: req_identity.user_id,
-                                producer: conn.producer_id,
+                                producer: conn.cold.producer_id,
                                 channel: &req.channel,
                                 payload: &req.payload,
                             },
@@ -961,8 +981,9 @@ fn handle_batch_exec(
         cursor += sub_len;
     }
     for f in frames.into_iter().rev() {
-        conn.pending_batch.push_front(f);
+        conn.cold.pending_batch.push_front(f);
     }
+    conn.set_has_pending_batch(!conn.cold.pending_batch.is_empty());
     false
 }
 
@@ -978,7 +999,7 @@ fn validate_authed_request(
         tx_id: hdr.tx_id,
         crc_flag: conn.crc_flag(),
     };
-    if !conn.authenticated {
+    if !conn.is_authenticated() {
         let close = send_error_resp(
             conn,
             target,
@@ -1017,7 +1038,7 @@ fn validate_authed_request(
         );
         return Err(close);
     }
-    if enforce {
+    if enforce && conn.identity.cached_epoch != id_epoch {
         let id_snap = ctx.identity.snapshot_guard();
         if conn.identity.cached_epoch != id_snap.epoch {
             match id_snap.refresh_session_for_namespace(conn.identity.user_id, conn.ns_id.0) {
@@ -1025,7 +1046,7 @@ fn validate_authed_request(
                 Err(_) => {
                     ctx.forward_pool
                         .on_identity_epoch_change(id_snap.epoch, Some(conn.ns_id.0));
-                    conn.closing = true;
+                    conn.set_closing(true);
                     let close =
                         send_error_resp(conn, target, *b"28P01", 401, "session revoked", bufs);
                     return Err(close);

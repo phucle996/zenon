@@ -252,6 +252,12 @@ pub fn encode_record_batch_v2(
 
     let mut lsn_buf = [0u8; 20];
     for (idx, &(ev, meta)) in items.iter().enumerate() {
+        if let Some(&(next_ev, _)) = items.get(idx + 2) {
+            let ptr = (next_ev as *const WalChangeRecord).cast::<u8>();
+            zenon_core::prefetch_read_l1(ptr);
+            // SAFETY: `size_of::<WalChangeRecord>() >= 128`, so offset 64 is in-bounds of `next_ev`.
+            zenon_core::prefetch_read_l1(unsafe { ptr.add(64) });
+        }
         encode_wal_change_json_into(ev, meta, body_scratch);
         let ts_delta = ((ev.hlc_ts / 1_000_000) as i64).saturating_sub(first_ts_ms);
 

@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use zenon_core::{NamespaceId, Result, Value, ZenonError};
 use zenon_identity::{PermMask, SessionIdentityCache, check_base_perm_fast, check_perm_fast};
 use zenon_planner::{Statement, parse_sql, required_permissions};
@@ -58,8 +60,9 @@ pub(super) fn handle_prepare(
     };
 
     let trimmed = req.sql.trim().trim_end_matches(';').trim();
-    if let Ok(stmt) = parse_sql(trimmed)
-        && !check_native_stmt_perm(&stmt, target_ns, &req_identity, ctx)
+    let parsed_stmt = parse_sql(trimmed).ok();
+    if let Some(ref stmt) = parsed_stmt
+        && !check_native_stmt_perm(stmt, target_ns, &req_identity, ctx)
     {
         return send_error_resp(conn, target, *b"42501", 403, "permission denied", bufs);
     }
@@ -73,8 +76,6 @@ pub(super) fn handle_prepare(
         }
     };
 
-    let stmt_id = conn.next_stmt_id;
-    conn.next_stmt_id = conn.next_stmt_id.wrapping_add(1).max(1);
     let columns: Vec<WireColDesc> = info
         .output_cols
         .iter()
@@ -84,14 +85,13 @@ pub(super) fn handle_prepare(
         })
         .collect();
     let param_count = info.param_oids.len() as u16;
-    conn.prepared_stmts.insert(
-        stmt_id,
-        PreparedNativeStmt {
-            sql: req.sql,
-            param_oids: info.param_oids,
-            param_types: info.param_types,
-        },
-    );
+    conn.prepared_stmts.push(PreparedNativeStmt {
+        sql: Rc::from(req.sql),
+        parsed: parsed_stmt.map(Rc::new),
+        param_oids: info.param_oids,
+        param_types: info.param_types,
+    });
+    let stmt_id = conn.prepared_stmts.len() as u32;
 
     let ack = PrepareAck {
         stmt_id,
@@ -138,7 +138,11 @@ pub(super) fn handle_exec_prepared(
             return (close, false);
         }
     };
-    let Some(stmt) = conn.prepared_stmts.get(&req.stmt_id) else {
+    let Some(stmt) = req
+        .stmt_id
+        .checked_sub(1)
+        .and_then(|idx| conn.prepared_stmts.get(idx as usize))
+    else {
         let close = send_error_resp(
             conn,
             target,
@@ -164,7 +168,8 @@ pub(super) fn handle_exec_prepared(
         );
         return (close, false);
     }
-    let sql = stmt.sql.clone();
+    let sql = Rc::clone(&stmt.sql);
+    let parsed = stmt.parsed.clone();
     let params = match convert_wire_params(&req.params, &stmt.param_oids, &stmt.param_types) {
         Ok(p) => p,
         Err(e) => {
@@ -172,7 +177,24 @@ pub(super) fn handle_exec_prepared(
             return (close, false);
         }
     };
-    dispatch_native_sql(handle, conn, req_ctx, &sql, params, bufs, ctx)
+    dispatch_native_sql_with(
+        handle,
+        conn,
+        req_ctx,
+        SqlPayload {
+            sql: &sql,
+            parsed: parsed.as_deref(),
+            params,
+        },
+        bufs,
+        ctx,
+    )
+}
+
+struct SqlPayload<'a> {
+    sql: &'a str,
+    parsed: Option<&'a Statement>,
+    params: Vec<Value>,
 }
 
 pub(super) fn dispatch_native_sql(
@@ -184,11 +206,38 @@ pub(super) fn dispatch_native_sql(
     bufs: &mut FrameBufs<'_>,
     ctx: &mut WorkerCtx<'_>,
 ) -> (bool, bool) {
+    dispatch_native_sql_with(
+        handle,
+        conn,
+        req_ctx,
+        SqlPayload {
+            sql,
+            parsed: None,
+            params,
+        },
+        bufs,
+        ctx,
+    )
+}
+
+fn dispatch_native_sql_with(
+    handle: ConnHandle,
+    conn: &mut NativeConn,
+    req_ctx: AuthedRequest,
+    req: SqlPayload<'_>,
+    bufs: &mut FrameBufs<'_>,
+    ctx: &mut WorkerCtx<'_>,
+) -> (bool, bool) {
     let AuthedRequest {
         hdr,
         target_ns,
         identity: req_identity,
     } = req_ctx;
+    let SqlPayload {
+        sql,
+        parsed: pre_parsed,
+        params,
+    } = req;
     let crc_flag = conn.crc_flag();
     let target = WireHeader {
         stream_id: hdr.stream_id,
@@ -196,10 +245,15 @@ pub(super) fn dispatch_native_sql(
         tx_id: hdr.tx_id,
         crc_flag,
     };
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    let parsed = parse_sql(trimmed).ok();
+    let owned_parsed = if pre_parsed.is_none() {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        parse_sql(trimmed).ok()
+    } else {
+        None
+    };
+    let parsed_ref = pre_parsed.or(owned_parsed.as_ref());
 
-    if let Some(ref stmt) = parsed {
+    if let Some(stmt) = parsed_ref {
         if let Some((view_name, query)) = match_system_view_query(target_ns, stmt) {
             let res = exec_system_view_for_user(&view_name, &query, req_identity.user_id, ctx);
             let close = match res {
@@ -313,7 +367,7 @@ pub(super) fn dispatch_native_sql(
                             req_tx_id: hdr.tx_id,
                             op: hdr.op,
                             req_flags: hdr.flags,
-                            use_crc: conn.use_crc,
+                            use_crc: conn.use_crc(),
                         },
                     },
                 );
@@ -340,7 +394,7 @@ pub(super) fn dispatch_native_sql(
                             req_tx_id: hdr.tx_id,
                             op: hdr.op,
                             req_flags: hdr.flags,
-                            use_crc: conn.use_crc,
+                            use_crc: conn.use_crc(),
                         },
                     },
                 );
@@ -352,7 +406,7 @@ pub(super) fn dispatch_native_sql(
     }
 
     let conn_tx = if hdr.tx_id != 0 {
-        let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
+        let Some(active) = conn.cold.active_txs.get(&hdr.tx_id) else {
             let close = send_error_resp(
                 conn,
                 target,
@@ -387,7 +441,7 @@ pub(super) fn dispatch_native_sql(
             snap: &snap,
             ns_id: target_ns,
             plan_cache: ctx.plan_cache,
-            session_vars: &mut conn.session_vars,
+            session_vars: &mut conn.cold.session_vars,
             metrics: ctx.metrics,
             observability: ctx.observability,
             log_tx: ctx.log_tx,
@@ -413,7 +467,7 @@ pub(super) fn dispatch_native_sql(
             handle,
             ns_id: target_ns,
             conn_tx,
-            producer: conn.producer_id,
+            producer: conn.cold.producer_id,
             sql: sql.to_owned(),
             params,
             meta: ReplyMeta {
@@ -422,7 +476,7 @@ pub(super) fn dispatch_native_sql(
                 req_tx_id: hdr.tx_id,
                 op: hdr.op,
                 req_flags: hdr.flags,
-                use_crc: conn.use_crc,
+                use_crc: conn.use_crc(),
             },
         },
     );
