@@ -183,7 +183,10 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let mut pending_replies: Vec<PendingReply> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
     let mut batch_dirty_keys: Vec<(TableId, Vec<u8>)> = Vec::with_capacity(256);
     let mut batch_wal_changes: Vec<WalChangeRecord> = Vec::with_capacity(256);
-    let mut wal_lsn_seq = engine.wal_checkpoint_lsn().0;
+    let saved_cdc_lsn = WalRingBroker::load_checkpoints(&cfg.data_dir.join("wal_readers.ckpt"))
+        .map(|ckpts| ckpts.iter().map(|c| c.acked_lsn).max().unwrap_or(0))
+        .unwrap_or(0);
+    let mut wal_lsn_seq = engine.wal_checkpoint_lsn().0.max(saved_cdc_lsn);
     let mut notify_workers = vec![false; worker_count];
     let mut pending_proposals: VecDeque<PendingProposal> = VecDeque::new();
     let mut pending_meta_proposals: Vec<PendingMetaProposal> = Vec::new();
