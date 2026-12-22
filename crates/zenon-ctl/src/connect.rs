@@ -10,6 +10,8 @@ use zenon_client::{
 };
 use zenon_core::{format_ulid_string, format_uuid_string};
 
+use crate::line_edit::{LineEditor, ReadOutcome};
+
 static SIGINT_FLAG: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_sigint(_sig: libc::c_int) {
@@ -53,21 +55,25 @@ fn connect_usage() -> &'static str {
      \x20 --tls-cert <path>         Client cert PEM for mTLS\n\
      \x20 --tls-key <path>          Client key PEM for mTLS\n\
      \x20 --server-name <name>      TLS SNI server name\n\
-     \x20 -c, --command <cmd>       Execute one SQL or \\watch/\\listen/\\notify command and exit\n\
+     \x20 -c, --command <cmd>       Execute one SQL or /watch|/listen|/notify|/dt command and exit\n\
      \x20 --help                    Show this help"
 }
 
 fn shell_help() -> &'static str {
-    "SQL & Stream Commands:\n\
-     \x20 <SQL>;                                              Run query (supports multiline until ';')\n\
+    "SQL & Stream Commands (Tab to autocomplete, Up/Down for history):\n\
+     \x20 <SQL>;                                              Run query (multiline until ';')\n\
+     \x20 SHOW TABLES; / DESCRIBE <table>; / SHOW NAMESPACES; Inspect catalog\n\
      \x20 BEGIN / COMMIT / ROLLBACK                           Manage interactive transaction\n\
-     \x20 \\watch <table> [--group <g>] [--coalesced] [--resume <lsn>]\n\
+     \x20 /dt                                                 List tables in current namespace\n\
+     \x20 /d <table>                                          Describe table schema\n\
+     \x20 /dn                                                 List accessible namespaces\n\
+     \x20 /watch <table> [--group <g>] [--coalesced] [--resume <lsn>]\n\
      \x20                                                     Stream live commits (Ctrl+C returns to prompt)\n\
-     \x20 \\listen <channel> [--group <g>]                     Stream live NOTIFY pushes (Ctrl+C returns)\n\
-     \x20 \\notify <channel> <payload>                         Send NOTIFY (transactional if in BEGIN)\n\
-     \x20 \\timing                                             Toggle query timing display\n\
-     \x20 \\help                                               Show this help\n\
-     \x20 \\q                                                  Disconnect and exit"
+     \x20 /listen <channel> [--group <g>]                     Stream live NOTIFY pushes (Ctrl+C returns)\n\
+     \x20 /notify <channel> <payload>                         Send NOTIFY (transactional if in BEGIN)\n\
+     \x20 /timing                                             Toggle query timing display\n\
+     \x20 /help                                               Show this help\n\
+     \x20 /q                                                  Disconnect and exit"
 }
 
 struct ConnectArgs {
@@ -241,22 +247,43 @@ impl Session {
         })
     }
 
+    fn fetch_table_names(&mut self) -> Vec<String> {
+        let Ok(res) = self.conn.query("SHOW TABLES") else {
+            return Vec::new();
+        };
+        res.rows
+            .iter()
+            .filter_map(|row| match row.get(1) {
+                Some(WireValue::Text(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn exec_slash(&mut self, line: &str) -> Result<bool, String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let Some(&cmd) = parts.first() else {
             return Ok(false);
         };
         match cmd {
-            "\\q" | "\\quit" | "exit" | "quit" => return Ok(true),
-            "\\help" | "\\?" => println!("{}", shell_help()),
-            "\\timing" => {
+            "/q" | "/quit" | "exit" | "quit" => return Ok(true),
+            "/help" | "/?" => println!("{}", shell_help()),
+            "/timing" => {
                 self.timing = !self.timing;
                 println!("Timing is {}.", if self.timing { "on" } else { "off" });
             }
-            "\\watch" => self.run_watch(&parts[1..])?,
-            "\\listen" => self.run_listen(&parts[1..])?,
-            "\\notify" => self.run_notify(line)?,
-            _ => return Err(format!("unknown command: {cmd} (try \\help)")),
+            "/dt" => self.exec_sql("SHOW TABLES")?,
+            "/dn" => self.exec_sql("SHOW NAMESPACES")?,
+            "/d" => {
+                let Some(&table) = parts.get(1) else {
+                    return Err("usage: /d <table>".into());
+                };
+                self.exec_sql(&format!("DESCRIBE {table}"))?;
+            }
+            "/watch" => self.run_watch(&parts[1..])?,
+            "/listen" => self.run_listen(&parts[1..])?,
+            "/notify" => self.run_notify(line)?,
+            _ => return Err(format!("unknown command: {cmd} (try /help)")),
         }
         Ok(false)
     }
@@ -264,7 +291,7 @@ impl Session {
     fn run_watch(&self, args: &[&str]) -> Result<(), String> {
         let Some(&table) = args.first() else {
             return Err(
-                "usage: \\watch <table> [--group <g>] [--coalesced] [--resume <lsn>]".into(),
+                "usage: /watch <table> [--group <g>] [--coalesced] [--resume <lsn>]".into(),
             );
         };
         let mut opts = WatchOpenOptions::table(table);
@@ -287,7 +314,7 @@ impl Session {
                     let lsn: u64 = raw.parse().map_err(|_| format!("invalid LSN: {raw}"))?;
                     opts.resume_from_lsn = Some(lsn);
                 }
-                other => return Err(format!("unknown \\watch flag: {other}")),
+                other => return Err(format!("unknown /watch flag: {other}")),
             }
             i += 1;
         }
@@ -347,7 +374,7 @@ impl Session {
 
     fn run_listen(&self, args: &[&str]) -> Result<(), String> {
         let Some(&channel) = args.first() else {
-            return Err("usage: \\listen <channel> [--group <g>]".into());
+            return Err("usage: /listen <channel> [--group <g>]".into());
         };
         let mut group: Option<&str> = None;
         let mut i = 1usize;
@@ -361,7 +388,7 @@ impl Session {
                             .ok_or_else(|| "--group requires a value".to_owned())?,
                     );
                 }
-                other => return Err(format!("unknown \\listen flag: {other}")),
+                other => return Err(format!("unknown /listen flag: {other}")),
             }
             i += 1;
         }
@@ -409,13 +436,13 @@ impl Session {
     fn run_notify(&mut self, raw_line: &str) -> Result<(), String> {
         let rest = raw_line
             .trim_start()
-            .strip_prefix("\\notify")
+            .strip_prefix("/notify")
             .unwrap_or("")
             .trim_start();
         let (channel, payload) = match rest.split_once(char::is_whitespace) {
             Some((ch, p)) => (ch, p.trim_start()),
             None if !rest.is_empty() => (rest, ""),
-            _ => return Err("usage: \\notify <channel> <payload>".into()),
+            _ => return Err("usage: /notify <channel> <payload>".into()),
         };
         if let Some(tx_id) = self.active_tx {
             self.conn
@@ -601,7 +628,7 @@ pub fn run_connect(args: &[String]) -> i32 {
 
     if let Some(cmd) = parsed.command {
         let trimmed = cmd.trim();
-        let res = if trimmed.starts_with('\\') {
+        let res = if is_slash_cmd(trimmed) {
             sess.exec_slash(trimmed).map(|_| ())
         } else {
             sess.exec_sql(trimmed)
@@ -615,7 +642,9 @@ pub fn run_connect(args: &[String]) -> i32 {
     }
 
     let interactive = io::stdin().is_terminal();
+    let mut editor = LineEditor::new();
     if interactive {
+        editor.set_tables(sess.fetch_table_names());
         println!(
             "Connected to {addr} (ns={}, user={}, producer={})",
             sess.ns_name,
@@ -623,75 +652,102 @@ pub fn run_connect(args: &[String]) -> i32 {
             sess.pool.producer_id()
         );
         println!(
-            "Type SQL ending with ';', or \\watch <table>, \\listen <ch>, \\notify <ch> <msg>, \\help, \\q"
+            "Type SQL ending with ';', or /dt, /d <table>, /watch <table>, /listen <ch>, /notify <ch> <msg>, /help, /q"
         );
     }
 
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    let mut reader = stdin.lock();
     let mut sql_buf = String::new();
-    let mut line = String::new();
     let mut exit_code = 0;
 
-    loop {
-        if interactive {
+    if interactive {
+        loop {
             let tx_mark = if sess.active_tx.is_some() { "*" } else { "" };
-            if sql_buf.is_empty() {
-                print!("zenon[{}@{}]{tx_mark}> ", sess.user, sess.ns_name);
+            let prompt = if sql_buf.is_empty() {
+                format!("zenon[{}@{}]{tx_mark}> ", sess.user, sess.ns_name)
             } else {
-                print!("zenon[{}@{}]{tx_mark}-> ", sess.user, sess.ns_name);
+                format!("zenon[{}@{}]{tx_mark}-> ", sess.user, sess.ns_name)
+            };
+            let line = match editor.read_line(&prompt) {
+                Ok(ReadOutcome::Line(l)) => l,
+                Ok(ReadOutcome::Interrupted) => {
+                    sql_buf.clear();
+                    continue;
+                }
+                Ok(ReadOutcome::Eof) => break,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit_code = 1;
+                    break;
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            let _ = stdout.flush();
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("error: {e}");
-                exit_code = 1;
-                break;
+            editor.push_history(trimmed);
+            if sql_buf.is_empty() && is_slash_cmd(trimmed) {
+                match sess.exec_slash(trimmed) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(msg) => eprintln!("error: {msg}"),
+                }
+                continue;
+            }
+            if !sql_buf.is_empty() {
+                sql_buf.push(' ');
+            }
+            sql_buf.push_str(trimmed);
+            if !is_sql_ready(trimmed) {
+                continue;
+            }
+            let stmt = std::mem::take(&mut sql_buf);
+            if let Err(msg) = sess.exec_sql(&stmt) {
+                eprintln!("error: {msg}");
+            } else if may_change_catalog(&stmt) {
+                editor.set_tables(sess.fetch_table_names());
             }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if sql_buf.is_empty()
-            && (trimmed.starts_with('\\')
-                || trimmed.eq_ignore_ascii_case("exit")
-                || trimmed.eq_ignore_ascii_case("quit"))
-        {
-            match sess.exec_slash(trimmed) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(msg) => {
-                    eprintln!("error: {msg}");
-                    if !interactive {
+    } else {
+        let stdin = io::stdin();
+        let mut reader = stdin.lock();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit_code = 1;
+                    break;
+                }
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if sql_buf.is_empty() && is_slash_cmd(trimmed) {
+                match sess.exec_slash(trimmed) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(msg) => {
+                        eprintln!("error: {msg}");
                         exit_code = 1;
                         break;
                     }
                 }
+                continue;
             }
-            continue;
-        }
-
-        if !sql_buf.is_empty() {
-            sql_buf.push(' ');
-        }
-        sql_buf.push_str(trimmed);
-        let ready = trimmed.ends_with(';')
-            || trimmed.eq_ignore_ascii_case("BEGIN")
-            || trimmed.eq_ignore_ascii_case("COMMIT")
-            || trimmed.eq_ignore_ascii_case("ROLLBACK");
-        if !ready {
-            continue;
-        }
-        let stmt = std::mem::take(&mut sql_buf);
-        if let Err(msg) = sess.exec_sql(&stmt) {
-            eprintln!("error: {msg}");
-            if !interactive {
+            if !sql_buf.is_empty() {
+                sql_buf.push(' ');
+            }
+            sql_buf.push_str(trimmed);
+            if !is_sql_ready(trimmed) {
+                continue;
+            }
+            let stmt = std::mem::take(&mut sql_buf);
+            if let Err(msg) = sess.exec_sql(&stmt) {
+                eprintln!("error: {msg}");
                 exit_code = 1;
                 break;
             }
@@ -708,4 +764,22 @@ pub fn run_connect(args: &[String]) -> i32 {
     }
     sess.close();
     exit_code
+}
+
+fn is_slash_cmd(trimmed: &str) -> bool {
+    (trimmed.starts_with('/') && !trimmed.starts_with("/*"))
+        || trimmed.eq_ignore_ascii_case("exit")
+        || trimmed.eq_ignore_ascii_case("quit")
+}
+
+fn is_sql_ready(trimmed: &str) -> bool {
+    trimmed.ends_with(';')
+        || trimmed.eq_ignore_ascii_case("BEGIN")
+        || trimmed.eq_ignore_ascii_case("COMMIT")
+        || trimmed.eq_ignore_ascii_case("ROLLBACK")
+}
+
+fn may_change_catalog(stmt: &str) -> bool {
+    let up = stmt.trim_start().to_ascii_uppercase();
+    up.starts_with("CREATE ") || up.starts_with("DROP ") || up.starts_with("USE NAMESPACE")
 }

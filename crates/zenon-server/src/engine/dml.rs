@@ -65,9 +65,13 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 _ => SqlClusterKind::Mutating,
             },
             Err(_) => match parse_sql(trimmed) {
-                Ok(Statement::ShowRoles | Statement::ShowUsers | Statement::ShowNamespaces) => {
-                    SqlClusterKind::ReadOnly
-                }
+                Ok(
+                    Statement::ShowRoles
+                    | Statement::ShowUsers
+                    | Statement::ShowNamespaces
+                    | Statement::ShowTables
+                    | Statement::DescribeTable { .. },
+                ) => SqlClusterKind::ReadOnly,
                 Ok(
                     Statement::CreateRole(_)
                     | Statement::DropRole(_)

@@ -109,6 +109,8 @@ fn plan_statement_inner<C: CatalogProvider>(
         Statement::CreateNamespace(_)
         | Statement::DropNamespace { .. }
         | Statement::ShowNamespaces
+        | Statement::ShowTables
+        | Statement::DescribeTable { .. }
         | Statement::UseNamespace { .. }
         | Statement::BindUserNamespace { .. }
         | Statement::UnbindUserNamespace { .. }

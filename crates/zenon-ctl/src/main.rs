@@ -1,4 +1,5 @@
 mod connect;
+mod line_edit;
 mod offline_restore;
 mod repl;
 mod uds_cmd;

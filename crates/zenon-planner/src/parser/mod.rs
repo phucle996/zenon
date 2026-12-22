@@ -317,6 +317,10 @@ impl Parser {
                         self.advance();
                         return Ok(Statement::ShowUsers);
                     }
+                    if s.eq_ignore_ascii_case("tables") {
+                        self.advance();
+                        return Ok(Statement::ShowTables);
+                    }
                 }
                 let key = self.expect_ident()?;
                 Ok(Statement::Show { key })
@@ -331,6 +335,16 @@ impl Parser {
             TokenKind::Keyword(Keyword::Grant) => self.parse_grant_or_bind(),
             TokenKind::Keyword(Keyword::Revoke) => self.parse_revoke_or_unbind(),
             TokenKind::Keyword(Keyword::Alter) => self.parse_alter(),
+            TokenKind::Keyword(Keyword::Desc) => {
+                self.advance();
+                let name = self.expect_ident()?;
+                Ok(Statement::DescribeTable { name })
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("describe") => {
+                self.advance();
+                let name = self.expect_ident()?;
+                Ok(Statement::DescribeTable { name })
+            }
             other => Err(ZenonError::InvalidSql(format!(
                 "unexpected token {:?} at start of statement (offset {})",
                 other,

@@ -1,10 +1,11 @@
-use zenon_core::{NamespaceId, Value};
+use zenon_core::{ColType, NamespaceId, Result, Value, ZenonError};
 use zenon_identity::{PermMask, SessionIdentityCache, check_base_perm_fast, check_perm_fast};
-use zenon_planner::{Statement, parse_sql, required_permissions};
+use zenon_planner::{OutputCol, Statement, parse_sql, required_permissions};
 use zenon_transport::{
     ExecPreparedReq, NativeFlags, NativeFrameHeader, NativeOp, PrepareAck, PrepareReq, WireColDesc,
     ZNW1_MAGIC,
 };
+use zenon_worker::ExecResult;
 
 use crate::engine::wal_writer::{ReplyMeta, WriteReq};
 use crate::engine::{
@@ -236,6 +237,19 @@ pub(super) fn dispatch_native_sql(
                 };
                 return (close, false);
             }
+            Statement::ShowTables => {
+                let exec = exec_show_tables_in_ns(target_ns, ctx);
+                let close = send_exec_result(conn, target, hdr.flags, &exec, bufs);
+                return (close, false);
+            }
+            Statement::DescribeTable { name } => {
+                let res = exec_describe_table_in_ns(target_ns, name, ctx);
+                let close = match res {
+                    Ok(exec) => send_exec_result(conn, target, hdr.flags, &exec, bufs),
+                    Err(e) => send_zenon_error(conn, target, &e, bufs),
+                };
+                return (close, false);
+            }
             Statement::UseNamespace { name } => {
                 let close = handle_use_namespace(conn, target, name, bufs, ctx);
                 return (close, false);
@@ -419,6 +433,113 @@ fn handle_use_namespace(
         ..target
     };
     send_ok_ack(conn, ok_target, 0, "USE NAMESPACE", bufs)
+}
+
+fn exec_show_tables_in_ns(target_ns: NamespaceId, ctx: &WorkerCtx<'_>) -> ExecResult {
+    let rsnap = ctx.read_snapshot.load();
+    let mut entries: Vec<(u32, String, usize, usize)> = rsnap
+        .by_name
+        .iter()
+        .filter(|((ns, _), _)| *ns == target_ns)
+        .filter_map(|((_, name), tid)| {
+            let tsnap = rsnap.tables.get(tid)?;
+            Some((
+                tid.0,
+                name.clone(),
+                tsnap.schema.cols.len(),
+                tsnap.schema.indexes.len(),
+            ))
+        })
+        .collect();
+    entries.sort_by_key(|(id, _, _, _)| *id);
+    let rows: Vec<Vec<Value>> = entries
+        .into_iter()
+        .map(|(id, name, cols, idxs)| {
+            vec![
+                Value::Int64(i64::from(id)),
+                Value::Text(name),
+                Value::Int64(cols as i64),
+                Value::Int64(idxs as i64),
+            ]
+        })
+        .collect();
+    let count = rows.len() as u64;
+    ExecResult {
+        columns: vec![
+            OutputCol {
+                name: "table_id".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "name".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "columns".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "indexes".into(),
+                col_type: ColType::Int64,
+            },
+        ],
+        rows,
+        rows_affected: count,
+        command_tag: "SHOW TABLES".into(),
+        batches_yielded: 0,
+    }
+}
+
+fn exec_describe_table_in_ns(
+    target_ns: NamespaceId,
+    table_name: &str,
+    ctx: &WorkerCtx<'_>,
+) -> Result<ExecResult> {
+    let rsnap = ctx.read_snapshot.load();
+    let Some(schema) = rsnap.table_by_name_in_ns(target_ns, table_name) else {
+        return Err(ZenonError::NotFound(format!(
+            "table not found: {table_name}"
+        )));
+    };
+    let rows: Vec<Vec<Value>> = schema
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(idx, col)| {
+            let is_pk = schema.layout.pk_cols.contains(&(idx as u16));
+            vec![
+                Value::Text(col.name.clone()),
+                Value::Text(format!("{:?}", col.col_type)),
+                Value::Bool(col.nullable),
+                Value::Bool(is_pk),
+            ]
+        })
+        .collect();
+    let count = rows.len() as u64;
+    Ok(ExecResult {
+        columns: vec![
+            OutputCol {
+                name: "column".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "type".into(),
+                col_type: ColType::Text,
+            },
+            OutputCol {
+                name: "nullable".into(),
+                col_type: ColType::Bool,
+            },
+            OutputCol {
+                name: "primary_key".into(),
+                col_type: ColType::Bool,
+            },
+        ],
+        rows,
+        rows_affected: count,
+        command_tag: "DESCRIBE".into(),
+        batches_yielded: 0,
+    })
 }
 
 fn check_native_stmt_perm(

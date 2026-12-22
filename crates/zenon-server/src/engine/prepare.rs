@@ -94,6 +94,54 @@ pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
                     ],
                 });
             }
+            Statement::ShowTables => {
+                return Ok(PreparedPlanInfo {
+                    param_oids: Vec::new(),
+                    param_types: Vec::new(),
+                    output_cols: vec![
+                        OutputCol {
+                            name: "table_id".into(),
+                            col_type: ColType::Int64,
+                        },
+                        OutputCol {
+                            name: "name".into(),
+                            col_type: ColType::Text,
+                        },
+                        OutputCol {
+                            name: "columns".into(),
+                            col_type: ColType::Int64,
+                        },
+                        OutputCol {
+                            name: "indexes".into(),
+                            col_type: ColType::Int64,
+                        },
+                    ],
+                });
+            }
+            Statement::DescribeTable { .. } => {
+                return Ok(PreparedPlanInfo {
+                    param_oids: Vec::new(),
+                    param_types: Vec::new(),
+                    output_cols: vec![
+                        OutputCol {
+                            name: "column".into(),
+                            col_type: ColType::Text,
+                        },
+                        OutputCol {
+                            name: "type".into(),
+                            col_type: ColType::Text,
+                        },
+                        OutputCol {
+                            name: "nullable".into(),
+                            col_type: ColType::Bool,
+                        },
+                        OutputCol {
+                            name: "primary_key".into(),
+                            col_type: ColType::Bool,
+                        },
+                    ],
+                });
+            }
             Statement::ShowNamespaces => {
                 return Ok(PreparedPlanInfo {
                     param_oids: Vec::new(),

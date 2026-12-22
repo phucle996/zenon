@@ -50,6 +50,10 @@ pub enum Statement {
         if_exists: bool,
     },
     ShowNamespaces,
+    ShowTables,
+    DescribeTable {
+        name: String,
+    },
     UseNamespace {
         name: String,
     },

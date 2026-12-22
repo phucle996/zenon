@@ -277,11 +277,13 @@ fn zenonctl_connect_sql_and_stream() {
         stdin
             .write_all(
                 b"INSERT INTO items VALUES (1, 'alpha');\n\
+                  /dt\n\
+                  /d items\n\
                   SELECT id, name FROM items;\n\
                   BEGIN\n\
-                  \\notify jobs hello_ctl\n\
+                  /notify jobs hello_ctl\n\
                   COMMIT\n\
-                  \\q\n",
+                  /q\n",
             )
             .unwrap();
     }
@@ -292,6 +294,8 @@ fn zenonctl_connect_sql_and_stream() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("items"), "stdout: {stdout}");
+    assert!(stdout.contains("primary_key"), "stdout: {stdout}");
     assert!(stdout.contains("alpha"), "stdout: {stdout}");
     assert!(stdout.contains("NOTIFY STAGED"), "stdout: {stdout}");
     assert!(stdout.contains("COMMIT"), "stdout: {stdout}");

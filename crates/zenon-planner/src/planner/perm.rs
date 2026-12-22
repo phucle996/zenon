@@ -244,6 +244,8 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
             (PermMask::BACKUP_ADMIN, None)
         }
         Statement::ShowNamespaces
+        | Statement::ShowTables
+        | Statement::DescribeTable { .. }
         | Statement::ShowSnapshots { .. }
         | Statement::UseNamespace { .. }
         | Statement::ShowRoles
