@@ -171,7 +171,7 @@ impl ColdDeltaOverlay {
 
         for (key, meta, payload) in self.overlay.scan_raw() {
             if !meta.deleted {
-                owned_rows.push((key.to_vec(), *meta, payload.to_vec()));
+                owned_rows.push((key.to_vec(), meta, payload.to_vec()));
             }
         }
 

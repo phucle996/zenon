@@ -69,7 +69,7 @@ impl TableStore {
                 }
                 for (k, m, p) in left.delta.overlay.scan_raw() {
                     if !m.deleted {
-                        let item = (k.to_vec(), *m, p.to_vec());
+                        let item = (k.to_vec(), m, p.to_vec());
                         if k < split_key.as_slice() {
                             left_rows.push(item);
                         } else {

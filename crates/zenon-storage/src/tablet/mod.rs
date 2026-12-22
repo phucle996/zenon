@@ -265,12 +265,12 @@ impl Tablet {
 
         for (k, m, p) in self.delta.overlay.scan_raw() {
             if !m.deleted {
-                rows.push((k.to_vec(), *m, p.to_vec()));
+                rows.push((k.to_vec(), m, p.to_vec()));
             }
         }
         for (k, m, p) in self.hot.scan_raw() {
             if !m.deleted {
-                rows.push((k.to_vec(), *m, p.to_vec()));
+                rows.push((k.to_vec(), m, p.to_vec()));
             }
         }
         Ok(rows)

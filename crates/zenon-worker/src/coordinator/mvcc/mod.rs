@@ -252,7 +252,7 @@ impl<E: StorageEnv> TxManager<E> {
 
     fn resolve_raw_entry(
         &self,
-        meta: &RowVersionMeta,
+        meta: RowVersionMeta,
         payload: &[u8],
         undo: &UndoLog,
         snap: &Snapshot,
@@ -485,10 +485,7 @@ impl<E: StorageEnv> TxManager<E> {
         snap: &Snapshot,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut out = Vec::new();
-        for (k, meta, payload) in tree.scan_raw() {
-            if !key_in_range(k, prefix, end) {
-                continue;
-            }
+        for (k, meta, payload) in tree.scan_raw_range(Some(prefix), end) {
             if let KeyVisibility::Visible(raw) = self.resolve_raw_entry(meta, payload, undo, snap) {
                 out.push((k.to_vec(), raw));
             }
