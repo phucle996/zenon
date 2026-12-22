@@ -10,6 +10,7 @@ use zenon_transport::{
 };
 use zenon_worker::IsolatedWorkerArena;
 
+use crate::ingress::epoll::WorkerEpoll;
 use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
 use crate::runtime::stream_hub::{StreamHub, StreamPushMsg, session_key_for_conn};
 use crate::runtime::writer::{ReplyMeta, WriteReply, WriteReq};
@@ -38,6 +39,7 @@ struct FrameDispatch<'a> {
 pub(in crate::ingress) fn deliver_stream_push(
     push: StreamPushMsg,
     native_slab: &mut NativeConnSlab,
+    epoll: Option<&WorkerEpoll>,
     frame_slot: &mut [u8],
 ) -> bool {
     let Some(conn) = native_slab.get_mut(push.handle) else {
@@ -55,24 +57,28 @@ pub(in crate::ingress) fn deliver_stream_push(
         payload_len: push.payload.len() as u32,
         crc32c: 0,
     };
-    let close =
-        send_znw1_frame(conn, &hdr, &push.payload, frame_slot) || flush_native_conn(conn).is_err();
+    let close = send_znw1_frame(conn, &hdr, &push.payload, frame_slot)
+        || (!conn.is_uring_mode() && flush_native_conn(conn).is_err());
     if close {
         conn.set_closing(true);
     }
-    native_slab.sync_poll_meta(push.handle);
+    native_slab.sync_epoll(push.handle, epoll);
     close
 }
 
 pub(in crate::ingress) fn close_native_connection(
     handle: ConnHandle,
     native_slab: &mut NativeConnSlab,
+    epoll: Option<&WorkerEpoll>,
     to_writer: &SpscRing<WriteReq>,
     stream_hub: &StreamHub,
 ) -> bool {
     let Some(mut conn) = native_slab.take_release(handle) else {
         return false;
     };
+    if let Some(ep) = epoll {
+        ep.del(conn.io.as_raw_fd());
+    }
     stream_hub.detach_connection(conn.session_id, CoreClock::coarse_ns());
     let mut sent_abort = false;
     for (_, active_tx) in conn.cold.active_txs.drain() {
@@ -90,14 +96,14 @@ pub(in crate::ingress) fn close_native_connection(
 
 pub(in crate::ingress) fn drive_native_connection(
     handle: ConnHandle,
-    revents: i16,
+    epoll_events: u32,
     native_slab: &mut NativeConnSlab,
     worker_arena: &mut IsolatedWorkerArena,
     payload_scratch: &mut Vec<u8>,
     frame_copy_scratch: &mut Vec<u8>,
     ctx: &mut WorkerCtx<'_>,
 ) -> bool {
-    if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+    if (epoll_events & (libc::EPOLLERR as u32)) != 0 {
         return true;
     }
 
@@ -107,7 +113,10 @@ pub(in crate::ingress) fn drive_native_connection(
     );
     if is_handshaking {
         match advance_tls_handshake(handle, native_slab, ctx) {
-            TlsHandshakeStep::Pending => return false,
+            TlsHandshakeStep::Pending => {
+                native_slab.sync_epoll(handle, ctx.epoll);
+                return false;
+            }
             TlsHandshakeStep::Close => return true,
             TlsHandshakeStep::Ready => {}
         }
@@ -118,7 +127,9 @@ pub(in crate::ingress) fn drive_native_connection(
     };
 
     let mut peer_eof = false;
-    if is_handshaking || (revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+    if is_handshaking
+        || (epoll_events & (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLRDHUP) as u32) != 0
+    {
         let recv_slot = worker_arena.slot_mut(1).expect("native recv slot 1");
         match read_native_io(&mut conn.io, recv_slot, &mut conn.read_buf) {
             Ok(eof) => peer_eof = eof,
@@ -137,14 +148,14 @@ pub(in crate::ingress) fn drive_native_connection(
             ctx,
         ) {
             conn.set_closing(true);
-            native_slab.sync_poll_meta(handle);
+            native_slab.sync_epoll(handle, ctx.epoll);
             return true;
         }
     }
 
     if (conn.has_pending_write() || conn.io.is_tls()) && flush_native_conn(conn).is_err() {
         conn.set_closing(true);
-        native_slab.sync_poll_meta(handle);
+        native_slab.sync_epoll(handle, ctx.epoll);
         return true;
     }
 
@@ -154,7 +165,7 @@ pub(in crate::ingress) fn drive_native_connection(
             && !conn.has_pending_batch()
             && conn.unread().is_empty()
             && !conn.has_pending_write());
-    native_slab.sync_poll_meta(handle);
+    native_slab.sync_epoll(handle, ctx.epoll);
     close_now
 }
 
@@ -302,7 +313,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
 
     if close_now {
         conn.set_closing(true);
-        native_slab.sync_poll_meta(reply.handle);
+        native_slab.sync_epoll(reply.handle, ctx.epoll);
         return true;
     }
 
@@ -318,20 +329,23 @@ pub(in crate::ingress) fn handle_native_writer_reply(
         )
     {
         conn.set_closing(true);
-        native_slab.sync_poll_meta(reply.handle);
+        native_slab.sync_epoll(reply.handle, ctx.epoll);
         return true;
     }
 
-    if (conn.has_pending_write() || conn.io.is_tls()) && flush_native_conn(conn).is_err() {
+    if !conn.is_uring_mode()
+        && (conn.has_pending_write() || conn.io.is_tls())
+        && flush_native_conn(conn).is_err()
+    {
         conn.set_closing(true);
-        native_slab.sync_poll_meta(reply.handle);
+        native_slab.sync_epoll(reply.handle, ctx.epoll);
         return true;
     }
-    native_slab.sync_poll_meta(reply.handle);
+    native_slab.sync_epoll(reply.handle, ctx.epoll);
     false
 }
 
-fn process_native_frames(
+pub(in crate::ingress) fn process_native_frames(
     handle: ConnHandle,
     conn: &mut NativeConn,
     frame_slot: &mut [u8],

@@ -4,8 +4,7 @@ use zenon_core::{NamespaceId, Result, Value, ZenonError};
 use zenon_identity::{PermMask, SessionIdentityCache, check_base_perm_fast, check_perm_fast};
 use zenon_planner::{Statement, parse_sql, required_permissions};
 use zenon_transport::{
-    ExecPreparedReq, NativeFlags, NativeFrameHeader, NativeOp, PrepareAck, PrepareReq, WireColDesc,
-    ZNW1_MAGIC,
+    NativeFlags, NativeFrameHeader, NativeOp, PrepareAck, PrepareReq, WireColDesc, ZNW1_MAGIC,
 };
 use zenon_worker::ExecResult;
 
@@ -21,10 +20,11 @@ use zenon_engine::{
 };
 
 use super::wire::{
-    FrameBufs, WireHeader, col_type_to_wire, convert_wire_params, send_error_resp,
-    send_exec_result, send_zenon_error, send_znw1_frame,
+    FrameBufs, WireHeader, col_type_to_wire, decode_exec_prepared_header,
+    decode_exec_prepared_params_into, send_error_resp, send_exec_result, send_zenon_error,
+    send_znw1_frame,
 };
-use super::{NativeConn, PreparedNativeStmt};
+use super::{NativeConn, PreparedNativeStmt, PreparedStmtKind};
 
 #[derive(Clone, Copy)]
 pub(super) struct AuthedRequest {
@@ -85,11 +85,47 @@ pub(super) fn handle_prepare(
         })
         .collect();
     let param_count = info.param_oids.len() as u16;
+    let kind = match parsed_stmt.as_ref() {
+        Some(stmt)
+            if match_system_view_query(target_ns, stmt).is_none()
+                && !matches!(
+                    stmt,
+                    Statement::ShowRoles
+                        | Statement::ShowUsers
+                        | Statement::ShowNamespaces
+                        | Statement::ShowTables
+                        | Statement::DescribeTable { .. }
+                        | Statement::CreateNamespace(_)
+                        | Statement::AlterNamespace { .. }
+                        | Statement::DropNamespace { .. }
+                        | Statement::SnapshotNamespace { .. }
+                        | Statement::ShowSnapshots { .. }
+                        | Statement::RollbackSnapshot { .. }
+                        | Statement::CloneNamespace { .. }
+                        | Statement::DropSnapshot { .. }
+                        | Statement::CreateBackupProfile { .. }
+                        | Statement::DropBackupProfile { .. }
+                        | Statement::CreateRole(_)
+                        | Statement::DropRole(_)
+                        | Statement::CreateUser(_)
+                        | Statement::DropUser { .. }
+                        | Statement::Grant(_)
+                        | Statement::Revoke(_)
+                        | Statement::ResetPassword { .. }
+                ) =>
+        {
+            PreparedStmtKind::FastLocal
+        }
+        _ => PreparedStmtKind::General,
+    };
     conn.prepared_stmts.push(PreparedNativeStmt {
         sql: Rc::from(req.sql),
         parsed: parsed_stmt.map(Rc::new),
         param_oids: info.param_oids,
         param_types: info.param_types,
+        kind,
+        checked_ns: target_ns,
+        checked_id_epoch: req_identity.cached_epoch,
     });
     let stmt_id = conn.prepared_stmts.len() as u32;
 
@@ -131,15 +167,14 @@ pub(super) fn handle_exec_prepared(
         tx_id: hdr.tx_id,
         crc_flag: conn.crc_flag(),
     };
-    let req = match ExecPreparedReq::decode(payload) {
-        Ok(r) => r,
+    let (stmt_id, param_count) = match decode_exec_prepared_header(payload) {
+        Ok(pair) => pair,
         Err(e) => {
             let close = send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), bufs);
             return (close, false);
         }
     };
-    let Some(stmt) = req
-        .stmt_id
+    let Some(stmt) = stmt_id
         .checked_sub(1)
         .and_then(|idx| conn.prepared_stmts.get(idx as usize))
     else {
@@ -148,35 +183,91 @@ pub(super) fn handle_exec_prepared(
             target,
             *b"26000",
             404,
-            &format!("prepared statement {} does not exist", req.stmt_id),
+            &format!("prepared statement {stmt_id} does not exist"),
             bufs,
         );
         return (close, false);
     };
-    if req.params.len() != stmt.param_oids.len() {
+    if param_count != stmt.param_oids.len() {
         let close = send_error_resp(
             conn,
             target,
             *b"08P01",
             400,
             &format!(
-                "expected {} parameters, got {}",
-                stmt.param_oids.len(),
-                req.params.len()
+                "expected {} parameters, got {param_count}",
+                stmt.param_oids.len()
             ),
             bufs,
         );
         return (close, false);
     }
+    if let Err(e) = decode_exec_prepared_params_into(
+        payload,
+        param_count,
+        &stmt.param_oids,
+        &stmt.param_types,
+        ctx.params_scratch,
+    ) {
+        let close = send_zenon_error(conn, target, &e, bufs);
+        return (close, false);
+    }
     let sql = Rc::clone(&stmt.sql);
-    let parsed = stmt.parsed.clone();
-    let params = match convert_wire_params(&req.params, &stmt.param_oids, &stmt.param_types) {
-        Ok(p) => p,
-        Err(e) => {
-            let close = send_zenon_error(conn, target, &e, bufs);
-            return (close, false);
+    let perm_valid = !ctx.cfg.auth.is_identity()
+        || (stmt.checked_ns == req_ctx.target_ns
+            && stmt.checked_id_epoch == req_ctx.identity.cached_epoch);
+    if stmt.kind == PreparedStmtKind::FastLocal && hdr.tx_id == 0 && perm_valid {
+        let snap = ctx.read_snapshot.load();
+        let gate = ctx.read_gate();
+        let mut local_ctx = LocalReadCtx {
+            worker_id: ctx.worker_id,
+            snap: &snap,
+            ns_id: req_ctx.target_ns,
+            plan_cache: ctx.plan_cache,
+            session_vars: &mut conn.cold.session_vars,
+            metrics: ctx.metrics,
+            observability: ctx.observability,
+            log_tx: ctx.log_tx,
+            gate,
+        };
+        match try_execute_local(&mut local_ctx, &sql, ctx.params_scratch) {
+            LocalTryResult::Handled(Ok(exec)) => {
+                let close = send_exec_result(conn, target, hdr.flags, &exec, bufs);
+                return (close, false);
+            }
+            LocalTryResult::Handled(Err(e)) => {
+                let close = send_zenon_error(conn, target, &e, bufs);
+                return (close, false);
+            }
+            LocalTryResult::NeedsWriter => {
+                let params = std::mem::take(ctx.params_scratch);
+                push_to_writer_ring(
+                    ctx.to_writer,
+                    WriteReq::Exec {
+                        worker_id: ctx.worker_id,
+                        handle,
+                        ns_id: req_ctx.target_ns,
+                        conn_tx: None,
+                        producer: conn.cold.producer_id,
+                        sql: sql.to_string(),
+                        params,
+                        meta: ReplyMeta {
+                            stream_id: hdr.stream_id,
+                            ns_id: hdr.ns_id,
+                            req_tx_id: hdr.tx_id,
+                            op: hdr.op,
+                            req_flags: hdr.flags,
+                            use_crc: conn.use_crc(),
+                        },
+                    },
+                );
+                ctx.pushed_to_writer = true;
+                return (false, true);
+            }
         }
-    };
+    }
+    let parsed = stmt.parsed.clone();
+    let params = std::mem::take(ctx.params_scratch);
     dispatch_native_sql_with(
         handle,
         conn,

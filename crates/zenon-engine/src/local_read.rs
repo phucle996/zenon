@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Value, ZenonError};
 use zenon_observability::{LogLevel, LogProducer, ObservabilityRuntime};
-use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached};
+use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached_arc};
 use zenon_worker::{ExecResult, execute_compiled_plan};
 
 use super::pax_agg::try_exec_pax_hash_aggregate;
@@ -78,7 +78,7 @@ pub fn try_execute_local(
     }
 
     let view = NsSnapshotView { ns_id, snap };
-    let compiled = match plan_sql_cached(&view, plan_cache, trimmed) {
+    let compiled = match plan_sql_cached_arc(&view, plan_cache, trimmed) {
         Ok(c) => {
             sync_plan_cache_metrics(plan_cache, metrics);
             c

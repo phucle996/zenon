@@ -474,7 +474,11 @@ impl ColumnVector {
             Self::Float64 { data, .. } => Value::Float64(data[row_idx]),
             Self::Text { offsets, data, .. } => {
                 let slice = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
-                Value::Text(String::from_utf8_lossy(slice).into_owned())
+                let text = match std::str::from_utf8(slice) {
+                    Ok(valid) => valid.to_owned(),
+                    Err(_) => String::from_utf8_lossy(slice).into_owned(),
+                };
+                Value::Text(text)
             }
             Self::Bytes { offsets, data, .. } => {
                 let slice = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];

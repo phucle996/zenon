@@ -13,7 +13,7 @@ use crate::ast::Statement;
 use crate::ir::{DdlPlan, OutputCol, PhysicalPlan, TxControlPlan};
 use crate::parser::parse_sql;
 
-pub use cache::{PlanCache, plan_sql_cached};
+pub use cache::{PlanCache, plan_sql_cached, plan_sql_cached_arc};
 pub use perm::{required_permission, required_permissions};
 pub use wcte::{
     DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats, compute_micro_query_hash,

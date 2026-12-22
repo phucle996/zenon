@@ -2,7 +2,7 @@ use zenon_core::{ColType, Result, Value, ZenonError, parse_ulid_str, parse_uuid_
 use zenon_planner::OutputCol;
 use zenon_transport::{
     ErrorRespPayload, HelloAck, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload,
-    WireColType, WireValue, ZNW1_MAGIC, ZNW1_MAX_PAYLOAD, encode_znw1_frame,
+    WireColType, ZNW1_MAGIC, ZNW1_MAX_PAYLOAD, encode_znw1_frame,
 };
 use zenon_worker::ExecResult;
 
@@ -236,29 +236,109 @@ fn encode_columnar_chunk_direct(
     Ok(())
 }
 
-pub(super) fn convert_wire_params(
-    wire_params: &[WireValue],
+pub(super) fn decode_exec_prepared_header(buf: &[u8]) -> Result<(u32, usize)> {
+    if buf.len() < 6 {
+        return Err(ZenonError::Corruption("truncated ExecPreparedReq".into()));
+    }
+    let stmt_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let count = u16::from_le_bytes([buf[4], buf[5]]) as usize;
+    Ok((stmt_id, count))
+}
+
+pub(super) fn decode_exec_prepared_params_into(
+    buf: &[u8],
+    count: usize,
     param_oids: &[u32],
     param_types: &[Option<ColType>],
-) -> Result<Vec<Value>> {
-    let mut out = Vec::with_capacity(wire_params.len());
-    for (i, wv) in wire_params.iter().enumerate() {
+    out: &mut Vec<Value>,
+) -> Result<()> {
+    out.clear();
+    let mut cursor = 6usize;
+    if buf.len().saturating_sub(cursor) < count {
+        return Err(ZenonError::Corruption("truncated params payload".into()));
+    }
+    for i in 0..count {
+        if cursor >= buf.len() {
+            return Err(ZenonError::Corruption("truncated param type tag".into()));
+        }
+        let col_type = WireColType::from_u8(buf[cursor]).ok_or_else(|| {
+            ZenonError::Corruption(format!("invalid param WireColType tag: {}", buf[cursor]))
+        })?;
+        cursor += 1;
         let expected_oid = param_oids.get(i).copied().unwrap_or(0);
         let expected_ty = param_types.get(i).copied().flatten();
-        let v = match wv {
-            WireValue::Null => Value::Null,
-            WireValue::Bool(b) => Value::Bool(*b),
-            WireValue::Int64(n) => {
+        let v = match col_type {
+            WireColType::Null => Value::Null,
+            WireColType::Bool => {
+                if cursor >= buf.len() {
+                    return Err(ZenonError::Corruption("truncated bool value".into()));
+                }
+                let b = buf[cursor];
+                cursor += 1;
+                match b {
+                    0 => Value::Bool(false),
+                    1 => Value::Bool(true),
+                    _ => return Err(ZenonError::Corruption(format!("invalid bool byte: {b}"))),
+                }
+            }
+            WireColType::Int64 => {
+                if cursor + 8 > buf.len() {
+                    return Err(ZenonError::Corruption("truncated i64 value".into()));
+                }
+                let n = i64::from_le_bytes(buf[cursor..cursor + 8].try_into().unwrap());
+                cursor += 8;
                 if (expected_ty == Some(ColType::Int32) || expected_oid == ColType::Int32.pg_oid())
-                    && let Ok(n32) = i32::try_from(*n)
+                    && let Ok(n32) = i32::try_from(n)
                 {
                     Value::Int32(n32)
                 } else {
-                    Value::Int64(*n)
+                    Value::Int64(n)
                 }
             }
-            WireValue::Float64(f) => Value::Float64(*f),
-            WireValue::Text(s) => {
+            WireColType::Float64 => {
+                if cursor + 8 > buf.len() {
+                    return Err(ZenonError::Corruption("truncated f64 value".into()));
+                }
+                let bits = u64::from_le_bytes(buf[cursor..cursor + 8].try_into().unwrap());
+                cursor += 8;
+                Value::Float64(f64::from_bits(bits))
+            }
+            WireColType::Timestamp => {
+                if cursor + 8 > buf.len() {
+                    return Err(ZenonError::Corruption("truncated timestamp value".into()));
+                }
+                let t = i64::from_le_bytes(buf[cursor..cursor + 8].try_into().unwrap());
+                cursor += 8;
+                Value::Timestamp(t)
+            }
+            WireColType::Uuid => {
+                if cursor + 16 > buf.len() {
+                    return Err(ZenonError::Corruption("truncated uuid value".into()));
+                }
+                let u: [u8; 16] = buf[cursor..cursor + 16].try_into().unwrap();
+                cursor += 16;
+                Value::Uuid(u)
+            }
+            WireColType::Ulid => {
+                if cursor + 16 > buf.len() {
+                    return Err(ZenonError::Corruption("truncated ulid value".into()));
+                }
+                let u: [u8; 16] = buf[cursor..cursor + 16].try_into().unwrap();
+                cursor += 16;
+                Value::Ulid(u)
+            }
+            WireColType::Text => {
+                if cursor + 4 > buf.len() {
+                    return Err(ZenonError::Corruption("truncated text length".into()));
+                }
+                let len = u32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap()) as usize;
+                cursor += 4;
+                if cursor + len > buf.len() {
+                    return Err(ZenonError::Corruption("truncated text value".into()));
+                }
+                let s = std::str::from_utf8(&buf[cursor..cursor + len])
+                    .map_err(|_| ZenonError::Corruption("invalid UTF-8 text value".into()))?;
+                cursor += len;
                 if expected_ty == Some(ColType::Uuid) || expected_oid == ColType::Uuid.pg_oid() {
                     let b = parse_uuid_str(s).ok_or_else(|| {
                         ZenonError::InvalidArg(format!("invalid UUID literal '{s}'"))
@@ -270,27 +350,40 @@ pub(super) fn convert_wire_params(
                     })?;
                     Value::Ulid(b)
                 } else {
-                    Value::Text(s.clone())
+                    Value::Text(s.to_owned())
                 }
             }
-            WireValue::Bytes(b) => {
+            WireColType::Bytes => {
+                if cursor + 4 > buf.len() {
+                    return Err(ZenonError::Corruption("truncated bytes length".into()));
+                }
+                let len = u32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap()) as usize;
+                cursor += 4;
+                if cursor + len > buf.len() {
+                    return Err(ZenonError::Corruption("truncated bytes value".into()));
+                }
+                let b = &buf[cursor..cursor + len];
+                cursor += len;
                 if (expected_ty == Some(ColType::Uuid) || expected_oid == ColType::Uuid.pg_oid())
                     && b.len() == 16
                 {
-                    Value::Uuid(b.as_slice().try_into().unwrap())
+                    Value::Uuid(b.try_into().unwrap())
                 } else if expected_ty == Some(ColType::Ulid) && b.len() == 16 {
-                    Value::Ulid(b.as_slice().try_into().unwrap())
+                    Value::Ulid(b.try_into().unwrap())
                 } else {
-                    Value::Bytes(b.clone())
+                    Value::Bytes(b.to_vec())
                 }
             }
-            WireValue::Timestamp(t) => Value::Timestamp(*t),
-            WireValue::Uuid(u) => Value::Uuid(*u),
-            WireValue::Ulid(u) => Value::Ulid(*u),
         };
         out.push(v);
     }
-    Ok(out)
+    if cursor != buf.len() {
+        return Err(ZenonError::Corruption(format!(
+            "trailing bytes in params payload: {} unread",
+            buf.len() - cursor
+        )));
+    }
+    Ok(())
 }
 
 fn schema_encoded_bytes(cols: &[OutputCol]) -> usize {
@@ -677,7 +770,7 @@ pub(super) fn send_znw1_frame(
 
 #[cfg(test)]
 mod tests {
-    use zenon_transport::{decode_columnar_chunk, decode_row_chunk};
+    use zenon_transport::{WireValue, decode_columnar_chunk, decode_row_chunk};
 
     use super::*;
 

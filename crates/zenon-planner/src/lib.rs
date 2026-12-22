@@ -32,7 +32,7 @@ pub use pipeline::{
 };
 pub use planner::{
     CatalogProvider, DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats,
-    compute_micro_query_hash, plan_sql, plan_sql_cached, plan_statement,
+    compute_micro_query_hash, plan_sql, plan_sql_cached, plan_sql_cached_arc, plan_statement,
     plan_statement_with_micro_cache, required_permission, required_permissions,
 };
 pub use program::{

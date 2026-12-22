@@ -453,12 +453,32 @@ fn try_probe_query_common(
     conn_tx: Option<TxId>,
     last_tx_id: TxId,
 ) -> Option<ExecResult> {
-    let first = *sql.as_bytes().first()?;
-    if sql.len() > 64 || !matches!(first, b's' | b'S' | b'r' | b'R' | b'd' | b'D') {
+    let bytes = sql.as_bytes();
+    let first = *bytes.first()?;
+    if bytes.len() > 64 || !matches!(first, b's' | b'S' | b'r' | b'R' | b'd' | b'D') {
         return None;
     }
-    let lower = collapse_ws_lower(sql);
-    match lower.as_str() {
+    let mut stack_buf = [0u8; 64];
+    let mut len = 0usize;
+    let mut prev_ws = true;
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            if !prev_ws {
+                stack_buf[len] = b' ';
+                len += 1;
+                prev_ws = true;
+            }
+        } else {
+            stack_buf[len] = b.to_ascii_lowercase();
+            len += 1;
+            prev_ws = false;
+        }
+    }
+    if len > 0 && stack_buf[len - 1] == b' ' {
+        len -= 1;
+    }
+    let lower = std::str::from_utf8(&stack_buf[..len]).ok()?;
+    match lower {
         "select version()" => Some(single_text_result(
             "version",
             &format!("PostgreSQL {SERVER_VERSION_STRING}"),

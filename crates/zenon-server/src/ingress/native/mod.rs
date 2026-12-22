@@ -8,7 +8,6 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::rc::Rc;
-use std::sync::Mutex;
 
 use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Result, TxId, ZenonError, prefetch_read_l1};
@@ -16,8 +15,8 @@ use zenon_identity::{ScramServer, SessionIdentityCache, UserId};
 use zenon_planner::Statement;
 use zenon_stream::ProducerId;
 use zenon_tls::{
-    ClientAuthMode, KtlsUpgrade, TlsHandshakeLimiter, TlsSessionMeta, TlsStream,
-    parse_peer_cert_der, try_upgrade_server_to_ktls,
+    ClientAuthMode, KtlsUpgrade, TlsSessionMeta, TlsStream, parse_peer_cert_der,
+    try_upgrade_server_to_ktls,
 };
 use zenon_topology::NodeId;
 use zenon_transport::{
@@ -25,7 +24,7 @@ use zenon_transport::{
 };
 use zenon_worker::CHUNK_SLOT_BYTES;
 
-use crate::config::ServerConfig;
+use crate::ingress::epoll::{EPOLL_BASE_EVENTS, EPOLL_RW_EVENTS, WorkerEpoll, encode_conn_tag};
 use crate::ingress::{ConnHandle, WorkerCtx, write_fd_nonblocking};
 use crate::runtime::server::DEFAULT_TENANT_ID;
 use crate::runtime::stream_hub::fallback_producer_id;
@@ -33,7 +32,7 @@ use crate::topology_runtime::DATA_TABLET_ID;
 
 pub(in crate::ingress) use session::{
     close_native_connection, deliver_stream_push, drive_native_connection,
-    handle_native_writer_reply,
+    handle_native_writer_reply, process_native_frames,
 };
 
 const ZNW1_SERVER_VERSION: u16 = 1;
@@ -76,11 +75,20 @@ impl NativeConnIo {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreparedStmtKind {
+    FastLocal,
+    General,
+}
+
 struct PreparedNativeStmt {
     sql: Rc<str>,
     parsed: Option<Rc<Statement>>,
     param_oids: Vec<u32>,
     param_types: Vec<Option<ColType>>,
+    kind: PreparedStmtKind,
+    checked_ns: NamespaceId,
+    checked_id_epoch: u64,
 }
 
 struct ActiveNativeTx {
@@ -93,6 +101,9 @@ const CONN_FLAG_USE_CRC: u8 = 1 << 1;
 const CONN_FLAG_AWAITING_WRITER: u8 = 1 << 2;
 const CONN_FLAG_CLOSING: u8 = 1 << 3;
 const CONN_FLAG_HAS_BATCH: u8 = 1 << 4;
+const CONN_FLAG_URING_RECV: u8 = 1 << 5;
+const CONN_FLAG_URING_SEND: u8 = 1 << 6;
+const CONN_FLAG_URING_MODE: u8 = 1 << 7;
 
 const POLL_META_PENDING_WRITE: u8 = 1 << 0;
 const POLL_META_AWAITING_WRITER: u8 = 1 << 1;
@@ -103,8 +114,9 @@ const POLL_META_CLOSING: u8 = 1 << 2;
 struct PollMeta {
     fd: RawFd,
     generation: u32,
+    epoll_events: u32,
     flags: u8,
-    _pad: [u8; 7],
+    _pad: [u8; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<PollMeta>() == 16);
@@ -113,12 +125,13 @@ impl PollMeta {
     const EMPTY: Self = Self {
         fd: -1,
         generation: 0,
+        epoll_events: 0,
         flags: 0,
-        _pad: [0; 7],
+        _pad: [0; 3],
     };
 
     #[inline(always)]
-    fn from_conn(conn: &NativeConn) -> Self {
+    fn from_conn(conn: &NativeConn, epoll_events: u32) -> Self {
         let mut flags = 0u8;
         if conn.has_pending_write() {
             flags |= POLL_META_PENDING_WRITE;
@@ -132,8 +145,9 @@ impl PollMeta {
         Self {
             fd: conn.io.as_raw_fd(),
             generation: conn.generation,
+            epoll_events,
             flags,
-            _pad: [0; 7],
+            _pad: [0; 3],
         }
     }
 }
@@ -151,6 +165,8 @@ pub(super) struct NativeConnCold {
     active_txs: HashMap<u64, ActiveNativeTx>,
     session_vars: HashMap<String, String>,
     pending_batch: VecDeque<Vec<u8>>,
+    pub(in crate::ingress) pending_write_tail: Vec<u8>,
+    pub(in crate::ingress) uring_poll_armed: bool,
 }
 
 #[repr(C, align(64))]
@@ -204,7 +220,7 @@ impl NativeConn {
     }
 
     #[inline(always)]
-    fn is_awaiting_writer(&self) -> bool {
+    pub(in crate::ingress) fn is_awaiting_writer(&self) -> bool {
         (self.flags & CONN_FLAG_AWAITING_WRITER) != 0
     }
 
@@ -218,12 +234,12 @@ impl NativeConn {
     }
 
     #[inline(always)]
-    fn is_closing(&self) -> bool {
+    pub(in crate::ingress) fn is_closing(&self) -> bool {
         (self.flags & CONN_FLAG_CLOSING) != 0
     }
 
     #[inline(always)]
-    fn set_closing(&mut self, v: bool) {
+    pub(in crate::ingress) fn set_closing(&mut self, v: bool) {
         if v {
             self.flags |= CONN_FLAG_CLOSING;
         } else {
@@ -232,7 +248,7 @@ impl NativeConn {
     }
 
     #[inline(always)]
-    fn has_pending_batch(&self) -> bool {
+    pub(in crate::ingress) fn has_pending_batch(&self) -> bool {
         (self.flags & CONN_FLAG_HAS_BATCH) != 0
     }
 
@@ -246,7 +262,130 @@ impl NativeConn {
     }
 
     #[inline(always)]
-    fn unread(&self) -> &[u8] {
+    pub(in crate::ingress) fn uring_recv_armed(&self) -> bool {
+        (self.flags & CONN_FLAG_URING_RECV) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn set_uring_recv_armed(&mut self, v: bool) {
+        if v {
+            self.flags |= CONN_FLAG_URING_RECV;
+        } else {
+            self.flags &= !CONN_FLAG_URING_RECV;
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn uring_send_armed(&self) -> bool {
+        (self.flags & CONN_FLAG_URING_SEND) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn set_uring_send_armed(&mut self, v: bool) {
+        if v {
+            self.flags |= CONN_FLAG_URING_SEND;
+        } else {
+            self.flags &= !CONN_FLAG_URING_SEND;
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn is_uring_mode(&self) -> bool {
+        (self.flags & CONN_FLAG_URING_MODE) != 0
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn set_uring_mode(&mut self, v: bool) {
+        if v {
+            self.flags |= CONN_FLAG_URING_MODE;
+        } else {
+            self.flags &= !CONN_FLAG_URING_MODE;
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn uring_poll_armed(&self) -> bool {
+        self.cold.uring_poll_armed
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn set_uring_poll_armed(&mut self, v: bool) {
+        self.cold.uring_poll_armed = v;
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn uring_any_inflight(&self) -> bool {
+        self.uring_recv_armed() || self.uring_send_armed() || self.cold.uring_poll_armed
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn can_use_uring_rw(&self) -> bool {
+        matches!(
+            self.io,
+            NativeConnIo::Plain(_) | NativeConnIo::Tls(TlsStream::Ktls(_))
+        )
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn prepare_uring_recv_buf(&mut self) -> (*mut u8, u32) {
+        if (self.read_pos as usize) >= self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+        }
+        if self.read_buf.capacity() - self.read_buf.len() < 4096 {
+            self.read_buf.reserve(CHUNK_SLOT_BYTES);
+        }
+        let old_len = self.read_buf.len();
+        let spare = (self.read_buf.capacity() - old_len).min(u32::MAX as usize);
+        // SAFETY: old_len <= capacity, pointer lies within allocated read_buf spare region.
+        let ptr = unsafe { self.read_buf.as_mut_ptr().add(old_len) };
+        (ptr, spare as u32)
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn commit_uring_recv(&mut self, got: usize) {
+        let new_len = self.read_buf.len() + got;
+        debug_assert!(new_len <= self.read_buf.capacity());
+        // SAFETY: io_uring RECV initialized `got` bytes starting at `self.read_buf.len()`.
+        unsafe {
+            self.read_buf.set_len(new_len);
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn pending_uring_send_slice(&self) -> Option<(*const u8, u32)> {
+        let pos = self.write_pos as usize;
+        if pos >= self.write_buf.len() {
+            return None;
+        }
+        let len = (self.write_buf.len() - pos).min(u32::MAX as usize);
+        // SAFETY: pos < write_buf.len(), pointer lies within initialized write_buf slice.
+        let ptr = unsafe { self.write_buf.as_ptr().add(pos) };
+        Some((ptr, len as u32))
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn commit_uring_send(&mut self, sent: usize) {
+        self.write_pos = self.write_pos.saturating_add(sent as u32);
+        if (self.write_pos as usize) >= self.write_buf.len() {
+            self.write_buf.clear();
+            self.write_pos = 0;
+            if !self.cold.pending_write_tail.is_empty() {
+                std::mem::swap(&mut self.write_buf, &mut self.cold.pending_write_tail);
+                self.cold.pending_write_tail.clear();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn clear_pending_writes(&mut self) {
+        self.write_buf.clear();
+        self.write_pos = 0;
+        self.cold.pending_write_tail.clear();
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn unread(&self) -> &[u8] {
         &self.read_buf[self.read_pos as usize..]
     }
 
@@ -265,7 +404,9 @@ impl NativeConn {
 
     #[inline(always)]
     pub(in crate::ingress) fn has_pending_write(&self) -> bool {
-        (self.write_pos as usize) < self.write_buf.len() || self.io.wants_tls_write()
+        (self.write_pos as usize) < self.write_buf.len()
+            || (self.uring_send_armed() && !self.cold.pending_write_tail.is_empty())
+            || self.io.wants_tls_write()
     }
 
     #[inline(always)]
@@ -308,38 +449,25 @@ impl NativeConnSlab {
     }
 
     #[inline(always)]
-    pub(in crate::ingress) fn poll_entry(&self, h: ConnHandle) -> Option<(RawFd, i16)> {
-        let meta = self.poll_meta.get(h.index as usize)?;
-        if meta.generation != h.generation {
-            return None;
-        }
-        let ev = libc::POLLIN
-            | if (meta.flags & POLL_META_PENDING_WRITE) != 0 {
-                libc::POLLOUT
-            } else {
-                0
-            };
-        Some((meta.fd, ev))
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn should_force_close(&self, h: ConnHandle) -> bool {
-        let Some(meta) = self.poll_meta.get(h.index as usize) else {
-            return false;
+    pub(in crate::ingress) fn sync_epoll(&mut self, h: ConnHandle, epoll: Option<&WorkerEpoll>) {
+        let Some(epoll) = epoll else {
+            return;
         };
-        meta.generation == h.generation
-            && (meta.flags
-                & (POLL_META_CLOSING | POLL_META_AWAITING_WRITER | POLL_META_PENDING_WRITE))
-                == POLL_META_CLOSING
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn sync_poll_meta(&mut self, h: ConnHandle) {
         let idx = h.index as usize;
         if let Some(Some(conn)) = self.slots.get(idx)
             && conn.generation == h.generation
         {
-            self.poll_meta[idx] = PollMeta::from_conn(conn);
+            let prev_events = self.poll_meta[idx].epoll_events;
+            let desired = if conn.has_pending_write() {
+                EPOLL_RW_EVENTS
+            } else {
+                EPOLL_BASE_EVENTS
+            };
+            let fd = conn.io.as_raw_fd();
+            if prev_events != desired {
+                let _ = epoll.modify(fd, desired, encode_conn_tag(h));
+            }
+            self.poll_meta[idx] = PollMeta::from_conn(conn, desired);
         }
     }
 
@@ -369,7 +497,7 @@ impl NativeConnSlab {
             return None;
         }
         let generation = self.next_gen;
-        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        self.next_gen = (self.next_gen.wrapping_add(1) & 0x0FFF_FFFF).max(1);
         let session_id = self.next_session_id;
         self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
         let flags = if !io.is_tls() { CONN_FLAG_USE_CRC } else { 0 };
@@ -397,12 +525,14 @@ impl NativeConnSlab {
                 active_txs: HashMap::new(),
                 session_vars: HashMap::new(),
                 pending_batch: VecDeque::new(),
+                pending_write_tail: Vec::new(),
+                uring_poll_armed: false,
             }),
             flags,
             identity: SessionIdentityCache::root(init_id_epoch),
             prepared_stmts: Vec::new(),
         };
-        let meta = PollMeta::from_conn(&conn);
+        let meta = PollMeta::from_conn(&conn, EPOLL_BASE_EVENTS);
         let index = if let Some(idx) = self.free_list.pop() {
             self.slots[idx as usize] = Some(conn);
             self.poll_meta[idx as usize] = meta;
@@ -426,27 +556,28 @@ impl NativeConnSlab {
     }
 
     #[inline(always)]
-    fn get_mut(&mut self, h: ConnHandle) -> Option<&mut NativeConn> {
+    pub(in crate::ingress) fn get_mut(&mut self, h: ConnHandle) -> Option<&mut NativeConn> {
         self.slots
             .get_mut(h.index as usize)?
             .as_mut()
             .filter(|c| c.generation == h.generation)
     }
 
-    fn take_for_upgrade(&mut self, h: ConnHandle) -> Option<NativeConn> {
+    fn take_for_upgrade(&mut self, h: ConnHandle) -> Option<(NativeConn, u32)> {
         let idx = h.index as usize;
         let slot = self.slots.get_mut(idx)?;
         if slot.as_ref().is_some_and(|c| c.generation == h.generation) {
+            let prev_events = self.poll_meta[idx].epoll_events;
             self.poll_meta[idx] = PollMeta::EMPTY;
-            return slot.take();
+            return slot.take().map(|c| (c, prev_events));
         }
         None
     }
 
-    fn restore_taken(&mut self, h: ConnHandle, conn: NativeConn) {
+    fn restore_taken(&mut self, h: ConnHandle, conn: NativeConn, epoll_events: u32) {
         let idx = h.index as usize;
         if let Some(slot) = self.slots.get_mut(idx) {
-            self.poll_meta[idx] = PollMeta::from_conn(&conn);
+            self.poll_meta[idx] = PollMeta::from_conn(&conn, epoll_events);
             *slot = Some(conn);
         }
     }
@@ -478,17 +609,18 @@ pub(in crate::ingress) fn accept_pending_native(
     listener: &SockListener,
     native_slab: &mut NativeConnSlab,
     native_active_handles: &mut Vec<ConnHandle>,
-    cfg: &ServerConfig,
-    tls_limiter: &Mutex<TlsHandshakeLimiter>,
-    init_topo_epoch: u64,
-    init_id_epoch: u64,
-) {
+    ctx: &WorkerCtx<'_>,
+) -> Vec<ConnHandle> {
+    let init_topo_epoch = ctx.topology_watch.current().epoch.0;
+    let init_id_epoch = ctx.identity.epoch();
+    let mut accepted = Vec::new();
     while let Ok(Some((owned_fd, peer))) = listener.accept_nonblocking() {
         let raw_fd = owned_fd.into_raw_fd();
         // SAFETY: raw_fd is a newly accepted non-blocking TCP socket exclusively owned here.
         let sock = unsafe { TcpStream::from_raw_fd(raw_fd) };
-        let io = if let Some(client_tls) = &cfg.client_tls {
-            let rate_ok = tls_limiter
+        let io = if let Some(client_tls) = &ctx.cfg.client_tls {
+            let rate_ok = ctx
+                .tls_limiter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .check_and_record_attempt(peer.ip(), CoreClock::wall_ms());
@@ -507,9 +639,19 @@ pub(in crate::ingress) fn accept_pending_native(
             NativeConnIo::Plain(sock)
         };
         if let Some(handle) = native_slab.allocate(io, peer.ip(), init_topo_epoch, init_id_epoch) {
+            if let Some(epoll) = ctx.epoll
+                && epoll
+                    .add(raw_fd, EPOLL_BASE_EVENTS, encode_conn_tag(handle))
+                    .is_err()
+            {
+                let _ = native_slab.take_release(handle);
+                continue;
+            }
             native_active_handles.push(handle);
+            accepted.push(handle);
         }
     }
+    accepted
 }
 
 enum TlsHandshakeStep {
@@ -599,7 +741,7 @@ fn advance_tls_handshake(
     let Some(client_tls) = &ctx.cfg.client_tls else {
         return TlsHandshakeStep::Close;
     };
-    let Some(mut owned) = native_slab.take_for_upgrade(handle) else {
+    let Some((mut owned, prev_epoll_events)) = native_slab.take_for_upgrade(handle) else {
         return TlsHandshakeStep::Close;
     };
     let NativeConnIo::TlsHandshaking {
@@ -608,7 +750,7 @@ fn advance_tls_handshake(
         epoch,
     } = owned.io
     else {
-        native_slab.restore_taken(handle, owned);
+        native_slab.restore_taken(handle, owned, prev_epoll_events);
         return TlsHandshakeStep::Close;
     };
 
@@ -683,7 +825,7 @@ fn advance_tls_handshake(
         .map(str::to_owned);
     owned.cold.tls_meta = TlsSessionMeta::new(epoch, peer_cert.as_ref());
     owned.io = NativeConnIo::Tls(tls_stream);
-    native_slab.restore_taken(handle, owned);
+    native_slab.restore_taken(handle, owned, prev_epoll_events);
     TlsHandshakeStep::Ready
 }
 
@@ -709,12 +851,12 @@ pub(in crate::ingress) fn push_topology_hints_all(
             continue;
         }
         if send_topology_hint(conn, &topo_snap, id_epoch, frame_slot, payload_scratch, ctx)
-            || flush_native_conn(conn).is_err()
+            || (!conn.is_uring_mode() && flush_native_conn(conn).is_err())
         {
             conn.set_closing(true);
             closed.push(h);
         }
-        native_slab.sync_poll_meta(h);
+        native_slab.sync_epoll(h, ctx.epoll);
     }
     closed
 }
@@ -774,13 +916,18 @@ fn read_native_io(
         NativeConnIo::Plain(tcp) | NativeConnIo::Tls(TlsStream::Ktls(tcp)) => {
             let fd = tcp.as_raw_fd();
             loop {
-                // SAFETY: fd is a valid non-blocking socket and recv_slot is writable.
+                if out.capacity() - out.len() < 4096 {
+                    out.reserve(CHUNK_SLOT_BYTES);
+                }
+                let old_len = out.len();
+                let spare_len = out.capacity() - old_len;
+                // SAFETY: fd is a valid non-blocking socket and spare capacity [old_len..capacity] is writable.
                 let n = unsafe {
                     libc::recv(
                         fd,
-                        recv_slot.as_mut_ptr().cast::<libc::c_void>(),
-                        recv_slot.len(),
-                        0,
+                        out.as_mut_ptr().add(old_len).cast::<libc::c_void>(),
+                        spare_len,
+                        libc::MSG_DONTWAIT,
                     )
                 };
                 if n == 0 {
@@ -796,7 +943,14 @@ fn read_native_io(
                     }
                     return Err(());
                 }
-                out.extend_from_slice(&recv_slot[..n as usize]);
+                let got = n as usize;
+                // SAFETY: recv initialized `got <= spare_len` bytes starting at `old_len`.
+                unsafe {
+                    out.set_len(old_len + got);
+                }
+                if got < spare_len {
+                    return Ok(false);
+                }
             }
         }
         NativeConnIo::Tls(TlsStream::UserspaceServer(s)) => {
@@ -839,6 +993,14 @@ fn read_native_io(
 fn write_native_frame(conn: &mut NativeConn, frame: &[u8]) -> bool {
     match &conn.io {
         NativeConnIo::Plain(tcp) | NativeConnIo::Tls(TlsStream::Ktls(tcp)) => {
+            if conn.is_uring_mode() {
+                if conn.uring_send_armed() {
+                    conn.cold.pending_write_tail.extend_from_slice(frame);
+                } else {
+                    conn.write_buf.extend_from_slice(frame);
+                }
+                return false;
+            }
             if !conn.has_pending_write() {
                 match write_fd_nonblocking(tcp.as_raw_fd(), frame) {
                     Ok(written) => {

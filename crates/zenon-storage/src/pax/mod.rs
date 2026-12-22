@@ -200,7 +200,11 @@ impl PaxColumn {
             (Self::Fixed16 { values, .. }, ColType::Ulid) => Value::Ulid(values[row_idx]),
             (Self::Bytes { offsets, data, .. }, ColType::Text) => {
                 let s = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
-                Value::Text(String::from_utf8_lossy(s).into_owned())
+                let text = match std::str::from_utf8(s) {
+                    Ok(valid) => valid.to_owned(),
+                    Err(_) => String::from_utf8_lossy(s).into_owned(),
+                };
+                Value::Text(text)
             }
             (Self::Bytes { offsets, data, .. }, ColType::Bytes) => {
                 let s = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];

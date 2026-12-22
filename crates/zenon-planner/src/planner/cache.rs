@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use ahash::RandomState;
 use hashbrown::HashMap;
@@ -13,6 +14,67 @@ use crate::pipeline::compile_batch_pipeline;
 use super::cost::{collect_referenced_tables, compute_tables_stats_epoch};
 use super::wcte::{DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats};
 use super::{CatalogProvider, plan_statement_with_micro_cache};
+
+const RAW_IDX_EMPTY: u32 = 0;
+const RAW_IDX_TOMBSTONE: u32 = 1;
+const RAW_SQL_BLOB_MAX_BYTES: usize = 256 * 1024;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct RawIdxSlot {
+    hash: u32,
+    ns_id: u32,
+    sql_off: u32,
+    sql_len: u16,
+    slot_idx: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<RawIdxSlot>() == 16);
+
+impl RawIdxSlot {
+    const EMPTY: Self = Self {
+        hash: RAW_IDX_EMPTY,
+        ns_id: 0,
+        sql_off: 0,
+        sql_len: 0,
+        slot_idx: 0,
+    };
+}
+
+#[inline(always)]
+fn hash_raw_sql(ns_id: u32, sql: &[u8]) -> u32 {
+    let mut h: u64 = (ns_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (sql.len() as u64);
+    let mut i = 0usize;
+    while i + 8 <= sql.len() {
+        let word = u64::from_le_bytes([
+            sql[i],
+            sql[i + 1],
+            sql[i + 2],
+            sql[i + 3],
+            sql[i + 4],
+            sql[i + 5],
+            sql[i + 6],
+            sql[i + 7],
+        ]);
+        h = (h ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
+        i += 8;
+    }
+    if i < sql.len() {
+        let mut tail = 0u64;
+        let mut shift = 0u32;
+        while i < sql.len() {
+            tail |= (sql[i] as u64) << shift;
+            shift += 8;
+            i += 1;
+        }
+        h = (h ^ tail).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    let folded = (h as u32) ^ ((h >> 32) as u32);
+    if folded < 2 { 2 } else { folded }
+}
 
 fn canonical_cache_key(sql: &str) -> String {
     let Ok(tokens) = tokenize(sql) else {
@@ -67,7 +129,8 @@ fn canonical_cache_key(sql: &str) -> String {
 }
 
 struct CacheEntry {
-    compiled: CompiledPlan,
+    canon_key: String,
+    compiled: Arc<CompiledPlan>,
     referenced_tables: Vec<TableId>,
     stats_epoch: u64,
     last_used: u64,
@@ -77,7 +140,13 @@ pub struct PlanCache {
     capacity: usize,
     schema_epoch: u64,
     clock: u64,
-    entries: HashMap<String, CacheEntry, RandomState>,
+    slots: Vec<Option<CacheEntry>>,
+    free_slots: Vec<usize>,
+    canon_entries: HashMap<String, usize, RandomState>,
+    raw_idx_table: Vec<RawIdxSlot>,
+    raw_idx_mask: usize,
+    raw_idx_occupied: usize,
+    raw_sql_blob: Vec<u8>,
     hits: u64,
     misses: u64,
     micro_cache: MicroPlanCache,
@@ -85,12 +154,19 @@ pub struct PlanCache {
 
 impl PlanCache {
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
+        let cap = capacity.clamp(1, u16::MAX as usize);
+        let idx_len = cap.saturating_mul(4).next_power_of_two().max(64);
         Self {
             capacity: cap,
             schema_epoch: 0,
             clock: 0,
-            entries: HashMap::with_capacity_and_hasher(cap, RandomState::default()),
+            slots: Vec::with_capacity(cap),
+            free_slots: Vec::new(),
+            canon_entries: HashMap::with_capacity_and_hasher(cap, RandomState::default()),
+            raw_idx_table: vec![RawIdxSlot::EMPTY; idx_len],
+            raw_idx_mask: idx_len - 1,
+            raw_idx_occupied: 0,
+            raw_sql_blob: Vec::with_capacity(cap.saturating_mul(64).min(RAW_SQL_BLOB_MAX_BYTES)),
             hits: 0,
             misses: 0,
             micro_cache: MicroPlanCache::new(DEFAULT_MICRO_CACHE_CAP),
@@ -98,9 +174,45 @@ impl PlanCache {
     }
 
     pub fn invalidate(&mut self, new_epoch: u64) {
-        self.entries.clear();
+        self.slots.clear();
+        self.free_slots.clear();
+        self.canon_entries.clear();
+        self.clear_raw_index();
         self.micro_cache.invalidate(new_epoch);
         self.schema_epoch = new_epoch;
+    }
+
+    #[inline]
+    fn clear_raw_index(&mut self) {
+        self.raw_idx_table.fill(RawIdxSlot::EMPTY);
+        self.raw_idx_occupied = 0;
+        self.raw_sql_blob.clear();
+    }
+
+    #[inline(always)]
+    fn lookup_raw_slot(&self, ns_id: u32, sql: &str) -> Option<usize> {
+        let sql_bytes = sql.as_bytes();
+        if sql_bytes.len() > u16::MAX as usize {
+            return None;
+        }
+        let h = hash_raw_sql(ns_id, sql_bytes);
+        let mask = self.raw_idx_mask;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let entry = self.raw_idx_table[pos];
+            if entry.hash == RAW_IDX_EMPTY {
+                return None;
+            }
+            if entry.hash == h && entry.ns_id == ns_id && entry.sql_len as usize == sql_bytes.len()
+            {
+                let start = entry.sql_off as usize;
+                let end = start + entry.sql_len as usize;
+                if &self.raw_sql_blob[start..end] == sql_bytes {
+                    return Some(entry.slot_idx as usize);
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     pub fn get(&mut self, key: &str, schema_epoch: u64) -> Option<&CompiledPlan> {
@@ -109,24 +221,95 @@ impl PlanCache {
             self.misses += 1;
             return None;
         }
-        if let Some(entry) = self.entries.get_mut(key) {
-            self.clock += 1;
-            entry.last_used = self.clock;
-            self.hits += 1;
-            return Some(&entry.compiled);
-        }
-        self.misses += 1;
-        None
+        let Some(&slot_idx) = self.canon_entries.get(key) else {
+            self.misses += 1;
+            return None;
+        };
+        let Some(entry) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) else {
+            self.misses += 1;
+            return None;
+        };
+        self.clock += 1;
+        entry.last_used = self.clock;
+        self.hits += 1;
+        Some(&entry.compiled)
     }
 
     pub fn insert(&mut self, key: String, compiled: CompiledPlan, schema_epoch: u64) {
-        self.insert_with_stats(key, compiled, schema_epoch, Vec::new(), 0);
+        self.insert_with_stats(key, None, Arc::new(compiled), schema_epoch, Vec::new(), 0);
+    }
+
+    fn remove_slot(&mut self, slot_idx: usize) {
+        if let Some(entry) = self.slots.get_mut(slot_idx).and_then(Option::take) {
+            self.canon_entries.remove(&entry.canon_key);
+            let target = slot_idx as u16;
+            for idx_slot in &mut self.raw_idx_table {
+                if idx_slot.hash >= 2 && idx_slot.slot_idx == target {
+                    idx_slot.hash = RAW_IDX_TOMBSTONE;
+                }
+            }
+            self.free_slots.push(slot_idx);
+        }
+    }
+
+    fn bind_raw_alias(&mut self, ns_id: u32, raw_sql: &str, slot_idx: usize) {
+        let sql_bytes = raw_sql.as_bytes();
+        let Ok(sql_len) = u16::try_from(sql_bytes.len()) else {
+            return;
+        };
+        let Ok(slot_u16) = u16::try_from(slot_idx) else {
+            return;
+        };
+        if self.raw_idx_occupied.saturating_mul(2) >= self.raw_idx_table.len()
+            || self.raw_sql_blob.len().saturating_add(sql_bytes.len()) > RAW_SQL_BLOB_MAX_BYTES
+        {
+            self.clear_raw_index();
+        }
+        let h = hash_raw_sql(ns_id, sql_bytes);
+        let mask = self.raw_idx_mask;
+        let mut pos = (h as usize) & mask;
+        let mut first_tombstone: Option<usize> = None;
+        loop {
+            let entry = self.raw_idx_table[pos];
+            if entry.hash == RAW_IDX_EMPTY {
+                let target_pos = first_tombstone.unwrap_or(pos);
+                let sql_off = self.raw_sql_blob.len() as u32;
+                self.raw_sql_blob.extend_from_slice(sql_bytes);
+                self.raw_idx_table[target_pos] = RawIdxSlot {
+                    hash: h,
+                    ns_id,
+                    sql_off,
+                    sql_len,
+                    slot_idx: slot_u16,
+                };
+                if first_tombstone.is_none() {
+                    self.raw_idx_occupied += 1;
+                }
+                return;
+            }
+            if entry.hash == RAW_IDX_TOMBSTONE {
+                if first_tombstone.is_none() {
+                    first_tombstone = Some(pos);
+                }
+            } else if entry.hash == h
+                && entry.ns_id == ns_id
+                && entry.sql_len == sql_len
+                && &self.raw_sql_blob
+                    [entry.sql_off as usize..entry.sql_off as usize + sql_bytes.len()]
+                    == sql_bytes
+            {
+                self.raw_idx_table[pos].slot_idx = slot_u16;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
     }
 
     fn insert_with_stats(
         &mut self,
-        key: String,
-        compiled: CompiledPlan,
+        canon_key: String,
+        raw_alias: Option<(u32, &str)>,
+        compiled: Arc<CompiledPlan>,
         schema_epoch: u64,
         referenced_tables: Vec<TableId>,
         stats_epoch: u64,
@@ -134,55 +317,122 @@ impl PlanCache {
         if self.schema_epoch != schema_epoch {
             self.invalidate(schema_epoch);
         }
-        if self.entries.len() >= self.capacity
-            && !self.entries.contains_key(&key)
-            && let Some(victim) = self
-                .entries
+        if let Some(&existing_slot) = self.canon_entries.get(&canon_key) {
+            self.clock += 1;
+            if let Some(entry) = self.slots.get_mut(existing_slot).and_then(Option::as_mut) {
+                entry.compiled = compiled;
+                entry.referenced_tables = referenced_tables;
+                entry.stats_epoch = stats_epoch;
+                entry.last_used = self.clock;
+            }
+            if let Some((ns_id, raw_sql)) = raw_alias {
+                self.bind_raw_alias(ns_id, raw_sql, existing_slot);
+            }
+            return;
+        }
+        if self.canon_entries.len() >= self.capacity
+            && let Some(victim_slot) = self
+                .slots
                 .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
+                .enumerate()
+                .filter_map(|(idx, e)| e.as_ref().map(|entry| (idx, entry.last_used)))
+                .min_by_key(|&(_, ts)| ts)
+                .map(|(idx, _)| idx)
         {
-            self.entries.remove(&victim);
+            self.remove_slot(victim_slot);
         }
         self.clock += 1;
-        self.entries.insert(
-            key,
-            CacheEntry {
-                compiled,
-                referenced_tables,
-                stats_epoch,
-                last_used: self.clock,
-            },
-        );
+        let entry = CacheEntry {
+            canon_key: canon_key.clone(),
+            compiled,
+            referenced_tables,
+            stats_epoch,
+            last_used: self.clock,
+        };
+        let slot_idx = if let Some(free) = self.free_slots.pop() {
+            self.slots[free] = Some(entry);
+            free
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(entry));
+            idx
+        };
+        self.canon_entries.insert(canon_key, slot_idx);
+        if let Some((ns_id, raw_sql)) = raw_alias {
+            self.bind_raw_alias(ns_id, raw_sql, slot_idx);
+        }
     }
 
-    fn get_checked<C: CatalogProvider>(
+    #[inline]
+    fn get_raw_checked<C: CatalogProvider>(
         &mut self,
         catalog: &C,
-        key: &str,
+        ns_id: u32,
+        sql: &str,
         schema_epoch: u64,
-    ) -> Option<&CompiledPlan> {
+    ) -> Option<Arc<CompiledPlan>> {
+        if self.schema_epoch != schema_epoch {
+            self.invalidate(schema_epoch);
+            return None;
+        }
+        let slot_idx = self.lookup_raw_slot(ns_id, sql)?;
+        let stale = {
+            let entry = self.slots.get(slot_idx)?.as_ref()?;
+            !entry.referenced_tables.is_empty()
+                && entry.stats_epoch
+                    != compute_tables_stats_epoch(catalog, &entry.referenced_tables)
+        };
+        if stale {
+            self.remove_slot(slot_idx);
+            return None;
+        }
+        let entry = self.slots[slot_idx].as_mut()?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        self.hits += 1;
+        Some(Arc::clone(&entry.compiled))
+    }
+
+    fn get_canon_checked<C: CatalogProvider>(
+        &mut self,
+        catalog: &C,
+        canon_key: &str,
+        ns_id: u32,
+        raw_sql: &str,
+        schema_epoch: u64,
+    ) -> Option<Arc<CompiledPlan>> {
         if self.schema_epoch != schema_epoch {
             self.invalidate(schema_epoch);
             self.misses += 1;
             return None;
         }
-        let hashbrown::hash_map::EntryRef::Occupied(mut occ) = self.entries.entry_ref(key) else {
+        let Some(&slot_idx) = self.canon_entries.get(canon_key) else {
             self.misses += 1;
             return None;
         };
-        let entry = occ.get_mut();
-        if !entry.referenced_tables.is_empty()
-            && entry.stats_epoch != compute_tables_stats_epoch(catalog, &entry.referenced_tables)
-        {
-            occ.remove();
+        let stale = {
+            let Some(entry) = self.slots.get(slot_idx).and_then(Option::as_ref) else {
+                self.misses += 1;
+                return None;
+            };
+            !entry.referenced_tables.is_empty()
+                && entry.stats_epoch
+                    != compute_tables_stats_epoch(catalog, &entry.referenced_tables)
+        };
+        if stale {
+            self.remove_slot(slot_idx);
             self.misses += 1;
             return None;
         }
         self.clock += 1;
-        entry.last_used = self.clock;
+        let compiled = {
+            let entry = self.slots[slot_idx].as_mut()?;
+            entry.last_used = self.clock;
+            Arc::clone(&entry.compiled)
+        };
         self.hits += 1;
-        Some(&occ.into_mut().compiled)
+        self.bind_raw_alias(ns_id, raw_sql, slot_idx);
+        Some(compiled)
     }
 
     #[inline]
@@ -197,12 +447,12 @@ impl PlanCache {
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.canon_entries.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.canon_entries.is_empty()
     }
 
     #[inline]
@@ -221,21 +471,24 @@ impl PlanCache {
     }
 }
 
-pub fn plan_sql_cached<C: CatalogProvider>(
+pub fn plan_sql_cached_arc<C: CatalogProvider>(
     catalog: &C,
     cache: &mut PlanCache,
     sql: &str,
-) -> Result<CompiledPlan> {
+) -> Result<Arc<CompiledPlan>> {
     let epoch = catalog.schema_epoch();
     let ns_id = catalog.namespace_id();
+    if let Some(hit) = cache.get_raw_checked(catalog, ns_id, sql, epoch) {
+        return Ok(hit);
+    }
     let base_key = canonical_cache_key(sql);
     let cache_key = if ns_id == 1 {
         base_key
     } else {
         format!("ns{ns_id}:{base_key}")
     };
-    if let Some(hit) = cache.get_checked(catalog, &cache_key, epoch) {
-        return Ok(hit.clone());
+    if let Some(hit) = cache.get_canon_checked(catalog, &cache_key, ns_id, sql, epoch) {
+        return Ok(hit);
     }
     let stmt = parse_sql(sql)?;
     let plan = plan_statement_with_micro_cache(catalog, &stmt, &mut cache.micro_cache)?;
@@ -244,23 +497,32 @@ pub fn plan_sql_cached<C: CatalogProvider>(
     let mut referenced_tables = Vec::new();
     collect_referenced_tables(&plan, &mut referenced_tables);
     let stats_epoch = compute_tables_stats_epoch(catalog, &referenced_tables);
-    let compiled = CompiledPlan {
+    let compiled = Arc::new(CompiledPlan {
         fingerprint: normalize_sql_fingerprint(sql),
         plan,
         output_cols,
         batch_pipeline,
-    };
+    });
     if !matches!(
         compiled.plan,
         PhysicalPlan::Ddl(_) | PhysicalPlan::TxControl(_)
     ) {
         cache.insert_with_stats(
             cache_key,
-            compiled.clone(),
+            Some((ns_id, sql)),
+            Arc::clone(&compiled),
             epoch,
             referenced_tables,
             stats_epoch,
         );
     }
     Ok(compiled)
+}
+
+pub fn plan_sql_cached<C: CatalogProvider>(
+    catalog: &C,
+    cache: &mut PlanCache,
+    sql: &str,
+) -> Result<CompiledPlan> {
+    plan_sql_cached_arc(catalog, cache, sql).map(|arc| (*arc).clone())
 }
