@@ -395,7 +395,7 @@ fn main() {
 
     let mut w_bad = Vec::new();
     WireWatchOpen {
-        table_id: TableId(2),
+        table_name: "orders".into(),
         mode: WatchDeliveryMode::Broadcast,
         granularity: WatchGranularity::OrderedDelta,
         resume_from_lsn: None,
@@ -417,7 +417,7 @@ fn main() {
     let grp = ClientNodeId::new("billing").unwrap();
     let mut w_grp = Vec::new();
     WireWatchOpen {
-        table_id: TableId(1),
+        table_name: "orders".into(),
         mode: WatchDeliveryMode::Group(grp),
         granularity: WatchGranularity::OrderedDelta,
         resume_from_lsn: None,
@@ -562,7 +562,7 @@ fn main() {
 
     let mut w_coal = Vec::new();
     WireWatchOpen {
-        table_id: TableId(1),
+        table_name: "orders".into(),
         mode: WatchDeliveryMode::Broadcast,
         granularity: WatchGranularity::Coalesced,
         resume_from_lsn: None,

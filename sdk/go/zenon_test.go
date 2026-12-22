@@ -3,6 +3,7 @@ package zenon
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -457,21 +458,102 @@ func TestLiveE2E(t *testing.T) {
 	var scanID int64
 	var scanLabel string
 	var scanScore float64
-	scanRes, err := pool.QueryContext(context.Background(), "SELECT id, label, score FROM sdk_go_items WHERE id = $1", itemID)
-	if err != nil {
-		t.Fatalf("QueryContext ScanRow: %v", err)
+	if err := pool.QueryRow(context.Background(), "SELECT id, label, score FROM sdk_go_items WHERE id = $1", itemID).
+		Scan(&scanID, &scanLabel, &scanScore); err != nil {
+		t.Fatalf("QueryRow.Scan: %v", err)
 	}
-	if err := scanRes.ScanRow(0, &scanID, &scanLabel, &scanScore); err != nil {
-		scanRes.Close()
-		t.Fatalf("ScanRow: %v", err)
-	}
-	scanRes.Close()
 	if scanID != itemID || scanLabel != "alpha" || scanScore != 42.5 {
-		t.Fatalf("ScanRow got (%d, %q, %v)", scanID, scanLabel, scanScore)
+		t.Fatalf("QueryRow got (%d, %q, %v)", scanID, scanLabel, scanScore)
+	}
+	if err := pool.QueryRow(context.Background(), "SELECT id FROM sdk_go_items WHERE id = $1", int64(-999999)).Scan(&scanID); !errors.Is(err, ErrNoRows) {
+		t.Fatalf("expected ErrNoRows, got %v", err)
+	}
+	var nullScore *float64
+	var nullLabel sql.NullString
+	if err := pool.QueryRow(context.Background(), "SELECT score, label FROM sdk_go_items WHERE label = $1", "nullable").
+		Scan(&nullScore, &nullLabel); err != nil {
+		t.Fatalf("QueryRow nullable: %v", err)
+	}
+	if nullScore != nil || !nullLabel.Valid || nullLabel.String != "nullable" {
+		t.Fatalf("nullable scan got (%v, %+v)", nullScore, nullLabel)
+	}
+
+	capPool, err := Open(Config{
+		Addr:     addr,
+		NsName:   ns,
+		User:     user,
+		Password: os.Getenv("ZENON_PASSWORD"),
+		MaxConns: 1,
+	})
+	if err != nil {
+		t.Fatalf("Open capPool: %v", err)
+	}
+	defer capPool.Close()
+	heldTx, err := capPool.BeginTx()
+	if err != nil {
+		t.Fatalf("capPool BeginTx: %v", err)
+	}
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	_, capErr := capPool.QueryContext(shortCtx, "SELECT 1")
+	shortCancel()
+	_ = heldTx.Rollback()
+	if !errors.Is(capErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded at MaxConns=1, got %v", capErr)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	watch, err := pool.Watch(ctx, WatchOptions{
+		Table:         "sdk_go_items",
+		AutoReconnect: true,
+	})
+	if err != nil {
+		t.Fatalf("Watch by table name: %v", err)
+	}
+	defer watch.Close()
+	if watch.TableID() == 0 {
+		t.Fatal("expected resolved non-zero TableID")
+	}
+	if _, err := pool.ExecParams(
+		`INSERT INTO sdk_go_items (sf, u7, u4, ul, active, score, label, raw)
+		 VALUES (SNOWFLAKE(), UUID7(), UUID4(), ULID(), TRUE, 3.0, $1, NULL)`,
+		"watch_before_drop",
+	); err != nil {
+		t.Fatalf("insert watch_before_drop: %v", err)
+	}
+	var firstLSN uint64
+	select {
+	case ev, ok := <-watch.Events():
+		if !ok || ev.Kind != WatchEventCommit {
+			t.Fatalf("unexpected watch event 1: ok=%v ev=%+v", ok, ev)
+		}
+		firstLSN = ev.LSN
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch event 1")
+	}
+	if err := watch.Ack(ctx, firstLSN); err != nil {
+		t.Fatalf("watch.Ack: %v", err)
+	}
+	watch.writeMu.Lock()
+	_ = watch.conn.raw.Close()
+	watch.writeMu.Unlock()
+	time.Sleep(120 * time.Millisecond)
+	if _, err := pool.ExecParams(
+		`INSERT INTO sdk_go_items (sf, u7, u4, ul, active, score, label, raw)
+		 VALUES (SNOWFLAKE(), UUID7(), UUID4(), ULID(), TRUE, 4.0, $1, NULL)`,
+		"watch_after_drop",
+	); err != nil {
+		t.Fatalf("insert watch_after_drop: %v", err)
+	}
+	select {
+	case ev, ok := <-watch.Events():
+		if !ok || ev.Kind != WatchEventCommit || ev.LSN <= firstLSN {
+			t.Fatalf("unexpected watch event after AutoReconnect: ok=%v ev=%+v", ok, ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for watch event after AutoReconnect")
+	}
+
 	listener, err := pool.Listen(ctx, ListenOptions{Channel: "go_sdk_ch_" + runTag})
 	if err != nil {
 		t.Fatalf("Listen: %v", err)

@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"time"
 	"unicode/utf8"
 )
 
@@ -412,6 +413,49 @@ func encodeParams(dst []byte, args []any) ([]byte, error) {
 		case Timestamp:
 			dst = append(dst, byte(ColTimestamp))
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(int64(v)))
+		case time.Time:
+			dst = append(dst, byte(ColTimestamp))
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(v.UTC().UnixMicro()))
+		case *int64:
+			if v == nil {
+				dst = append(dst, byte(ColNull))
+			} else {
+				dst = append(dst, byte(ColInt64))
+				dst = binary.LittleEndian.AppendUint64(dst, uint64(*v))
+			}
+		case *float64:
+			if v == nil {
+				dst = append(dst, byte(ColNull))
+			} else {
+				dst = append(dst, byte(ColFloat64))
+				dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(*v))
+			}
+		case *bool:
+			if v == nil {
+				dst = append(dst, byte(ColNull))
+			} else {
+				dst = append(dst, byte(ColBool))
+				if *v {
+					dst = append(dst, 1)
+				} else {
+					dst = append(dst, 0)
+				}
+			}
+		case *string:
+			if v == nil {
+				dst = append(dst, byte(ColNull))
+			} else {
+				dst = append(dst, byte(ColText))
+				dst = binary.LittleEndian.AppendUint32(dst, uint32(len(*v)))
+				dst = append(dst, *v...)
+			}
+		case *time.Time:
+			if v == nil {
+				dst = append(dst, byte(ColNull))
+			} else {
+				dst = append(dst, byte(ColTimestamp))
+				dst = binary.LittleEndian.AppendUint64(dst, uint64(v.UTC().UnixMicro()))
+			}
 		case UUID:
 			raw, ok := parseUUID(string(v))
 			if !ok {
@@ -661,6 +705,9 @@ func decodeRowCell(ct ColType, chunkBase int, payload []byte, cur *int) (cell, e
 }
 
 func encodeWatchOpen(dst []byte, opts WatchOptions) ([]byte, error) {
+	if opts.Table == "" || len(opts.Table) > 0xFFFF {
+		return nil, &Error{Status: StatusInvalidArg, Message: "invalid watch table name"}
+	}
 	if len(opts.Group) > 32 {
 		return nil, &Error{Status: StatusInvalidArg, Message: "watch group exceeds 32 bytes"}
 	}
@@ -676,9 +723,10 @@ func encodeWatchOpen(dst []byte, opts WatchOptions) ([]byte, error) {
 		hasResume = 1
 		resumeVal = *opts.ResumeFromLSN
 	}
-	dst = binary.LittleEndian.AppendUint32(dst, opts.TableID)
-	dst = append(dst, modeByte, granByte, hasResume, byte(len(opts.Group)))
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(opts.Table)))
+	dst = append(dst, modeByte, granByte, hasResume, byte(len(opts.Group)), 0, 0)
 	dst = binary.LittleEndian.AppendUint64(dst, resumeVal)
+	dst = append(dst, opts.Table...)
 	dst = append(dst, opts.Group...)
 	return dst, nil
 }

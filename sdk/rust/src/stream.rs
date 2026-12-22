@@ -13,25 +13,25 @@ use crate::conn::{ZenonConn, map_server_error};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchOpenOptions {
-    pub table_id: u32,
+    pub table: String,
     pub group: Option<String>,
     pub coalesced: bool,
     pub resume_from_lsn: Option<u64>,
 }
 
 impl WatchOpenOptions {
-    pub fn broadcast(table_id: u32) -> Self {
+    pub fn table(table: impl Into<String>) -> Self {
         Self {
-            table_id,
+            table: table.into(),
             group: None,
             coalesced: false,
             resume_from_lsn: None,
         }
     }
 
-    pub fn group(table_id: u32, group: impl Into<String>) -> Self {
+    pub fn table_group(table: impl Into<String>, group: impl Into<String>) -> Self {
         Self {
-            table_id,
+            table: table.into(),
             group: Some(group.into()),
             coalesced: false,
             resume_from_lsn: None,
@@ -82,9 +82,11 @@ impl WatchStream {
         } else {
             WatchGranularity::OrderedDelta
         };
-        let table_id = TableId(opts.table_id);
+        if opts.table.is_empty() || opts.table.len() > u16::MAX as usize {
+            return Err(ZenonError::InvalidArg("invalid watch table name".into()));
+        }
         let req = WireWatchOpen {
-            table_id,
+            table_name: opts.table,
             mode,
             granularity,
             resume_from_lsn: opts.resume_from_lsn,
@@ -111,6 +113,7 @@ impl WatchStream {
             )));
         }
         let ack = OkAckPayload::decode(body)?;
+        let resolved_table_id = TableId(ack.tx_id as u32);
         let outcome = match ack.tag.as_str() {
             "WATCH RESUMED" => WatchOpenOutcome::Resumed {
                 replayed: ack.rows_affected,
@@ -121,7 +124,7 @@ impl WatchStream {
         Ok(Self {
             conn,
             stream_id,
-            table_id,
+            table_id: resolved_table_id,
             mode,
             outcome,
             pending: VecDeque::new(),

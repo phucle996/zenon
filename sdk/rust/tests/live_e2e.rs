@@ -278,7 +278,9 @@ fn live_e2e() {
     }
     listener.close();
 
-    let mut watch = pool.open_watch(WatchOpenOptions::broadcast(1)).unwrap();
+    let mut watch = pool
+        .open_watch(WatchOpenOptions::table("sdk_rust_items"))
+        .unwrap();
     assert_eq!(watch.outcome(), WatchOpenOutcome::Fresh);
     pool.query_params(
         "INSERT INTO sdk_rust_items (sf, u7, u4, ul, active, score, label, raw)

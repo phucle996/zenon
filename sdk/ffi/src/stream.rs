@@ -65,11 +65,11 @@ fn write_producer_buf(dst: &mut [c_char; 33], src: &str) {
 }
 
 /// # Safety
-/// `pool` and `out_watch` must be null or valid pointers; `group` must be null or NUL-terminated.
+/// `pool`, `table_name`, and `out_watch` must be null or valid pointers; `group` must be null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zenon_watch_open(
     pool: *mut ZenonPool,
-    table_id: u32,
+    table_name: *const c_char,
     group: *const c_char,
     coalesced: u8,
     has_resume_lsn: u8,
@@ -89,12 +89,16 @@ pub unsafe extern "C" fn zenon_watch_open(
         }
         // SAFETY: `pool` was verified non-null above.
         let p = unsafe { &*pool };
+        let table = match read_req_cstr(table_name, "table_name") {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
         let group = match read_opt_cstr(group, "group") {
             Ok(v) => v,
             Err(st) => return st,
         };
         let opts = WatchOpenOptions {
-            table_id,
+            table,
             group,
             coalesced: coalesced != 0,
             resume_from_lsn: (has_resume_lsn != 0).then_some(resume_lsn),

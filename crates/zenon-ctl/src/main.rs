@@ -1,3 +1,4 @@
+mod connect;
 mod offline_restore;
 mod repl;
 mod uds_cmd;
@@ -9,13 +10,15 @@ use std::process;
 const DEFAULT_UDS_SOCKET: &str = "./zenon_data/zenond.sock";
 
 fn usage_text() -> &'static str {
-    "zenonctl — Standalone Zenon UDS Debugger & Control CLI\n\n\
+    "zenonctl — Standalone Zenon Client Shell & UDS Control CLI\n\n\
      Usage:\n\
+     \x20 zenonctl connect [zenon://[user[:pass]@]host[:port][/namespace]] [options]\n\
      \x20 zenonctl config validate <zenon.toml>\n\
      \x20 zenonctl restore --from <zbk_path_or_dir> [--archive <name>] --data-dir <dir> [--key <64-hex>] [--base <archive>] [--namespace <ns_id>] [--to-tx <id>] [--to-time <ms>]\n\
      \x20 zenonctl attach <socket_path>\n\
      \x20 zenonctl [--socket <path>] [--pretty] <command> [args...]\n\n\
      Commands:\n\
+     \x20 connect [uri] [opts]                                Open interactive ZNW1 SQL/Watch/Notify shell (aliases: sql, login)\n\
      \x20 ping                                                Health check over UDS\n\
      \x20 status                                              Node status, epochs, PAX manifest generation\n\
      \x20 hardware                                            Probed BootstrapHardwareProfile JSON\n\
@@ -51,6 +54,10 @@ fn run() -> i32 {
     if raw_args.is_empty() {
         eprintln!("{}", usage_text());
         return 2;
+    }
+
+    if matches!(raw_args[0].as_str(), "connect" | "sql" | "login") {
+        return connect::run_connect(&raw_args[1..]);
     }
 
     let mut socket_path: Option<PathBuf> = None;

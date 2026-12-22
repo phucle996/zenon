@@ -189,7 +189,7 @@ void zenon_result_free(ZenonResult *res);
 
 ZenonStatus zenon_watch_open(
     ZenonPool *pool,
-    uint32_t table_id,
+    const char *table_name,
     const char *group,
     uint8_t coalesced,
     uint8_t has_resume_lsn,

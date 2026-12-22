@@ -1,12 +1,35 @@
 package zenon
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
 	"sync"
+	"time"
 	"unsafe"
 )
+
+var ErrNoRows = errors.New("zenon: no rows in result set")
+
+type Row struct {
+	res *Result
+	err error
+}
+
+func (r Row) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if r.res == nil {
+		return ErrNoRows
+	}
+	defer r.res.Close()
+	if r.res.RowCount() == 0 {
+		return ErrNoRows
+	}
+	return r.res.ScanRow(0, dest...)
+}
 
 type rawChunkSpan struct {
 	off        int
@@ -341,9 +364,95 @@ func (r *Result) ScanRow(row int, dest ...any) error {
 			} else if cell.tag != ColNull {
 				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for *ULIDBytes", c)}
 			}
+		case *time.Time:
+			if cell.tag == ColNull {
+				*out = time.Time{}
+			} else if cell.tag == ColTimestamp || cell.tag == ColInt64 {
+				*out = time.UnixMicro(int64(cell.lo)).UTC()
+			} else {
+				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for *time.Time", c)}
+			}
+		case **int64:
+			if cell.tag == ColNull {
+				*out = nil
+			} else if cell.tag == ColInt64 || cell.tag == ColTimestamp {
+				v := int64(cell.lo)
+				*out = &v
+			} else {
+				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for **int64", c)}
+			}
+		case **float64:
+			if cell.tag == ColNull {
+				*out = nil
+			} else if cell.tag == ColFloat64 {
+				v := math.Float64frombits(cell.lo)
+				*out = &v
+			} else {
+				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for **float64", c)}
+			}
+		case **bool:
+			if cell.tag == ColNull {
+				*out = nil
+			} else if cell.tag == ColBool {
+				v := cell.lo != 0
+				*out = &v
+			} else {
+				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for **bool", c)}
+			}
+		case **string:
+			if cell.tag == ColNull {
+				*out = nil
+			} else {
+				s, err := r.GetString(row, c)
+				if err != nil {
+					return err
+				}
+				*out = &s
+			}
+		case **time.Time:
+			if cell.tag == ColNull {
+				*out = nil
+			} else if cell.tag == ColTimestamp || cell.tag == ColInt64 {
+				v := time.UnixMicro(int64(cell.lo)).UTC()
+				*out = &v
+			} else {
+				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for **time.Time", c)}
+			}
+		case sql.Scanner:
+			if err := out.Scan(r.sqlValue(cell)); err != nil {
+				return err
+			}
 		default:
 			return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("unsupported scan dest %T at col %d", d, c)}
 		}
 	}
 	return nil
+}
+
+func (r *Result) sqlValue(c *cell) any {
+	switch c.tag {
+	case ColNull:
+		return nil
+	case ColBool:
+		return c.lo != 0
+	case ColInt64:
+		return int64(c.lo)
+	case ColFloat64:
+		return math.Float64frombits(c.lo)
+	case ColTimestamp:
+		return time.UnixMicro(int64(c.lo)).UTC()
+	case ColText:
+		return string(r.rawSlice(c))
+	case ColBytes:
+		src := r.rawSlice(c)
+		cp := make([]byte, len(src))
+		copy(cp, src)
+		return cp
+	case ColUUID:
+		return formatUUID(cellID(c))
+	case ColULID:
+		return formatULID(cellID(c))
+	default:
+		return nil
+	}
 }

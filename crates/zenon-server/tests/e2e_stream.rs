@@ -299,7 +299,7 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
 
     let mut w_bad = Vec::new();
     WireWatchOpen {
-        table_id: TableId(1),
+        table_name: "orders".into(),
         mode: WatchDeliveryMode::Broadcast,
         granularity: WatchGranularity::OrderedDelta,
         resume_from_lsn: None,
@@ -319,7 +319,7 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
     let grp = ClientNodeId::new("billing").unwrap();
     let mut w_grp = Vec::new();
     WireWatchOpen {
-        table_id: TableId(1),
+        table_name: "orders".into(),
         mode: WatchDeliveryMode::Group(grp),
         granularity: WatchGranularity::OrderedDelta,
         resume_from_lsn: None,
@@ -350,7 +350,7 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
 
     let mut w_beta = Vec::new();
     WireWatchOpen {
-        table_id: TableId(2),
+        table_name: "orders".into(),
         mode: WatchDeliveryMode::Broadcast,
         granularity: WatchGranularity::OrderedDelta,
         resume_from_lsn: None,

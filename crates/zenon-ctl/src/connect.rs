@@ -1,0 +1,711 @@
+use std::env;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use zenon_client::{
+    ClientConfig, CommitOpKind, NotifyFrame, QueryResult, WatchFrame, WatchOpenOptions,
+    WatchOpenOutcome, WireValue, ZenonConn, ZenonError, ZenonPool,
+};
+use zenon_core::{format_ulid_string, format_uuid_string};
+
+static SIGINT_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigint(_sig: libc::c_int) {
+    SIGINT_FLAG.store(true, Ordering::SeqCst);
+}
+
+struct SigintGuard {
+    prev: libc::sighandler_t,
+}
+
+impl SigintGuard {
+    fn install() -> Self {
+        SIGINT_FLAG.store(false, Ordering::SeqCst);
+        // SAFETY: `on_sigint` is async-signal-safe (single atomic store); `libc::signal` returns previous handler.
+        let prev = unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as usize) };
+        Self { prev }
+    }
+}
+
+impl Drop for SigintGuard {
+    fn drop(&mut self) {
+        SIGINT_FLAG.store(false, Ordering::SeqCst);
+        // SAFETY: Restores the signal handler previously returned by `libc::signal`.
+        unsafe {
+            libc::signal(libc::SIGINT, self.prev);
+        }
+    }
+}
+
+fn connect_usage() -> &'static str {
+    "Usage:\n\
+     \x20 zenonctl connect [zenon://[user[:pass]@]host[:port][/namespace]] [options]\n\n\
+     Options:\n\
+     \x20 -h, --host <addr>         Server address (env: ZENON_ADDR, default: 127.0.0.1:5432)\n\
+     \x20 -u, --user <user>         Username (env: ZENON_USER, default: root)\n\
+     \x20 -n, --ns <namespace>      Namespace (env: ZENON_NS, default: default)\n\
+     \x20 -p, --password <pass>     Password (env: ZENON_PASSWORD)\n\
+     \x20 -W, --prompt-password     Prompt for password interactively (hidden)\n\
+     \x20 --producer <id>           Logical producer ID (env: ZENON_PRODUCER)\n\
+     \x20 --tls-ca <path>           CA PEM path for TLS 1.3\n\
+     \x20 --tls-cert <path>         Client cert PEM for mTLS\n\
+     \x20 --tls-key <path>          Client key PEM for mTLS\n\
+     \x20 --server-name <name>      TLS SNI server name\n\
+     \x20 -c, --command <cmd>       Execute one SQL or \\watch/\\listen/\\notify command and exit\n\
+     \x20 --help                    Show this help"
+}
+
+fn shell_help() -> &'static str {
+    "SQL & Stream Commands:\n\
+     \x20 <SQL>;                                              Run query (supports multiline until ';')\n\
+     \x20 BEGIN / COMMIT / ROLLBACK                           Manage interactive transaction\n\
+     \x20 \\watch <table> [--group <g>] [--coalesced] [--resume <lsn>]\n\
+     \x20                                                     Stream live commits (Ctrl+C returns to prompt)\n\
+     \x20 \\listen <channel> [--group <g>]                     Stream live NOTIFY pushes (Ctrl+C returns)\n\
+     \x20 \\notify <channel> <payload>                         Send NOTIFY (transactional if in BEGIN)\n\
+     \x20 \\timing                                             Toggle query timing display\n\
+     \x20 \\help                                               Show this help\n\
+     \x20 \\q                                                  Disconnect and exit"
+}
+
+struct ConnectArgs {
+    cfg: ClientConfig,
+    prompt_password: bool,
+    command: Option<String>,
+}
+
+fn parse_uri(uri: &str, cfg: &mut ClientConfig) -> Result<(), String> {
+    let rest = uri
+        .strip_prefix("zenon://")
+        .ok_or_else(|| format!("invalid URI (expected zenon://...): {uri}"))?;
+    let (auth_part, host_ns) = match rest.split_once('@') {
+        Some((a, b)) => (Some(a), b),
+        None => (None, rest),
+    };
+    if let Some(auth) = auth_part {
+        match auth.split_once(':') {
+            Some((u, p)) => {
+                if !u.is_empty() {
+                    cfg.user = u.to_owned();
+                }
+                if !p.is_empty() {
+                    cfg.password = Some(p.to_owned());
+                }
+            }
+            None => {
+                if !auth.is_empty() {
+                    cfg.user = auth.to_owned();
+                }
+            }
+        }
+    }
+    let (host_port, ns) = match host_ns.split_once('/') {
+        Some((h, n)) => (h, Some(n)),
+        None => (host_ns, None),
+    };
+    if !host_port.is_empty() {
+        cfg.addr = if host_port.contains(':') {
+            host_port.to_owned()
+        } else {
+            format!("{host_port}:5432")
+        };
+    }
+    if let Some(n) = ns
+        && !n.is_empty()
+    {
+        cfg.ns_name = n.to_owned();
+    }
+    Ok(())
+}
+
+fn parse_connect_args(args: &[String]) -> Result<Option<ConnectArgs>, String> {
+    let mut cfg = ClientConfig {
+        addr: env::var("ZENON_ADDR").unwrap_or_else(|_| "127.0.0.1:5432".into()),
+        ns_name: env::var("ZENON_NS").unwrap_or_else(|_| "default".into()),
+        user: env::var("ZENON_USER").unwrap_or_else(|_| "root".into()),
+        password: env::var("ZENON_PASSWORD").ok().filter(|s| !s.is_empty()),
+        producer_id: env::var("ZENON_PRODUCER").ok().filter(|s| !s.is_empty()),
+        max_conns: 4,
+        ..ClientConfig::default()
+    };
+    let mut prompt_password = false;
+    let mut command = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next_val = |idx: &mut usize, flag: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match a {
+            "--help" => return Ok(None),
+            "-h" | "--host" | "--addr" => cfg.addr = next_val(&mut i, a)?,
+            "-u" | "--user" => cfg.user = next_val(&mut i, a)?,
+            "-n" | "--ns" | "--namespace" => cfg.ns_name = next_val(&mut i, a)?,
+            "-p" | "--password" => cfg.password = Some(next_val(&mut i, a)?),
+            "-W" | "--prompt-password" => prompt_password = true,
+            "--producer" => cfg.producer_id = Some(next_val(&mut i, a)?),
+            "--tls-ca" => cfg.tls_ca_pem = Some(PathBuf::from(next_val(&mut i, a)?)),
+            "--tls-cert" => cfg.tls_cert_pem = Some(PathBuf::from(next_val(&mut i, a)?)),
+            "--tls-key" => cfg.tls_key_pem = Some(PathBuf::from(next_val(&mut i, a)?)),
+            "--server-name" => cfg.server_name = Some(next_val(&mut i, a)?),
+            "-c" | "--command" => command = Some(next_val(&mut i, a)?),
+            _ if a.starts_with("zenon://") => parse_uri(a, &mut cfg)?,
+            _ => return Err(format!("unknown connect option: {a}")),
+        }
+        i += 1;
+    }
+
+    if cfg.producer_id.is_none() {
+        let short_user: String = cfg.user.chars().take(12).collect();
+        let pid = std::process::id();
+        let prod = format!("zctl-{short_user}-{pid}");
+        cfg.producer_id = Some(prod.chars().take(32).collect());
+    }
+
+    Ok(Some(ConnectArgs {
+        cfg,
+        prompt_password,
+        command,
+    }))
+}
+
+fn read_hidden_password(prompt: &str) -> io::Result<String> {
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    let fd = libc::STDIN_FILENO;
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is STDIN_FILENO; `orig` is valid mutable `termios` memory.
+    let is_tty = unsafe { libc::tcgetattr(fd, &mut orig) } == 0;
+    if is_tty {
+        let mut noecho = orig;
+        noecho.c_lflag &= !libc::ECHO;
+        // SAFETY: Restored unconditionally below before returning.
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &noecho);
+        }
+    }
+    let mut line = String::new();
+    let res = io::stdin().read_line(&mut line);
+    if is_tty {
+        // SAFETY: Restores original terminal flags saved by `tcgetattr`.
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &orig);
+        }
+        eprintln!();
+    }
+    res?;
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_owned())
+}
+
+struct Session {
+    pool: ZenonPool,
+    conn: ZenonConn,
+    user: String,
+    ns_name: String,
+    active_tx: Option<u64>,
+    timing: bool,
+}
+
+impl Session {
+    fn connect(mut cfg: ClientConfig, force_prompt: bool) -> Result<Self, String> {
+        let is_tty = io::stdin().is_terminal();
+        if force_prompt && cfg.password.is_none() && is_tty {
+            let prompt = format!("Password for {}@{}: ", cfg.user, cfg.addr);
+            let pw = read_hidden_password(&prompt).map_err(|e| e.to_string())?;
+            cfg.password = Some(pw);
+        }
+        let pool = match ZenonPool::connect(cfg.clone()) {
+            Ok(p) => p,
+            Err(ZenonError::AuthFailed(_)) if cfg.password.is_none() && is_tty => {
+                let prompt = format!("Password for {}@{}: ", cfg.user, cfg.addr);
+                let pw = read_hidden_password(&prompt).map_err(|e| e.to_string())?;
+                cfg.password = Some(pw);
+                ZenonPool::connect(cfg.clone()).map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let conn = pool.acquire().map_err(|e| e.to_string())?;
+        Ok(Self {
+            pool,
+            conn,
+            user: cfg.user,
+            ns_name: cfg.ns_name,
+            active_tx: None,
+            timing: true,
+        })
+    }
+
+    fn exec_slash(&mut self, line: &str) -> Result<bool, String> {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let Some(&cmd) = parts.first() else {
+            return Ok(false);
+        };
+        match cmd {
+            "\\q" | "\\quit" | "exit" | "quit" => return Ok(true),
+            "\\help" | "\\?" => println!("{}", shell_help()),
+            "\\timing" => {
+                self.timing = !self.timing;
+                println!("Timing is {}.", if self.timing { "on" } else { "off" });
+            }
+            "\\watch" => self.run_watch(&parts[1..])?,
+            "\\listen" => self.run_listen(&parts[1..])?,
+            "\\notify" => self.run_notify(line)?,
+            _ => return Err(format!("unknown command: {cmd} (try \\help)")),
+        }
+        Ok(false)
+    }
+
+    fn run_watch(&self, args: &[&str]) -> Result<(), String> {
+        let Some(&table) = args.first() else {
+            return Err(
+                "usage: \\watch <table> [--group <g>] [--coalesced] [--resume <lsn>]".into(),
+            );
+        };
+        let mut opts = WatchOpenOptions::table(table);
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i] {
+                "--group" | "-g" => {
+                    i += 1;
+                    let g = args
+                        .get(i)
+                        .ok_or_else(|| "--group requires a value".to_owned())?;
+                    opts.group = Some((*g).to_owned());
+                }
+                "--coalesced" => opts.coalesced = true,
+                "--resume" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "--resume requires an LSN".to_owned())?;
+                    let lsn: u64 = raw.parse().map_err(|_| format!("invalid LSN: {raw}"))?;
+                    opts.resume_from_lsn = Some(lsn);
+                }
+                other => return Err(format!("unknown \\watch flag: {other}")),
+            }
+            i += 1;
+        }
+        let mut ws = self.pool.open_watch(opts).map_err(|e| e.to_string())?;
+        let status = match ws.outcome() {
+            WatchOpenOutcome::Fresh => "fresh".to_owned(),
+            WatchOpenOutcome::Resumed { replayed } => format!("resumed replayed={replayed}"),
+            WatchOpenOutcome::ResumedWithGap => "resumed-with-gap".to_owned(),
+        };
+        println!("Watching table '{table}' ({status}, Ctrl+C to stop)...");
+        let _sig = SigintGuard::install();
+        while !SIGINT_FLAG.load(Ordering::SeqCst) {
+            match ws.next_event(Some(Duration::from_millis(150))) {
+                Ok(None) => continue,
+                Ok(Some(WatchFrame::Event(ev))) => {
+                    let op = match ev.op {
+                        CommitOpKind::Insert => "INSERT",
+                        CommitOpKind::Update => "UPDATE",
+                        CommitOpKind::Delete => "DELETE",
+                    };
+                    println!(
+                        "[watch] table={table}(#{}) op={op} lsn={} bucket={} count={} producer={}",
+                        ev.table_id.0,
+                        ev.lsn.0,
+                        ev.bucket_id.0,
+                        ev.coalesced_count,
+                        ev.producer.as_str()
+                    );
+                    let _ = ws.ack(ev.lsn.0);
+                }
+                Ok(Some(WatchFrame::Gap(g))) => {
+                    println!(
+                        "[watch] GAP table={table}(#{}) missed={}..={}",
+                        g.table_id.0, g.missed_from_lsn, g.resume_lsn
+                    );
+                }
+                Ok(Some(WatchFrame::Revoked)) => {
+                    println!("[watch] REVOKED by server identity policy");
+                    break;
+                }
+                Ok(Some(WatchFrame::Closed)) => {
+                    println!("[watch] stream closed");
+                    break;
+                }
+                Err(e) => {
+                    ws.close();
+                    return Err(e.to_string());
+                }
+            }
+        }
+        if SIGINT_FLAG.load(Ordering::SeqCst) {
+            println!("^C (watch closed)");
+        }
+        ws.close();
+        Ok(())
+    }
+
+    fn run_listen(&self, args: &[&str]) -> Result<(), String> {
+        let Some(&channel) = args.first() else {
+            return Err("usage: \\listen <channel> [--group <g>]".into());
+        };
+        let mut group: Option<&str> = None;
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i] {
+                "--group" | "-g" => {
+                    i += 1;
+                    group = Some(
+                        *args
+                            .get(i)
+                            .ok_or_else(|| "--group requires a value".to_owned())?,
+                    );
+                }
+                other => return Err(format!("unknown \\listen flag: {other}")),
+            }
+            i += 1;
+        }
+        let mut ls = self
+            .pool
+            .open_listen(channel, group)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Listening on channel '{channel}' (hash=0x{:016x}, Ctrl+C to stop)...",
+            ls.channel_hash()
+        );
+        let _sig = SigintGuard::install();
+        while !SIGINT_FLAG.load(Ordering::SeqCst) {
+            match ls.next_notify(Some(Duration::from_millis(150))) {
+                Ok(None) => continue,
+                Ok(Some(NotifyFrame::Push(p))) => {
+                    let payload = String::from_utf8_lossy(&p.payload);
+                    println!(
+                        "[notify] channel={channel} lsn={} producer={} payload={payload}",
+                        p.lsn.0,
+                        p.producer.as_str()
+                    );
+                }
+                Ok(Some(NotifyFrame::Revoked)) => {
+                    println!("[notify] REVOKED by server identity policy");
+                    break;
+                }
+                Ok(Some(NotifyFrame::Closed)) => {
+                    println!("[notify] stream closed");
+                    break;
+                }
+                Err(e) => {
+                    ls.close();
+                    return Err(e.to_string());
+                }
+            }
+        }
+        if SIGINT_FLAG.load(Ordering::SeqCst) {
+            println!("^C (listen closed)");
+        }
+        ls.close();
+        Ok(())
+    }
+
+    fn run_notify(&mut self, raw_line: &str) -> Result<(), String> {
+        let rest = raw_line
+            .trim_start()
+            .strip_prefix("\\notify")
+            .unwrap_or("")
+            .trim_start();
+        let (channel, payload) = match rest.split_once(char::is_whitespace) {
+            Some((ch, p)) => (ch, p.trim_start()),
+            None if !rest.is_empty() => (rest, ""),
+            _ => return Err("usage: \\notify <channel> <payload>".into()),
+        };
+        if let Some(tx_id) = self.active_tx {
+            self.conn
+                .notify_tx(tx_id, channel, payload.as_bytes())
+                .map_err(|e| e.to_string())?;
+            println!("NOTIFY STAGED (tx={tx_id})");
+        } else {
+            let n = self
+                .conn
+                .notify(channel, payload.as_bytes())
+                .map_err(|e| e.to_string())?;
+            println!("NOTIFY (delivered={n})");
+        }
+        Ok(())
+    }
+
+    fn exec_sql(&mut self, sql: &str) -> Result<(), String> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        let t0 = Instant::now();
+        if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
+            if self.active_tx.is_some() {
+                return Err("already inside an active transaction".into());
+            }
+            let tx_id = self.conn.begin_tx().map_err(|e| e.to_string())?;
+            self.active_tx = Some(tx_id);
+            print_footer("BEGIN", t0, self.timing);
+            return Ok(());
+        }
+        if upper == "COMMIT" || upper == "COMMIT TRANSACTION" {
+            let Some(tx_id) = self.active_tx.take() else {
+                return Err("no active transaction".into());
+            };
+            self.conn.commit_tx(tx_id).map_err(|e| e.to_string())?;
+            print_footer("COMMIT", t0, self.timing);
+            return Ok(());
+        }
+        if upper == "ROLLBACK" || upper == "ROLLBACK TRANSACTION" {
+            let Some(tx_id) = self.active_tx.take() else {
+                return Err("no active transaction".into());
+            };
+            self.conn.rollback_tx(tx_id).map_err(|e| e.to_string())?;
+            print_footer("ROLLBACK", t0, self.timing);
+            return Ok(());
+        }
+
+        let res = if let Some(tx_id) = self.active_tx {
+            self.conn.query_tx(tx_id, trimmed)
+        } else {
+            self.conn.query(trimmed)
+        }
+        .map_err(|e| e.to_string())?;
+
+        if let Some(new_ns) = upper.strip_prefix("USE NAMESPACE ") {
+            let ns_token = trimmed[trimmed.len() - new_ns.len()..]
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !ns_token.is_empty() {
+                self.ns_name = ns_token.to_owned();
+            }
+        }
+        print_result(&res, t0, self.timing);
+        Ok(())
+    }
+
+    fn close(mut self) {
+        if let Some(tx_id) = self.active_tx.take() {
+            let _ = self.conn.rollback_tx(tx_id);
+        }
+        self.conn.close();
+        self.pool.close();
+    }
+}
+
+fn format_cell(v: &WireValue) -> String {
+    match v {
+        WireValue::Null => "NULL".into(),
+        WireValue::Bool(b) => b.to_string(),
+        WireValue::Int64(n) | WireValue::Timestamp(n) => n.to_string(),
+        WireValue::Float64(f) => f.to_string(),
+        WireValue::Text(s) => s.clone(),
+        WireValue::Bytes(b) => {
+            let mut out = String::with_capacity(2 + b.len() * 2);
+            out.push_str("\\x");
+            for byte in b {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out
+        }
+        WireValue::Uuid(u) => format_uuid_string(u),
+        WireValue::Ulid(u) => format_ulid_string(u),
+    }
+}
+
+fn print_footer(label: &str, t0: Instant, timing: bool) {
+    if timing {
+        println!("{label} ({:.2} ms)", t0.elapsed().as_secs_f64() * 1e3);
+    } else {
+        println!("{label}");
+    }
+}
+
+fn print_result(res: &QueryResult, t0: Instant, timing: bool) {
+    if res.columns.is_empty() {
+        let tag = if res.tag.is_empty() {
+            "OK"
+        } else {
+            res.tag.as_str()
+        };
+        let label = format!("{tag} (rows_affected={})", res.rows_affected);
+        print_footer(&label, t0, timing);
+        return;
+    }
+    let mut widths: Vec<usize> = res.columns.iter().map(|c| c.name.len()).collect();
+    let mut formatted: Vec<Vec<String>> = Vec::with_capacity(res.rows.len());
+    for row in &res.rows {
+        let mut frow = Vec::with_capacity(row.len());
+        for (i, cell) in row.iter().enumerate() {
+            let s = format_cell(cell);
+            if i < widths.len() && s.len() > widths[i] {
+                widths[i] = s.len();
+            }
+            frow.push(s);
+        }
+        formatted.push(frow);
+    }
+
+    let mut hdr = String::new();
+    let mut sep = String::new();
+    for (i, col) in res.columns.iter().enumerate() {
+        if i > 0 {
+            hdr.push_str(" | ");
+            sep.push_str("-+-");
+        }
+        let w = widths[i];
+        hdr.push_str(&format!("{:<w$}", col.name));
+        for _ in 0..w {
+            sep.push('-');
+        }
+    }
+    println!("{hdr}");
+    println!("{sep}");
+    for frow in &formatted {
+        let mut line = String::new();
+        for (i, val) in frow.iter().enumerate() {
+            if i > 0 {
+                line.push_str(" | ");
+            }
+            let w = widths[i];
+            line.push_str(&format!("{val:<w$}"));
+        }
+        println!("{line}");
+    }
+    let suffix = if formatted.len() == 1 { "row" } else { "rows" };
+    let label = format!("({} {suffix})", formatted.len());
+    print_footer(&label, t0, timing);
+}
+
+pub fn run_connect(args: &[String]) -> i32 {
+    let parsed = match parse_connect_args(args) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            println!("{}", connect_usage());
+            return 0;
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    };
+    let addr = parsed.cfg.addr.clone();
+    let mut sess = match Session::connect(parsed.cfg, parsed.prompt_password) {
+        Ok(s) => s,
+        Err(msg) => {
+            eprintln!("error: connect failed: {msg}");
+            return 1;
+        }
+    };
+
+    if let Some(cmd) = parsed.command {
+        let trimmed = cmd.trim();
+        let res = if trimmed.starts_with('\\') {
+            sess.exec_slash(trimmed).map(|_| ())
+        } else {
+            sess.exec_sql(trimmed)
+        };
+        sess.close();
+        if let Err(msg) = res {
+            eprintln!("error: {msg}");
+            return 1;
+        }
+        return 0;
+    }
+
+    let interactive = io::stdin().is_terminal();
+    if interactive {
+        println!(
+            "Connected to {addr} (ns={}, user={}, producer={})",
+            sess.ns_name,
+            sess.user,
+            sess.pool.producer_id()
+        );
+        println!(
+            "Type SQL ending with ';', or \\watch <table>, \\listen <ch>, \\notify <ch> <msg>, \\help, \\q"
+        );
+    }
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut sql_buf = String::new();
+    let mut line = String::new();
+    let mut exit_code = 0;
+
+    loop {
+        if interactive {
+            let tx_mark = if sess.active_tx.is_some() { "*" } else { "" };
+            if sql_buf.is_empty() {
+                print!("zenon[{}@{}]{tx_mark}> ", sess.user, sess.ns_name);
+            } else {
+                print!("zenon[{}@{}]{tx_mark}-> ", sess.user, sess.ns_name);
+            }
+            let _ = stdout.flush();
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                exit_code = 1;
+                break;
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if sql_buf.is_empty()
+            && (trimmed.starts_with('\\')
+                || trimmed.eq_ignore_ascii_case("exit")
+                || trimmed.eq_ignore_ascii_case("quit"))
+        {
+            match sess.exec_slash(trimmed) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    if !interactive {
+                        exit_code = 1;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !sql_buf.is_empty() {
+            sql_buf.push(' ');
+        }
+        sql_buf.push_str(trimmed);
+        let ready = trimmed.ends_with(';')
+            || trimmed.eq_ignore_ascii_case("BEGIN")
+            || trimmed.eq_ignore_ascii_case("COMMIT")
+            || trimmed.eq_ignore_ascii_case("ROLLBACK");
+        if !ready {
+            continue;
+        }
+        let stmt = std::mem::take(&mut sql_buf);
+        if let Err(msg) = sess.exec_sql(&stmt) {
+            eprintln!("error: {msg}");
+            if !interactive {
+                exit_code = 1;
+                break;
+            }
+        }
+    }
+
+    if !sql_buf.trim().is_empty()
+        && let Err(msg) = sess.exec_sql(&sql_buf)
+    {
+        eprintln!("error: {msg}");
+        if !interactive {
+            exit_code = 1;
+        }
+    }
+    sess.close();
+    exit_code
+}

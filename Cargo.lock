@@ -549,6 +549,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenon-client"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "zenon-core",
+ "zenon-identity",
+ "zenon-pool",
+ "zenon-stream",
+ "zenon-tls",
+ "zenon-transport",
+]
+
+[[package]]
 name = "zenon-config"
 version = "0.1.0"
 dependencies = [
@@ -569,10 +584,13 @@ dependencies = [
 name = "zenon-ctl"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde_json",
  "zenon-backup",
+ "zenon-client",
  "zenon-config",
  "zenon-core",
+ "zenon-server",
  "zenon-transport",
 ]
 

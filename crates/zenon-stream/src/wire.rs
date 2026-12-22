@@ -7,7 +7,7 @@ use crate::watch::{WatchDeliveryMode, WatchGranularity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireWatchOpen {
-    pub table_id: TableId,
+    pub table_name: String,
     pub mode: WatchDeliveryMode,
     pub granularity: WatchGranularity,
     pub resume_from_lsn: Option<u64>,
@@ -15,7 +15,6 @@ pub struct WireWatchOpen {
 
 impl WireWatchOpen {
     pub fn encode_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.table_id.0.to_le_bytes());
         let gran_byte = match self.granularity {
             WatchGranularity::Coalesced => 0u8,
             WatchGranularity::OrderedDelta => 1u8,
@@ -25,11 +24,14 @@ impl WireWatchOpen {
             WatchDeliveryMode::Broadcast => (0, &[]),
             WatchDeliveryMode::Group(g) => (1, g.as_bytes()),
         };
+        out.extend_from_slice(&(self.table_name.len() as u16).to_le_bytes());
         out.push(mode_byte);
         out.push(gran_byte);
         out.push(has_resume);
         out.push(group_bytes.len() as u8);
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&self.resume_from_lsn.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(self.table_name.as_bytes());
         out.extend_from_slice(group_bytes);
     }
 
@@ -39,9 +41,9 @@ impl WireWatchOpen {
                 "truncated WatchOpen payload".into(),
             ));
         }
-        let table_id = TableId(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
-        let mode_byte = buf[4];
-        let granularity = match buf[5] {
+        let tlen = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+        let mode_byte = buf[2];
+        let granularity = match buf[3] {
             0 => WatchGranularity::Coalesced,
             1 => WatchGranularity::OrderedDelta,
             other => {
@@ -50,18 +52,21 @@ impl WireWatchOpen {
                 )));
             }
         };
-        let has_resume = buf[6] != 0;
-        let glen = buf[7] as usize;
-        if buf.len() != 16 + glen {
+        let has_resume = buf[4] != 0;
+        let glen = buf[5] as usize;
+        if tlen == 0 || buf.len() != 16 + tlen + glen {
             return Err(ZenonError::WireProtocol("invalid WatchOpen length".into()));
         }
         let lsn_raw = u64::from_le_bytes([
             buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
         ]);
+        let table_name = std::str::from_utf8(&buf[16..16 + tlen])
+            .map_err(|_| ZenonError::WireProtocol("invalid utf8 watch table_name".into()))?
+            .to_owned();
         let mode = match mode_byte {
             0 => WatchDeliveryMode::Broadcast,
             1 => {
-                let s = std::str::from_utf8(&buf[16..16 + glen])
+                let s = std::str::from_utf8(&buf[16 + tlen..16 + tlen + glen])
                     .map_err(|_| ZenonError::WireProtocol("invalid utf8 watch group".into()))?;
                 WatchDeliveryMode::Group(ClientNodeId::new(s)?)
             }
@@ -72,7 +77,7 @@ impl WireWatchOpen {
             }
         };
         Ok(Self {
-            table_id,
+            table_name,
             mode,
             granularity,
             resume_from_lsn: has_resume.then_some(lsn_raw),

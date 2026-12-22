@@ -707,6 +707,22 @@ fn handle_single_frame(
                             return (close, false);
                         }
                     };
+                    let resolved_table_id = {
+                        let rsnap = ctx.read_snapshot.load();
+                        let Some(schema) = rsnap.table_by_name_in_ns(target_ns, &req.table_name)
+                        else {
+                            let close = send_error_resp(
+                                conn,
+                                target,
+                                *b"42P01",
+                                404,
+                                &format!("table not found: {}", req.table_name),
+                                bufs,
+                            );
+                            return (close, false);
+                        };
+                        schema.id
+                    };
                     let id_snap = ctx.identity.snapshot_guard();
                     let open_req = WatchOpenReq {
                         ns_id: target_ns,
@@ -716,10 +732,14 @@ fn handle_single_frame(
                             conn_id: conn.session_id,
                             stream_id: hdr.stream_id,
                         },
-                        table_id: req.table_id,
+                        table_id: resolved_table_id,
                         mode: req.mode,
                         granularity: req.granularity,
                         resume_from_lsn: req.resume_from_lsn,
+                    };
+                    let ack_target = WireHeader {
+                        tx_id: resolved_table_id.0 as u64,
+                        ..target
                     };
                     let close =
                         match ctx
@@ -727,13 +747,17 @@ fn handle_single_frame(
                             .watch_open(ctx.worker_id, handle, open_req, &id_snap)
                         {
                             Ok(WatchOpenStatus::Fresh) => {
-                                send_ok_ack(conn, target, 0, "WATCH OPEN", bufs)
+                                send_ok_ack(conn, ack_target, 0, "WATCH OPEN", bufs)
                             }
-                            Ok(WatchOpenStatus::Resumed { replayed }) => {
-                                send_ok_ack(conn, target, replayed as u64, "WATCH RESUMED", bufs)
-                            }
+                            Ok(WatchOpenStatus::Resumed { replayed }) => send_ok_ack(
+                                conn,
+                                ack_target,
+                                replayed as u64,
+                                "WATCH RESUMED",
+                                bufs,
+                            ),
                             Ok(WatchOpenStatus::ResumedWithGap { .. }) => {
-                                send_ok_ack(conn, target, 0, "WATCH GAP", bufs)
+                                send_ok_ack(conn, ack_target, 0, "WATCH GAP", bufs)
                             }
                             Err(e) => send_zenon_error(conn, target, &e, bufs),
                         };

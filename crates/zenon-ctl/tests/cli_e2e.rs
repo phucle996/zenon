@@ -230,3 +230,72 @@ fn zenonctl_oneshot_and_repl_attach() {
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zenonctl_connect_sql_and_stream() {
+    let dir = temp_dir("connect_sql");
+    let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    drop(sock);
+
+    let cfg = zenon_server::ServerConfig {
+        listen_addr: addr,
+        data_dir: dir.join("data"),
+        cores: 1,
+        auth: zenon_server::AuthMode::Identity {
+            root_password: "ctl_root_pw".into(),
+        },
+        ..zenon_server::ServerConfig::default()
+    };
+    let srv = zenon_server::ZenonServer::start(cfg).unwrap();
+
+    let uri = format!("zenon://root:ctl_root_pw@{addr}/default");
+    let oneshot = Command::new(zenonctl_bin())
+        .args([
+            "connect",
+            &uri,
+            "-c",
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT)",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        oneshot.status.success(),
+        "oneshot stderr: {}",
+        String::from_utf8_lossy(&oneshot.stderr)
+    );
+
+    let mut shell = Command::new(zenonctl_bin())
+        .args(["connect", &uri])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = shell.stdin.take().unwrap();
+        stdin
+            .write_all(
+                b"INSERT INTO items VALUES (1, 'alpha');\n\
+                  SELECT id, name FROM items;\n\
+                  BEGIN\n\
+                  \\notify jobs hello_ctl\n\
+                  COMMIT\n\
+                  \\q\n",
+            )
+            .unwrap();
+    }
+    let out = shell.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "shell stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("alpha"), "stdout: {stdout}");
+    assert!(stdout.contains("NOTIFY STAGED"), "stdout: {stdout}");
+    assert!(stdout.contains("COMMIT"), "stdout: {stdout}");
+
+    srv.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

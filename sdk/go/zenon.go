@@ -90,6 +90,7 @@ type Pool struct {
 	baseCfg    Config
 	producerID string
 	maxConns   int
+	sem        chan struct{}
 	idle       chan *wireConn
 
 	closed        atomic.Bool
@@ -144,6 +145,7 @@ func OpenContext(ctx context.Context, cfg Config) (*Pool, error) {
 		baseCfg:    cfg,
 		producerID: producerID,
 		maxConns:   maxConns,
+		sem:        make(chan struct{}, maxConns),
 		idle:       make(chan *wireConn, maxConns),
 		activeAddr: activeAddr,
 		nsID:       initial.nsID,
@@ -181,6 +183,19 @@ func (p *Pool) acquire(ctx context.Context) (*wireConn, error) {
 	if p == nil || p.closed.Load() {
 		return nil, errors.New("zenon: pool is closed")
 	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	select {
+	case p.sem <- struct{}{}:
+	case <-ctxDone:
+		return nil, ctx.Err()
+	}
+	if p.closed.Load() {
+		<-p.sem
+		return nil, errors.New("zenon: pool is closed")
+	}
 	topo := p.topologyEpoch.Load()
 	ident := p.identityEpoch.Load()
 	for {
@@ -195,9 +210,15 @@ func (p *Pool) acquire(ctx context.Context) (*wireConn, error) {
 		default:
 			cfg, _, _, err := p.snapshotCfg()
 			if err != nil {
+				<-p.sem
 				return nil, err
 			}
-			return dialWireConn(ctx, &cfg, p.producerID)
+			c, err := dialWireConn(ctx, &cfg, p.producerID)
+			if err != nil {
+				<-p.sem
+				return nil, err
+			}
+			return c, nil
 		}
 	}
 }
@@ -206,6 +227,7 @@ func (p *Pool) release(c *wireConn) {
 	if c == nil {
 		return
 	}
+	defer func() { <-p.sem }()
 	if p.closed.Load() || !c.healthy || c.closed || c.activeTxID != 0 {
 		c.close()
 		return
@@ -302,6 +324,11 @@ func (p *Pool) QueryContext(ctx context.Context, sql string, args ...any) (*Resu
 	res, err := c.query(ctx, 0, sql)
 	p.release(c)
 	return res, err
+}
+
+func (p *Pool) QueryRow(ctx context.Context, sql string, args ...any) Row {
+	res, err := p.QueryContext(ctx, sql, args...)
+	return Row{res: res, err: err}
 }
 
 func (p *Pool) Exec(sql string) (uint64, error) {
@@ -427,7 +454,7 @@ func (p *Pool) Watch(ctx context.Context, opts WatchOptions) (*WatchStream, erro
 	if err != nil {
 		return nil, err
 	}
-	ws, err := openWatchStream(ctx, conn, opts)
+	ws, err := openWatchStream(ctx, p, conn, opts)
 	if err != nil {
 		conn.close()
 		return nil, err
@@ -499,6 +526,11 @@ func (t *Tx) QueryContext(ctx context.Context, sql string, args ...any) (*Result
 		return t.QueryParamsContext(ctx, sql, args...)
 	}
 	return t.conn.query(ctx, t.txID, sql)
+}
+
+func (t *Tx) QueryRow(ctx context.Context, sql string, args ...any) Row {
+	res, err := t.QueryContext(ctx, sql, args...)
+	return Row{res: res, err: err}
 }
 
 func (t *Tx) Exec(sql string) (uint64, error) {
