@@ -157,7 +157,6 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     let mut native_payload_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
     let mut native_frame_copy_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
     let mut stream_push_scratch: Vec<StreamPushMsg> = Vec::with_capacity(32);
-    let mut ready_indices: Vec<usize> = Vec::with_capacity(64);
     let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(72);
     let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
     let mut last_hint_topo_epoch = topology_watch.current().epoch.0;
@@ -322,24 +321,16 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
 
         if native_poll_count > 0 {
             let native_count = native_active_handles.len().min(native_poll_count);
-            ready_indices.clear();
             for i in 0..native_count {
                 let handle = native_active_handles[i];
                 if native_slab.should_force_close(handle) {
                     native_to_close.push(handle);
                     continue;
                 }
-                if poll_fds[native_poll_start + i].revents != 0 {
-                    ready_indices.push(i);
-                }
-            }
-            for k in 0..ready_indices.len() {
-                if k + 1 < ready_indices.len() {
-                    native_slab.prefetch_conn_l1(native_active_handles[ready_indices[k + 1]]);
-                }
-                let i = ready_indices[k];
-                let handle = native_active_handles[i];
                 let revents = poll_fds[native_poll_start + i].revents;
+                if revents == 0 {
+                    continue;
+                }
                 let close_now = drive_native_connection(
                     handle,
                     revents,
