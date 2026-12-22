@@ -26,9 +26,9 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             echo "Usage: $0 [ctl|server|all] [--prefix <dir>] [--system] [--no-build]"
-            echo "  ctl     Build and install only zenonctl + zctl symlink (default)"
+            echo "  ctl     Build and install only zctl (default)"
             echo "  server  Build and install only zenond"
-            echo "  all     Build and install both zenond and zenonctl + zctl"
+            echo "  all     Build and install both zenond and zctl"
             exit 0
             ;;
         *)
@@ -56,9 +56,8 @@ if [[ "${TARGET}" == "server" || "${TARGET}" == "all" ]]; then
     INSTALLED+=("${PREFIX}/zenond")
 fi
 if [[ "${TARGET}" == "ctl" || "${TARGET}" == "all" ]]; then
-    install -m 0755 "${ROOT_DIR}/target/release/zenonctl" "${PREFIX}/zenonctl"
-    ln -sfn "${PREFIX}/zenonctl" "${PREFIX}/zctl"
-    INSTALLED+=("${PREFIX}/zenonctl" "${PREFIX}/zctl -> zenonctl")
+    install -m 0755 "${ROOT_DIR}/target/release/zenonctl" "${PREFIX}/zctl"
+    INSTALLED+=("${PREFIX}/zctl")
 fi
 
 echo "Installed (${TARGET}): ${INSTALLED[*]}"
