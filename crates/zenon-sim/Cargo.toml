@@ -10,6 +10,7 @@ zenon-wal = { workspace = true }
 zenon-topology = { workspace = true }
 zenon-tls = { workspace = true }
 zenon-identity = { workspace = true }
+zenon-stream = { workspace = true }
 zenon-transport = { workspace = true }
 
 [dev-dependencies]

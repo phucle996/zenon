@@ -68,6 +68,7 @@ pub unsafe extern "C" fn zenon_pool_connect(
             ns_name,
             user,
             password,
+            producer_id: None,
             tls_ca_pem,
             tls_cert_pem,
             tls_key_pem,

@@ -1,0 +1,10 @@
+[package]
+name = "zenon-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+zenon-identity = { workspace = true }

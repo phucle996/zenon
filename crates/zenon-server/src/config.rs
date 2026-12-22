@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zenon_config::{ObservabilityConfig, ZenonConfig};
+use zenon_config::{ObservabilityConfig, StreamConfig, ZenonConfig};
 use zenon_core::{BootstrapHardwareProfile, Result, ZenonError};
 use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 use zenon_tls::{ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths};
@@ -62,6 +62,7 @@ pub struct ServerConfig {
     pub max_staleness_ms: u64,
     pub raft_config: RaftConfig,
     pub observability: ObservabilityConfig,
+    pub stream: StreamConfig,
 }
 
 impl Default for ServerConfig {
@@ -90,6 +91,7 @@ impl Default for ServerConfig {
             max_staleness_ms: DEFAULT_MAX_STALENESS_MS,
             raft_config: RaftConfig::default(),
             observability: ObservabilityConfig::default(),
+            stream: StreamConfig::default(),
         }
     }
 }
@@ -283,6 +285,7 @@ impl ServerConfig {
             max_staleness_ms: cfg.topology.max_staleness_ms,
             raft_config: RaftConfig::default(),
             observability: cfg.observability.clone(),
+            stream: cfg.stream.clone(),
         })
     }
 }

@@ -271,6 +271,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                 handle,
                 ns_id,
                 mut conn_tx,
+                producer: _,
                 sql,
                 params,
                 meta,

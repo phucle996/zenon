@@ -17,6 +17,7 @@ use zenon_identity::{ActorContext, IdentityEngine};
 use zenon_planner::Statement;
 use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
+use zenon_stream::ClientNodeId;
 use zenon_topology::NodeId;
 use zenon_wal::TxDurabilityBits;
 use zenon_worker::ExecResult;
@@ -150,6 +151,7 @@ pub(crate) enum WriteReq {
         handle: ConnHandle,
         ns_id: NamespaceId,
         conn_tx: Option<TxId>,
+        producer: ClientNodeId,
         sql: String,
         params: Vec<Value>,
         meta: ReplyMeta,

@@ -6,8 +6,8 @@ pub use lkg::{
     LKG_MAGIC, LKG_VERSION, decode_lkg, encode_lkg, load_lkg, load_with_lkg_fallback, save_lkg,
 };
 pub use schema::{
-    IdentityConfig, NodeConfig, ObservabilityConfig, PeerConfigEntry, StorageConfig, TlsConfig,
-    TopologyConfig, TransportConfig, WalFileConfig, ZenonConfig,
+    IdentityConfig, NodeConfig, ObservabilityConfig, PeerConfigEntry, StorageConfig, StreamConfig,
+    StreamSinkConfig, TlsConfig, TopologyConfig, TransportConfig, WalFileConfig, ZenonConfig,
 };
 
 #[cfg(test)]

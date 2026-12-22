@@ -1,5 +1,9 @@
-use zenon_core::{NamespaceId, SpscRing};
+use zenon_core::{CoreClock, Lsn, NamespaceId, SpscRing, TxId};
 use zenon_identity::SessionIdentityCache;
+use zenon_stream::{
+    ConnStreamTarget, ListenOpenReq, StageNotifyReq, WatchOpenReq, WatchOpenStatus, WireListenOpen,
+    WireNotifySend, WireWatchAck, WireWatchOpen,
+};
 use zenon_transport::{
     NativeFlags, NativeFrameHeader, NativeOp, ZNW1_HEADER_SIZE, ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES,
     ZNW1_MAX_PAYLOAD, decode_znw1_frame,
@@ -8,6 +12,7 @@ use zenon_worker::IsolatedWorkerArena;
 
 use crate::engine::wal_writer::{ReplyMeta, WriteReply, WriteReq};
 use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
+use crate::stream_hub::{StreamHub, StreamPushMsg, session_key_for_conn};
 
 use super::auth::{
     handle_auth_password, handle_auth_scram_continue, handle_auth_scram_start, handle_hello,
@@ -15,6 +20,7 @@ use super::auth::{
 use super::dispatch::{AuthedRequest, dispatch_native_sql, handle_exec_prepared, handle_prepare};
 use super::wire::{
     FrameBufs, WireHeader, send_error_resp, send_exec_result, send_ok_ack, send_zenon_error,
+    send_znw1_frame,
 };
 use super::{
     ActiveNativeTx, NativeConn, NativeConnIo, NativeConnSlab, TlsHandshakeStep,
@@ -28,16 +34,50 @@ struct FrameDispatch<'a> {
     in_batch: bool,
 }
 
+pub(in crate::ingress) fn deliver_stream_push(
+    push: StreamPushMsg,
+    native_slab: &mut NativeConnSlab,
+    frame_slot: &mut [u8],
+) -> bool {
+    let Some(conn) = native_slab.get_mut(push.handle) else {
+        return false;
+    };
+    let flags = push.flags | conn.crc_flag();
+    let hdr = NativeFrameHeader {
+        magic: ZNW1_MAGIC,
+        stream_id: push.stream_id,
+        ns_id: push.ns_id,
+        op: push.op as u8,
+        flags,
+        bucket_id: push.bucket_id,
+        tx_id: 0,
+        payload_len: push.payload.len() as u32,
+        crc32c: 0,
+    };
+    if send_znw1_frame(conn, &hdr, &push.payload, frame_slot) {
+        conn.closing = true;
+        return true;
+    }
+    if flush_native_conn(conn).is_err() {
+        conn.closing = true;
+        return true;
+    }
+    false
+}
+
 pub(in crate::ingress) fn close_native_connection(
     handle: ConnHandle,
     native_slab: &mut NativeConnSlab,
     to_writer: &SpscRing<WriteReq>,
+    stream_hub: &StreamHub,
 ) -> bool {
     let Some(mut conn) = native_slab.take_release(handle) else {
         return false;
     };
+    stream_hub.detach_connection(conn.session_id, CoreClock::now_ns());
     let mut sent_abort = false;
     for (_, active_tx) in conn.active_txs.drain() {
+        stream_hub.notify_rollback_tx(active_tx.engine_tx_id);
         push_to_writer_ring(
             to_writer,
             WriteReq::AbortTx {
@@ -197,18 +237,32 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                 }
             },
             Some(NativeOp::CommitTx) => {
-                conn.active_txs.remove(&req_tx_id);
+                let removed = conn.active_txs.remove(&req_tx_id);
                 match reply.result {
                     Ok(_) => {
+                        if let Some(active) = removed {
+                            let id_snap = ctx.identity.snapshot_guard();
+                            ctx.stream_hub.notify_commit_tx(
+                                active.engine_tx_id,
+                                Lsn(0),
+                                CoreClock::now_ns(),
+                                &id_snap,
+                            );
+                        }
                         close_now = send_ok_ack(conn, req_target, 0, "COMMIT", &mut bufs);
                     }
                     Err(e) => {
+                        if let Some(active) = removed {
+                            ctx.stream_hub.notify_rollback_tx(active.engine_tx_id);
+                        }
                         close_now = send_zenon_error(conn, req_target, &e, &mut bufs);
                     }
                 }
             }
             Some(NativeOp::RollbackTx) => {
-                conn.active_txs.remove(&req_tx_id);
+                if let Some(active) = conn.active_txs.remove(&req_tx_id) {
+                    ctx.stream_hub.notify_rollback_tx(active.engine_tx_id);
+                }
                 match reply.result {
                     Ok(_) => {
                         close_now = send_ok_ack(conn, req_target, 0, "ROLLBACK", &mut bufs);
@@ -502,7 +556,13 @@ fn handle_single_frame(
         | NativeOp::ExecPrepared
         | NativeOp::BeginTx
         | NativeOp::CommitTx
-        | NativeOp::RollbackTx => {
+        | NativeOp::RollbackTx
+        | NativeOp::WatchOpen
+        | NativeOp::WatchAck
+        | NativeOp::WatchClose
+        | NativeOp::ListenOpen
+        | NativeOp::NotifySend
+        | NativeOp::ListenClose => {
             let (target_ns, req_identity) = match validate_authed_request(conn, hdr, bufs, ctx) {
                 Ok(pair) => pair,
                 Err(close) => return (close, false),
@@ -542,6 +602,7 @@ fn handle_single_frame(
                             handle,
                             ns_id: target_ns,
                             conn_tx: None,
+                            producer: conn.producer_id,
                             sql: String::from("BEGIN"),
                             params: Vec::new(),
                             meta: ReplyMeta {
@@ -576,6 +637,7 @@ fn handle_single_frame(
                             handle,
                             ns_id: active.ns_id,
                             conn_tx: Some(active.engine_tx_id),
+                            producer: conn.producer_id,
                             sql: String::from("COMMIT"),
                             params: Vec::new(),
                             meta: ReplyMeta {
@@ -610,6 +672,7 @@ fn handle_single_frame(
                             handle,
                             ns_id: active.ns_id,
                             conn_tx: Some(active.engine_tx_id),
+                            producer: conn.producer_id,
                             sql: String::from("ROLLBACK"),
                             params: Vec::new(),
                             meta: ReplyMeta {
@@ -625,10 +688,191 @@ fn handle_single_frame(
                     ctx.pushed_to_writer = true;
                     (false, true)
                 }
+                NativeOp::WatchOpen => {
+                    if !ctx.stream_hub.is_enabled() {
+                        let close = send_error_resp(
+                            conn,
+                            target,
+                            *b"0A000",
+                            400,
+                            "streaming disabled in configuration",
+                            bufs,
+                        );
+                        return (close, false);
+                    }
+                    let req = match WireWatchOpen::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    let id_snap = ctx.identity.snapshot_guard();
+                    let open_req = WatchOpenReq {
+                        ns_id: target_ns,
+                        user_id: req_identity.user_id,
+                        client_node: conn.producer_id,
+                        target: ConnStreamTarget {
+                            conn_id: conn.session_id,
+                            stream_id: hdr.stream_id,
+                        },
+                        table_id: req.table_id,
+                        mode: req.mode,
+                        granularity: req.granularity,
+                        resume_from_lsn: req.resume_from_lsn,
+                    };
+                    let close =
+                        match ctx
+                            .stream_hub
+                            .watch_open(ctx.worker_id, handle, open_req, &id_snap)
+                        {
+                            Ok(WatchOpenStatus::Fresh) => {
+                                send_ok_ack(conn, target, 0, "WATCH OPEN", bufs)
+                            }
+                            Ok(WatchOpenStatus::Resumed { replayed }) => {
+                                send_ok_ack(conn, target, replayed as u64, "WATCH RESUMED", bufs)
+                            }
+                            Ok(WatchOpenStatus::ResumedWithGap { .. }) => {
+                                send_ok_ack(conn, target, 0, "WATCH GAP", bufs)
+                            }
+                            Err(e) => send_zenon_error(conn, target, &e, bufs),
+                        };
+                    (close, false)
+                }
+                NativeOp::WatchAck => {
+                    let ack = match WireWatchAck::decode(payload) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    let sess =
+                        session_key_for_conn(target_ns, req_identity.user_id, conn.producer_id);
+                    let ok = ctx
+                        .stream_hub
+                        .watch_ack(sess, ack.table_id, ack.mode, ack.lsn);
+                    let close = send_ok_ack(conn, target, u64::from(ok), "WATCH ACK", bufs);
+                    (close, false)
+                }
+                NativeOp::WatchClose => {
+                    let closed = ctx.stream_hub.watch_close(ConnStreamTarget {
+                        conn_id: conn.session_id,
+                        stream_id: hdr.stream_id,
+                    });
+                    let close = send_ok_ack(conn, target, closed as u64, "WATCH CLOSE", bufs);
+                    (close, false)
+                }
+                NativeOp::ListenOpen => {
+                    let req = match WireListenOpen::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    let id_snap = ctx.identity.snapshot_guard();
+                    let open_req = ListenOpenReq {
+                        ns_id: target_ns,
+                        user_id: req_identity.user_id,
+                        client_node: conn.producer_id,
+                        target: ConnStreamTarget {
+                            conn_id: conn.session_id,
+                            stream_id: hdr.stream_id,
+                        },
+                        channel: &req.channel,
+                        mode: req.mode,
+                    };
+                    let close =
+                        match ctx
+                            .stream_hub
+                            .listen_open(ctx.worker_id, handle, open_req, &id_snap)
+                        {
+                            Ok(ch_hash) => send_ok_ack(conn, target, ch_hash, "LISTEN OPEN", bufs),
+                            Err(e) => send_zenon_error(conn, target, &e, bufs),
+                        };
+                    (close, false)
+                }
+                NativeOp::NotifySend => {
+                    let req = match WireNotifySend::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    let id_snap = ctx.identity.snapshot_guard();
+                    let close = if hdr.tx_id != 0 {
+                        let Some(active) = conn.active_txs.get(&hdr.tx_id) else {
+                            let close = send_error_resp(
+                                conn,
+                                target,
+                                *b"25P01",
+                                400,
+                                "no active transaction for tx_id",
+                                bufs,
+                            );
+                            return (close, false);
+                        };
+                        if active.ns_id != target_ns {
+                            let close = send_error_resp(
+                                conn,
+                                target,
+                                *b"0A000",
+                                400,
+                                "cannot notify across namespaces in transaction",
+                                bufs,
+                            );
+                            return (close, false);
+                        }
+                        match ctx.stream_hub.notify_stage_tx(
+                            StageNotifyReq {
+                                tx_id: active.engine_tx_id,
+                                ns_id: target_ns,
+                                user_id: req_identity.user_id,
+                                producer: conn.producer_id,
+                                channel: &req.channel,
+                                payload: &req.payload,
+                            },
+                            &id_snap,
+                        ) {
+                            Ok(()) => send_ok_ack(conn, target, 0, "NOTIFY STAGED", bufs),
+                            Err(e) => send_zenon_error(conn, target, &e, bufs),
+                        }
+                    } else {
+                        let synth_tx = TxId(conn.session_id ^ ((hdr.stream_id as u64) << 32) | 1);
+                        match ctx.stream_hub.notify_send_autocommit(
+                            StageNotifyReq {
+                                tx_id: synth_tx,
+                                ns_id: target_ns,
+                                user_id: req_identity.user_id,
+                                producer: conn.producer_id,
+                                channel: &req.channel,
+                                payload: &req.payload,
+                            },
+                            Lsn(0),
+                            CoreClock::now_ns(),
+                            &id_snap,
+                        ) {
+                            Ok(n) => send_ok_ack(conn, target, n as u64, "NOTIFY", bufs),
+                            Err(e) => send_zenon_error(conn, target, &e, bufs),
+                        }
+                    };
+                    (close, false)
+                }
+                NativeOp::ListenClose => {
+                    let close = send_ok_ack(conn, target, 0, "LISTEN CLOSE", bufs);
+                    (close, false)
+                }
                 _ => (false, false),
             }
         }
-        NativeOp::ChunkData | NativeOp::TopologyHint | NativeOp::OkAck | NativeOp::ErrorResp => {
+        NativeOp::ChunkData
+        | NativeOp::TopologyHint
+        | NativeOp::OkAck
+        | NativeOp::ErrorResp
+        | NativeOp::WatchEvent
+        | NativeOp::NotifyPush => {
             let close = send_error_resp(
                 conn,
                 target,

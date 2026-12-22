@@ -15,14 +15,17 @@ use zenon_core::{
     AlignedBuf, CoreClock, LogisticsLaneInbox, LogisticsTask, Result, SECTOR_SIZE, ZenonError,
     align_up, configure_logistics_thread,
 };
+use zenon_identity::IdentityEngine;
 use zenon_observability::LogConsumer;
 use zenon_pool::ZenonPoolManager;
+use zenon_stream::CommitTapConsumer;
 use zenon_tls::TlsEngine;
 use zenon_transport::{read_ctl_frame, write_ctl_frame};
 
 use crate::control::uds::{UdsCtlServer, handle_uds_ctl_op};
 use crate::engine::wal_writer::{EngineCmd, WriterWake};
 use crate::server::{EventFd, MAX_LOGISTICS_POLLFDS, MAX_UDS_CTL_CONNS, POLL_TIMEOUT_MS};
+use crate::stream_hub::StreamHub;
 use crate::topology_runtime::NativeForwardConn;
 
 const PRECONVERT_CHUNK_BYTES: usize = 512 * 1024;
@@ -46,6 +49,9 @@ pub(crate) struct LogisticsLaneArgs {
     pub(crate) data_dir: PathBuf,
     pub(crate) uds_ctl: Option<UdsCtlServer>,
     pub(crate) log_consumer: LogConsumer,
+    pub(crate) identity: Arc<IdentityEngine>,
+    pub(crate) stream_hub: Arc<StreamHub>,
+    pub(crate) commit_tap_rx: Option<CommitTapConsumer>,
 }
 
 pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
@@ -68,6 +74,9 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
         data_dir,
         mut uds_ctl,
         mut log_consumer,
+        identity,
+        stream_hub,
+        commit_tap_rx,
     } = args;
     let binding = inbox.binding;
     let _ = configure_logistics_thread(binding.logistics_core);
@@ -98,6 +107,10 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
             w_inbox.drain_into(&mut tasks, 64);
         }
         let _ = log_consumer.drain_to_stdio(64);
+        if let Some(tap_rx) = commit_tap_rx.as_ref() {
+            let id_snap = identity.snapshot_guard();
+            stream_hub.drain_commit_tap_and_tick(tap_rx, &id_snap, CoreClock::now_ns());
+        }
 
         let mut stop = false;
         for task in tasks.drain(..) {

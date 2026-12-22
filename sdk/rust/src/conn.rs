@@ -404,11 +404,16 @@ impl ZenonConn {
     }
 
     fn handshake(&mut self, cfg: &ClientConfig) -> Result<()> {
+        let producer_id = cfg
+            .producer_id
+            .clone()
+            .unwrap_or_else(|| crate::config::generate_producer_id("zconn"));
         let hello = HelloReq {
             client_version: CLIENT_VERSION,
             capabilities: CLIENT_CAPABILITIES,
             user: cfg.user.clone(),
             ns_name: cfg.ns_name.clone(),
+            producer_id,
         };
         self.payload_scratch.clear();
         hello.encode(&mut self.payload_scratch)?;

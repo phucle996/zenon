@@ -190,6 +190,50 @@ impl Default for ObservabilityConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSinkConfig {
+    pub name: String,
+    pub kind: String,
+    pub ns_id: u32,
+    pub endpoint: String,
+    pub topic: String,
+    pub outbound_only: bool,
+}
+
+impl Default for StreamSinkConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: String::from("kafka"),
+            ns_id: 0,
+            endpoint: String::new(),
+            topic: String::new(),
+            outbound_only: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamConfig {
+    pub enabled: bool,
+    pub replay_max_events_per_ns: usize,
+    pub resume_ttl_ms: u64,
+    pub coalesce_interval_ms: u64,
+    pub sinks: Vec<StreamSinkConfig>,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            replay_max_events_per_ns: 4096,
+            resume_ttl_ms: 30_000,
+            coalesce_interval_ms: 5,
+            sinks: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZenonConfig {
     pub node: NodeConfig,
@@ -201,6 +245,8 @@ pub struct ZenonConfig {
     pub tls: TlsConfig,
     #[serde(default)]
     pub observability: ObservabilityConfig,
+    #[serde(default)]
+    pub stream: StreamConfig,
 }
 
 fn entry_err(entry: &TomlEntry, msg: impl AsRef<str>) -> ZenonError {
@@ -459,6 +505,28 @@ impl ZenonConfig {
                         }
                     }
                 }
+                "stream" => {
+                    for entry in &table.entries {
+                        match entry.key.as_str() {
+                            "enabled" => cfg.stream.enabled = expect_bool(entry)?,
+                            "replay_max_events_per_ns" => {
+                                cfg.stream.replay_max_events_per_ns = expect_usize(entry)?;
+                            }
+                            "resume_ttl_ms" => {
+                                cfg.stream.resume_ttl_ms = expect_u64(entry)?;
+                            }
+                            "coalesce_interval_ms" => {
+                                cfg.stream.coalesce_interval_ms = expect_u64(entry)?;
+                            }
+                            unknown => {
+                                return Err(ZenonError::InvalidArg(format!(
+                                    "zenon.toml:{}: unknown key '{}' in [stream]",
+                                    entry.line, unknown
+                                )));
+                            }
+                        }
+                    }
+                }
                 unknown => {
                     return Err(ZenonError::InvalidArg(format!(
                         "zenon.toml:{}: unknown section '[{}]'",
@@ -469,31 +537,55 @@ impl ZenonConfig {
         }
 
         for table in &doc.array_tables {
-            if table.name != "topology.peers" {
-                return Err(ZenonError::InvalidArg(format!(
-                    "zenon.toml:{}: unknown array table '[[{}]]'",
-                    table.line, table.name
-                )));
-            }
-            let mut peer = PeerConfigEntry::default();
-            for entry in &table.entries {
-                match entry.key.as_str() {
-                    "id" => peer.id = expect_u32(entry)?,
-                    "peer_addr" => peer.peer_addr = expect_str(entry)?,
-                    "client_addr" => peer.client_addr = expect_str(entry)?,
-                    "role" => peer.role = expect_str(entry)?,
-                    "region" => peer.region = expect_str(entry)?,
-                    "zone" => peer.zone = expect_str(entry)?,
-                    "rack" => peer.rack = expect_str(entry)?,
-                    unknown => {
-                        return Err(ZenonError::InvalidArg(format!(
-                            "zenon.toml:{}: unknown key '{}' in [[topology.peers]]",
-                            entry.line, unknown
-                        )));
+            match table.name.as_str() {
+                "topology.peers" => {
+                    let mut peer = PeerConfigEntry::default();
+                    for entry in &table.entries {
+                        match entry.key.as_str() {
+                            "id" => peer.id = expect_u32(entry)?,
+                            "peer_addr" => peer.peer_addr = expect_str(entry)?,
+                            "client_addr" => peer.client_addr = expect_str(entry)?,
+                            "role" => peer.role = expect_str(entry)?,
+                            "region" => peer.region = expect_str(entry)?,
+                            "zone" => peer.zone = expect_str(entry)?,
+                            "rack" => peer.rack = expect_str(entry)?,
+                            unknown => {
+                                return Err(ZenonError::InvalidArg(format!(
+                                    "zenon.toml:{}: unknown key '{}' in [[topology.peers]]",
+                                    entry.line, unknown
+                                )));
+                            }
+                        }
                     }
+                    cfg.topology.peers.push(peer);
+                }
+                "stream.sinks" => {
+                    let mut sink = StreamSinkConfig::default();
+                    for entry in &table.entries {
+                        match entry.key.as_str() {
+                            "name" => sink.name = expect_str(entry)?,
+                            "kind" => sink.kind = expect_str(entry)?,
+                            "ns_id" => sink.ns_id = expect_u32(entry)?,
+                            "endpoint" => sink.endpoint = expect_str(entry)?,
+                            "topic" => sink.topic = expect_str(entry)?,
+                            "outbound_only" => sink.outbound_only = expect_bool(entry)?,
+                            unknown => {
+                                return Err(ZenonError::InvalidArg(format!(
+                                    "zenon.toml:{}: unknown key '{}' in [[stream.sinks]]",
+                                    entry.line, unknown
+                                )));
+                            }
+                        }
+                    }
+                    cfg.stream.sinks.push(sink);
+                }
+                other => {
+                    return Err(ZenonError::InvalidArg(format!(
+                        "zenon.toml:{}: unknown array table '[[{}]]'",
+                        table.line, other
+                    )));
                 }
             }
-            cfg.topology.peers.push(peer);
         }
 
         Ok(cfg)
@@ -702,6 +794,41 @@ impl ZenonConfig {
                 "observability.metrics_listen",
                 &self.observability.metrics_listen,
             )?;
+        }
+
+        if self.stream.replay_max_events_per_ns < 1 {
+            return Err(ZenonError::InvalidArg(
+                "stream.replay_max_events_per_ns must be >= 1".into(),
+            ));
+        }
+        if self.stream.resume_ttl_ms < 1 {
+            return Err(ZenonError::InvalidArg(
+                "stream.resume_ttl_ms must be >= 1".into(),
+            ));
+        }
+        for (idx, sink) in self.stream.sinks.iter().enumerate() {
+            if sink.name.is_empty() {
+                return Err(ZenonError::InvalidArg(format!(
+                    "stream.sinks[{idx}].name must not be empty"
+                )));
+            }
+            if !matches!(sink.kind.as_str(), "kafka" | "nats" | "webhook") {
+                return Err(ZenonError::InvalidArg(format!(
+                    "invalid stream.sinks[{idx}].kind '{}' (expected kafka|nats|webhook)",
+                    sink.kind
+                )));
+            }
+            validate_socket_addr(&format!("stream.sinks[{idx}].endpoint"), &sink.endpoint)?;
+            if sink.topic.is_empty() {
+                return Err(ZenonError::InvalidArg(format!(
+                    "stream.sinks[{idx}].topic must not be empty"
+                )));
+            }
+            if !sink.outbound_only {
+                return Err(ZenonError::InvalidArg(format!(
+                    "stream.sinks[{idx}].outbound_only must be true (inbound sink packets are forbidden)"
+                )));
+            }
         }
 
         Ok(())

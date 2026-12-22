@@ -639,6 +639,7 @@ dependencies = [
  "zenon-planner",
  "zenon-pool",
  "zenon-storage",
+ "zenon-stream",
  "zenon-tls",
  "zenon-topology",
  "zenon-transport",
@@ -660,6 +661,7 @@ dependencies = [
  "zenon-pool",
  "zenon-server",
  "zenon-storage",
+ "zenon-stream",
  "zenon-tls",
  "zenon-topology",
  "zenon-transport",
@@ -679,6 +681,14 @@ dependencies = [
  "zenon-core",
  "zenon-sim",
  "zenon-wal",
+]
+
+[[package]]
+name = "zenon-stream"
+version = "0.1.0"
+dependencies = [
+ "zenon-core",
+ "zenon-identity",
 ]
 
 [[package]]

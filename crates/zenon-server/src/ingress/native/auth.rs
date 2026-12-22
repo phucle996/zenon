@@ -3,6 +3,7 @@ use zenon_identity::{
     SCRAM_MECHANISM, ScramCredentials, ScramServer, SessionIdentityCache, UserId,
     verify_password_direct,
 };
+use zenon_stream::ClientNodeId;
 use zenon_tls::ClientAuthMode;
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
@@ -58,6 +59,22 @@ pub(super) fn handle_hello(
     } else {
         Some(req.ns_name.trim().to_owned())
     };
+    if !req.producer_id.trim().is_empty() {
+        match ClientNodeId::new(req.producer_id.trim()) {
+            Ok(pid) => conn.producer_id = pid,
+            Err(e) => {
+                conn.closing = true;
+                return send_error_resp(
+                    conn,
+                    req_target,
+                    *b"08P01",
+                    400,
+                    &e.to_string(),
+                    &mut bufs,
+                );
+            }
+        }
+    }
     conn.hello_done = true;
 
     let rsnap = ctx.read_snapshot.load();

@@ -103,6 +103,9 @@ impl PermMask {
     pub const READ_REPLICA: Self = Self(1 << 9);
     pub const ANALYZE: Self = Self(1 << 10);
     pub const PERF: Self = Self(1 << 11);
+    pub const WATCH: Self = Self(1 << 12);
+    pub const LISTEN: Self = Self(1 << 13);
+    pub const NOTIFY: Self = Self(1 << 14);
 
     pub const CREATE_TABLE: Self = Self(1 << 16);
     pub const DROP_TABLE: Self = Self(1 << 17);
@@ -143,7 +146,7 @@ impl PermMask {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        const TABLE: [(&str, PermMask); 39] = [
+        const TABLE: [(&str, PermMask); 42] = [
             ("NONE", PermMask::NONE),
             ("ALL", PermMask::ALL),
             ("SELECT", PermMask::SELECT),
@@ -158,6 +161,9 @@ impl PermMask {
             ("READ_REPLICA", PermMask::READ_REPLICA),
             ("ANALYZE", PermMask::ANALYZE),
             ("PERF", PermMask::PERF),
+            ("WATCH", PermMask::WATCH),
+            ("LISTEN", PermMask::LISTEN),
+            ("NOTIFY", PermMask::NOTIFY),
             ("CREATE_TABLE", PermMask::CREATE_TABLE),
             ("DROP_TABLE", PermMask::DROP_TABLE),
             ("ALTER_TABLE", PermMask::ALTER_TABLE),

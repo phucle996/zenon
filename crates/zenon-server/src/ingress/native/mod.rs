@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Result, TxId, ZenonError};
 use zenon_identity::{ScramServer, SessionIdentityCache, UserId};
+use zenon_stream::ClientNodeId;
 use zenon_tls::{
     ClientAuthMode, KtlsUpgrade, TlsHandshakeLimiter, TlsSessionMeta, TlsStream,
     parse_peer_cert_der, try_upgrade_server_to_ktls,
@@ -25,10 +26,12 @@ use zenon_worker::CHUNK_SLOT_BYTES;
 use crate::config::ServerConfig;
 use crate::ingress::{ConnHandle, WorkerCtx, write_fd_nonblocking};
 use crate::server::DEFAULT_TENANT_ID;
+use crate::stream_hub::fallback_producer_id;
 use crate::topology_runtime::DATA_TABLET_ID;
 
 pub(in crate::ingress) use session::{
-    close_native_connection, drive_native_connection, handle_native_writer_reply,
+    close_native_connection, deliver_stream_push, drive_native_connection,
+    handle_native_writer_reply,
 };
 
 const ZNW1_SERVER_VERSION: u16 = 1;
@@ -88,7 +91,8 @@ pub(in crate::ingress) struct NativeConn {
     tls_meta: TlsSessionMeta,
     tls_cert_user: Option<String>,
     generation: u32,
-    session_id: u64,
+    pub(in crate::ingress) session_id: u64,
+    pub(in crate::ingress) producer_id: ClientNodeId,
     peer_ip: IpAddr,
     ns_id: NamespaceId,
     hello_user: String,
@@ -192,6 +196,7 @@ impl NativeConnSlab {
             tls_cert_user: None,
             generation,
             session_id,
+            producer_id: fallback_producer_id(session_id),
             peer_ip,
             ns_id: NamespaceId(DEFAULT_TENANT_ID),
             hello_user: String::new(),

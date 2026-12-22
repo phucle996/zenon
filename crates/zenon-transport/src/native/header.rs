@@ -29,6 +29,14 @@ pub enum NativeOp {
     Close = 16,
     OkAck = 17,
     ErrorResp = 18,
+    WatchOpen = 19,
+    WatchEvent = 20,
+    WatchAck = 21,
+    WatchClose = 22,
+    ListenOpen = 23,
+    NotifySend = 24,
+    NotifyPush = 25,
+    ListenClose = 26,
 }
 
 impl NativeOp {
@@ -53,6 +61,14 @@ impl NativeOp {
             16 => Some(Self::Close),
             17 => Some(Self::OkAck),
             18 => Some(Self::ErrorResp),
+            19 => Some(Self::WatchOpen),
+            20 => Some(Self::WatchEvent),
+            21 => Some(Self::WatchAck),
+            22 => Some(Self::WatchClose),
+            23 => Some(Self::ListenOpen),
+            24 => Some(Self::NotifySend),
+            25 => Some(Self::NotifyPush),
+            26 => Some(Self::ListenClose),
             _ => None,
         }
     }
@@ -66,6 +82,9 @@ impl NativeFlags {
     pub const COLUMNAR: u8 = 1 << 2;
     pub const CRC32C: u8 = 1 << 3;
     pub const READ_ONLY: u8 = 1 << 4;
+    pub const PUSH: u8 = 1 << 5;
+    pub const COALESCED: u8 = 1 << 6;
+    pub const GAP: u8 = 1 << 7;
 }
 
 // QUIRK: `tx_id` precedes `payload_len` so `#[repr(C)]` has natural 8-byte alignment at offset 16 with zero padding and exact 32-byte size.

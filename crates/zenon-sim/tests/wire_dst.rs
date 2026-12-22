@@ -94,6 +94,7 @@ fn znw1_codec_fuzz_300() {
         capabilities: 0x0F,
         user: "alice".into(),
         ns_name: "tenant_alpha".into(),
+        producer_id: "dst-node-1".into(),
     };
     let mut hello_req_bytes = Vec::new();
     hello_req.encode(&mut hello_req_bytes).unwrap();
