@@ -165,7 +165,7 @@ pub(in crate::planner) fn contains_agg_ast(expr: &Expr) -> bool {
     }
 }
 
-pub(in crate::planner) fn col_indices_used(expr: &BoundExpr, out: &mut Vec<u16>) {
+pub(crate) fn col_indices_used(expr: &BoundExpr, out: &mut Vec<u16>) {
     match expr {
         BoundExpr::Col { idx, .. } => out.push(*idx),
         BoundExpr::Literal(_)

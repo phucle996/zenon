@@ -2,13 +2,15 @@ use std::fmt::Write as _;
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use zenon_core::Result;
 use zenon_core::vocab::keyword_str;
+use zenon_core::{Result, TableId};
 
 use crate::ir::{CompiledPlan, PhysicalPlan, normalize_sql_fingerprint};
 use crate::lexer::{TokenKind, tokenize};
 use crate::parser::parse_sql;
+use crate::pipeline::compile_batch_pipeline;
 
+use super::cost::{collect_referenced_tables, compute_tables_stats_epoch};
 use super::wcte::{DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats};
 use super::{CatalogProvider, plan_statement_with_micro_cache};
 
@@ -66,6 +68,8 @@ fn canonical_cache_key(sql: &str) -> String {
 
 struct CacheEntry {
     compiled: CompiledPlan,
+    referenced_tables: Vec<TableId>,
+    stats_epoch: u64,
     last_used: u64,
 }
 
@@ -116,6 +120,17 @@ impl PlanCache {
     }
 
     pub fn insert(&mut self, key: String, compiled: CompiledPlan, schema_epoch: u64) {
+        self.insert_with_stats(key, compiled, schema_epoch, Vec::new(), 0);
+    }
+
+    fn insert_with_stats(
+        &mut self,
+        key: String,
+        compiled: CompiledPlan,
+        schema_epoch: u64,
+        referenced_tables: Vec<TableId>,
+        stats_epoch: u64,
+    ) {
         if self.schema_epoch != schema_epoch {
             self.invalidate(schema_epoch);
         }
@@ -134,9 +149,45 @@ impl PlanCache {
             key,
             CacheEntry {
                 compiled,
+                referenced_tables,
+                stats_epoch,
                 last_used: self.clock,
             },
         );
+    }
+
+    fn get_checked<C: CatalogProvider>(
+        &mut self,
+        catalog: &C,
+        key: &str,
+        schema_epoch: u64,
+    ) -> Option<&CompiledPlan> {
+        if self.schema_epoch != schema_epoch {
+            self.invalidate(schema_epoch);
+            self.misses += 1;
+            return None;
+        }
+        let stale = match self.entries.get(key) {
+            Some(entry) => {
+                !entry.referenced_tables.is_empty()
+                    && entry.stats_epoch
+                        != compute_tables_stats_epoch(catalog, &entry.referenced_tables)
+            }
+            None => {
+                self.misses += 1;
+                return None;
+            }
+        };
+        if stale {
+            self.entries.remove(key);
+            self.misses += 1;
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        self.hits += 1;
+        Some(&entry.compiled)
     }
 
     #[inline]
@@ -188,22 +239,33 @@ pub fn plan_sql_cached<C: CatalogProvider>(
     } else {
         format!("ns{ns_id}:{base_key}")
     };
-    if let Some(hit) = cache.get(&cache_key, epoch) {
+    if let Some(hit) = cache.get_checked(catalog, &cache_key, epoch) {
         return Ok(hit.clone());
     }
     let stmt = parse_sql(sql)?;
     let plan = plan_statement_with_micro_cache(catalog, &stmt, &mut cache.micro_cache)?;
     let output_cols = plan.output_cols().to_vec();
+    let batch_pipeline = compile_batch_pipeline(&plan);
+    let mut referenced_tables = Vec::new();
+    collect_referenced_tables(&plan, &mut referenced_tables);
+    let stats_epoch = compute_tables_stats_epoch(catalog, &referenced_tables);
     let compiled = CompiledPlan {
         fingerprint: normalize_sql_fingerprint(sql),
         plan,
         output_cols,
+        batch_pipeline,
     };
     if !matches!(
         compiled.plan,
         PhysicalPlan::Ddl(_) | PhysicalPlan::TxControl(_)
     ) {
-        cache.insert(cache_key, compiled.clone(), epoch);
+        cache.insert_with_stats(
+            cache_key,
+            compiled.clone(),
+            epoch,
+            referenced_tables,
+            stats_epoch,
+        );
     }
     Ok(compiled)
 }

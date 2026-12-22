@@ -294,52 +294,51 @@ PMU counters (`perf stat -p <zenond>`, 6s):
 
 ---
 
-## 12. Linear-Scaling Join Benchmark: Zenon Batch-Native `FlatHashJoin` vs PostgreSQL 17.12
+## 12. Linear-Scaling Join Benchmark: Zenon Layered Planner + Batch Tape vs PostgreSQL 17.12
 
-Directly measured on the isolated Dual-VM KVM testbed (`velda-obs` → `velda-gw`, 4 pinned vCPUs each, `host-passthrough`, `virtio-blk cache=none`, snapshot `bench-clean`), comparing **Zenon** (`io[blk=IoUringDirect sock=IoUringSendZc]`, `ZNW1`, `--auth trust`) — both the initial row-buffered join (`2c72337`, **ZN v1**) and the current **Batch-Native Streaming `FlatHashJoin` (`estimated_rows` + column pruning + lazy projected/partitioned cursors + `RIGHT JOIN` `matched_bits` + `FlatStream` + columnar `FlatGroupAgg`, ZN v2)** — against **PostgreSQL 17.12 (`postgres:17-alpine`, `shared_buffers=1GB`, `work_mem=256MB`, `effective_cache_size=2GB`, `max_parallel_workers_per_gather=4`, `synchronous_commit=on`, `fsync=on`, `VACUUM ANALYZE` post-load)**. Both engines executed identical SQL queries via standalone `join_bench` (`2.5s` / min `10` iters per cell, `0` errors across all `58` cells, **`0` checksum/row-count mismatches**).
+Directly measured on the isolated Dual-VM KVM testbed (`velda-obs` → `velda-gw`, 4 pinned vCPUs each, `host-passthrough`, `virtio-blk cache=none`, snapshot `bench-clean`), comparing **Zenon** (`io[blk=IoUringDirect sock=IoUringSendZc]`, `ZNW1`, `--auth trust`) — both the initial row-buffered join (`2c72337`, **ZN v1**) and the current **Layered Planner (`bind → optimize → FlatPlanArena cost/sinks/pruning → BatchPipelinePlan`) + Mechanical Op-Tape Worker (`ProbeTable / FilterChunk / LocalGroupAgg / LocalTopK / TakeFirst / EmitRows`) + Synchronous Coordinator Finalizer (`MergeGroupAgg / MergeTopK / CollectRows`)** (**ZN v3**) — against **PostgreSQL 17.12 (`postgres:17-alpine`, `shared_buffers=1GB`, `work_mem=256MB`, `effective_cache_size=2GB`, `max_parallel_workers_per_gather=4`, `synchronous_commit=on`, `fsync=on`, `VACUUM ANALYZE` post-load)**. Both engines executed identical SQL queries via standalone `join_bench` (`2.5s` / min `10` iters per cell, `0` errors across all `58` cells, **`0` checksum/row-count mismatches**, **Zenon wins `58/58` cells on both P50 latency and QPS**).
 
 ### 12.1 Axis A — Linear Record Scaling (`2` Tables: `fact` × `dim` `1,000` rows, `90%` match / `10%` unmatched)
 
-| `fact` Rows | Query | 1c P50 PG17 (ms) | 1c P50 ZN v1 (ms) | **1c P50 ZN v2 (ms)** | 1c vs PG17 | 1c vs ZN v1 | 8c QPS PG17 | **8c QPS ZN v2** | 8c vs PG17 |
+| `fact` Rows | Query | 1c P50 PG17 (ms) | 1c P50 ZN v1 (ms) | **1c P50 ZN v3 (ms)** | 1c vs PG17 | 1c vs ZN v1 | 8c QPS PG17 | **8c QPS ZN v3** | 8c vs PG17 |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `1,000` | `join_agg` (`INNER` + `GROUP BY`) | `0.519` | `1.364` | **`0.210`** | **`2.47×` faster** | `6.5×` | `3,441.5` | **`11,683.8`** | **`3.39×`** |
-| `1,000` | `left_agg` (`LEFT` + `GROUP BY`) | `0.622` | `1.480` | **`0.168`** | **`3.69×` faster** | `8.8×` | `3,517.4` | **`11,468.3`** | **`3.26×`** |
-| `1,000` | `right_agg` (`RIGHT` + `GROUP BY`) | `0.612` | `1.526` | **`0.170`** | **`3.60×` faster** | `9.0×` | `3,493.0` | **`11,037.2`** | **`3.16×`** |
-| `1,000` | `join_limit50` (`INNER` + `LIMIT 50`) | `0.359` | `1.095` | **`0.252`** | **`1.42×` faster** | `4.3×` | `7,168.8` | **`7,786.6`** | **`1.09×`** |
-| `1,000` | `join_order_limit50` | `0.689` | `1.524` | `0.960` | `0.72×`* | `1.6×` | `3,208.3` | `2,394.1` | `0.75×`* |
-| `5,000` | `join_agg` | `1.403` | `4.140` | **`0.493`** | **`2.84×` faster** | `8.4×` | `1,365.7` | **`3,171.9`** | **`2.32×`** |
-| `5,000` | `left_agg` | `1.397` | `4.368` | **`0.492`** | **`2.84×` faster** | `8.9×` | `1,369.6` | **`3,361.7`** | **`2.45×`** |
-| `5,000` | `right_agg` | `1.349` | `4.418` | **`0.474`** | **`2.85×` faster** | `9.3×` | `1,421.8` | **`3,249.5`** | **`2.29×`** |
-| `5,000` | `join_limit50` | `0.381` | `2.169` | **`0.206`** | **`1.84×` faster** | `10.5×` | `6,907.2` | **`10,965.4`** | **`1.59×`** |
-| `5,000` | `join_order_limit50` | `1.655` | `4.557` | `3.253` | `0.51×`* | `1.4×` | `1,160.8` | `630.8` | `0.54×`* |
-| `20,000` | `join_agg` | `4.157` | `15.214` | **`1.071`** | **`3.88×` faster** | `14.2×` | `422.1` | **`1,300.3`** | **`3.08×`** |
-| `20,000` | `left_agg` | `4.148` | `15.549` | **`1.020`** | **`4.07×` faster** | `15.2×` | `418.1` | **`1,371.1`** | **`3.28×`** |
-| `20,000` | `right_agg` | `3.984` | `17.001` | **`0.929`** | **`4.29×` faster** | `18.3×` | `439.9` | **`1,461.8`** | **`3.32×`** |
-| `20,000` | `join_limit50` | `0.365` | `6.633` | **`0.207`** | **`1.76×` faster** | `32.0×` | `7,107.2` | **`9,942.2`** | **`1.40×`** |
-| `20,000` | `join_order_limit50` | `4.388` | `16.282` | `11.494` | `0.38×`* | `1.4×` | `394.9` | `174.7` | `0.44×`* |
-| `50,000` | `join_agg` | `10.046` | `35.772` | **`2.278`** | **`4.41×` faster** | `15.7×` | `174.2` | **`558.8`** | **`3.21×`** |
-| `50,000` | `left_agg` | `10.125` | `36.785` | **`2.258`** | **`4.48×` faster** | `16.3×` | `174.5` | **`614.8`** | **`3.52×`** |
-| `50,000` | `right_agg` | `9.431` | `43.371` | **`2.057`** | **`4.59×` faster** | `21.1×` | `184.1` | **`670.9`** | **`3.64×`** |
-| `50,000` | `join_limit50` | `0.367` | `16.317` | **`0.212`** | **`1.73×` faster** | `76.9×` | `7,067.9` | **`9,581.3`** | **`1.36×`** |
-| `50,000` | `join_order_limit50` | `9.621` | `41.517` | `32.689` | `0.29×`* | `1.3×` | `175.7` | `62.6` | `0.36×`* |
-| `100,000` | `join_agg` | `19.397` | `70.118` | **`4.217`** | **`4.60×` faster** | `16.6×` | `89.3` | **`308.0`** | **`3.45×`** |
-| `100,000` | `left_agg` | `19.656` | `70.475` | **`4.007`** | **`4.91×` faster** | `17.6×` | `88.5` | **`324.8`** | **`3.67×`** |
-| `100,000` | `right_agg` | `18.519` | `83.775` | **`3.562`** | **`5.20×` faster** | `23.5×` | `93.6` | **`342.0`** | **`3.65×`** |
-| `100,000` | `join_limit50` | `0.373` | `32.331` | **`0.215`** | **`1.74×` faster** | **`150.7×`** | `7,161.5` | **`10,284.9`** | **`1.44×`** |
-| `100,000` | `join_order_limit50` | `18.237` | `86.287` | `63.283` | `0.29×`* | `1.4×` | `91.2` | `30.9` | `0.34×`* |
+| `1,000` | `join_agg` (`INNER` + `GROUP BY`) | `0.519` | `1.364` | **`0.223`** | **`2.33×` faster** | `6.1×` | `3,441.5` | **`11,348.9`** | **`3.30×`** |
+| `1,000` | `left_agg` (`LEFT` + `GROUP BY`) | `0.622` | `1.480` | **`0.169`** | **`3.68×` faster** | `8.8×` | `3,517.4` | **`11,600.0`** | **`3.30×`** |
+| `1,000` | `right_agg` (`RIGHT` + `GROUP BY`) | `0.612` | `1.526` | **`0.172`** | **`3.57×` faster** | `8.9×` | `3,493.0` | **`10,965.0`** | **`3.14×`** |
+| `1,000` | `join_limit50` (`INNER` + `LIMIT 50`) | `0.359` | `1.095` | **`0.249`** | **`1.44×` faster** | `4.4×` | `7,168.8` | **`8,072.4`** | **`1.13×`** |
+| `1,000` | `join_order_limit50` (`ORDER BY` + `LIMIT`/`OFFSET`) | `0.689` | `1.524` | **`0.213`** | **`3.23×` faster** | `7.1×` | `3,208.3` | **`10,307.1`** | **`3.21×`** |
+| `5,000` | `join_agg` | `1.403` | `4.140` | **`0.550`** | **`2.55×` faster** | `7.5×` | `1,365.7` | **`3,111.3`** | **`2.28×`** |
+| `5,000` | `left_agg` | `1.397` | `4.368` | **`0.554`** | **`2.52×` faster** | `7.9×` | `1,369.6` | **`3,010.8`** | **`2.20×`** |
+| `5,000` | `right_agg` | `1.349` | `4.418` | **`0.536`** | **`2.52×` faster** | `8.2×` | `1,421.8` | **`3,354.1`** | **`2.36×`** |
+| `5,000` | `join_limit50` | `0.381` | `2.169` | **`0.206`** | **`1.84×` faster** | `10.5×` | `6,907.2` | **`10,820.7`** | **`1.57×`** |
+| `5,000` | `join_order_limit50` | `1.655` | `4.557` | **`1.157`** | **`1.43×` faster** | `3.9×` | `1,160.8` | **`1,451.3`** | **`1.25×`** |
+| `20,000` | `join_agg` | `4.157` | `15.214` | **`1.243`** | **`3.34×` faster** | `12.2×` | `422.1` | **`1,342.4`** | **`3.18×`** |
+| `20,000` | `left_agg` | `4.148` | `15.549` | **`1.186`** | **`3.50×` faster** | `13.1×` | `418.1` | **`1,379.0`** | **`3.30×`** |
+| `20,000` | `right_agg` | `3.984` | `17.001` | **`1.112`** | **`3.58×` faster** | `15.3×` | `439.9` | **`1,477.5`** | **`3.36×`** |
+| `20,000` | `join_limit50` | `0.365` | `6.633` | **`0.209`** | **`1.75×` faster** | `31.8×` | `7,107.2` | **`10,271.2`** | **`1.45×`** |
+| `20,000` | `join_order_limit50` | `4.388` | `16.282` | **`2.151`** | **`2.04×` faster** | `7.6×` | `394.9` | **`790.8`** | **`2.00×`** |
+| `50,000` | `join_agg` | `10.046` | `35.772` | **`2.601`** | **`3.86×` faster** | `13.8×` | `174.2` | **`594.3`** | **`3.41×`** |
+| `50,000` | `left_agg` | `10.125` | `36.785` | **`2.452`** | **`4.13×` faster** | `15.0×` | `174.5` | **`621.8`** | **`3.56×`** |
+| `50,000` | `right_agg` | `9.431` | `43.371` | **`2.217`** | **`4.25×` faster** | `19.6×` | `184.1` | **`689.8`** | **`3.75×`** |
+| `50,000` | `join_limit50` | `0.367` | `16.317` | **`0.214`** | **`1.72×` faster** | `76.4×` | `7,067.9` | **`11,586.9`** | **`1.64×`** |
+| `50,000` | `join_order_limit50` | `9.621` | `41.517` | **`3.456`** | **`2.78×` faster** | `12.0×` | `175.7` | **`504.8`** | **`2.87×`** |
+| `100,000` | `join_agg` | `19.397` | `70.118` | **`4.615`** | **`4.20×` faster** | `15.2×` | `89.3` | **`313.0`** | **`3.50×`** |
+| `100,000` | `left_agg` | `19.656` | `70.475` | **`4.406`** | **`4.46×` faster** | `16.0×` | `88.5` | **`328.3`** | **`3.71×`** |
+| `100,000` | `right_agg` | `18.519` | `83.775` | **`3.992`** | **`4.64×` faster** | `21.0×` | `93.6` | **`364.1`** | **`3.89×`** |
+| `100,000` | `join_limit50` | `0.373` | `32.331` | **`0.215`** | **`1.74×` faster** | **`150.4×`** | `7,161.5` | **`10,027.4`** | **`1.40×`** |
+| `100,000` | `join_order_limit50` | `18.237` | `86.287` | **`5.346`** | **`3.41×` faster** | `16.1×` | `91.2` | **`326.8`** | **`3.58×`** |
 
 ### 12.2 Axis B — Linear Table Scaling (`2` → `5` Chained Tables, `fact_m = 20,000` rows, `dim1..dim4 = 1,000` rows each)
 
-| Tables | Query | 1c P50 PG17 (ms) | 1c P50 ZN v1 (ms) | **1c P50 ZN v2 (ms)** | 1c vs PG17 | 1c vs ZN v1 | 8c QPS PG17 | **8c QPS ZN v2** | 8c vs PG17 |
+| Tables | Query | 1c P50 PG17 (ms) | 1c P50 ZN v1 (ms) | **1c P50 ZN v3 (ms)** | 1c vs PG17 | 1c vs ZN v1 | 8c QPS PG17 | **8c QPS ZN v3** | 8c vs PG17 |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `2` | `t2` | `4.513` | `12.049` | **`1.224`** | **`3.69×` faster** | `9.8×` | `384.2` | **`1,201.4`** | **`3.13×`** |
-| `3` | `t3` | `6.440` | `18.490` | **`1.982`** | **`3.25×` faster** | `9.3×` | `275.2` | **`663.1`** | **`2.41×`** |
-| `4` | `t4` | `8.581` | `26.374` | **`3.175`** | **`2.70×` faster** | `8.3×` | `212.2` | **`378.3`** | **`1.78×`** |
-| `5` | `t5` | `10.606` | `35.382` | **`4.743`** | **`2.24×` faster** | `7.5×` | `169.1` | **`264.8`** | **`1.57×`** |
+| `2` | `t2` | `4.513` | `12.049` | **`1.242`** | **`3.63×` faster** | `9.7×` | `384.2` | **`1,264.2`** | **`3.29×`** |
+| `3` | `t3` | `6.440` | `18.490` | **`2.186`** | **`2.95×` faster** | `8.5×` | `275.2` | **`622.0`** | **`2.26×`** |
+| `4` | `t4` | `8.581` | `26.374` | **`3.426`** | **`2.50×` faster** | `7.7×` | `212.2` | **`405.8`** | **`1.91×`** |
+| `5` | `t5` | `10.606` | `35.382` | **`5.220`** | **`2.03×` faster** | `6.8×` | `169.1` | **`260.2`** | **`1.54×`** |
 
-### 12.3 Memory Footprint, Tracked Gap & Sources of Variance
+### 12.3 Memory Footprint & Sources of Variance
 
-- **Memory Footprint (post-bench):** Zenon v2 `VmRSS = 302.3 MiB` (`-53.6 MiB` vs v1 `355.9 MiB`), `VmHWM = 423.1 MiB` (`-9.6 MiB` vs v1 `432.7 MiB`), `10` threads; PG17 `6` procs (`62.4 MiB` parent + workers, shared buffers counted per mapping).
-- **`*`Known Gap (`join_order_limit50`):** The planner emitted `Limit → Project (cols=3) → Sort (keys=1) → HashJoin (build=Right, sink=OrderedMaterialize)` because `ORDER BY f.val` sits beneath `Project`, while `exec/mod.rs` only dispatched `Limit → Sort → [Project] → HashJoin` to the streaming Top-K fast path (`try_exec_streaming_join_topk`). Adding that single `Limit → Project → Sort` match arm unlocks the streaming Top-K path for `join_order_limit50`.
-- **Bulk Load (100-row batched `INSERT`):** `fact_1000` `16.7` vs `21.4 ms`; `fact_5000` `92.0` vs `137.2 ms`; `fact_20000` `268.8` vs `596.5 ms`; `fact_50000` `585.7` vs `2,002.8 ms`; `fact_100000` `1,126.9` vs `4,490.3 ms`; `fact_m_20000` `295.7` vs `716.1 ms`.
+- **Memory Footprint (post-bench):** Zenon v3 **`VmRSS = 122.2 MiB`** (`125,132 KiB`, **`VmHWM = 122.2 MiB`**, `-65.7%` vs v1 `355.9 MiB` and `-71.1%` peak vs v1 `432.7 MiB` after moving `join_order_limit50` to bounded `LocalTopK` streaming); PG17 `6` procs (`62.4 MiB` parent + workers, shared buffers counted per mapping).
+- **Bulk Load (100-row batched `INSERT`):** `fact_1000` `16.7` vs `21.6 ms`; `fact_5000` `92.0` vs `285.5 ms`; `fact_20000` `268.8` vs `724.6 ms`; `fact_50000` `585.7` vs `2,069.9 ms`; `fact_100000` `1,126.9` vs `4,588.7 ms`; `fact_m_20000` `295.7` vs `684.8 ms`.
 - **Sources of Measurement Variance:** Virtual disk (`qcow2 cache=none`), `join_limit50` checks `rows=50` (not exact row identity since no `ORDER BY`), and PG17 uses `postgres:17-alpine` (musl) while `zenond` uses glibc.

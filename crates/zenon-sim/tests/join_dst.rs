@@ -6,12 +6,13 @@ use zenon_core::{
 };
 use zenon_planner::{
     BinOpAst, BoundExpr, CatalogProvider, DdlPlan, JoinSink, JoinType, OutputCol, PhysicalPlan,
-    TxControlPlan, plan_sql,
+    TxControlPlan, compile_sql, plan_sql,
 };
 use zenon_worker::{
     BatchCursor, EMPTY_SLOT, FlatHashBuildI64, FlatHashProbeBytes, FlatHashProbeI64,
     FlatJoinBuildArena, InsertOutcome, PARALLEL_SCAN_MIN_ROWS, PROBE_MODE_ANTI, PROBE_MODE_INNER,
     PROBE_MODE_LEFT, PROBE_MODE_SEMI, QueryBackend, TxExecResult, VectorBatch, execute_plan,
+    execute_program,
     flat_table::{FlatTableBuffer, estimate_row_width_bytes, l2_join_batch_rows},
     hash_join_keys_i64_asm, probe_flat_hash_i64_l2_asm,
 };
@@ -970,8 +971,50 @@ fn join_oracle_200_seeds() {
                 &chain_oracle,
                 &format!("seed={seed} chain"),
             );
-            queries_verified += 1;
+            let chain_prog = compile_sql(&backend, chain_sql).unwrap();
+            assert!(chain_prog.batch_pipeline.is_some());
+            let chain_pipe_res = execute_program(&mut backend, &chain_prog, &[]).unwrap();
+            assert_multiset_eq(
+                &chain_pipe_res.rows,
+                &chain_oracle,
+                &format!("seed={seed} chain_pipe"),
+            );
+            queries_verified += 2;
         }
+
+        let lim_prog = compile_sql(&backend, &lim_sql).unwrap();
+        assert!(lim_prog.batch_pipeline.is_some());
+        let lim_pipe_res = execute_program(&mut backend, &lim_prog, &[]).unwrap();
+        assert_limit_subset(
+            &lim_pipe_res.rows,
+            &full_left,
+            lim,
+            &format!("seed={seed} lim_pipe"),
+        );
+
+        let topk_sql = format!(
+            "SELECT t_l.id, t_l.score, t_r.score FROM t_l INNER JOIN t_r ON t_l.k1 = t_r.k1 ORDER BY t_l.score DESC LIMIT {lim} OFFSET {off}"
+        );
+        let topk_prog = compile_sql(&backend, &topk_sql).unwrap();
+        assert!(topk_prog.batch_pipeline.is_some());
+        let topk_pipe = execute_program(&mut backend, &topk_prog, &[]).unwrap().rows;
+        let topk_ref = execute_plan(&mut backend, &topk_prog.plan, &[])
+            .unwrap()
+            .rows;
+        assert_eq!(topk_pipe.len(), topk_ref.len(), "topk len seed={seed}");
+        let pipe_scores: Vec<&Value> = topk_pipe.iter().map(|r| &r[1]).collect();
+        let ref_scores: Vec<&Value> = topk_ref.iter().map(|r| &r[1]).collect();
+        assert_eq!(pipe_scores, ref_scores, "topk order seed={seed}");
+
+        let agg_sql = "SELECT t_r.k1, COUNT(*), SUM(t_l.score + t_r.score) FROM t_l INNER JOIN t_r ON t_l.k1 = t_r.k1 WHERE t_l.score >= 0 AND t_l.score + t_r.score > -1000000 GROUP BY t_r.k1";
+        let agg_prog = compile_sql(&backend, agg_sql).unwrap();
+        assert!(agg_prog.batch_pipeline.is_some());
+        let agg_pipe = execute_program(&mut backend, &agg_prog, &[]).unwrap().rows;
+        let agg_ref = execute_plan(&mut backend, &agg_prog.plan, &[])
+            .unwrap()
+            .rows;
+        assert_multiset_eq(&agg_pipe, &agg_ref, &format!("seed={seed} agg_pipe"));
+        queries_verified += 3;
     }
 
     println!("[join_dst::oracle_200] seeds={SEEDS} queries_verified={queries_verified}");

@@ -14,8 +14,8 @@ use zenon_planner::{
 use zenon_storage::{PAX_PAGE_ROWS, Tablet};
 use zenon_worker::{
     EvaluatedZonePred, ExecResult, InsertOutcome, PARALLEL_WRITE_MIN_ROWS, PreEncodedPutRow,
-    QueryBackend, TxExecResult, VectorBatch, coerce_value, eval_expr, execute_plan,
-    parallel_encode_write_shards, partition_indices_by_key,
+    QueryBackend, TxExecResult, VectorBatch, coerce_value, eval_expr, execute_compiled_plan,
+    execute_plan, parallel_encode_write_shards, partition_indices_by_key,
 };
 
 use super::catalog::NsCatalogView;
@@ -324,7 +324,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             output_cols,
                             params,
                         }),
-                    _ => execute_plan(self, &compiled.plan, params),
+                    _ => execute_compiled_plan(self, compiled, params),
                 };
                 self.active_tx = None;
 

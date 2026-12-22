@@ -4,7 +4,7 @@ use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Value, ZenonError};
 use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached};
 use zenon_topology::RaftRole;
-use zenon_worker::{ExecResult, execute_plan};
+use zenon_worker::{ExecResult, execute_compiled_plan};
 
 use super::pax_agg::try_exec_pax_hash_aggregate;
 use super::pax_scan::try_select_rollup_snapshot;
@@ -143,7 +143,7 @@ pub(crate) fn try_execute_local(
         snap,
         metrics,
     };
-    LocalTryResult::Handled(execute_plan(&mut backend, &compiled.plan, params))
+    LocalTryResult::Handled(execute_compiled_plan(&mut backend, &compiled, params))
 }
 
 #[inline]

@@ -30,7 +30,7 @@ pub use exec::join::hash_table::{
 pub use exec::join::{flat_table, hash_table};
 pub use exec::{
     BatchCursor, EvaluatedZonePred, ExecResult, InsertOutcome, QueryBackend, TxExecResult,
-    coerce_value, eval_expr, execute_plan, execute_program,
+    coerce_value, eval_expr, execute_compiled_plan, execute_plan, execute_program,
 };
 pub use hlc::{
     HLC_LOGICAL_BITS, HLC_LOGICAL_MASK, HLC_PHYSICAL_MASK, HlcClock, hlc_logical, hlc_physical_ms,

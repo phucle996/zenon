@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use zenon_core::{BucketId, IndexId, PreAggregates, Result, TableId, Value, ZenonError};
 use zenon_planner::{
-    CatalogProvider, CompiledProgram, DdlPlan, OutputCol, PhysicalPlan, TxControlPlan,
-    format_explain,
+    CatalogProvider, CompiledPlan, CompiledProgram, DdlPlan, OutputCol, PhysicalPlan,
+    TxControlPlan, format_explain,
 };
 
 pub use eval::{coerce_value, eval_expr};
@@ -150,6 +150,17 @@ pub(super) struct ExecCtx {
     batches_yielded: u64,
 }
 
+pub fn execute_compiled_plan<B: QueryBackend>(
+    backend: &mut B,
+    compiled: &CompiledPlan,
+    params: &[Value],
+) -> Result<ExecResult> {
+    if let Some(pipeline) = &compiled.batch_pipeline {
+        return join::stream::execute_batch_pipeline(&*backend, pipeline, params);
+    }
+    execute_plan(backend, &compiled.plan, params)
+}
+
 pub fn execute_program<B: QueryBackend>(
     backend: &mut B,
     program: &CompiledProgram,
@@ -161,6 +172,9 @@ pub fn execute_program<B: QueryBackend>(
             program.schema_epoch,
             backend.schema_epoch()
         )));
+    }
+    if let Some(pipeline) = &program.batch_pipeline {
+        return join::stream::execute_batch_pipeline(&*backend, pipeline, params);
     }
     execute_plan(backend, &program.plan, params)
 }
@@ -438,34 +452,18 @@ fn exec_read_plan<B: QueryBackend>(
             having,
             post_proj,
             ..
-        } => {
-            if let Some(rows) = join::stream::try_exec_streaming_join_agg(
-                backend,
-                join::stream::StreamingJoinAggArgs {
-                    input,
-                    group_exprs,
-                    aggs,
-                    having: having.as_ref(),
-                    post_proj,
-                },
-                params,
-                ctx,
-            )? {
-                return Ok(rows);
-            }
-            agg::exec_hash_aggregate(
-                backend,
-                agg::HashAggArgs {
-                    input,
-                    group_exprs,
-                    aggs,
-                    having: having.as_ref(),
-                    post_proj,
-                },
-                params,
-                ctx,
-            )
-        }
+        } => agg::exec_hash_aggregate(
+            backend,
+            agg::HashAggArgs {
+                input,
+                group_exprs,
+                aggs,
+                having: having.as_ref(),
+                post_proj,
+            },
+            params,
+            ctx,
+        ),
         PhysicalPlan::Filter { input, predicate } => {
             let rows = exec_read_plan(backend, input, params, ctx)?;
             let mut out = Vec::with_capacity(rows.len());
@@ -490,28 +488,7 @@ fn exec_read_plan<B: QueryBackend>(
             input,
             limit,
             offset,
-        } => {
-            if let Some(lim) = *limit {
-                if *offset == 0
-                    && let Some(rows) = join::stream::try_exec_streaming_join_limit(
-                        backend, input, lim, params, ctx,
-                    )?
-                {
-                    return Ok(rows);
-                }
-                if let PhysicalPlan::Sort {
-                    input: sort_in,
-                    keys,
-                } = input.as_ref()
-                    && let Some(rows) = join::stream::try_exec_streaming_join_topk(
-                        backend, sort_in, keys, lim, *offset, params, ctx,
-                    )?
-                {
-                    return Ok(rows);
-                }
-            }
-            agg::exec_limit(backend, input, *limit, *offset, params, ctx)
-        }
+        } => agg::exec_limit(backend, input, *limit, *offset, params, ctx),
         _ => Err(ZenonError::InvalidArg(
             "non-read plan passed to read executor".into(),
         )),

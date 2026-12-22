@@ -8,7 +8,7 @@ use crate::ir::{
 };
 
 use super::CatalogProvider;
-use super::compile::plan_query_with_ctes;
+use super::bind::plan_query_with_ctes;
 use super::expr::{
     Scope, bind_expr, coerce_bound_for_type, default_col_name, expand_select_items,
     match_key_columns, split_conjuncts,

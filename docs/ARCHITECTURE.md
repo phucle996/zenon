@@ -26,7 +26,7 @@ flowchart TD
 
     subgraph QueryLayer["Planner & Control Layer (zenon-planner + zenon-config)"]
         Cfg["zenon-config (zenon.toml + ZCF1 LKG fallback)"]
-        Planner["zenon-planner (117-Keyword LUT, wCTE, MicroPlanCache, Flat Op-Tape, Scatter/Gather)"]
+        Planner["zenon-planner (118-Keyword LUT, FlatPlanArena, Cost/Stats Cache, BatchPipelinePlan)"]
     end
 
     subgraph CorePool["Pinned CPU Cores (1-to-1 FrontlineLane + LogisticsLane)"]
@@ -131,8 +131,8 @@ flowchart TD
 | | `zenon-storage` | Buffer Pool, Hot-Row B-Tree, 64-bit Undo MVCC, Tablet split/coalesce/repack, Cold-PAX (`Fixed16`), `PaxDiskStore` (`ZPX1`/`ZMN1`), `NamespaceRegistry` (`ZNS1`), local CoW snapshots. |
 | | `zenon-backup` | `ZBK1` NT-chunk Zstd+AES-256-GCM archives, incremental `O(Δ PAX)` & selective single-NS `Range` restore, zero-SDK S3 Multipart/SigV4, `ZBP1` profiles, in-RAM `CoreWalArchiveQueue` PITR. |
 | **Replication** | `zenon-topology` | `Standalone`/`Quorum`/`LocalAsync`, pure `MultiRaftCore`, Pre-Vote, Hot-Standby, Quiescent Raft, Coalesced Heartbeats, Leader Lease Reads, Meta-Raft Tablet `0`, `PlacementDriver`, `PeerIoRing` mTLS mesh. |
-| **Execution** | `zenon-planner` | SQL & DDL lexer/parser (`KeywordId`), Pre-Bound Planner, `PlanCache`/`MicroPlanCache`, `WriteCtePipeline`, `CompiledProgram`, `TopologySnapshot` Scatter & Gather. |
-| | `zenon-worker` | `IsolatedWorkerArena` (MMU Guard-Page), 32 KiB chunks + credit/DRR preemption, 64-bit HLC/MVCC/Parallel Commits 2PC, `parallel.rs` Cold-PAX parallel agg & batch encoding, AVX2 SIMD. |
+| **Execution** | `zenon-planner` | Layered SQL/DDL planner (`KeywordId` 118-entry LUT): `bind` → `optimize` (join filter pushdown) → contiguous `u16`-indexed `FlatPlanArena`/`FlatExprArena` (linear cost orientation, sink propagation, column pruning) → `BatchPipelinePlan` (`WorkerBatchOp[]` + `FinalizeOp`), `stats_epoch` `PlanCache`, `WriteCtePipeline`, `CompiledProgram`. |
+| | `zenon-worker` | Pure mechanical batch executor (`run_worker_tape` over L2 `FlatTableBuffer` + `prefetcht1` hash probe + synchronous `FinalizeOp` coordinator), `IsolatedWorkerArena` (MMU Guard-Page), 32 KiB chunks + credit/DRR preemption, 64-bit HLC/MVCC/Parallel Commits 2PC, AVX2 SIMD. |
 | **Server & Sim** | `zenon-server` | `zenond` composition root (`engine/`, `ingress/native.rs`, `sql/`, `control/`, `logistics.rs`). |
 | | `zenon-sim` | Test-only `SimulatedEnv`, `SimulatedCluster`, 14 domain DST & fuzz suites, differential oracle, `zenon_bench`, `wal_poc_bench`. |
 | **Client SDK** | `sdk/` (`v0.3.0`) | Independent workspace (zero `velda` deps): `sdk/rust` (`zenon-client`), `sdk/ffi` (`libzenon.so`, 29 C-ABI symbols + `zenon.h`), and bindings for C11, C++20, Go 1.27, Python 3.14, Node.js 24/TS, Java 21 LTS, Zig 0.17.1. |

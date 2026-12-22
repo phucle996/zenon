@@ -1,6 +1,7 @@
 use zenon_core::{ColType, IndexKind, Result, TableSchema, ZenonError};
 
-use crate::ast::{AggFuncAst, BinOpAst, CteBody, Expr, JoinType, QueryStmt, SelectItem};
+use crate::ast::{AggFuncAst, BinOpAst, CteBody, Expr, QueryStmt, SelectItem};
+use crate::flat_ir::FlatPlanArena;
 use crate::ir::{
     BoundExpr, CtePlan, JoinBuildSide, JoinSink, OutputCol, PhysicalPlan, PreAggSpec, SortKey,
     ZonePredicate,
@@ -12,9 +13,10 @@ use super::expr::{
     contains_agg_ast, default_col_name, expand_select_items, extract_zone_predicate, is_colocated,
     match_key_columns, rewrite_agg_expr, shift_cols, split_conjuncts,
 };
+use super::optimize;
 use super::wcte::{MicroPlanCache, plan_write_cte_pipeline, query_uses_wcte_pipeline};
 
-fn plan_base_table_access(
+pub(super) fn plan_base_table_access(
     schema: &TableSchema,
     filter: Option<BoundExpr>,
     projection: Vec<BoundExpr>,
@@ -261,8 +263,8 @@ pub(super) fn plan_query<C: CatalogProvider>(
             main: Box::new(main_plan),
             output_cols,
         };
-        assign_join_sinks(&mut plan, JoinSink::StreamChunks, None);
-        prune_scan_columns(&mut plan, None);
+        optimize::assign_join_sinks(&mut plan, JoinSink::StreamChunks, None);
+        optimize::prune_scan_columns(&mut plan, None);
         Ok(plan)
     }
 }
@@ -280,6 +282,21 @@ pub(super) fn plan_query_with_ctes<C: CatalogProvider>(
 }
 
 fn plan_query_body<C: CatalogProvider>(
+    catalog: &C,
+    q: &QueryStmt,
+    visible_ctes: &[CtePlan],
+    visible_meta: &[CteScopeMeta],
+) -> Result<PhysicalPlan> {
+    let mut plan = bind_query_body(catalog, q, visible_ctes, visible_meta)?;
+    optimize::optimize_logical(&mut plan);
+    let mut arena = FlatPlanArena::from_physical(&plan);
+    arena.orient_joins_by_cost(catalog);
+    arena.propagate_sinks();
+    arena.prune_scan_columns();
+    Ok(arena.into_physical())
+}
+
+fn bind_query_body<C: CatalogProvider>(
     catalog: &C,
     q: &QueryStmt,
     visible_ctes: &[CtePlan],
@@ -446,106 +463,33 @@ fn plan_query_body<C: CatalogProvider>(
 
         let (_, join_out) = combined_scope.identity_projection();
         let on_filter = combine_conjuncts(residual_on);
-
-        let l_est = estimate_plan_rows(catalog, &base_plan);
-        let r_est = estimate_plan_rows(catalog, &right_plan);
-
-        let (
-            join_left,
-            join_right,
-            join_type,
-            join_left_keys,
-            join_right_keys,
-            build_side,
-            output_swapped,
-            colocated,
-        ) = match join.join_type {
-            JoinType::Right => {
-                if matches!((l_est, r_est), (Some(l), Some(r)) if r <= l) {
-                    let coloc =
-                        is_colocated(left_base_schema, right_schema, &left_keys, &right_keys);
-                    (
-                        base_plan,
-                        right_plan,
-                        JoinType::Right,
-                        left_keys,
-                        right_keys,
-                        JoinBuildSide::Right,
-                        false,
-                        coloc,
-                    )
-                } else {
-                    let coloc =
-                        is_colocated(right_schema, left_base_schema, &right_keys, &left_keys);
-                    (
-                        right_plan,
-                        base_plan,
-                        JoinType::Left,
-                        right_keys,
-                        left_keys,
-                        JoinBuildSide::Right,
-                        true,
-                        coloc,
-                    )
-                }
-            }
-            JoinType::Inner => {
-                let build_side = match (l_est, r_est) {
-                    (Some(l), Some(r)) if l < r => JoinBuildSide::Left,
-                    _ => JoinBuildSide::Right,
-                };
-                let coloc = is_colocated(left_base_schema, right_schema, &left_keys, &right_keys);
-                (
-                    base_plan,
-                    right_plan,
-                    JoinType::Inner,
-                    left_keys,
-                    right_keys,
-                    build_side,
-                    false,
-                    coloc,
-                )
-            }
-            jt => {
-                let coloc = is_colocated(left_base_schema, right_schema, &left_keys, &right_keys);
-                (
-                    base_plan,
-                    right_plan,
-                    jt,
-                    left_keys,
-                    right_keys,
-                    JoinBuildSide::Right,
-                    false,
-                    coloc,
-                )
-            }
-        };
+        let colocated = is_colocated(left_base_schema, right_schema, &left_keys, &right_keys);
 
         base_plan = if colocated {
             PhysicalPlan::CoLocatedJoin {
-                left: Box::new(join_left),
-                right: Box::new(join_right),
-                join_type,
-                left_keys: join_left_keys,
-                right_keys: join_right_keys,
+                left: Box::new(base_plan),
+                right: Box::new(right_plan),
+                join_type: join.join_type,
+                left_keys,
+                right_keys,
                 on_filter,
-                build_side,
+                build_side: JoinBuildSide::Right,
                 sink: JoinSink::OrderedMaterialize,
-                output_swapped,
+                output_swapped: false,
                 limit_hint: None,
                 output_cols: join_out,
             }
         } else {
             PhysicalPlan::HashJoin {
-                left: Box::new(join_left),
-                right: Box::new(join_right),
-                join_type,
-                left_keys: join_left_keys,
-                right_keys: join_right_keys,
+                left: Box::new(base_plan),
+                right: Box::new(right_plan),
+                join_type: join.join_type,
+                left_keys,
+                right_keys,
                 on_filter,
-                build_side,
+                build_side: JoinBuildSide::Right,
                 sink: JoinSink::OrderedMaterialize,
-                output_swapped,
+                output_swapped: false,
                 limit_hint: None,
                 output_cols: join_out,
             }
@@ -755,260 +699,5 @@ fn plan_query_body<C: CatalogProvider>(
         };
     }
 
-    assign_join_sinks(&mut plan, JoinSink::StreamChunks, None);
-    prune_scan_columns(&mut plan, None);
-
     Ok(plan)
-}
-
-fn estimate_plan_rows<C: CatalogProvider>(catalog: &C, plan: &PhysicalPlan) -> Option<u64> {
-    match plan {
-        PhysicalPlan::ParallelTableScan { table_id, .. } => catalog.estimated_rows(*table_id),
-        PhysicalPlan::PkPointLookup { .. } => Some(1),
-        PhysicalPlan::Values { rows, .. } => Some(rows.len() as u64),
-        PhysicalPlan::Filter { input, .. }
-        | PhysicalPlan::Project { input, .. }
-        | PhysicalPlan::Sort { input, .. }
-        | PhysicalPlan::Distinct { input } => estimate_plan_rows(catalog, input),
-        PhysicalPlan::Limit {
-            input,
-            limit: Some(l),
-            ..
-        } => Some(estimate_plan_rows(catalog, input).map_or(*l as u64, |n| n.min(*l as u64))),
-        PhysicalPlan::HashJoin { left, right, .. }
-        | PhysicalPlan::CoLocatedJoin { left, right, .. } => {
-            match (
-                estimate_plan_rows(catalog, left),
-                estimate_plan_rows(catalog, right),
-            ) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            }
-        }
-        _ => None,
-    }
-}
-
-fn prune_scan_columns(plan: &mut PhysicalPlan, used: Option<&[u16]>) {
-    match plan {
-        PhysicalPlan::Project { input, exprs, .. } => {
-            let mut needed = Vec::new();
-            match used {
-                Some(cols) => {
-                    for &u in cols {
-                        if let Some(e) = exprs.get(u as usize) {
-                            col_indices_used(e, &mut needed);
-                        }
-                    }
-                }
-                None => {
-                    for e in exprs {
-                        col_indices_used(e, &mut needed);
-                    }
-                }
-            }
-            prune_scan_columns(input, Some(&needed));
-        }
-        PhysicalPlan::HashAggregate {
-            input,
-            group_exprs,
-            aggs,
-            ..
-        } => {
-            let mut needed = Vec::new();
-            for g in group_exprs {
-                col_indices_used(g, &mut needed);
-            }
-            for a in aggs {
-                if let Some(arg) = &a.arg {
-                    col_indices_used(arg, &mut needed);
-                }
-            }
-            prune_scan_columns(input, Some(&needed));
-        }
-        PhysicalPlan::Filter { input, predicate } => {
-            let mut needed = match used {
-                Some(cols) => cols.to_vec(),
-                None => (0..input.output_cols().len() as u16).collect(),
-            };
-            col_indices_used(predicate, &mut needed);
-            prune_scan_columns(input, Some(&needed));
-        }
-        PhysicalPlan::Sort { input, keys } => {
-            let mut needed = match used {
-                Some(cols) => cols.to_vec(),
-                None => (0..input.output_cols().len() as u16).collect(),
-            };
-            for k in keys {
-                col_indices_used(&k.expr, &mut needed);
-            }
-            prune_scan_columns(input, Some(&needed));
-        }
-        PhysicalPlan::Limit { input, .. } => prune_scan_columns(input, used),
-        PhysicalPlan::Distinct { input } => prune_scan_columns(input, None),
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            left_keys,
-            right_keys,
-            on_filter,
-            output_swapped,
-            output_cols,
-            ..
-        }
-        | PhysicalPlan::CoLocatedJoin {
-            left,
-            right,
-            left_keys,
-            right_keys,
-            on_filter,
-            output_swapped,
-            output_cols,
-            ..
-        } => {
-            let left_w = left.output_cols().len() as u16;
-            let right_w = right.output_cols().len() as u16;
-            let orig_left_w = if *output_swapped { right_w } else { left_w };
-            let mut l_used = Vec::new();
-            let mut r_used = Vec::new();
-            for k in left_keys {
-                col_indices_used(k, &mut l_used);
-            }
-            for k in right_keys {
-                col_indices_used(k, &mut r_used);
-            }
-            let mut map_out_col = |idx: u16| {
-                if !*output_swapped {
-                    if idx < left_w {
-                        l_used.push(idx);
-                    } else {
-                        r_used.push(idx - left_w);
-                    }
-                } else if idx < orig_left_w {
-                    r_used.push(idx);
-                } else {
-                    l_used.push(idx - orig_left_w);
-                }
-            };
-            if let Some(f) = on_filter {
-                let mut f_cols = Vec::new();
-                col_indices_used(f, &mut f_cols);
-                for c in f_cols {
-                    map_out_col(c);
-                }
-            }
-            match used {
-                Some(cols) => {
-                    for &c in cols {
-                        map_out_col(c);
-                    }
-                }
-                None => {
-                    for c in 0..output_cols.len() as u16 {
-                        map_out_col(c);
-                    }
-                }
-            }
-            prune_scan_columns(left, Some(&l_used));
-            prune_scan_columns(right, Some(&r_used));
-        }
-        PhysicalPlan::ParallelTableScan {
-            filter,
-            projection,
-            needed_cols,
-            ..
-        } => {
-            let mut cols = Vec::new();
-            if let Some(f) = filter {
-                col_indices_used(f, &mut cols);
-            }
-            match used {
-                Some(u_cols) => {
-                    for &u in u_cols {
-                        if let Some(e) = projection.get(u as usize) {
-                            col_indices_used(e, &mut cols);
-                        }
-                    }
-                }
-                None => {
-                    for e in projection {
-                        col_indices_used(e, &mut cols);
-                    }
-                }
-            }
-            cols.sort_unstable();
-            cols.dedup();
-            if cols.is_empty() {
-                cols.push(0);
-            }
-            *needed_cols = Some(cols);
-        }
-        PhysicalPlan::WithCte { ctes, main, .. } => {
-            for cte in ctes {
-                prune_scan_columns(&mut cte.plan, None);
-            }
-            prune_scan_columns(main, used);
-        }
-        _ => {}
-    }
-}
-
-fn assign_join_sinks(plan: &mut PhysicalPlan, parent_sink: JoinSink, parent_limit: Option<usize>) {
-    match plan {
-        PhysicalPlan::Limit {
-            input,
-            limit,
-            offset,
-        } => {
-            if *offset > 0 {
-                assign_join_sinks(input, JoinSink::OrderedMaterialize, None);
-            } else {
-                assign_join_sinks(input, parent_sink, *limit);
-            }
-        }
-        PhysicalPlan::Sort { input, .. } | PhysicalPlan::Distinct { input } => {
-            assign_join_sinks(input, JoinSink::OrderedMaterialize, None);
-        }
-        PhysicalPlan::HashAggregate { input, .. } => {
-            assign_join_sinks(input, JoinSink::Aggregate, None);
-        }
-        PhysicalPlan::Filter { input, .. } => {
-            assign_join_sinks(input, parent_sink, None);
-        }
-        PhysicalPlan::Project { input, .. } => {
-            assign_join_sinks(input, parent_sink, parent_limit);
-        }
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            on_filter,
-            sink,
-            limit_hint,
-            ..
-        }
-        | PhysicalPlan::CoLocatedJoin {
-            left,
-            right,
-            on_filter,
-            sink,
-            limit_hint,
-            ..
-        } => {
-            *sink = parent_sink;
-            *limit_hint = if on_filter.is_none() && parent_sink == JoinSink::StreamChunks {
-                parent_limit
-            } else {
-                None
-            };
-            assign_join_sinks(left, JoinSink::OrderedMaterialize, None);
-            assign_join_sinks(right, JoinSink::OrderedMaterialize, None);
-        }
-        PhysicalPlan::WithCte { ctes, main, .. } => {
-            for cte in ctes {
-                assign_join_sinks(&mut cte.plan, JoinSink::OrderedMaterialize, None);
-            }
-            assign_join_sinks(main, parent_sink, parent_limit);
-        }
-        _ => {}
-    }
 }

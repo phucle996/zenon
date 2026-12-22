@@ -5,9 +5,8 @@ use zenon_core::{ColType, Result, TableSchema, Value, ZenonError, parse_ulid_str
 use crate::ast::{BinOpAst, Expr, LiteralAst, SelectItem};
 use crate::ir::{BoundExpr, OutputCol, ParamIdx, ScalarFuncKind, ZoneOp, ZonePredicate};
 
-pub(super) use subquery::{
-    CteScopeMeta, col_indices_used, contains_agg_ast, rewrite_agg_expr, shift_cols,
-};
+pub(crate) use subquery::col_indices_used;
+pub(super) use subquery::{CteScopeMeta, contains_agg_ast, rewrite_agg_expr, shift_cols};
 use subquery::{bind_exists_subquery, bind_scalar_subquery, contains_col};
 
 #[derive(Debug, Clone)]

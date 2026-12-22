@@ -1,109 +1,8 @@
 use zenon_core::{ColType, Result, Value, vocab::fast_hash_u64};
-use zenon_planner::{AggFuncAst, AggSpec, BinOpAst, BoundExpr};
+use zenon_planner::{BoundExpr, FlatAggOp, FlatGroupAggSpec};
 
 use super::flat_table::{FlatCol, FlatTableBuffer};
 use crate::exec::{eval_pred, eval_projection};
-
-#[derive(Clone, Debug)]
-pub enum LinearAggOp {
-    CountStar,
-    CountCol { col: usize },
-    SumLinearI64 { terms: Vec<(usize, i8)> },
-    MinCol { col: usize },
-    MaxCol { col: usize },
-    AvgCol { col: usize },
-}
-
-#[derive(Clone, Debug)]
-pub struct FlatAggPlan {
-    pub group_col: usize,
-    pub ops: Vec<LinearAggOp>,
-    pub col_types: Vec<ColType>,
-}
-
-impl FlatAggPlan {
-    pub fn try_compile(group_exprs: &[BoundExpr], aggs: &[AggSpec]) -> Option<Self> {
-        if group_exprs.len() != 1 {
-            return None;
-        }
-        let BoundExpr::Col { idx: gcol, .. } = group_exprs[0] else {
-            return None;
-        };
-        let mut ops = Vec::with_capacity(aggs.len());
-        let mut col_types = Vec::with_capacity(aggs.len());
-        for spec in aggs {
-            if spec.distinct {
-                return None;
-            }
-            let op = match (spec.func, &spec.arg) {
-                (AggFuncAst::Count, None) => LinearAggOp::CountStar,
-                (AggFuncAst::Count, Some(BoundExpr::Col { idx: c, .. })) => {
-                    LinearAggOp::CountCol { col: *c as usize }
-                }
-                (AggFuncAst::Sum, Some(expr)) => {
-                    if spec.col_type == ColType::Float64 {
-                        return None;
-                    }
-                    let mut terms = Vec::new();
-                    if !collect_linear_i64_terms(expr, 1, &mut terms) || terms.is_empty() {
-                        return None;
-                    }
-                    LinearAggOp::SumLinearI64 { terms }
-                }
-                (AggFuncAst::Min, Some(BoundExpr::Col { idx: c, .. })) => {
-                    if spec.col_type == ColType::Float64 || spec.col_type == ColType::Text {
-                        return None;
-                    }
-                    LinearAggOp::MinCol { col: *c as usize }
-                }
-                (AggFuncAst::Max, Some(BoundExpr::Col { idx: c, .. })) => {
-                    if spec.col_type == ColType::Float64 || spec.col_type == ColType::Text {
-                        return None;
-                    }
-                    LinearAggOp::MaxCol { col: *c as usize }
-                }
-                (AggFuncAst::Avg, Some(BoundExpr::Col { idx: c, .. })) => {
-                    if spec.col_type == ColType::Float64 {
-                        return None;
-                    }
-                    LinearAggOp::AvgCol { col: *c as usize }
-                }
-                _ => return None,
-            };
-            ops.push(op);
-            col_types.push(spec.col_type);
-        }
-        Some(Self {
-            group_col: gcol as usize,
-            ops,
-            col_types,
-        })
-    }
-}
-
-fn collect_linear_i64_terms(expr: &BoundExpr, sign: i8, out: &mut Vec<(usize, i8)>) -> bool {
-    match expr {
-        BoundExpr::Col { idx: c, .. } => {
-            out.push((*c as usize, sign));
-            true
-        }
-        BoundExpr::Binary {
-            op: BinOpAst::Add,
-            left,
-            right,
-        } => {
-            collect_linear_i64_terms(left, sign, out) && collect_linear_i64_terms(right, sign, out)
-        }
-        BoundExpr::Binary {
-            op: BinOpAst::Sub,
-            left,
-            right,
-        } => {
-            collect_linear_i64_terms(left, sign, out) && collect_linear_i64_terms(right, -sign, out)
-        }
-        _ => false,
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 struct FlatAggAccum {
@@ -135,7 +34,7 @@ const EMPTY_GROUP: u32 = u32::MAX;
 
 #[derive(Clone)]
 pub struct FlatGroupAgg {
-    plan: FlatAggPlan,
+    spec: FlatGroupAggSpec,
     slots: Vec<u32>,
     keys: Vec<i64>,
     key_is_null: Vec<bool>,
@@ -147,10 +46,10 @@ pub struct FlatGroupAgg {
 }
 
 impl FlatGroupAgg {
-    pub fn new(plan: FlatAggPlan, init_groups: usize) -> Self {
+    pub fn new(spec: FlatGroupAggSpec, init_groups: usize) -> Self {
         let cap = init_groups.max(32).next_power_of_two();
         Self {
-            plan,
+            spec,
             slots: vec![EMPTY_GROUP; cap],
             keys: Vec::with_capacity(cap / 2),
             key_is_null: Vec::with_capacity(cap / 2),
@@ -201,7 +100,7 @@ impl FlatGroupAgg {
                 self.keys.push(key);
                 self.key_is_null.push(false);
                 self.key_hashes.push(h);
-                let n = self.plan.ops.len();
+                let n = self.spec.ops.len();
                 self.states
                     .resize(self.states.len() + n, FlatAggAccum::default());
                 return idx;
@@ -224,7 +123,7 @@ impl FlatGroupAgg {
         self.keys.push(0);
         self.key_is_null.push(true);
         self.key_hashes.push(0);
-        let n = self.plan.ops.len();
+        let n = self.spec.ops.len();
         self.states
             .resize(self.states.len() + n, FlatAggAccum::default());
         idx
@@ -235,10 +134,10 @@ impl FlatGroupAgg {
         if rows == 0 {
             return true;
         }
-        let Some(gcol) = chunk.cols.get(self.plan.group_col) else {
+        let Some(gcol) = chunk.cols.get(self.spec.group_col as usize) else {
             return false;
         };
-        let n_aggs = self.plan.ops.len();
+        let n_aggs = self.spec.ops.len();
         let g_has_nulls = gcol.has_nulls();
         let g_i64 = gcol.as_i64_slice();
         let g_i32 = gcol.as_i32_slice();
@@ -262,22 +161,22 @@ impl FlatGroupAgg {
                 return false;
             };
             let base = gi * n_aggs;
-            for (ai, op) in self.plan.ops.iter().enumerate() {
+            for (ai, op) in self.spec.ops.iter().enumerate() {
                 let st = &mut self.states[base + ai];
                 match op {
-                    LinearAggOp::CountStar => st.count += 1,
-                    LinearAggOp::CountCol { col } => {
-                        if let Some(c) = chunk.cols.get(*col)
+                    FlatAggOp::CountStar => st.count += 1,
+                    FlatAggOp::CountCol { col } => {
+                        if let Some(c) = chunk.cols.get(*col as usize)
                             && !c.is_null(r)
                         {
                             st.count += 1;
                         }
                     }
-                    LinearAggOp::SumLinearI64 { terms } => {
+                    FlatAggOp::SumLinearI64 { terms } => {
                         let mut acc = 0i128;
                         let mut any_null = false;
                         for &(ci, sign) in terms {
-                            let c = &chunk.cols[ci];
+                            let c = &chunk.cols[ci as usize];
                             if c.is_null(r) {
                                 any_null = true;
                                 break;
@@ -296,8 +195,8 @@ impl FlatGroupAgg {
                             st.sum_i128 += acc;
                         }
                     }
-                    LinearAggOp::MinCol { col } => {
-                        let c = &chunk.cols[*col];
+                    FlatAggOp::MinCol { col } => {
+                        let c = &chunk.cols[*col as usize];
                         if !c.is_null(r) {
                             let v = if let Some(vs) = c.as_i64_slice() {
                                 vs[r]
@@ -313,8 +212,8 @@ impl FlatGroupAgg {
                             }
                         }
                     }
-                    LinearAggOp::MaxCol { col } => {
-                        let c = &chunk.cols[*col];
+                    FlatAggOp::MaxCol { col } => {
+                        let c = &chunk.cols[*col as usize];
                         if !c.is_null(r) {
                             let v = if let Some(vs) = c.as_i64_slice() {
                                 vs[r]
@@ -330,8 +229,8 @@ impl FlatGroupAgg {
                             }
                         }
                     }
-                    LinearAggOp::AvgCol { col } => {
-                        let c = &chunk.cols[*col];
+                    FlatAggOp::AvgCol { col } => {
+                        let c = &chunk.cols[*col as usize];
                         if !c.is_null(r) {
                             let v = if let Some(vs) = c.as_i64_slice() {
                                 vs[r] as i128
@@ -357,7 +256,7 @@ impl FlatGroupAgg {
         right_offset: usize,
         right_cols: usize,
     ) -> bool {
-        let gidx = self.plan.group_col;
+        let gidx = self.spec.group_col as usize;
         let g_is_null = if gidx >= right_offset && gidx < right_offset + right_cols {
             table.cols[gidx - right_offset].is_null(row_idx)
         } else {
@@ -380,24 +279,26 @@ impl FlatGroupAgg {
                 return false;
             }
         };
-        let n_aggs = self.plan.ops.len();
+        let n_aggs = self.spec.ops.len();
         let base = gi * n_aggs;
-        for (ai, op) in self.plan.ops.iter().enumerate() {
+        for (ai, op) in self.spec.ops.iter().enumerate() {
             let st = &mut self.states[base + ai];
             match op {
-                LinearAggOp::CountStar => st.count += 1,
-                LinearAggOp::CountCol { col } => {
-                    if *col >= right_offset
-                        && *col < right_offset + right_cols
-                        && !table.cols[*col - right_offset].is_null(row_idx)
+                FlatAggOp::CountStar => st.count += 1,
+                FlatAggOp::CountCol { col } => {
+                    let ci = *col as usize;
+                    if ci >= right_offset
+                        && ci < right_offset + right_cols
+                        && !table.cols[ci - right_offset].is_null(row_idx)
                     {
                         st.count += 1;
                     }
                 }
-                LinearAggOp::SumLinearI64 { terms } => {
+                FlatAggOp::SumLinearI64 { terms } => {
                     let mut acc = 0i128;
                     let mut any_null = false;
-                    for &(ci, sign) in terms {
+                    for &(ci_u16, sign) in terms {
+                        let ci = ci_u16 as usize;
                         if ci < right_offset || ci >= right_offset + right_cols {
                             any_null = true;
                             break;
@@ -421,9 +322,10 @@ impl FlatGroupAgg {
                         st.sum_i128 += acc;
                     }
                 }
-                LinearAggOp::MinCol { col } => {
-                    if *col >= right_offset && *col < right_offset + right_cols {
-                        let c = &table.cols[*col - right_offset];
+                FlatAggOp::MinCol { col } => {
+                    let ci = *col as usize;
+                    if ci >= right_offset && ci < right_offset + right_cols {
+                        let c = &table.cols[ci - right_offset];
                         if !c.is_null(row_idx) {
                             let v = if let Some(vs) = c.as_i64_slice() {
                                 vs[row_idx]
@@ -440,9 +342,10 @@ impl FlatGroupAgg {
                         }
                     }
                 }
-                LinearAggOp::MaxCol { col } => {
-                    if *col >= right_offset && *col < right_offset + right_cols {
-                        let c = &table.cols[*col - right_offset];
+                FlatAggOp::MaxCol { col } => {
+                    let ci = *col as usize;
+                    if ci >= right_offset && ci < right_offset + right_cols {
+                        let c = &table.cols[ci - right_offset];
                         if !c.is_null(row_idx) {
                             let v = if let Some(vs) = c.as_i64_slice() {
                                 vs[row_idx]
@@ -459,9 +362,10 @@ impl FlatGroupAgg {
                         }
                     }
                 }
-                LinearAggOp::AvgCol { col } => {
-                    if *col >= right_offset && *col < right_offset + right_cols {
-                        let c = &table.cols[*col - right_offset];
+                FlatAggOp::AvgCol { col } => {
+                    let ci = *col as usize;
+                    if ci >= right_offset && ci < right_offset + right_cols {
+                        let c = &table.cols[ci - right_offset];
                         if !c.is_null(row_idx) {
                             let v = if let Some(vs) = c.as_i64_slice() {
                                 vs[row_idx] as i128
@@ -487,7 +391,7 @@ impl FlatGroupAgg {
         if other.group_is_ts {
             self.group_is_ts = true;
         }
-        let n_aggs = self.plan.ops.len();
+        let n_aggs = self.spec.ops.len();
         for (oi, &is_null) in other.key_is_null.iter().enumerate() {
             let dst_gi = if is_null {
                 self.find_or_insert_null()
@@ -508,7 +412,7 @@ impl FlatGroupAgg {
         post_proj: &[BoundExpr],
         params: &[Value],
     ) -> Result<Vec<Vec<Value>>> {
-        let n_aggs = self.plan.ops.len();
+        let n_aggs = self.spec.ops.len();
         let mut out = Vec::with_capacity(self.keys.len());
         for gi in 0..self.keys.len() {
             let mut row = Vec::with_capacity(1 + n_aggs);
@@ -522,22 +426,22 @@ impl FlatGroupAgg {
                 row.push(Value::Int64(self.keys[gi]));
             }
             let base = gi * n_aggs;
-            for (ai, op) in self.plan.ops.iter().enumerate() {
+            for (ai, op) in self.spec.ops.iter().enumerate() {
                 let st = &self.states[base + ai];
                 let val = match op {
-                    LinearAggOp::CountStar | LinearAggOp::CountCol { .. } => {
+                    FlatAggOp::CountStar | FlatAggOp::CountCol { .. } => {
                         Value::Int64(st.count as i64)
                     }
-                    LinearAggOp::SumLinearI64 { .. } => {
+                    FlatAggOp::SumLinearI64 { .. } => {
                         if st.count == 0 {
                             Value::Null
                         } else {
                             Value::Int64(st.sum_i128 as i64)
                         }
                     }
-                    LinearAggOp::MinCol { .. } => {
+                    FlatAggOp::MinCol { .. } => {
                         if st.has_val {
-                            if self.plan.col_types[ai] == ColType::Int32 {
+                            if self.spec.col_types[ai] == ColType::Int32 {
                                 Value::Int32(st.min_i64 as i32)
                             } else {
                                 Value::Int64(st.min_i64)
@@ -546,9 +450,9 @@ impl FlatGroupAgg {
                             Value::Null
                         }
                     }
-                    LinearAggOp::MaxCol { .. } => {
+                    FlatAggOp::MaxCol { .. } => {
                         if st.has_val {
-                            if self.plan.col_types[ai] == ColType::Int32 {
+                            if self.spec.col_types[ai] == ColType::Int32 {
                                 Value::Int32(st.max_i64 as i32)
                             } else {
                                 Value::Int64(st.max_i64)
@@ -557,7 +461,7 @@ impl FlatGroupAgg {
                             Value::Null
                         }
                     }
-                    LinearAggOp::AvgCol { .. } => {
+                    FlatAggOp::AvgCol { .. } => {
                         if st.count == 0 {
                             Value::Null
                         } else {

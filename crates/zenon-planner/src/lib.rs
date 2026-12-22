@@ -1,7 +1,9 @@
 pub mod ast;
+pub mod flat_ir;
 pub mod ir;
 pub mod lexer;
 pub mod parser;
+pub mod pipeline;
 pub mod planner;
 pub mod program;
 pub mod scatter;
@@ -14,6 +16,7 @@ pub use ast::{
     OnConflictAction, OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst,
     SelectItem, Statement, TableRef, UnaryOpAst, UpdateStmt,
 };
+pub use flat_ir::{ExprId, FlatExprArena, FlatExprNode, FlatPlanArena, FlatPlanOp, PlanId};
 pub use ir::{
     AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CteGuard, CtePlan, DdlPlan, JoinBuildSide,
     JoinSink, OutputCol, ParamIdx, PhysicalPlan, PlanCache, PreAggSpec, ScalarFuncKind, SortKey,
@@ -22,6 +25,11 @@ pub use ir::{
 };
 pub use lexer::{Keyword, Token, TokenKind, lookup_keyword, tokenize};
 pub use parser::{parse_multi, parse_sql};
+pub use pipeline::{
+    BatchPipelinePlan, BuildTableSpec, FinalizeOp, FlatAggOp, FlatGroupAggSpec, PROBE_OP_EXISTS,
+    PROBE_OP_MATCH_ONLY, PROBE_OP_NOT_EXISTS, PROBE_OP_PRESERVE_PROBE, ScanTaskSpec, WorkerBatchOp,
+    compile_batch_pipeline,
+};
 pub use planner::{
     CatalogProvider, DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats,
     compute_micro_query_hash, plan_sql, plan_sql_cached, plan_statement,

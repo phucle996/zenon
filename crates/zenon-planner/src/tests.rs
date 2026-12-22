@@ -1715,16 +1715,27 @@ fn join_sink_classification() {
     assert_eq!(unwrap_join(&on_filt.plan), (JoinSink::StreamChunks, None));
     assert!(on_filt.can_stream_chunks);
 
-    let where_filt = compile_sql(
+    let where_pushed = compile_sql(
         &cat,
         "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id WHERE o.amount > 5 LIMIT 10",
     )
     .unwrap();
     assert_eq!(
-        unwrap_join(&where_filt.plan),
+        unwrap_join(&where_pushed.plan),
+        (JoinSink::StreamChunks, Some(10))
+    );
+    assert!(where_pushed.can_stream_chunks);
+
+    let where_cross = compile_sql(
+        &cat,
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id WHERE u.id + o.amount > 5 LIMIT 10",
+    )
+    .unwrap();
+    assert_eq!(
+        unwrap_join(&where_cross.plan),
         (JoinSink::StreamChunks, None)
     );
-    assert!(where_filt.can_stream_chunks);
+    assert!(where_cross.can_stream_chunks);
 
     let agg = compile_sql(
         &cat,
@@ -1923,4 +1934,222 @@ fn scan_column_pruning_drops_unused_cols() {
     assert_eq!(dim_cols, &[0, 1, 2]);
     assert!(format_explain(&p).iter().any(|l| l.contains("cols=2")));
     assert!(format_explain(&p).iter().any(|l| l.contains("cols=3")));
+}
+
+#[test]
+fn batch_pipeline_join_strategies() {
+    let mut cat = TestCatalog::new();
+    cat.add_table(TableSchema::new(
+        TableId(401),
+        TenantId(1),
+        DbId(1),
+        "fact".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("dim_id", ColType::Int64, false),
+            col("val", ColType::Int64, false),
+            col("note", ColType::Text, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+    cat.add_table(TableSchema::new(
+        TableId(402),
+        TenantId(1),
+        DbId(1),
+        "dim".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("group_id", ColType::Int32, false),
+            col("weight", ColType::Int64, false),
+            col("label", ColType::Text, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+    cat.set_estimated_rows(TableId(401), 100_000);
+    cat.set_estimated_rows(TableId(402), 1_000);
+
+    let p_agg = compile_sql(
+        &cat,
+        "SELECT d.group_id, COUNT(*), SUM(f.val + d.weight) FROM fact f INNER JOIN dim d ON f.dim_id = d.id GROUP BY d.group_id",
+    )
+    .unwrap();
+    let pipe_agg = p_agg.batch_pipeline.as_ref().unwrap();
+    assert_eq!(pipe_agg.build_tables.len(), 1);
+    assert!(pipe_agg.parallel_min_rows.is_some());
+    assert!(matches!(
+        pipe_agg.worker_ops.last(),
+        Some(WorkerBatchOp::LocalGroupAgg(_))
+    ));
+    assert!(matches!(
+        pipe_agg.finalize,
+        FinalizeOp::MergeGroupAgg {
+            unmatched_arena: None,
+            ..
+        }
+    ));
+
+    let p_right = compile_sql(
+        &cat,
+        "SELECT d.group_id, COUNT(*), SUM(f.val) FROM fact f RIGHT JOIN dim d ON f.dim_id = d.id GROUP BY d.group_id",
+    )
+    .unwrap();
+    let pipe_right = p_right.batch_pipeline.as_ref().unwrap();
+    assert!(pipe_right.build_tables[0].track_matched);
+    assert!(matches!(
+        pipe_right.finalize,
+        FinalizeOp::MergeGroupAgg {
+            unmatched_arena: Some((0, _)),
+            ..
+        }
+    ));
+
+    let p_lim = compile_sql(
+        &cat,
+        "SELECT f.id, f.val, d.weight, d.label FROM fact f INNER JOIN dim d ON f.dim_id = d.id LIMIT 50",
+    )
+    .unwrap();
+    let pipe_lim = p_lim.batch_pipeline.as_ref().unwrap();
+    assert!(pipe_lim.parallel_min_rows.is_none());
+    assert!(matches!(
+        pipe_lim.worker_ops.last(),
+        Some(WorkerBatchOp::TakeFirst { max_rows: 50, .. })
+    ));
+
+    let p_topk = compile_sql(
+        &cat,
+        "SELECT f.id, f.val, d.weight FROM fact f INNER JOIN dim d ON f.dim_id = d.id ORDER BY f.val DESC LIMIT 50 OFFSET 10",
+    )
+    .unwrap();
+    let pipe_topk = p_topk.batch_pipeline.as_ref().unwrap();
+    assert!(pipe_topk.parallel_min_rows.is_some());
+    assert!(matches!(
+        pipe_topk.worker_ops.last(),
+        Some(WorkerBatchOp::LocalTopK {
+            key_col: 2,
+            desc: true,
+            cap: 60,
+            proj_cols: Some(_),
+            ..
+        })
+    ));
+    assert!(matches!(
+        pipe_topk.finalize,
+        FinalizeOp::MergeTopK {
+            desc: true,
+            offset: 10,
+            limit: 50,
+            ..
+        }
+    ));
+
+    let p_rev = compile_sql(
+        &cat,
+        "SELECT d.group_id, COUNT(*) FROM dim d INNER JOIN fact f ON d.id = f.dim_id GROUP BY d.group_id",
+    )
+    .unwrap();
+    let pipe_rev = p_rev.batch_pipeline.as_ref().unwrap();
+    assert_eq!(pipe_rev.leaf.table_id, TableId(401));
+    assert!(matches!(
+        pipe_rev.worker_ops[0],
+        WorkerBatchOp::ProbeTable {
+            output_swapped: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn join_filter_pushdown_and_stats_epoch() {
+    let mut cat = TestCatalog::new();
+    cat.add_table(TableSchema::new(
+        TableId(501),
+        TenantId(1),
+        DbId(1),
+        "fact".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("dim_id", ColType::Int64, false),
+            col("val", ColType::Int64, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+    cat.add_table(TableSchema::new(
+        TableId(502),
+        TenantId(1),
+        DbId(1),
+        "dim".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("weight", ColType::Int64, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+    cat.set_estimated_rows(TableId(501), 10);
+    cat.set_estimated_rows(TableId(502), 1_000);
+
+    let mut cache = PlanCache::new(8);
+    let sql = "SELECT f.id, d.weight FROM fact f INNER JOIN dim d ON f.dim_id = d.id WHERE f.val > 50 AND d.weight < 200 LIMIT 10";
+    let c1 = plan_sql_cached(&cat, &mut cache, sql).unwrap();
+    let pipe1 = c1.batch_pipeline.as_ref().unwrap();
+    assert_eq!(pipe1.leaf.table_id, TableId(502));
+    assert!(pipe1.leaf.filter.is_some());
+    assert!(!pipe1.leaf.zone_predicates.is_empty());
+
+    let _c1_hit = plan_sql_cached(&cat, &mut cache, sql).unwrap();
+    assert_eq!(cache.hits(), 1);
+
+    cat.set_estimated_rows(TableId(501), 100_000);
+    let c2 = plan_sql_cached(&cat, &mut cache, sql).unwrap();
+    assert_eq!(cache.hits(), 1);
+    let pipe2 = c2.batch_pipeline.as_ref().unwrap();
+    assert_eq!(pipe2.leaf.table_id, TableId(501));
+}
+
+#[test]
+fn flat_plan_arena_linear_passes() {
+    let mut cat = TestCatalog::new();
+    cat.add_table(TableSchema::new(
+        TableId(601),
+        TenantId(1),
+        DbId(1),
+        "fact".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("dim_id", ColType::Int64, false),
+            col("val", ColType::Int64, false),
+            col("note", ColType::Text, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+    cat.add_table(TableSchema::new(
+        TableId(602),
+        TenantId(1),
+        DbId(1),
+        "dim".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("weight", ColType::Int64, false),
+            col("label", ColType::Text, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+    cat.set_estimated_rows(TableId(601), 100_000);
+    cat.set_estimated_rows(TableId(602), 1_000);
+
+    let plan = plan_sql(
+        &cat,
+        "SELECT f.id, d.weight FROM dim d INNER JOIN fact f ON d.id = f.dim_id LIMIT 25",
+    )
+    .unwrap();
+    let arena = FlatPlanArena::from_physical(&plan);
+    assert!(arena.ops.len() >= 4);
+    assert!(!arena.exprs.nodes.is_empty());
+    let roundtrip = arena.into_physical();
+    assert_eq!(roundtrip, plan);
 }

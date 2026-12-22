@@ -990,38 +990,17 @@ mod tests {
 
     #[test]
     fn flat_group_agg_columnar_sum_expr() {
-        use zenon_planner::{AggFuncAst, AggSpec, BinOpAst};
-        let plan = flat_agg::FlatAggPlan::try_compile(
-            &[BoundExpr::Col {
-                idx: 2,
-                col_type: ColType::Int32,
-            }],
-            &[
-                AggSpec {
-                    func: AggFuncAst::Count,
-                    arg: None,
-                    distinct: false,
-                    col_type: ColType::Int64,
-                },
-                AggSpec {
-                    func: AggFuncAst::Sum,
-                    arg: Some(BoundExpr::Binary {
-                        op: BinOpAst::Add,
-                        left: Box::new(BoundExpr::Col {
-                            idx: 0,
-                            col_type: ColType::Int64,
-                        }),
-                        right: Box::new(BoundExpr::Col {
-                            idx: 1,
-                            col_type: ColType::Int64,
-                        }),
-                    }),
-                    distinct: false,
-                    col_type: ColType::Int64,
+        use zenon_planner::{FlatAggOp, FlatGroupAggSpec};
+        let spec = FlatGroupAggSpec {
+            group_col: 2,
+            ops: vec![
+                FlatAggOp::CountStar,
+                FlatAggOp::SumLinearI64 {
+                    terms: vec![(0, 1), (1, 1)],
                 },
             ],
-        )
-        .unwrap();
+            col_types: vec![ColType::Int64, ColType::Int64],
+        };
         let chunk = FlatTableBuffer::from_rows(
             &[ColType::Int64, ColType::Int64, ColType::Int32],
             &[
@@ -1030,7 +1009,7 @@ mod tests {
                 vec![Value::Int64(3), Value::Int64(4), Value::Null],
             ],
         );
-        let mut agg = flat_agg::FlatGroupAgg::new(plan, 8);
+        let mut agg = flat_agg::FlatGroupAgg::new(spec, 8);
         assert!(agg.push_chunk(&chunk));
         let mut rows = agg
             .finalize_rows(
@@ -1285,7 +1264,9 @@ mod tests {
             limit: Some(5),
             offset: 0,
         };
-        let res = crate::exec::execute_plan(&mut backend, &plan, &[]).unwrap();
+        let program = zenon_planner::compile_plan(plan, None, 0, 0);
+        assert!(program.batch_pipeline.is_some());
+        let res = crate::exec::execute_program(&mut backend, &program, &[]).unwrap();
         assert_eq!(res.rows.len(), 5);
         assert_eq!(pulled.load(Ordering::Relaxed), 1);
     }

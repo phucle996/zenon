@@ -12,7 +12,7 @@ use crate::ir::{
 };
 
 use super::CatalogProvider;
-use super::compile::plan_query_with_ctes;
+use super::bind::plan_query_with_ctes;
 use super::dml::{bind_returning, extract_exact_pk_lookup};
 use super::expr::{
     CteScopeMeta, Scope, bind_expr_with_ctes, coerce_bound_for_type, expand_select_items,

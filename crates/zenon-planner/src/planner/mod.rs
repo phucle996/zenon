@@ -1,7 +1,9 @@
+mod bind;
 mod cache;
-mod compile;
+pub(crate) mod cost;
 mod dml;
-mod expr;
+pub(crate) mod expr;
+pub(crate) mod optimize;
 mod perm;
 mod wcte;
 
@@ -54,7 +56,7 @@ fn plan_statement_inner<C: CatalogProvider>(
     micro_cache: Option<&mut MicroPlanCache>,
 ) -> Result<PhysicalPlan> {
     match stmt {
-        Statement::Query(q) => compile::plan_query(catalog, q, &[], micro_cache),
+        Statement::Query(q) => bind::plan_query(catalog, q, &[], micro_cache),
         Statement::CreateTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateTable(s.clone()))),
         Statement::DropTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::DropTable(s.clone()))),
         Statement::CreateIndex(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateIndex(s.clone()))),

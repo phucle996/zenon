@@ -7,6 +7,7 @@ use crate::ast::JoinType;
 use crate::ir::{
     BoundExpr, JoinSink, PhysicalPlan, WriteCteStepKind, ZoneOp, sql_fingerprint_hash,
 };
+use crate::pipeline::{BatchPipelinePlan, compile_batch_pipeline};
 use crate::planner::{CatalogProvider, plan_sql};
 use crate::scatter::CHUNK_MAX_BYTES;
 
@@ -100,6 +101,7 @@ pub struct CompiledProgram {
     pub schema_epoch: u64,
     pub tx_kind: TxPlanKind,
     pub plan: PhysicalPlan,
+    pub batch_pipeline: Option<BatchPipelinePlan>,
     pub ops: Vec<OpCode>,
     pub output_cols: Vec<(String, ColType)>,
     pub is_read_only: bool,
@@ -131,12 +133,14 @@ pub fn compile_plan(
 
     let mut ops = Vec::with_capacity(8);
     emit_plan_ops(&plan, &tx_kind, &mut ops);
+    let batch_pipeline = compile_batch_pipeline(&plan);
 
     CompiledProgram {
         fingerprint,
         schema_epoch,
         tx_kind,
         plan,
+        batch_pipeline,
         ops,
         output_cols,
         is_read_only,

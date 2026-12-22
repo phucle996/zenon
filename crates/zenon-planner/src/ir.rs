@@ -831,6 +831,7 @@ pub struct CompiledPlan {
     pub fingerprint: String,
     pub plan: PhysicalPlan,
     pub output_cols: Vec<OutputCol>,
+    pub batch_pipeline: Option<crate::pipeline::BatchPipelinePlan>,
 }
 
 pub use crate::planner::PlanCache;
