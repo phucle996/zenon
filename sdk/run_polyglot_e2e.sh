@@ -6,15 +6,8 @@ ROOT_DIR="$(cd "${SDK_DIR}/.." && pwd)"
 ZENOND_BIN="${ROOT_DIR}/target/release/zenond"
 LIBZENON_DIR="${SDK_DIR}/target/release"
 
-if [[ ! -x "${ZENOND_BIN}" ]]; then
-    echo "missing ${ZENOND_BIN}; building release zenond..."
-    (cd "${ROOT_DIR}" && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond)
-fi
-
-if [[ ! -f "${LIBZENON_DIR}/libzenon.so" ]]; then
-    echo "missing ${LIBZENON_DIR}/libzenon.so; building release zenon-ffi..."
-    (cd "${SDK_DIR}" && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p zenon-ffi)
-fi
+(cd "${ROOT_DIR}" && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin zenond)
+(cd "${SDK_DIR}" && RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release -p zenon-ffi)
 
 TMP_DIR="$(mktemp -d /tmp/zenon_polyglot_e2e.XXXXXX)"
 ZENOND_PID=""
