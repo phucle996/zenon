@@ -5,7 +5,7 @@ use zenon_core::{Result, ZenonError};
 use zenon_pool::{CorePool, PoolMode, PoolableResource, TargetRole, ZenonPoolKey};
 use zenon_transport::{WireColDesc, WireValue};
 
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, generate_producer_id};
 use crate::conn::{ZenonConn, now_ms};
 use crate::result::QueryResult;
 
@@ -37,7 +37,10 @@ pub struct ZenonPool {
 }
 
 impl ZenonPool {
-    pub fn connect(cfg: ClientConfig) -> Result<Self> {
+    pub fn connect(mut cfg: ClientConfig) -> Result<Self> {
+        if cfg.producer_id.is_none() {
+            cfg.producer_id = Some(generate_producer_id("zpool"));
+        }
         cfg.validate()?;
         let max_idle = cfg.effective_max_conns();
         let initial = ZenonConn::connect(&cfg)?;
@@ -201,6 +204,10 @@ impl ZenonPool {
             return Ok(info.stmt_id);
         }
         Ok(stmt.stmt_id)
+    }
+
+    pub fn producer_id(&self) -> &str {
+        self.base_cfg.producer_id.as_deref().unwrap_or("")
     }
 
     pub fn ping(&self) -> Result<()> {

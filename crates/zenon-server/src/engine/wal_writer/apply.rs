@@ -2,8 +2,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use zenon_core::{CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError};
+use zenon_core::{
+    BucketId, CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError,
+};
 use zenon_identity::{RoleId, UserId};
+use zenon_stream::{CommitOpKind, CommitTapEvent};
 use zenon_topology::{EntryPayload, LogEntry};
 use zenon_wal::TX_FLAG_DURABLE;
 
@@ -307,6 +310,18 @@ pub(super) struct StandaloneBatchBufs<'a> {
     pub(super) batch: &'a mut Vec<WriteReq>,
     pub(super) pending_replies: &'a mut Vec<PendingReply>,
     pub(super) dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
+    pub(super) tap_events: &'a mut Vec<CommitTapEvent>,
+}
+
+fn infer_commit_op(sql: &str) -> CommitOpKind {
+    let head = sql.trim_start();
+    if head.len() >= 6 && head[..6].eq_ignore_ascii_case("DELETE") {
+        CommitOpKind::Delete
+    } else if head.len() >= 6 && head[..6].eq_ignore_ascii_case("UPDATE") {
+        CommitOpKind::Update
+    } else {
+        CommitOpKind::Insert
+    }
 }
 
 pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
@@ -318,9 +333,11 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
         batch,
         pending_replies,
         dirty_keys: batch_dirty_keys,
+        tap_events,
     } = bufs;
     pending_replies.clear();
     batch_dirty_keys.clear();
+    tap_events.clear();
     let mut wal_dirty = false;
     let mut full_snapshot_rebuild = false;
 
@@ -392,6 +409,7 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                 handle,
                 ns_id,
                 mut conn_tx,
+                producer,
                 sql,
                 params,
                 meta,
@@ -404,6 +422,28 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                     };
                     wal_dirty |= outcome.wal_dirty;
                     full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                    if outcome.wal_dirty && !outcome.dirty_keys.is_empty() {
+                        let op_kind = infer_commit_op(&sql);
+                        for (tid, pk) in &outcome.dirty_keys {
+                            let bucket = if pk.is_empty() {
+                                BucketId(0)
+                            } else {
+                                BucketId(zenon_core::hash_partition_bucket(pk, 16).0)
+                            };
+                            tap_events.push(
+                                CommitTapEvent::new(
+                                    ns_id,
+                                    *tid,
+                                    bucket,
+                                    Lsn(0),
+                                    0,
+                                    op_kind,
+                                    producer,
+                                )
+                                .with_pk_hint(pk),
+                            );
+                        }
+                    }
                     batch_dirty_keys.extend(outcome.dirty_keys);
                     pending_replies.push(PendingReply {
                         worker_id,

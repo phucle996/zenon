@@ -422,6 +422,7 @@ fn connect_native_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream>
         capabilities: 0x0000_0007,
         user: user.to_owned(),
         ns_name: String::new(),
+        producer_id: String::new(),
     };
     let mut hello_buf = Vec::with_capacity(64);
     hello.encode(&mut hello_buf)?;

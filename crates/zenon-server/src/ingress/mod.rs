@@ -24,11 +24,12 @@ use crate::config::ServerConfig;
 use crate::engine::wal_writer::{WriteReply, WriteReq, WriterWake};
 use crate::engine::{ReadGate, ReadSnapshot, WorkerReadMetrics};
 use crate::server::{EventFd, POLL_TIMEOUT_MS, WORKER_PLAN_CACHE_CAP};
+use crate::stream_hub::{StreamHub, StreamPushMsg};
 use crate::topology_runtime::{LocalRaftView, NativeForwardConn};
 
 use native::{
-    NativeConnSlab, accept_pending_native, close_native_connection, drive_native_connection,
-    handle_native_writer_reply, push_topology_hints_all,
+    NativeConnSlab, accept_pending_native, close_native_connection, deliver_stream_push,
+    drive_native_connection, handle_native_writer_reply, push_topology_hints_all,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +56,7 @@ pub(crate) struct WorkerCtx<'a> {
     pub(crate) forward_pool: &'a ZenonPoolManager<NativeForwardConn>,
     pub(crate) metrics: &'a WorkerReadMetrics,
     pub(crate) observability: &'a ObservabilityRuntime,
+    pub(crate) stream_hub: &'a StreamHub,
     pub(crate) log_tx: &'a LogProducer,
     pub(crate) to_writer: &'a SpscRing<WriteReq>,
     pub(crate) plan_cache: &'a mut PlanCache,
@@ -101,6 +103,7 @@ pub(crate) struct FrontlineWorkerArgs {
     pub(crate) writer_wake: Arc<WriterWake>,
     pub(crate) metrics: Arc<WorkerReadMetrics>,
     pub(crate) observability: Arc<ObservabilityRuntime>,
+    pub(crate) stream_hub: Arc<StreamHub>,
     pub(crate) log_tx: LogProducer,
     pub(crate) logistics_tx: FrontlineLaneHandle,
     pub(crate) logistics_wake: Arc<EventFd>,
@@ -134,6 +137,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
         writer_wake,
         metrics,
         observability,
+        stream_hub,
         log_tx,
         logistics_tx,
         logistics_wake,
@@ -148,6 +152,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     let mut native_slab = NativeConnSlab::new(worker_id, max_conns);
     let mut native_active_handles: Vec<ConnHandle> = Vec::with_capacity(64);
     let mut native_payload_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
+    let mut stream_push_scratch: Vec<StreamPushMsg> = Vec::with_capacity(32);
     let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(72);
     let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
 
@@ -240,13 +245,17 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
             forward_pool: &forward_pool,
             metrics: &metrics,
             observability: &observability,
+            stream_hub: &stream_hub,
             log_tx: &log_tx,
             to_writer: &to_writer,
             plan_cache: &mut plan_cache,
             pushed_to_writer: false,
         };
 
-        if (poll_fds[0].revents & libc::POLLIN) != 0 || !reply_ring.is_empty() {
+        if (poll_fds[0].revents & libc::POLLIN) != 0
+            || !reply_ring.is_empty()
+            || stream_hub.has_pending_for_worker(worker_id)
+        {
             reply_efd.drain();
             while let Some(reply) = reply_ring.try_pop() {
                 let h = reply.handle;
@@ -258,6 +267,15 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                     &mut native_payload_scratch,
                     &mut ctx,
                 ) {
+                    native_to_close.push(h);
+                }
+            }
+            stream_push_scratch.clear();
+            stream_hub.drain_worker_pushes(worker_id, &mut stream_push_scratch);
+            for push in stream_push_scratch.drain(..) {
+                let h = push.handle;
+                let frame_slot = worker_arena.slot_mut(0).expect("native push slot 0");
+                if deliver_stream_push(push, &mut native_slab, frame_slot) {
                     native_to_close.push(h);
                 }
             }
@@ -326,7 +344,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
         if !native_to_close.is_empty() {
             let mut sent_abort = false;
             for h in native_to_close {
-                if close_native_connection(h, &mut native_slab, &to_writer) {
+                if close_native_connection(h, &mut native_slab, &to_writer, &stream_hub) {
                     sent_abort = true;
                 }
                 if let Some(pos) = native_active_handles.iter().position(|&x| x == h) {
@@ -344,7 +362,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
 
     let mut sent_abort = false;
     for h in native_active_handles {
-        if close_native_connection(h, &mut native_slab, &to_writer) {
+        if close_native_connection(h, &mut native_slab, &to_writer, &stream_hub) {
             sent_abort = true;
         }
     }

@@ -365,6 +365,7 @@ pub(super) fn dispatch_native_sql(
             handle,
             ns_id: target_ns,
             conn_tx,
+            producer: conn.producer_id,
             sql: sql.to_owned(),
             params,
             meta: ReplyMeta {

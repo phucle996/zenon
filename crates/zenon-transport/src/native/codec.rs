@@ -36,21 +36,33 @@ fn decode_u16_str(buf: &[u8], cursor: &mut usize, field: &str) -> Result<String>
     Ok(s)
 }
 
+pub const HELLO_CAP_PRODUCER_ID: u32 = 1 << 8;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloReq {
     pub client_version: u16,
     pub capabilities: u32,
     pub user: String,
     pub ns_name: String,
+    #[serde(default)]
+    pub producer_id: String,
 }
 
 impl HelloReq {
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-        out.reserve(10 + self.user.len() + self.ns_name.len());
+        let caps = if !self.producer_id.is_empty() {
+            self.capabilities | HELLO_CAP_PRODUCER_ID
+        } else {
+            self.capabilities & !HELLO_CAP_PRODUCER_ID
+        };
+        out.reserve(12 + self.user.len() + self.ns_name.len() + self.producer_id.len());
         out.extend_from_slice(&self.client_version.to_le_bytes());
-        out.extend_from_slice(&self.capabilities.to_le_bytes());
+        out.extend_from_slice(&caps.to_le_bytes());
         encode_u16_str(&self.user, "hello.user", out)?;
         encode_u16_str(&self.ns_name, "hello.ns_name", out)?;
+        if !self.producer_id.is_empty() {
+            encode_u16_str(&self.producer_id, "hello.producer_id", out)?;
+        }
         Ok(())
     }
 
@@ -59,18 +71,30 @@ impl HelloReq {
             return Err(ZenonError::Corruption("truncated HelloReq".into()));
         }
         let client_version = u16::from_le_bytes([buf[0], buf[1]]);
-        let capabilities = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
+        let raw_caps = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
         let mut cursor = 6usize;
         let user = decode_u16_str(buf, &mut cursor, "hello.user")?;
         let ns_name = decode_u16_str(buf, &mut cursor, "hello.ns_name")?;
+        let producer_id = if (raw_caps & HELLO_CAP_PRODUCER_ID) != 0 {
+            let pid = decode_u16_str(buf, &mut cursor, "hello.producer_id")?;
+            if pid.is_empty() {
+                return Err(ZenonError::Corruption(
+                    "empty hello.producer_id with capability flag set".into(),
+                ));
+            }
+            pid
+        } else {
+            String::new()
+        };
         if cursor != buf.len() {
             return Err(ZenonError::Corruption("trailing bytes in HelloReq".into()));
         }
         Ok(Self {
             client_version,
-            capabilities,
+            capabilities: raw_caps & !HELLO_CAP_PRODUCER_ID,
             user,
             ns_name,
+            producer_id,
         })
     }
 }

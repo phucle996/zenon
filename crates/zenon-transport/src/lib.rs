@@ -426,11 +426,11 @@ mod tests {
     #[test]
     fn znw1_header_roundtrip_crc_and_ktls_skip() {
         assert_eq!(std::mem::size_of::<NativeFrameHeader>(), ZNW1_HEADER_SIZE);
-        for op_id in 1..=18u8 {
+        for op_id in 1..=26u8 {
             assert!(NativeOp::from_u8(op_id).is_some());
         }
         assert_eq!(NativeOp::from_u8(0), None);
-        assert_eq!(NativeOp::from_u8(19), None);
+        assert_eq!(NativeOp::from_u8(27), None);
 
         let payload = b"SELECT id, amount FROM ledger WHERE id = $1";
         let hdr_crc = NativeFrameHeader {
@@ -593,6 +593,7 @@ mod tests {
             capabilities: 0x0000_0007,
             user: "alice".into(),
             ns_name: "prod_billing".into(),
+            producer_id: "node-a".into(),
         };
         let mut buf = Vec::new();
         hello_req.encode(&mut buf).unwrap();

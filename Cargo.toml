@@ -13,6 +13,7 @@ members = [
     "crates/zenon-worker",
     "crates/zenon-transport",
     "crates/zenon-storage",
+    "crates/zenon-stream",
     "crates/zenon-backup",
     "crates/zenon-server",
     "crates/zenon-ctl",
@@ -38,6 +39,7 @@ zenon-planner = { path = "crates/zenon-planner" }
 zenon-worker = { path = "crates/zenon-worker" }
 zenon-transport = { path = "crates/zenon-transport" }
 zenon-storage = { path = "crates/zenon-storage" }
+zenon-stream = { path = "crates/zenon-stream" }
 zenon-backup = { path = "crates/zenon-backup" }
 zenon-server = { path = "crates/zenon-server" }
 zenon-sim = { path = "crates/zenon-sim" }

@@ -20,6 +20,7 @@ use zenon_observability::{
 };
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager};
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
+use zenon_stream::commit_tap_channel;
 use zenon_tls::{TlsEngine, TlsHandshakeLimiter, install_sighup_flag};
 use zenon_topology::{NodeId, TopologyMode, TopologySnapshot, TopologyWatch};
 use zenon_transport::{SockListener, UdsListener};
@@ -31,6 +32,7 @@ use crate::engine::wal_writer::{EngineCmd, WriterCoreArgs, WriterWake, run_write
 use crate::engine::{EngineStats, NamespaceSnapshotEntry, ReadSnapshot, WorkerReadMetrics};
 use crate::ingress::{FrontlineWorkerArgs, run_frontline_worker};
 use crate::logistics::{LogisticsLaneArgs, run_logistics_lane};
+use crate::stream_hub::StreamHub;
 use crate::topology_runtime::{
     ForwardReq, ForwardedReply, ForwarderArgs, LocalRaftView, NativeForwardConn,
     run_forwarder_thread,
@@ -257,6 +259,9 @@ impl ZenonServer {
         }
         let (writer_logistics_tx, writer_logistics_inbox) =
             create_lane_pair(lane_bindings[0], DEFAULT_LOGISTICS_RING_CAP);
+        let (commit_tap_tx, commit_tap_rx) = commit_tap_channel(4096);
+        let stream_hub = Arc::new(StreamHub::new(&cfg.stream, worker_reply_efds.clone()));
+        let mut commit_tap_rx_opt = Some(commit_tap_rx);
         let wal_preconverted_slots = Arc::new(AtomicU64::new(0));
         let pitr_archived_segments = Arc::new(AtomicU64::new(0));
         let pitr_archive_gaps = Arc::new(AtomicU64::new(0));
@@ -412,6 +417,7 @@ impl ZenonServer {
                         pitr_archive_gaps: wr_pitr_gaps,
                         backup_profiles: wr_backup_profiles,
                         backup_profiles_redacted: wr_backup_redacted,
+                        commit_tap: commit_tap_tx,
                         ready_tx,
                     });
                 })?;
@@ -462,6 +468,7 @@ impl ZenonServer {
             let w_wake = Arc::clone(&writer_wake);
             let w_metrics = Arc::clone(&worker_metrics[worker_id]);
             let w_observability = Arc::clone(&observability);
+            let w_stream_hub = Arc::clone(&stream_hub);
             let w_log_tx = log_producers.remove(0);
             let w_logistics_wake = Arc::clone(&logistics_wakes[worker_id]);
             let w_sighup = if worker_id == 0 { sighup_flag } else { None };
@@ -500,6 +507,7 @@ impl ZenonServer {
                         writer_wake: w_wake,
                         metrics: w_metrics,
                         observability: w_observability,
+                        stream_hub: w_stream_hub,
                         log_tx: w_log_tx,
                         logistics_tx,
                         logistics_wake: w_logistics_wake,
@@ -563,6 +571,13 @@ impl ZenonServer {
             let lg_backup_redacted = Arc::clone(&backup_profiles_redacted);
             let lg_data_dir = cfg.data_dir.clone();
             let lg_log_consumer = log_consumers.remove(0);
+            let lg_identity = Arc::clone(&identity);
+            let lg_stream_hub = Arc::clone(&stream_hub);
+            let lg_commit_tap_rx = if lane_id == 0 {
+                commit_tap_rx_opt.take()
+            } else {
+                None
+            };
             let handle = thread::Builder::new()
                 .name(format!("zenon-logistics-{lane_id}"))
                 .spawn(move || {
@@ -585,6 +600,9 @@ impl ZenonServer {
                         data_dir: lg_data_dir,
                         uds_ctl: lg_uds_ctl,
                         log_consumer: lg_log_consumer,
+                        identity: lg_identity,
+                        stream_hub: lg_stream_hub,
+                        commit_tap_rx: lg_commit_tap_rx,
                     });
                 })?;
             logistics_handles.push(handle);

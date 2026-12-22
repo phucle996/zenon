@@ -5,6 +5,7 @@ pub(crate) mod ingress;
 pub(crate) mod logistics;
 pub mod server;
 pub(crate) mod sql;
+pub(crate) mod stream_hub;
 pub mod topology_runtime;
 
 pub use config::{AuthMode, ServerConfig};
