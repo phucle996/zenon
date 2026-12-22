@@ -533,6 +533,14 @@ impl ReadSnapshot {
             None
         }
     }
+
+    #[inline]
+    pub fn ns_name_by_id(&self, ns_id: u32) -> Option<&str> {
+        self.namespaces
+            .iter()
+            .find(|n| n.ns_id == ns_id)
+            .map(|n| n.name.as_str())
+    }
 }
 
 impl CatalogProvider for ReadSnapshot {

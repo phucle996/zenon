@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use zenon_config::StreamSinkConfig;
 use zenon_core::{NamespaceId, Result, ZenonError};
-use zenon_stream::{CdcSinkConfigSpec, CdcSinkTransport, SinkKind};
+use zenon_stream::{CdcRecordMeta, CdcSinkConfigSpec, CdcSinkTransport, SinkKind};
 use zenon_wal::{
     SavedWalReaderCheckpoint, WalChangeRecord, WalPollOutcome, WalReaderId, WalReaderKind,
     WalReaderPolicy, WalReaderSpec, WalRingBroker,
@@ -79,34 +79,47 @@ impl SinkRunner {
             return false;
         };
 
-        match broker.poll_batch(reader_id, 64, &mut self.batch_scratch) {
+        match broker.poll_batch(reader_id, 256, &mut self.batch_scratch) {
             WalPollOutcome::Empty => false,
             WalPollOutcome::GapDetected { resume_lsn, .. } => {
                 self.saved_lsn = self.saved_lsn.max(resume_lsn);
                 true
             }
             WalPollOutcome::Records { .. } => {
-                let mut acked_any = false;
-                let mut failed = false;
-                for rec in &self.batch_scratch {
-                    let schema = snap.tables.get(&rec.table_id).map(|t| &t.schema);
-                    if self.transport.send_wal_change(rec, schema) {
-                        broker.ack(reader_id, rec.lsn.0);
-                        self.saved_lsn = self.saved_lsn.max(rec.lsn.0);
-                        self.retry_backoff_ms = INITIAL_RETRY_BACKOFF_MS;
-                        self.next_retry_at = None;
-                        acked_any = true;
-                    } else {
-                        broker.rewind_cursor_to_acked(reader_id);
-                        self.next_retry_at =
-                            Some(now + Duration::from_millis(self.retry_backoff_ms));
-                        self.retry_backoff_ms =
-                            (self.retry_backoff_ms.saturating_mul(2)).min(MAX_RETRY_BACKOFF_MS);
-                        failed = true;
-                        break;
-                    }
+                let items: Vec<(&WalChangeRecord, CdcRecordMeta<'_>)> = self
+                    .batch_scratch
+                    .iter()
+                    .map(|rec| {
+                        let schema = snap.tables.get(&rec.table_id).map(|t| &t.schema);
+                        let namespace = snap.ns_name_by_id(rec.ns_id.0).unwrap_or("unknown");
+                        let table = schema.map_or("unknown", |s| s.name.as_str());
+                        (
+                            rec.as_ref(),
+                            CdcRecordMeta {
+                                namespace,
+                                table,
+                                schema,
+                            },
+                        )
+                    })
+                    .collect();
+
+                let sent = self.transport.send_wal_batch(&items);
+                if sent > 0 {
+                    let ack_lsn = self.batch_scratch[sent - 1].lsn.0;
+                    broker.ack(reader_id, ack_lsn);
+                    self.saved_lsn = self.saved_lsn.max(ack_lsn);
+                    self.retry_backoff_ms = INITIAL_RETRY_BACKOFF_MS;
+                    self.next_retry_at = None;
                 }
-                acked_any && !failed
+                if sent < items.len() {
+                    broker.rewind_cursor_to_acked(reader_id);
+                    self.next_retry_at = Some(now + Duration::from_millis(self.retry_backoff_ms));
+                    self.retry_backoff_ms =
+                        (self.retry_backoff_ms.saturating_mul(2)).min(MAX_RETRY_BACKOFF_MS);
+                    return false;
+                }
+                sent > 0
             }
         }
     }

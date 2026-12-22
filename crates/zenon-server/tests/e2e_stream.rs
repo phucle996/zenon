@@ -533,6 +533,8 @@ fn live_watch_notify_isolation_failover_resume_and_oneway_sink() {
     let sink_payload = sink_handle.join().unwrap();
     assert!(
         sink_payload.contains("PUB zenon.alpha.orders")
+            && sink_payload.contains("\"namespace\":\"ns_alpha\"")
+            && sink_payload.contains("\"table\":\"orders\"")
             && sink_payload.contains("\"producer\":\"pod-a-1\"")
             && sink_payload.contains("\"op\":\"insert\"")
             && sink_payload.contains("\"before\":null")
@@ -732,7 +734,8 @@ fn cdc_wal_ring_before_after_and_ack() {
 
     assert_eq!(bodies.len(), 3, "expected 3 CDC events, got: {bodies:?}");
     assert!(
-        bodies[0].contains("\"table_name\":\"items\"")
+        bodies[0].contains("\"namespace\":\"ns_alpha\"")
+            && bodies[0].contains("\"table\":\"items\"")
             && bodies[0].contains("\"producer\":\"cdc-app-1\"")
             && bodies[0].contains("\"op\":\"insert\"")
             && bodies[0].contains("\"before\":null")

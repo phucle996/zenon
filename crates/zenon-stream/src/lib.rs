@@ -1,5 +1,6 @@
 pub mod identity;
 pub mod notify;
+pub mod record_batch;
 pub mod sink;
 pub mod tap;
 pub mod watch;
@@ -10,10 +11,15 @@ pub use notify::{
     ListenOpenReq, MAX_NOTIFY_PAYLOAD_BYTES, NotifyDeliveryMode, NotifyEngine, NotifyOutbound,
     StageNotifyReq,
 };
+pub use record_batch::{
+    CdcRecordMeta, DecodedBatchRecord, DecodedRecordBatch, KAFKA_RECORD_BATCH_MAGIC_V2,
+    decode_record_batch_v2, encode_kafka_produce_v3_multi, encode_record_batch_v2,
+    encode_wal_change_json_into,
+};
 pub use sink::{
     CdcSinkConfigSpec, CdcSinkTransport, OneWaySinkDispatcher, OutboundSinkSpec, SinkKind,
-    encode_http_webhook, encode_kafka_produce_v3, encode_kafka_produce_v3_batch, encode_nats_pub,
-    encode_wal_change_json_into, encode_wal_http_webhook_into, encode_wal_nats_pub_into,
+    encode_http_webhook, encode_kafka_produce_v3, encode_nats_pub, encode_wal_http_webhook_into,
+    encode_wal_nats_pub_into,
 };
 pub use tap::{
     CommitOpKind, CommitTapConsumer, CommitTapEvent, CommitTapProducer, MAX_PK_HINT_LEN,
@@ -495,12 +501,25 @@ mod tests {
 
     #[test]
     fn kafka_record_batch_v2() {
-        use zenon_core::crc32c;
         use zenon_wal::{WalChangeOp, WalChangeRecord};
 
-        let mut rec = WalChangeRecord {
+        let mut rec1 = WalChangeRecord {
             lsn: Lsn(42),
             hlc_ts: 1_700_000_000_000_000,
+            ns_id: NamespaceId(2),
+            table_id: TableId(5),
+            bucket_id: BucketId(3),
+            op: WalChangeOp::Insert,
+            producer_len: 0,
+            producer: [0u8; 32],
+            pk: vec![0x01],
+            before: None,
+            after: Some(vec![0xAA]),
+        };
+        rec1.set_producer(b"svc-1");
+        let mut rec2 = WalChangeRecord {
+            lsn: Lsn(43),
+            hlc_ts: 1_700_000_005_000_000,
             ns_id: NamespaceId(2),
             table_id: TableId(5),
             bucket_id: BucketId(3),
@@ -511,26 +530,49 @@ mod tests {
             before: Some(vec![0xAA]),
             after: Some(vec![0xBB]),
         };
-        rec.set_producer(b"svc-1");
+        rec2.set_producer(b"svc-1");
 
+        let meta = CdcRecordMeta {
+            namespace: "pulse",
+            table: "posts",
+            schema: None,
+        };
         let mut body = Vec::new();
-        let mut frame = Vec::new();
-        encode_kafka_produce_v3_batch("orders", &rec, None, true, &mut body, &mut frame);
+        let mut rec_scratch = Vec::new();
+        let mut rb = Vec::new();
+        encode_record_batch_v2(
+            &[(&rec1, meta), (&rec2, meta)],
+            &mut body,
+            &mut rec_scratch,
+            &mut rb,
+        );
 
-        let frame_len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
-        assert_eq!(frame_len, frame.len() - 4);
-        assert_eq!(i16::from_be_bytes([frame[4], frame[5]]), 0);
-        assert_eq!(i16::from_be_bytes([frame[6], frame[7]]), 3);
-        assert_eq!(i32::from_be_bytes(frame[8..12].try_into().unwrap()), 42);
-
-        let rb_off = 4 + 2 + 2 + 4 + (2 + 5) + 2 + 2 + 4 + 4 + (2 + 6) + 4 + 4 + 4;
-        assert_eq!(frame[rb_off + 16], 2u8);
-        let stored_crc = u32::from_be_bytes(frame[rb_off + 17..rb_off + 21].try_into().unwrap());
-        assert_eq!(crc32c(&frame[rb_off + 21..]), stored_crc);
-        let json = std::str::from_utf8(&body).unwrap();
+        let decoded = decode_record_batch_v2(&rb).unwrap();
+        assert_eq!(decoded.base_offset, 42);
+        assert_eq!(decoded.records.len(), 2);
+        assert_eq!(decoded.records[0].offset, 42);
+        assert_eq!(decoded.records[1].offset, 43);
+        assert_eq!(decoded.records[1].key, vec![0x01, 0x02]);
+        assert_eq!(
+            decoded.records[1].headers,
+            vec![
+                ("namespace".into(), b"pulse".to_vec()),
+                ("table".into(), b"posts".to_vec()),
+                ("op".into(), b"update".to_vec()),
+                ("lsn".into(), b"43".to_vec()),
+                ("producer".into(), b"svc-1".to_vec()),
+            ]
+        );
+        let json = std::str::from_utf8(&decoded.records[1].value).unwrap();
+        assert!(json.contains("\"namespace\":\"pulse\""));
+        assert!(json.contains("\"table\":\"posts\""));
         assert!(json.contains("\"op\":\"update\""));
-        assert!(json.contains("\"pk\":\"0102\""));
         assert!(json.contains("\"before\":\"aa\""));
         assert!(json.contains("\"after\":\"bb\""));
+
+        let mut frame = Vec::new();
+        encode_kafka_produce_v3_multi("pulse-cdc", "svc-1", 43, true, &[(3, &rb)], &mut frame);
+        let frame_len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
+        assert_eq!(frame_len, frame.len() - 4);
     }
 }
