@@ -2,11 +2,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use zenon_config::StreamSinkConfig;
-use zenon_core::{NamespaceId, Result, ZenonError};
+use zenon_core::{CoreClock, NamespaceId, Result, ZenonError};
 use zenon_stream::{CdcRecordMeta, CdcSinkConfigSpec, CdcSinkTransport, SinkKind};
 use zenon_wal::{
     SavedWalReaderCheckpoint, WalChangeRecord, WalPollOutcome, WalReaderId, WalReaderKind,
@@ -16,6 +16,7 @@ use zenon_wal::{
 use zenon_engine::ReadSnapshot;
 
 const CKPT_FILENAME: &str = "wal_readers.ckpt";
+const CKPT_SAVE_INTERVAL_NS: u64 = 250_000_000;
 const INITIAL_RETRY_BACKOFF_MS: u64 = 25;
 const MAX_RETRY_BACKOFF_MS: u64 = 1000;
 
@@ -24,7 +25,7 @@ struct SinkRunner {
     transport: CdcSinkTransport,
     reader_id: Option<WalReaderId>,
     saved_lsn: u64,
-    next_retry_at: Option<Instant>,
+    next_retry_at_ns: u64,
     retry_backoff_ms: u64,
     batch_scratch: Vec<Arc<WalChangeRecord>>,
 }
@@ -68,11 +69,9 @@ impl SinkRunner {
         &mut self,
         broker: &WalRingBroker,
         snap: &ReadSnapshot,
-        now: Instant,
+        now_ns: u64,
     ) -> bool {
-        if let Some(until) = self.next_retry_at
-            && now < until
-        {
+        if self.next_retry_at_ns != 0 && now_ns < self.next_retry_at_ns {
             return false;
         }
         let Some(reader_id) = self.try_bind_reader(broker, snap) else {
@@ -110,11 +109,12 @@ impl SinkRunner {
                     broker.ack(reader_id, ack_lsn);
                     self.saved_lsn = self.saved_lsn.max(ack_lsn);
                     self.retry_backoff_ms = INITIAL_RETRY_BACKOFF_MS;
-                    self.next_retry_at = None;
+                    self.next_retry_at_ns = 0;
                 }
                 if sent < items.len() {
                     broker.rewind_cursor_to_acked(reader_id);
-                    self.next_retry_at = Some(now + Duration::from_millis(self.retry_backoff_ms));
+                    self.next_retry_at_ns =
+                        now_ns.saturating_add(self.retry_backoff_ms.saturating_mul(1_000_000));
                     self.retry_backoff_ms =
                         (self.retry_backoff_ms.saturating_mul(2)).min(MAX_RETRY_BACKOFF_MS);
                     return false;
@@ -165,7 +165,7 @@ pub(crate) fn spawn_cdc_egress_thread(
             }),
             reader_id: None,
             saved_lsn,
-            next_retry_at: None,
+            next_retry_at_ns: 0,
             retry_backoff_ms: INITIAL_RETRY_BACKOFF_MS,
             batch_scratch: Vec::with_capacity(64),
         };
@@ -182,23 +182,23 @@ pub(crate) fn spawn_cdc_egress_thread(
         .name("zenon-cdc-egress".into())
         .spawn(move || {
             let mut wake_gen = 0u64;
-            let mut last_ckpt_save = Instant::now();
+            let mut last_ckpt_save_ns = CoreClock::coarse_ns();
             let mut ckpt_dirty = false;
 
             loop {
-                let now = Instant::now();
+                let now_ns = CoreClock::coarse_ns();
                 let snap = read_snapshot.load();
                 let mut did_work = false;
                 for runner in &mut runners {
-                    if runner.poll_and_deliver(&wal_broker, &snap, now) {
+                    if runner.poll_and_deliver(&wal_broker, &snap, now_ns) {
                         did_work = true;
                         ckpt_dirty = true;
                     }
                 }
 
-                if ckpt_dirty && now.duration_since(last_ckpt_save) >= Duration::from_millis(250) {
+                if ckpt_dirty && now_ns.saturating_sub(last_ckpt_save_ns) >= CKPT_SAVE_INTERVAL_NS {
                     let _ = wal_broker.save_checkpoints(&ckpt_path);
-                    last_ckpt_save = now;
+                    last_ckpt_save_ns = now_ns;
                     ckpt_dirty = false;
                 }
 

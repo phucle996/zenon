@@ -2,12 +2,11 @@ use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hashbrown::HashMap;
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use rustls_pki_types::ServerName;
-use zenon_core::{Result, ZenonError};
+use zenon_core::{CoreClock, Result, ZenonError};
 use zenon_tls::{
     KtlsUpgrade, TlsEngine, TlsHandshakeLimiter, TlsSessionMeta, TlsStream, parse_peer_cert_der,
     try_upgrade_client_to_ktls, try_upgrade_server_to_ktls,
@@ -58,13 +57,6 @@ pub(super) enum InboundTlsStep {
     Ready,
 }
 
-#[inline]
-fn wall_clock_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| d.as_millis() as u64)
-}
-
 pub(super) fn accept_inbound_tls(
     raw: RawFd,
     storage: &libc::sockaddr_storage,
@@ -73,7 +65,7 @@ pub(super) fn accept_inbound_tls(
 ) -> Option<InboundConn> {
     let peer_ip = peer_ip_from_sockaddr(storage);
     if tls_limiter
-        .check_and_record_attempt(peer_ip, wall_clock_ms())
+        .check_and_record_attempt(peer_ip, CoreClock::wall_ms().max(1))
         .is_err()
     {
         // SAFETY: raw is uniquely owned here and rejected before wrapping.
@@ -322,7 +314,7 @@ pub(super) fn drive_inbound_tls(
             }
         }
         if drop_conn {
-            tls_limiter.record_failure(ip, wall_clock_ms());
+            tls_limiter.record_failure(ip, CoreClock::wall_ms().max(1));
         }
     }
 
@@ -367,7 +359,7 @@ pub(super) fn drive_inbound_tls(
         _ => None,
     };
     let Some((cert, peer_node)) = valid else {
-        tls_limiter.record_failure(peer_ip, wall_clock_ms());
+        tls_limiter.record_failure(peer_ip, CoreClock::wall_ms().max(1));
         return InboundTlsStep::Dropped;
     };
     let meta = TlsSessionMeta::new(epoch, Some(cert));
@@ -385,7 +377,7 @@ pub(super) fn drive_inbound_tls(
         ))))
     };
     let Ok(stream) = upgraded else {
-        tls_limiter.record_failure(peer_ip, wall_clock_ms());
+        tls_limiter.record_failure(peer_ip, CoreClock::wall_ms().max(1));
         return InboundTlsStep::Dropped;
     };
     tls_limiter.record_success(peer_ip);

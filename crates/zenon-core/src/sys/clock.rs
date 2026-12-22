@@ -66,6 +66,21 @@ impl CoreClock {
     }
 
     #[inline]
+    pub fn wall_ns() -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is valid writable `libc::timespec` storage.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts);
+        }
+        (ts.tv_sec.max(0) as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec.max(0) as u64)
+    }
+
+    #[inline]
     pub fn rdtscp_raw() -> u64 {
         #[cfg(target_arch = "x86_64")]
         {
@@ -124,6 +139,11 @@ mod tests {
         let wu2 = CoreClock::wall_us();
         assert!(wu1 > 0 && wu2 >= wu1);
         assert!(wu2 / 1_000 >= wm1);
+
+        let wn1 = CoreClock::wall_ns();
+        let wn2 = CoreClock::wall_ns();
+        assert!(wn1 > 0 && wn2 >= wn1);
+        assert!(wn2 / 1_000 >= wu1);
 
         let r1 = CoreClock::rdtscp_raw();
         let r2 = core_clock_rdtscp_asm();

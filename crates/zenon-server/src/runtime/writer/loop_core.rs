@@ -507,12 +507,12 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
     }
 
     if wal_committed_ok && !wal_changes.is_empty() {
-        let now_ns = CoreClock::now_ns();
+        let wall_ns = CoreClock::wall_ns();
         let base_lsn = engine.wal_checkpoint_lsn().0;
         for rec in wal_changes.iter_mut() {
             *wal_lsn_seq = (*wal_lsn_seq).max(base_lsn).saturating_add(1);
             rec.lsn = Lsn(*wal_lsn_seq);
-            rec.hlc_ts = now_ns;
+            rec.hlc_ts = wall_ns;
         }
         wal_broker.publish_batch(wal_changes.drain(..));
         logistics_wake.signal();

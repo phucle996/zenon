@@ -2,13 +2,13 @@ use std::env;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zenon_client::{
     ClientConfig, CommitOpKind, NotifyFrame, QueryResult, WatchFrame, WatchOpenOptions,
     WatchOpenOutcome, WireValue, ZenonConn, ZenonError, ZenonPool,
 };
-use zenon_core::{format_ulid_string, format_uuid_string};
+use zenon_core::{CoreClock, format_ulid_string, format_uuid_string};
 
 use crate::line_edit::{LineEditor, ReadOutcome};
 
@@ -518,14 +518,14 @@ impl Session {
             return Ok(());
         }
         let upper = trimmed.to_ascii_uppercase();
-        let t0 = Instant::now();
+        let t0_ns = CoreClock::now_ns();
         if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
             if self.active_tx.is_some() {
                 return Err("already inside an active transaction".into());
             }
             let tx_id = self.conn.begin_tx().map_err(|e| e.to_string())?;
             self.active_tx = Some(tx_id);
-            print_footer("BEGIN", t0, self.timing);
+            print_footer("BEGIN", t0_ns, self.timing);
             return Ok(());
         }
         if upper == "COMMIT" || upper == "COMMIT TRANSACTION" {
@@ -533,7 +533,7 @@ impl Session {
                 return Err("no active transaction".into());
             };
             self.conn.commit_tx(tx_id).map_err(|e| e.to_string())?;
-            print_footer("COMMIT", t0, self.timing);
+            print_footer("COMMIT", t0_ns, self.timing);
             return Ok(());
         }
         if upper == "ROLLBACK" || upper == "ROLLBACK TRANSACTION" {
@@ -541,7 +541,7 @@ impl Session {
                 return Err("no active transaction".into());
             };
             self.conn.rollback_tx(tx_id).map_err(|e| e.to_string())?;
-            print_footer("ROLLBACK", t0, self.timing);
+            print_footer("ROLLBACK", t0_ns, self.timing);
             return Ok(());
         }
 
@@ -552,7 +552,7 @@ impl Session {
         }
         .map_err(|e| e.to_string())?;
 
-        print_result(&res, t0, self.timing);
+        print_result(&res, t0_ns, self.timing);
         Ok(())
     }
 
@@ -585,15 +585,16 @@ fn format_cell(v: &WireValue) -> String {
     }
 }
 
-fn print_footer(label: &str, t0: Instant, timing: bool) {
+fn print_footer(label: &str, t0_ns: u64, timing: bool) {
     if timing {
-        println!("{label} ({:.2} ms)", t0.elapsed().as_secs_f64() * 1e3);
+        let elapsed_ms = CoreClock::now_ns().saturating_sub(t0_ns) as f64 / 1e6;
+        println!("{label} ({elapsed_ms:.2} ms)");
     } else {
         println!("{label}");
     }
 }
 
-fn print_result(res: &QueryResult, t0: Instant, timing: bool) {
+fn print_result(res: &QueryResult, t0_ns: u64, timing: bool) {
     if res.columns.is_empty() {
         let tag = if res.tag.is_empty() {
             "OK"
@@ -601,7 +602,7 @@ fn print_result(res: &QueryResult, t0: Instant, timing: bool) {
             res.tag.as_str()
         };
         let label = format!("{tag} (rows_affected={})", res.rows_affected);
-        print_footer(&label, t0, timing);
+        print_footer(&label, t0_ns, timing);
         return;
     }
     let mut widths: Vec<usize> = res.columns.iter().map(|c| c.name.len()).collect();
@@ -646,7 +647,7 @@ fn print_result(res: &QueryResult, t0: Instant, timing: bool) {
     }
     let suffix = if formatted.len() == 1 { "row" } else { "rows" };
     let label = format!("({} {suffix})", formatted.len());
-    print_footer(&label, t0, timing);
+    print_footer(&label, t0_ns, timing);
 }
 
 pub fn run_connect(args: &[String]) -> i32 {

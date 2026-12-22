@@ -3,9 +3,8 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use zenon_core::{Result, ZenonError};
+use zenon_core::{CoreClock, Result, ZenonError};
 
 use crate::format::{
     AlignedChunkSlab, BackupChunkKind, ChunkFrameSpec, ChunkIndexEntry, ZBK_FLAG_AES256GCM,
@@ -39,7 +38,7 @@ pub fn run_parallel_backup(req: &BackupRequest, target: &dyn BackupTarget) -> Re
             "backup chunk_size_bytes must be > 0".into(),
         ));
     }
-    let started = Instant::now();
+    let started_ns = CoreClock::coarse_ns();
     let workers = req.worker_threads.max(1);
 
     let (base_backup_id, base_reuse): (u64, BaseReuseMap) = match &req.base_archive {
@@ -158,10 +157,7 @@ pub fn run_parallel_backup(req: &BackupRequest, target: &dyn BackupTarget) -> Re
         flags |= ZBK_FLAG_INCREMENTAL;
     }
 
-    let created_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let created_at_ms = CoreClock::wall_ms();
     let header = ZbkHeader {
         magic: ZBK_MAGIC,
         version: ZBK_VERSION,
@@ -234,7 +230,7 @@ pub fn run_parallel_backup(req: &BackupRequest, target: &dyn BackupTarget) -> Re
         reused_chunks,
         raw_bytes: total_raw_bytes,
         archive_bytes,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms: CoreClock::coarse_ns().saturating_sub(started_ns) / 1_000_000,
         worker_threads: workers,
         master_sha256_hex: hex_encode(&master_sha256),
     })

@@ -5,9 +5,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
-use zenon_core::{Result, ZenonError};
+use zenon_core::{CoreClock, Result, ZenonError};
 
 use crate::format::{BackupChunkKind, ChunkIndexEntry, decode_chunk_frame};
 use crate::pitr::replay_archived_wal;
@@ -21,7 +20,7 @@ pub fn run_parallel_restore(
     req: &RestoreRequest,
     target: &dyn BackupTarget,
 ) -> Result<RestoreReport> {
-    let started = Instant::now();
+    let started_ns = CoreClock::coarse_ns();
     let workers = req.worker_threads.max(1);
     let meta = read_archive_index(&req.archive_name, target)?;
 
@@ -249,7 +248,7 @@ pub fn run_parallel_restore(
         restored_files: staged_files.len(),
         restored_chunks: selected.len() as u32,
         bytes_written,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms: CoreClock::coarse_ns().saturating_sub(started_ns) / 1_000_000,
         pitr_wal_segments,
         pitr_records,
     })

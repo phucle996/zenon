@@ -109,7 +109,7 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
         let _ = log_consumer.drain_to_stdio(64);
         if let Some(broker) = wal_broker.as_ref() {
             let id_snap = identity.snapshot_guard();
-            stream_hub.drain_wal_and_tick(broker, &id_snap, CoreClock::now_ns());
+            stream_hub.drain_wal_and_tick(broker, &id_snap, CoreClock::coarse_ns());
         }
 
         let mut stop = false;

@@ -75,7 +75,7 @@ pub(in crate::ingress) fn close_native_connection(
     let Some(mut conn) = native_slab.take_release(handle) else {
         return false;
     };
-    stream_hub.detach_connection(conn.session_id, CoreClock::now_ns());
+    stream_hub.detach_connection(conn.session_id, CoreClock::coarse_ns());
     let mut sent_abort = false;
     for (_, active_tx) in conn.active_txs.drain() {
         stream_hub.notify_rollback_tx(active_tx.engine_tx_id);
@@ -255,7 +255,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                             ctx.stream_hub.notify_commit_tx(
                                 active.engine_tx_id,
                                 Lsn(0),
-                                CoreClock::now_ns(),
+                                CoreClock::wall_ns(),
                                 &id_snap,
                             );
                         }
@@ -886,7 +886,7 @@ fn handle_single_frame(
                                 payload: &req.payload,
                             },
                             Lsn(0),
-                            CoreClock::now_ns(),
+                            CoreClock::wall_ns(),
                             &id_snap,
                         ) {
                             Ok(n) => send_ok_ack(conn, target, n as u64, "NOTIFY", bufs),
