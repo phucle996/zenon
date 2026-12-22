@@ -13,6 +13,7 @@ use crate::*;
 struct TestCatalog {
     tables: HashMap<TableId, TableSchema>,
     by_name: HashMap<String, TableId>,
+    row_estimates: HashMap<TableId, u64>,
     epoch: u64,
 }
 
@@ -21,6 +22,7 @@ impl TestCatalog {
         Self {
             tables: HashMap::new(),
             by_name: HashMap::new(),
+            row_estimates: HashMap::new(),
             epoch: 1,
         }
     }
@@ -30,6 +32,10 @@ impl TestCatalog {
         self.by_name.insert(schema.name.to_ascii_lowercase(), id);
         self.tables.insert(id, schema);
         self.epoch += 1;
+    }
+
+    fn set_estimated_rows(&mut self, id: TableId, rows: u64) {
+        self.row_estimates.insert(id, rows);
     }
 }
 
@@ -45,6 +51,10 @@ impl CatalogProvider for TestCatalog {
 
     fn schema_epoch(&self) -> u64 {
         self.epoch
+    }
+
+    fn estimated_rows(&self, id: TableId) -> Option<u64> {
+        self.row_estimates.get(&id).copied()
     }
 }
 
@@ -1776,4 +1786,141 @@ fn join_sink_classification() {
         unwrap_join(&ctes[0].plan),
         (JoinSink::OrderedMaterialize, None)
     );
+}
+
+#[test]
+fn right_join_builds_small_side_with_stats() {
+    let make_star = || {
+        let mut cat = TestCatalog::new();
+        cat.add_table(TableSchema::new(
+            TableId(201),
+            TenantId(1),
+            DbId(1),
+            "fact".into(),
+            vec![
+                col("id", ColType::Int64, false),
+                col("dim_id", ColType::Int64, false),
+                col("val", ColType::Int64, false),
+            ],
+            vec![0],
+            zenon_core::PartitionSpec::pure_range(),
+        ));
+        cat.add_table(TableSchema::new(
+            TableId(202),
+            TenantId(1),
+            DbId(1),
+            "dim".into(),
+            vec![
+                col("id", ColType::Int64, false),
+                col("label", ColType::Text, false),
+            ],
+            vec![0],
+            zenon_core::PartitionSpec::pure_range(),
+        ));
+        cat
+    };
+
+    let sql = "SELECT f.id, d.label FROM fact f RIGHT JOIN dim d ON f.dim_id = d.id";
+
+    let mut cat_stats = make_star();
+    cat_stats.set_estimated_rows(TableId(201), 100_000);
+    cat_stats.set_estimated_rows(TableId(202), 1_000);
+    let p_stats = plan_sql(&cat_stats, sql).unwrap();
+    assert!(matches!(
+        &p_stats,
+        PhysicalPlan::Project { input, .. } if matches!(
+            input.as_ref(),
+            PhysicalPlan::HashJoin {
+                join_type: JoinType::Right,
+                build_side: JoinBuildSide::Right,
+                output_swapped: false,
+                ..
+            }
+        )
+    ));
+    assert!(
+        format_explain(&p_stats)
+            .iter()
+            .any(|l| l.contains("build=Right"))
+    );
+
+    let cat_no_stats = make_star();
+    let p_no_stats = plan_sql(&cat_no_stats, sql).unwrap();
+    assert!(matches!(
+        p_no_stats,
+        PhysicalPlan::Project { input, .. } if matches!(
+            input.as_ref(),
+            PhysicalPlan::HashJoin {
+                join_type: JoinType::Left,
+                build_side: JoinBuildSide::Right,
+                output_swapped: true,
+                ..
+            }
+        )
+    ));
+}
+
+#[test]
+fn scan_column_pruning_drops_unused_cols() {
+    let mut cat = TestCatalog::new();
+    cat.add_table(TableSchema::new(
+        TableId(301),
+        TenantId(1),
+        DbId(1),
+        "fact".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("dim_id", ColType::Int64, false),
+            col("val", ColType::Int64, false),
+            col("note", ColType::Text, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+    cat.add_table(TableSchema::new(
+        TableId(302),
+        TenantId(1),
+        DbId(1),
+        "dim".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("group_id", ColType::Int64, false),
+            col("weight", ColType::Int64, false),
+            col("label", ColType::Text, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    ));
+
+    let p = plan_sql(
+        &cat,
+        "SELECT d.group_id, COUNT(*), SUM(f.val + d.weight) FROM fact f INNER JOIN dim d ON f.dim_id = d.id GROUP BY d.group_id",
+    )
+    .unwrap();
+    let PhysicalPlan::HashAggregate { input, .. } = &p else {
+        panic!("expected HashAggregate, got {p:?}");
+    };
+    let PhysicalPlan::HashJoin { left, right, .. } = input.as_ref() else {
+        panic!("expected HashJoin, got {input:?}");
+    };
+    let PhysicalPlan::ParallelTableScan {
+        needed_cols: fact_cols,
+        ..
+    } = left.as_ref()
+    else {
+        panic!("expected fact ParallelTableScan, got {left:?}");
+    };
+    let PhysicalPlan::ParallelTableScan {
+        needed_cols: dim_cols,
+        ..
+    } = right.as_ref()
+    else {
+        panic!("expected dim ParallelTableScan, got {right:?}");
+    };
+    let fact_cols = fact_cols.as_deref().unwrap();
+    let dim_cols = dim_cols.as_deref().unwrap();
+    assert_eq!(fact_cols, &[1, 2]);
+    assert_eq!(dim_cols, &[0, 1, 2]);
+    assert!(format_explain(&p).iter().any(|l| l.contains("cols=2")));
+    assert!(format_explain(&p).iter().any(|l| l.contains("cols=3")));
 }

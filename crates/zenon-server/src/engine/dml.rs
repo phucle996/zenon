@@ -780,9 +780,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             for chunk in hot_rows.chunks(VECTOR_BATCH_SIZE) {
                 batches.push(VectorBatch::from_rows(&col_types, chunk)?);
             }
-            return Ok(ZenonScanCursor {
-                batches: batches.into_iter(),
-            });
+            return Ok(ZenonScanCursor::Eager(batches.into_iter()));
         }
 
         let scanned = self.tx_mgr.tx_scan_table(tx_id, table_id)?;
@@ -812,9 +810,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             batches.push(VectorBatch::from_rows(&col_types, chunk)?);
         }
 
-        Ok(ZenonScanCursor {
-            batches: batches.into_iter(),
-        })
+        Ok(ZenonScanCursor::Eager(batches.into_iter()))
     }
 
     fn cooperative_yield(&self) {

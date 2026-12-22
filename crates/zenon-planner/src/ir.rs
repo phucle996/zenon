@@ -366,6 +366,12 @@ pub enum TxControlPlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinBuildSide {
+    Right,
+    Left,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinSink {
     StreamChunks,
     Aggregate,
@@ -406,6 +412,7 @@ pub enum PhysicalPlan {
         zone_predicates: Vec<ZonePredicate>,
         filter: Option<BoundExpr>,
         projection: Vec<BoundExpr>,
+        needed_cols: Option<Vec<u16>>,
         output_cols: Vec<OutputCol>,
     },
     WithCte {
@@ -426,6 +433,7 @@ pub enum PhysicalPlan {
         left_keys: Vec<BoundExpr>,
         right_keys: Vec<BoundExpr>,
         on_filter: Option<BoundExpr>,
+        build_side: JoinBuildSide,
         sink: JoinSink,
         output_swapped: bool,
         limit_hint: Option<usize>,
@@ -438,6 +446,7 @@ pub enum PhysicalPlan {
         left_keys: Vec<BoundExpr>,
         right_keys: Vec<BoundExpr>,
         on_filter: Option<BoundExpr>,
+        build_side: JoinBuildSide,
         sink: JoinSink,
         output_swapped: bool,
         limit_hint: Option<usize>,
@@ -585,15 +594,21 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             bucket_prune,
             zone_predicates,
             filter,
+            needed_cols,
             ..
         } => {
-            out.push(format!(
-                "{indent}ParallelTableScan [Morsel+AVX2] (table_id={}, bucket_prune={}, zone_preds={}, filter={})",
+            let mut line = format!(
+                "{indent}ParallelTableScan [Morsel+AVX2] (table_id={}, bucket_prune={}, zone_preds={}, filter={}",
                 table_id.0,
                 bucket_prune.is_some(),
                 zone_predicates.len(),
                 filter.is_some()
-            ));
+            );
+            if let Some(cols) = needed_cols {
+                let _ = write!(line, ", cols={}", cols.len());
+            }
+            line.push(')');
+            out.push(line);
         }
         PhysicalPlan::WithCte { ctes, main, .. } => {
             out.push(format!("{indent}WithCte (count={})", ctes.len()));
@@ -617,13 +632,14 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             right,
             join_type,
             left_keys,
+            build_side,
             sink,
             output_swapped,
             limit_hint,
             ..
         } => {
             let mut line = format!(
-                "{indent}HashJoin ({join_type:?}, keys={}, sink={sink:?}",
+                "{indent}HashJoin ({join_type:?}, keys={}, build={build_side:?}, sink={sink:?}",
                 left_keys.len()
             );
             if *output_swapped {
@@ -642,13 +658,14 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             right,
             join_type,
             left_keys,
+            build_side,
             sink,
             output_swapped,
             limit_hint,
             ..
         } => {
             let mut line = format!(
-                "{indent}CoLocatedJoin [Partition-Aligned] ({join_type:?}, keys={}, sink={sink:?}",
+                "{indent}CoLocatedJoin [Partition-Aligned] ({join_type:?}, keys={}, build={build_side:?}, sink={sink:?}",
                 left_keys.len()
             );
             if *output_swapped {

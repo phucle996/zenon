@@ -552,7 +552,8 @@ fn join_explain_plans() {
     assert!(
         right_plan.contains("CoLocatedJoin")
             && right_plan.contains("sink=StreamChunks")
-            && right_plan.contains("swapped=true"),
+            && right_plan.contains("Right, keys=1, build=Right")
+            && right_plan.contains("cols=1"),
         "unexpected right co-located plan:\n{right_plan}"
     );
 

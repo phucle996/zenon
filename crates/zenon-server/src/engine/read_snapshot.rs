@@ -9,17 +9,16 @@ use zenon_core::{
 };
 use zenon_planner::{CatalogProvider, DdlPlan, TxControlPlan};
 use zenon_storage::{
-    BucketRangeTable, ColdPaxPage, ColdPaxTablet, DEFAULT_NS_ID, PAX_PAGE_ROWS, SYSTEM_NS_ID,
-    TableStore, Tablet, hash_bytes_u64,
+    BucketRangeTable, ColdPaxTablet, DEFAULT_NS_ID, PAX_PAGE_ROWS, SYSTEM_NS_ID, TableStore,
+    Tablet, hash_bytes_u64,
 };
 use zenon_worker::{
-    EvaluatedZonePred, InsertOutcome, PARALLEL_SCAN_MIN_PAGES, PARALLEL_SCAN_MIN_ROWS,
-    QueryBackend, RollupDef, TxExecResult, VectorBatch, batch_worker_count, parallel_map_pages,
+    EvaluatedZonePred, InsertOutcome, QueryBackend, RollupDef, TxExecResult, VectorBatch,
 };
 
 use super::pax_scan::{
-    PageSelResult, derive_part_key_from_pk, extract_key_bytes, find_tablet_for_pk,
-    pax_page_live_sel, pax_page_to_batch_direct,
+    PageSelResult, decode_hot_slice_projected, derive_part_key_from_pk, extract_key_bytes,
+    find_tablet_for_pk, pax_page_live_sel, pax_page_to_batch_projected,
 };
 use super::{
     NamespaceSnapshotEntry, OVERLAY_SHARDS, WorkerReadMetrics, ZenonEngine, ZenonScanCursor,
@@ -27,8 +26,8 @@ use super::{
 };
 
 #[derive(Clone, Default)]
-struct OverlayShard {
-    entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+pub(super) struct OverlayShard {
+    pub(super) entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
 }
 
 #[derive(Clone)]
@@ -99,6 +98,10 @@ impl HotOverlayMap {
                 shard.entries.insert(pos, (pk, val));
             }
         }
+    }
+
+    pub(super) fn shards(&self) -> &[Arc<OverlayShard>] {
+        &self.shards
     }
 
     pub(super) fn for_each_live<F>(&self, mut f: F)
@@ -251,6 +254,7 @@ pub(crate) struct TableSnapshot {
     pub(crate) tablets: HashMap<TabletId, Arc<TabletSnapshot>>,
     pub(crate) pre_aggregates: Option<Vec<PreAggregates>>,
     pub(crate) indexes: HashMap<IndexId, Arc<IndexKeyMap>>,
+    pub(crate) row_count: u64,
 }
 
 impl TableSnapshot {
@@ -265,12 +269,24 @@ impl TableSnapshot {
             tablets,
             pre_aggregates: None,
             indexes: HashMap::new(),
+            row_count: 0,
         };
+        snap.row_count = snap.compute_row_count();
         snap.pre_aggregates = snap.compute_pre_aggregates();
         if !snap.schema.indexes.is_empty() {
             snap.rebuild_indexes();
         }
         snap
+    }
+
+    pub(super) fn compute_row_count(&self) -> u64 {
+        let mut total = 0u64;
+        for tablet in self.tablets.values() {
+            let cold_live = tablet.total_cold_rows.saturating_sub(tablet.dead_count) as u64;
+            let hot_live = tablet.hot_overlay.live_count as u64;
+            total = total.saturating_add(cold_live).saturating_add(hot_live);
+        }
+        total
     }
 
     fn compute_pre_aggregates(&self) -> Option<Vec<PreAggregates>> {
@@ -381,6 +397,34 @@ impl TableSnapshot {
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn tablets_for_bucket_arcs(
+        &self,
+        bucket: Option<BucketId>,
+    ) -> Vec<Arc<TabletSnapshot>> {
+        match bucket {
+            Some(b) => {
+                let mut v = Vec::new();
+                if let Some(brt) = self.buckets.get(b.0 as usize) {
+                    for r in &brt.ranges {
+                        if let Some(t) = self.tablets.get(&r.tablet_id) {
+                            v.push(Arc::clone(t));
+                        }
+                    }
+                }
+                v
+            }
+            None => {
+                let mut pairs: Vec<(TabletId, Arc<TabletSnapshot>)> = self
+                    .tablets
+                    .iter()
+                    .map(|(&id, t)| (id, Arc::clone(t)))
+                    .collect();
+                pairs.sort_by_key(|(id, _)| id.0);
+                pairs.into_iter().map(|(_, t)| t).collect()
+            }
+        }
     }
 
     pub(super) fn tablets_for_bucket(&self, bucket: Option<BucketId>) -> Vec<&TabletSnapshot> {
@@ -507,6 +551,10 @@ impl CatalogProvider for ReadSnapshot {
     fn schema_epoch(&self) -> u64 {
         self.epoch
     }
+
+    fn estimated_rows(&self, id: TableId) -> Option<u64> {
+        self.tables.get(&id).map(|t| t.row_count)
+    }
 }
 
 pub(super) struct NsSnapshotView<'a> {
@@ -530,6 +578,117 @@ impl CatalogProvider for NsSnapshotView<'_> {
     fn namespace_id(&self) -> u32 {
         self.ns_id.0
     }
+
+    fn estimated_rows(&self, id: TableId) -> Option<u64> {
+        self.snap.tables.get(&id).map(|t| t.row_count)
+    }
+}
+
+pub struct LazyScanCursor {
+    schema: TableSchema,
+    col_types: Vec<ColType>,
+    needed_mask: Option<Vec<bool>>,
+    zone_preds: Vec<EvaluatedZonePred>,
+    cold_pages: Vec<(Arc<TabletSnapshot>, usize)>,
+    cold_pos: usize,
+    hot_shards: Vec<Arc<OverlayShard>>,
+    hot_shard_pos: usize,
+    hot_entry_pos: usize,
+}
+
+impl LazyScanCursor {
+    pub(super) fn next_batch(&mut self) -> Result<Option<VectorBatch>> {
+        while self.cold_pos < self.cold_pages.len() {
+            let (tablet, page_idx) = &self.cold_pages[self.cold_pos];
+            let page_idx = *page_idx;
+            self.cold_pos += 1;
+            let Some(cold) = tablet.cold.as_ref() else {
+                continue;
+            };
+            let Some(page) = cold.pages.get(page_idx) else {
+                continue;
+            };
+            if page.row_count == 0 {
+                continue;
+            }
+            let pruned = self.zone_preds.iter().any(|zp| {
+                !zp.may_match(&page.zone_maps[zp.col_idx as usize])
+                    || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
+            });
+            if pruned {
+                continue;
+            }
+            let dead_in_page = tablet.page_dead_count(page_idx, page.row_count);
+            if dead_in_page >= page.row_count {
+                continue;
+            }
+            let base = page_idx * PAX_PAGE_ROWS;
+            match pax_page_live_sel(
+                page,
+                dead_in_page,
+                |r| tablet.is_cold_deleted(base + r),
+                &self.zone_preds,
+            ) {
+                PageSelResult::Empty => continue,
+                PageSelResult::AllLive => {
+                    return Ok(Some(pax_page_to_batch_projected(
+                        page,
+                        &self.col_types,
+                        None,
+                        self.needed_mask.as_deref(),
+                    )?));
+                }
+                PageSelResult::Selected(sel) => {
+                    return Ok(Some(pax_page_to_batch_projected(
+                        page,
+                        &self.col_types,
+                        Some(sel),
+                        self.needed_mask.as_deref(),
+                    )?));
+                }
+            }
+        }
+
+        let mut payloads: Vec<&[u8]> = Vec::new();
+        while self.hot_shard_pos < self.hot_shards.len() && payloads.len() < VECTOR_BATCH_SIZE {
+            let shard = &self.hot_shards[self.hot_shard_pos];
+            while self.hot_entry_pos < shard.entries.len() && payloads.len() < VECTOR_BATCH_SIZE {
+                let entry = &shard.entries[self.hot_entry_pos];
+                self.hot_entry_pos += 1;
+                if let Some(raw) = entry.1.as_deref() {
+                    payloads.push(raw);
+                }
+            }
+            if self.hot_entry_pos >= shard.entries.len() {
+                self.hot_shard_pos += 1;
+                self.hot_entry_pos = 0;
+            }
+        }
+
+        if payloads.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(decode_hot_slice_projected(
+            &self.schema,
+            &self.col_types,
+            &payloads,
+            self.needed_mask.as_deref(),
+        )?))
+    }
+}
+
+fn build_needed_mask(col_count: usize, needed_cols: Option<&[u16]>) -> Option<Vec<bool>> {
+    let cols = needed_cols?;
+    if cols.len() >= col_count {
+        return None;
+    }
+    let mut mask = vec![false; col_count];
+    for &c in cols {
+        if let Some(slot) = mask.get_mut(c as usize) {
+            *slot = true;
+        }
+    }
+    Some(mask)
 }
 
 pub(super) struct SnapshotBackend<'a> {
@@ -553,6 +712,10 @@ impl CatalogProvider for SnapshotBackend<'_> {
 
     fn namespace_id(&self) -> u32 {
         self.ns_id.0
+    }
+
+    fn estimated_rows(&self, id: TableId) -> Option<u64> {
+        self.snap.tables.get(&id).map(|t| t.row_count)
     }
 }
 
@@ -615,6 +778,28 @@ impl QueryBackend for SnapshotBackend<'_> {
         bucket: Option<BucketId>,
         zone_preds: &[EvaluatedZonePred],
     ) -> Result<Self::ScanCursor<'a>> {
+        self.open_scan_projected(table_id, bucket, zone_preds, None)
+    }
+
+    fn open_scan_projected<'a>(
+        &'a self,
+        table_id: TableId,
+        bucket: Option<BucketId>,
+        zone_preds: &[EvaluatedZonePred],
+        needed_cols: Option<&[u16]>,
+    ) -> Result<Self::ScanCursor<'a>> {
+        self.open_scan_partitioned(table_id, bucket, zone_preds, needed_cols, 0, 1)
+    }
+
+    fn open_scan_partitioned<'a>(
+        &'a self,
+        table_id: TableId,
+        bucket: Option<BucketId>,
+        zone_preds: &[EvaluatedZonePred],
+        needed_cols: Option<&[u16]>,
+        partition_idx: usize,
+        num_partitions: usize,
+    ) -> Result<Self::ScanCursor<'a>> {
         let table = self
             .snap
             .tables
@@ -622,128 +807,87 @@ impl QueryBackend for SnapshotBackend<'_> {
             .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
         let schema = &table.schema;
         let col_types: Vec<ColType> = schema.cols.iter().map(|c| c.col_type).collect();
-        let target_tablets = table.tablets_for_bucket(bucket);
+        let needed_mask = build_needed_mask(col_types.len(), needed_cols);
+        let target_tablets = table.tablets_for_bucket_arcs(bucket);
+        let parts = num_partitions.max(1);
+        let p_idx = partition_idx % parts;
 
-        let mut batches = Vec::new();
-        let mut hot_rows: Vec<Vec<Value>> = Vec::new();
-        let mut pruned_pages = 0u64;
-
-        struct ScanPageRef<'p> {
-            tablet: &'p TabletSnapshot,
-            page_idx: usize,
-            page: &'p ColdPaxPage,
-        }
-
-        let mut cold_pages: Vec<ScanPageRef<'_>> = Vec::new();
-        let mut total_cold_rows = 0usize;
-        for tablet in &target_tablets {
+        let mut cold_pages = Vec::new();
+        let mut hot_shards = Vec::new();
+        let mut cold_counter = 0usize;
+        let mut hot_counter = 0usize;
+        for tablet in target_tablets {
             if let Some(cold) = tablet.cold.as_ref() {
                 for (page_idx, page) in cold.pages.iter().enumerate() {
                     if page.row_count == 0 {
                         continue;
                     }
-                    total_cold_rows += page.row_count;
-                    cold_pages.push(ScanPageRef {
-                        tablet,
-                        page_idx,
-                        page,
-                    });
+                    if cold_counter % parts == p_idx {
+                        cold_pages.push((Arc::clone(&tablet), page_idx));
+                    }
+                    cold_counter += 1;
+                }
+            }
+            if tablet.hot_overlay.has_live() {
+                for shard in tablet.hot_overlay.shards() {
+                    if shard.entries.is_empty() {
+                        continue;
+                    }
+                    if hot_counter % parts == p_idx {
+                        hot_shards.push(Arc::clone(shard));
+                    }
+                    hot_counter += 1;
                 }
             }
         }
 
-        let decode_slice = |slice: &[ScanPageRef<'_>]| -> Result<(Vec<VectorBatch>, u64)> {
-            let mut local_batches = Vec::with_capacity(slice.len());
-            let mut local_pruned = 0u64;
-            for item in slice {
-                let pruned = zone_preds.iter().any(|zp| {
-                    !zp.may_match(&item.page.zone_maps[zp.col_idx as usize])
-                        || !zp.may_match_bloom(&item.page.bloom_filters[zp.col_idx as usize])
-                });
-                if pruned {
-                    local_pruned += 1;
-                    continue;
-                }
-                let dead_in_page = item
-                    .tablet
-                    .page_dead_count(item.page_idx, item.page.row_count);
-                if dead_in_page >= item.page.row_count {
-                    continue;
-                }
-                let base = item.page_idx * PAX_PAGE_ROWS;
-                match pax_page_live_sel(
-                    item.page,
-                    dead_in_page,
-                    |r| item.tablet.is_cold_deleted(base + r),
-                    zone_preds,
-                ) {
-                    PageSelResult::Empty => continue,
-                    PageSelResult::AllLive => {
-                        local_batches.push(pax_page_to_batch_direct(item.page, &col_types, None)?);
-                    }
-                    PageSelResult::Selected(sel) => {
-                        local_batches.push(pax_page_to_batch_direct(
-                            item.page,
-                            &col_types,
-                            Some(sel),
-                        )?);
-                    }
-                }
-            }
-            Ok((local_batches, local_pruned))
-        };
-
-        let num_workers = batch_worker_count();
-        if cold_pages.len() >= PARALLEL_SCAN_MIN_PAGES
-            && total_cold_rows >= PARALLEL_SCAN_MIN_ROWS
-            && num_workers > 1
-        {
-            let parts = parallel_map_pages(&cold_pages, num_workers, decode_slice);
+        if parts > 1 && partition_idx == 0 {
             self.metrics
                 .parallel_batch_scans
                 .fetch_add(1, Ordering::Relaxed);
-            for part in parts {
-                let (part_batches, part_pruned) = part?;
-                batches.extend(part_batches);
-                pruned_pages += part_pruned;
-            }
-        } else if !cold_pages.is_empty() {
-            let (local_batches, local_pruned) = decode_slice(&cold_pages)?;
-            batches.extend(local_batches);
-            pruned_pages += local_pruned;
         }
 
-        for tablet in target_tablets {
-            if tablet.hot_overlay.has_live() {
-                let mut decode_err: Option<ZenonError> = None;
-                tablet.hot_overlay.for_each_live(|_pk, payload| {
-                    if decode_err.is_some() {
-                        return;
-                    }
-                    match decode_tuple(schema, payload) {
-                        Ok(row) => hot_rows.push(row),
-                        Err(e) => decode_err = Some(e),
-                    }
-                });
-                if let Some(e) = decode_err {
-                    return Err(e);
-                }
-            }
-        }
+        Ok(ZenonScanCursor::Lazy(Box::new(LazyScanCursor {
+            schema: schema.clone(),
+            col_types,
+            needed_mask,
+            zone_preds: zone_preds.to_vec(),
+            cold_pages,
+            cold_pos: 0,
+            hot_shards,
+            hot_shard_pos: 0,
+            hot_entry_pos: 0,
+        })))
+    }
 
-        if pruned_pages > 0 {
-            self.metrics
-                .pages_pruned
-                .fetch_add(pruned_pages, Ordering::Relaxed);
-        }
+    fn supports_partitioned_scan(&self) -> bool {
+        true
+    }
 
-        for chunk in hot_rows.chunks(VECTOR_BATCH_SIZE) {
-            batches.push(VectorBatch::from_rows(&col_types, chunk)?);
+    fn open_partition_scans<'a>(
+        &'a self,
+        table_id: TableId,
+        bucket: Option<BucketId>,
+        zone_preds: &[EvaluatedZonePred],
+        needed_cols: Option<&[u16]>,
+        num_partitions: usize,
+    ) -> Result<Option<Vec<Self::ScanCursor<'a>>>>
+    where
+        Self::ScanCursor<'a>: Send,
+    {
+        let parts = num_partitions.max(1);
+        let mut cursors = Vec::with_capacity(parts);
+        for wi in 0..parts {
+            cursors.push(self.open_scan_partitioned(
+                table_id,
+                bucket,
+                zone_preds,
+                needed_cols,
+                wi,
+                parts,
+            )?);
         }
-
-        Ok(ZenonScanCursor {
-            batches: batches.into_iter(),
-        })
+        Ok(Some(cursors))
     }
 
     fn cooperative_yield(&self) {
@@ -952,6 +1096,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 }
             }
 
+            table_snap.row_count = table_snap.compute_row_count();
             table_snap.pre_aggregates = None;
         }
 

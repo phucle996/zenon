@@ -26,6 +26,9 @@ pub trait CatalogProvider {
     fn namespace_id(&self) -> u32 {
         1
     }
+    fn estimated_rows(&self, _id: zenon_core::TableId) -> Option<u64> {
+        None
+    }
 }
 
 pub fn plan_sql<C: CatalogProvider>(catalog: &C, sql: &str) -> Result<PhysicalPlan> {

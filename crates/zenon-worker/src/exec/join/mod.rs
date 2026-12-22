@@ -1,8 +1,10 @@
+pub mod flat_agg;
 pub mod flat_table;
 pub mod hash_table;
+pub mod stream;
 
 use zenon_core::{ColType, Result, Value, fast_hash_bytes_asm, types::schema::encode_key_into};
-use zenon_planner::{BoundExpr, JoinSink, JoinType, PhysicalPlan};
+use zenon_planner::{BoundExpr, JoinBuildSide, JoinSink, JoinType, PhysicalPlan};
 
 use super::{ExecCtx, QueryBackend, eval_expr, eval_pred, exec_read_plan};
 use crate::parallel::{PARALLEL_SCAN_MIN_ROWS, batch_worker_count, parallel_map_pages};
@@ -21,6 +23,7 @@ pub(super) struct FlatJoinArgs<'a> {
     pub(super) left: &'a PhysicalPlan,
     pub(super) right: &'a PhysicalPlan,
     pub(super) join_type: JoinType,
+    pub(super) build_side: JoinBuildSide,
     pub(super) left_keys: &'a [BoundExpr],
     pub(super) right_keys: &'a [BoundExpr],
     pub(super) on_filter: Option<&'a BoundExpr>,
@@ -53,6 +56,7 @@ pub(super) fn exec_flat_hash_join<B: QueryBackend>(
         left,
         right,
         join_type,
+        build_side,
         left_keys,
         right_keys,
         on_filter,
@@ -97,7 +101,9 @@ pub(super) fn exec_flat_hash_join<B: QueryBackend>(
         return exec_cross_join(backend, &cross, ctx);
     }
 
-    let swap_for_inner = join_type == JoinType::Inner && left_rows.len() < right_rows.len();
+    let track_right_matched = join_type == JoinType::Right;
+    let swap_for_inner = join_type == JoinType::Inner
+        && (build_side == JoinBuildSide::Left || left_rows.len() < right_rows.len());
     let (
         build_rows,
         probe_rows,
@@ -151,7 +157,13 @@ pub(super) fn exec_flat_hash_join<B: QueryBackend>(
                 }
             }
         }
-        FlatJoinBuildArena::build_i64(build_table, bkeys, &bnulls, max_bytes)?
+        FlatJoinBuildArena::build_i64_opt(
+            build_table,
+            bkeys,
+            &bnulls,
+            track_right_matched,
+            max_bytes,
+        )?
     } else {
         let mut data = Vec::with_capacity(build_rows.len().saturating_mul(16));
         let mut offsets = Vec::with_capacity(build_rows.len() + 1);
@@ -178,7 +190,14 @@ pub(super) fn exec_flat_hash_join<B: QueryBackend>(
                 offsets.push(data.len() as u32);
             }
         }
-        FlatJoinBuildArena::build_bytes(build_table, data, offsets, &bnulls, max_bytes)?
+        FlatJoinBuildArena::build_bytes_opt(
+            build_table,
+            data,
+            offsets,
+            &bnulls,
+            track_right_matched,
+            max_bytes,
+        )?
     };
 
     let out_types = if semi_only {
@@ -248,6 +267,20 @@ pub(super) fn exec_flat_hash_join<B: QueryBackend>(
             out.extend(part?);
         }
         ctx.batches_yielded += ranges.len() as u64;
+        if track_right_matched {
+            let unmatched = arena.unmatched_build_indices();
+            if !unmatched.is_empty() {
+                let mut tail_buf = FlatTableBuffer::with_schema(&out_types, batch_rows);
+                let p_nulls = vec![EMPTY_ROW_IDX; unmatched.len()];
+                let fctx = FlushCtx {
+                    probe_table: &probe_table,
+                    build_table: &arena.build_table,
+                    emit_build_first,
+                    semi_only,
+                };
+                flush_pairs(&mut tail_buf, &fctx, &p_nulls, &unmatched, &mut out);
+            }
+        }
         return Ok(out);
     }
 
@@ -277,6 +310,20 @@ pub(super) fn exec_flat_hash_join<B: QueryBackend>(
             break;
         }
         start = end;
+    }
+
+    if track_right_matched {
+        let unmatched = arena.unmatched_build_indices();
+        if !unmatched.is_empty() {
+            let p_nulls = vec![EMPTY_ROW_IDX; unmatched.len()];
+            let fctx = FlushCtx {
+                probe_table: &probe_table,
+                build_table: &arena.build_table,
+                emit_build_first,
+                semi_only,
+            };
+            flush_pairs(&mut chunk_buf, &fctx, &p_nulls, &unmatched, &mut out);
+        }
     }
 
     Ok(out)
@@ -427,6 +474,7 @@ fn probe_range(
                     }
                     if eval_on_filter(octx, orig_p, orig_b, &mut eval_row)? {
                         matched_flags[rel_p] = true;
+                        arena.mark_matched(orig_b);
                         if spec.mode != PROBE_MODE_ANTI {
                             emit_probe.push(orig_p);
                             emit_build.push(orig_b);
@@ -435,6 +483,7 @@ fn probe_range(
                     continue;
                 }
 
+                arena.mark_matched(orig_b);
                 while null_cursor < null_emit_orig.len() && null_emit_orig[null_cursor] < orig_p {
                     emit_probe.push(null_emit_orig[null_cursor]);
                     emit_build.push(EMPTY_ROW_IDX);
@@ -544,6 +593,7 @@ fn probe_range(
                 }
                 if eval_on_filter(octx, orig_p, orig_b, &mut eval_row)? {
                     matched_flags[rel_p] = true;
+                    arena.mark_matched(orig_b);
                     if spec.mode != PROBE_MODE_ANTI {
                         emit_probe.push(orig_p);
                         emit_build.push(orig_b);
@@ -552,6 +602,7 @@ fn probe_range(
                 continue;
             }
 
+            arena.mark_matched(orig_b);
             while null_cursor < null_emit_orig.len() && null_emit_orig[null_cursor] < orig_p {
                 emit_probe.push(null_emit_orig[null_cursor]);
                 emit_build.push(EMPTY_ROW_IDX);
@@ -751,17 +802,17 @@ fn exec_cross_join<B: QueryBackend>(
 }
 
 #[inline(always)]
-fn join_type_to_mode(jt: JoinType) -> u8 {
+pub(super) fn join_type_to_mode(jt: JoinType) -> u8 {
     match jt {
-        JoinType::Inner => PROBE_MODE_INNER,
-        JoinType::Left | JoinType::Right => PROBE_MODE_LEFT,
+        JoinType::Inner | JoinType::Right => PROBE_MODE_INNER,
+        JoinType::Left => PROBE_MODE_LEFT,
         JoinType::Semi => PROBE_MODE_SEMI,
         JoinType::Anti => PROBE_MODE_ANTI,
     }
 }
 
 #[inline(always)]
-fn normalize_join_key(v: Value) -> Value {
+pub(super) fn normalize_join_key(v: Value) -> Value {
     match v {
         Value::Int32(n) => Value::Int64(n as i64),
         other => other,
@@ -769,7 +820,7 @@ fn normalize_join_key(v: Value) -> Value {
 }
 
 #[inline(always)]
-fn extract_i64_key(v: &Value) -> Option<i64> {
+pub(super) fn extract_i64_key(v: &Value) -> Option<i64> {
     match v {
         Value::Int64(n) => Some(*n),
         Value::Int32(n) => Some(*n as i64),
@@ -919,5 +970,323 @@ mod tests {
         );
         let err = FlatJoinBuildArena::build_i64(bt, bkeys, &bnulls, 64).unwrap_err();
         assert!(matches!(err, ZenonError::QuotaExceeded(_)));
+    }
+
+    #[test]
+    fn right_join_small_build_matched_bits() {
+        let bt = FlatTableBuffer::from_rows(
+            &[ColType::Int64, ColType::Int32],
+            &[
+                vec![Value::Int64(1), Value::Int32(10)],
+                vec![Value::Int64(2), Value::Int32(20)],
+                vec![Value::Int64(3), Value::Int32(30)],
+            ],
+        );
+        let arena = FlatJoinBuildArena::build_i64_from_table(bt, 0, true, 1024 * 1024).unwrap();
+        arena.mark_matched(0);
+        arena.mark_matched(2);
+        assert_eq!(arena.unmatched_build_indices(), vec![1]);
+    }
+
+    #[test]
+    fn flat_group_agg_columnar_sum_expr() {
+        use zenon_planner::{AggFuncAst, AggSpec, BinOpAst};
+        let plan = flat_agg::FlatAggPlan::try_compile(
+            &[BoundExpr::Col {
+                idx: 2,
+                col_type: ColType::Int32,
+            }],
+            &[
+                AggSpec {
+                    func: AggFuncAst::Count,
+                    arg: None,
+                    distinct: false,
+                    col_type: ColType::Int64,
+                },
+                AggSpec {
+                    func: AggFuncAst::Sum,
+                    arg: Some(BoundExpr::Binary {
+                        op: BinOpAst::Add,
+                        left: Box::new(BoundExpr::Col {
+                            idx: 0,
+                            col_type: ColType::Int64,
+                        }),
+                        right: Box::new(BoundExpr::Col {
+                            idx: 1,
+                            col_type: ColType::Int64,
+                        }),
+                    }),
+                    distinct: false,
+                    col_type: ColType::Int64,
+                },
+            ],
+        )
+        .unwrap();
+        let chunk = FlatTableBuffer::from_rows(
+            &[ColType::Int64, ColType::Int64, ColType::Int32],
+            &[
+                vec![Value::Int64(10), Value::Int64(5), Value::Int32(1)],
+                vec![Value::Int64(20), Value::Int64(7), Value::Int32(1)],
+                vec![Value::Int64(3), Value::Int64(4), Value::Null],
+            ],
+        );
+        let mut agg = flat_agg::FlatGroupAgg::new(plan, 8);
+        assert!(agg.push_chunk(&chunk));
+        let mut rows = agg
+            .finalize_rows(
+                None,
+                &[
+                    BoundExpr::Col {
+                        idx: 0,
+                        col_type: ColType::Int32,
+                    },
+                    BoundExpr::Col {
+                        idx: 1,
+                        col_type: ColType::Int64,
+                    },
+                    BoundExpr::Col {
+                        idx: 2,
+                        col_type: ColType::Int64,
+                    },
+                ],
+                &[],
+            )
+            .unwrap();
+        rows.sort_by_key(|r| match r[0] {
+            Value::Int32(g) => g,
+            _ => -1,
+        });
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Null, Value::Int64(1), Value::Int64(7)],
+                vec![Value::Int32(1), Value::Int64(2), Value::Int64(42)],
+            ]
+        );
+    }
+
+    #[test]
+    fn flat_stream_limit_early_stop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zenon_core::{ColDef, DbId, NamespaceId, PartitionSpec, TableId, TableSchema};
+        use zenon_planner::{CatalogProvider, DdlPlan, OutputCol, TxControlPlan};
+
+        struct CountingCursor {
+            remaining: usize,
+            pulled: Arc<AtomicUsize>,
+        }
+        impl crate::exec::BatchCursor for CountingCursor {
+            fn next_batch(&mut self) -> Result<Option<crate::batch::VectorBatch>> {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                self.remaining -= 1;
+                self.pulled.fetch_add(1, Ordering::Relaxed);
+                let mut rows = Vec::with_capacity(64);
+                for i in 0..64i64 {
+                    rows.push(vec![Value::Int64(i + 1), Value::Int64(i * 10)]);
+                }
+                crate::batch::VectorBatch::from_rows(&[ColType::Int64, ColType::Int64], &rows)
+                    .map(Some)
+            }
+        }
+        struct MiniBackend {
+            left_schema: TableSchema,
+            right_schema: TableSchema,
+            left_pulled: Arc<AtomicUsize>,
+        }
+        impl CatalogProvider for MiniBackend {
+            fn table_by_name(&self, name: &str) -> Option<&TableSchema> {
+                match name {
+                    "l" => Some(&self.left_schema),
+                    "r" => Some(&self.right_schema),
+                    _ => None,
+                }
+            }
+            fn table_by_id(&self, id: TableId) -> Option<&TableSchema> {
+                match id.0 {
+                    1 => Some(&self.left_schema),
+                    2 => Some(&self.right_schema),
+                    _ => None,
+                }
+            }
+        }
+        impl QueryBackend for MiniBackend {
+            type ScanCursor<'a> = CountingCursor;
+            fn pk_lookup(&self, _: TableId, _: &[Value]) -> Result<Option<Vec<Value>>> {
+                Ok(None)
+            }
+            fn index_lookup(
+                &self,
+                _: TableId,
+                _: zenon_core::IndexId,
+                _: bool,
+                _: Option<zenon_core::BucketId>,
+                _: &[Value],
+            ) -> Result<Vec<Vec<Value>>> {
+                Ok(Vec::new())
+            }
+            fn open_scan<'a>(
+                &'a self,
+                table_id: TableId,
+                _: Option<zenon_core::BucketId>,
+                _: &[crate::exec::EvaluatedZonePred],
+            ) -> Result<Self::ScanCursor<'a>> {
+                if table_id.0 == 1 {
+                    Ok(CountingCursor {
+                        remaining: 10,
+                        pulled: Arc::clone(&self.left_pulled),
+                    })
+                } else {
+                    Ok(CountingCursor {
+                        remaining: 1,
+                        pulled: Arc::new(AtomicUsize::new(0)),
+                    })
+                }
+            }
+            fn insert_row(
+                &mut self,
+                _: TableId,
+                _: Vec<Value>,
+            ) -> Result<crate::exec::InsertOutcome> {
+                unreachable!()
+            }
+            fn update_row(&mut self, _: TableId, _: &[Value], _: Vec<Value>) -> Result<Vec<Value>> {
+                unreachable!()
+            }
+            fn delete_row(&mut self, _: TableId, _: &[Value]) -> Result<bool> {
+                unreachable!()
+            }
+            fn exec_ddl(&mut self, _: &DdlPlan) -> Result<String> {
+                unreachable!()
+            }
+            fn exec_tx(&mut self, _: &TxControlPlan) -> Result<crate::exec::TxExecResult> {
+                unreachable!()
+            }
+        }
+
+        let cols_def = vec![
+            ColDef {
+                name: "k".into(),
+                col_type: ColType::Int64,
+                nullable: false,
+                auto_id: zenon_core::AutoIdKind::None,
+                fixed_offset: 0,
+                var_slot: u16::MAX,
+            },
+            ColDef {
+                name: "v".into(),
+                col_type: ColType::Int64,
+                nullable: false,
+                auto_id: zenon_core::AutoIdKind::None,
+                fixed_offset: 8,
+                var_slot: u16::MAX,
+            },
+        ];
+        let left_schema = TableSchema::new(
+            TableId(1),
+            NamespaceId(1),
+            DbId(1),
+            "l".into(),
+            cols_def.clone(),
+            vec![0],
+            PartitionSpec {
+                cols: vec![0],
+                bucket_count: 1,
+                pure_range: true,
+            },
+        );
+        let right_schema = TableSchema::new(
+            TableId(2),
+            NamespaceId(1),
+            DbId(1),
+            "r".into(),
+            cols_def,
+            vec![0],
+            PartitionSpec {
+                cols: vec![0],
+                bucket_count: 1,
+                pure_range: true,
+            },
+        );
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let mut backend = MiniBackend {
+            left_schema,
+            right_schema,
+            left_pulled: Arc::clone(&pulled),
+        };
+        let cols = vec![
+            OutputCol {
+                name: "k".into(),
+                col_type: ColType::Int64,
+            },
+            OutputCol {
+                name: "v".into(),
+                col_type: ColType::Int64,
+            },
+        ];
+        let mut out_cols = cols.clone();
+        out_cols.extend(cols.clone());
+        let plan = PhysicalPlan::Limit {
+            input: Box::new(PhysicalPlan::HashJoin {
+                left: Box::new(PhysicalPlan::ParallelTableScan {
+                    table_id: TableId(1),
+                    bucket_prune: None,
+                    zone_predicates: Vec::new(),
+                    filter: None,
+                    projection: vec![
+                        BoundExpr::Col {
+                            idx: 0,
+                            col_type: ColType::Int64,
+                        },
+                        BoundExpr::Col {
+                            idx: 1,
+                            col_type: ColType::Int64,
+                        },
+                    ],
+                    needed_cols: None,
+                    output_cols: cols.clone(),
+                }),
+                right: Box::new(PhysicalPlan::ParallelTableScan {
+                    table_id: TableId(2),
+                    bucket_prune: None,
+                    zone_predicates: Vec::new(),
+                    filter: None,
+                    projection: vec![
+                        BoundExpr::Col {
+                            idx: 0,
+                            col_type: ColType::Int64,
+                        },
+                        BoundExpr::Col {
+                            idx: 1,
+                            col_type: ColType::Int64,
+                        },
+                    ],
+                    needed_cols: None,
+                    output_cols: cols,
+                }),
+                join_type: JoinType::Inner,
+                build_side: JoinBuildSide::Right,
+                left_keys: vec![BoundExpr::Col {
+                    idx: 0,
+                    col_type: ColType::Int64,
+                }],
+                right_keys: vec![BoundExpr::Col {
+                    idx: 0,
+                    col_type: ColType::Int64,
+                }],
+                on_filter: None,
+                sink: JoinSink::StreamChunks,
+                output_swapped: false,
+                limit_hint: Some(5),
+                output_cols: out_cols,
+            }),
+            limit: Some(5),
+            offset: 0,
+        };
+        let res = crate::exec::execute_plan(&mut backend, &plan, &[]).unwrap();
+        assert_eq!(res.rows.len(), 5);
+        assert_eq!(pulled.load(Ordering::Relaxed), 1);
     }
 }

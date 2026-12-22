@@ -39,7 +39,7 @@ pub struct TxExecResult {
 }
 
 pub trait QueryBackend: CatalogProvider {
-    type ScanCursor<'a>: BatchCursor
+    type ScanCursor<'a>: BatchCursor + Send
     where
         Self: 'a;
 
@@ -64,6 +64,54 @@ pub trait QueryBackend: CatalogProvider {
         bucket: Option<BucketId>,
         zone_preds: &[EvaluatedZonePred],
     ) -> Result<Self::ScanCursor<'a>>;
+
+    fn open_scan_projected<'a>(
+        &'a self,
+        table_id: TableId,
+        bucket: Option<BucketId>,
+        zone_preds: &[EvaluatedZonePred],
+        _needed_cols: Option<&[u16]>,
+    ) -> Result<Self::ScanCursor<'a>> {
+        self.open_scan(table_id, bucket, zone_preds)
+    }
+
+    fn open_scan_partitioned<'a>(
+        &'a self,
+        table_id: TableId,
+        bucket: Option<BucketId>,
+        zone_preds: &[EvaluatedZonePred],
+        needed_cols: Option<&[u16]>,
+        partition_idx: usize,
+        num_partitions: usize,
+    ) -> Result<Self::ScanCursor<'a>> {
+        if partition_idx == 0 {
+            self.open_scan_projected(table_id, bucket, zone_preds, needed_cols)
+        } else {
+            let _ = num_partitions;
+            Err(ZenonError::InvalidArg(
+                "partitioned scan unsupported".into(),
+            ))
+        }
+    }
+
+    fn supports_partitioned_scan(&self) -> bool {
+        false
+    }
+
+    fn open_partition_scans<'a>(
+        &'a self,
+        table_id: TableId,
+        bucket: Option<BucketId>,
+        zone_preds: &[EvaluatedZonePred],
+        needed_cols: Option<&[u16]>,
+        num_partitions: usize,
+    ) -> Result<Option<Vec<Self::ScanCursor<'a>>>>
+    where
+        Self::ScanCursor<'a>: Send,
+    {
+        let _ = (table_id, bucket, zone_preds, needed_cols, num_partitions);
+        Ok(None)
+    }
 
     fn cooperative_yield(&self) {}
 
@@ -97,7 +145,7 @@ pub struct ExecResult {
     pub batches_yielded: u64,
 }
 
-struct ExecCtx {
+pub(super) struct ExecCtx {
     ctes: Vec<Vec<Vec<Value>>>,
     batches_yielded: u64,
 }
@@ -309,6 +357,7 @@ fn exec_read_plan<B: QueryBackend>(
             zone_predicates,
             filter,
             projection,
+            needed_cols,
             ..
         } => scan::exec_parallel_table_scan(
             backend,
@@ -318,6 +367,7 @@ fn exec_read_plan<B: QueryBackend>(
                 zone_predicates,
                 filter: filter.as_ref(),
                 projection,
+                needed_cols: needed_cols.as_deref(),
             },
             params,
             ctx,
@@ -342,6 +392,7 @@ fn exec_read_plan<B: QueryBackend>(
             left,
             right,
             join_type,
+            build_side,
             left_keys,
             right_keys,
             on_filter,
@@ -354,6 +405,7 @@ fn exec_read_plan<B: QueryBackend>(
             left,
             right,
             join_type,
+            build_side,
             left_keys,
             right_keys,
             on_filter,
@@ -367,6 +419,7 @@ fn exec_read_plan<B: QueryBackend>(
                 left,
                 right,
                 join_type: *join_type,
+                build_side: *build_side,
                 left_keys,
                 right_keys,
                 on_filter: on_filter.as_ref(),
@@ -385,18 +438,34 @@ fn exec_read_plan<B: QueryBackend>(
             having,
             post_proj,
             ..
-        } => agg::exec_hash_aggregate(
-            backend,
-            agg::HashAggArgs {
-                input,
-                group_exprs,
-                aggs,
-                having: having.as_ref(),
-                post_proj,
-            },
-            params,
-            ctx,
-        ),
+        } => {
+            if let Some(rows) = join::stream::try_exec_streaming_join_agg(
+                backend,
+                join::stream::StreamingJoinAggArgs {
+                    input,
+                    group_exprs,
+                    aggs,
+                    having: having.as_ref(),
+                    post_proj,
+                },
+                params,
+                ctx,
+            )? {
+                return Ok(rows);
+            }
+            agg::exec_hash_aggregate(
+                backend,
+                agg::HashAggArgs {
+                    input,
+                    group_exprs,
+                    aggs,
+                    having: having.as_ref(),
+                    post_proj,
+                },
+                params,
+                ctx,
+            )
+        }
         PhysicalPlan::Filter { input, predicate } => {
             let rows = exec_read_plan(backend, input, params, ctx)?;
             let mut out = Vec::with_capacity(rows.len());
@@ -421,7 +490,28 @@ fn exec_read_plan<B: QueryBackend>(
             input,
             limit,
             offset,
-        } => agg::exec_limit(backend, input, *limit, *offset, params, ctx),
+        } => {
+            if let Some(lim) = *limit {
+                if *offset == 0
+                    && let Some(rows) = join::stream::try_exec_streaming_join_limit(
+                        backend, input, lim, params, ctx,
+                    )?
+                {
+                    return Ok(rows);
+                }
+                if let PhysicalPlan::Sort {
+                    input: sort_in,
+                    keys,
+                } = input.as_ref()
+                    && let Some(rows) = join::stream::try_exec_streaming_join_topk(
+                        backend, sort_in, keys, lim, *offset, params, ctx,
+                    )?
+                {
+                    return Ok(rows);
+                }
+            }
+            agg::exec_limit(backend, input, *limit, *offset, params, ctx)
+        }
         _ => Err(ZenonError::InvalidArg(
             "non-read plan passed to read executor".into(),
         )),

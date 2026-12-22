@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use zenon_core::{Result, ZenonError, fast_hash_bytes_asm, vocab::fast_hash_u64};
 
 use super::flat_table::{EMPTY_ROW_IDX, FlatTableBuffer};
@@ -206,6 +208,7 @@ pub struct FlatJoinBuildArena {
     pub hashes: Vec<u64>,
     pub keys: FlatJoinKeys,
     pub build_table: FlatTableBuffer,
+    pub matched_bits: Vec<AtomicU64>,
     pub max_build_bytes: usize,
 }
 
@@ -223,11 +226,28 @@ impl FlatJoinBuildArena {
         is_null: &[bool],
         max_build_bytes: usize,
     ) -> Result<Self> {
+        Self::build_i64_opt(build_table, keys, is_null, false, max_build_bytes)
+    }
+
+    pub fn build_i64_opt(
+        build_table: FlatTableBuffer,
+        keys: Vec<i64>,
+        is_null: &[bool],
+        track_matched: bool,
+        max_build_bytes: usize,
+    ) -> Result<Self> {
         let row_count = keys.len();
         let slot_count = (row_count.saturating_mul(2)).max(8).next_power_of_two();
         let mask = slot_count - 1;
         let mut hashes = vec![0u64; row_count];
         hash_join_keys_i64_asm(&keys, &mut hashes);
+        let matched_bits = if track_matched {
+            (0..row_count.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut arena = Self {
             slots: vec![EMPTY_SLOT; slot_count],
@@ -235,6 +255,7 @@ impl FlatJoinBuildArena {
             hashes,
             keys: FlatJoinKeys::SingleI64 { keys },
             build_table,
+            matched_bits,
             max_build_bytes,
         };
         arena.check_budget()?;
@@ -250,11 +271,71 @@ impl FlatJoinBuildArena {
         Ok(arena)
     }
 
+    pub fn build_i64_from_table(
+        build_table: FlatTableBuffer,
+        key_col: usize,
+        track_matched: bool,
+        max_build_bytes: usize,
+    ) -> Result<Self> {
+        let row_count = build_table.row_count;
+        let mut keys = Vec::with_capacity(row_count);
+        let mut is_null = Vec::with_capacity(row_count);
+        let col = &build_table.cols[key_col];
+        let has_nulls = col.has_nulls();
+        if let Some(vals) = col.as_i64_slice() {
+            if !has_nulls {
+                keys.extend_from_slice(&vals[..row_count]);
+                is_null.resize(row_count, false);
+            } else {
+                for (r, &v) in vals.iter().take(row_count).enumerate() {
+                    if col.is_null(r) {
+                        keys.push(0);
+                        is_null.push(true);
+                    } else {
+                        keys.push(v);
+                        is_null.push(false);
+                    }
+                }
+            }
+        } else if let Some(vals) = col.as_i32_slice() {
+            if !has_nulls {
+                keys.extend(vals.iter().take(row_count).map(|&v| v as i64));
+                is_null.resize(row_count, false);
+            } else {
+                for (r, &v) in vals.iter().take(row_count).enumerate() {
+                    if col.is_null(r) {
+                        keys.push(0);
+                        is_null.push(true);
+                    } else {
+                        keys.push(v as i64);
+                        is_null.push(false);
+                    }
+                }
+            }
+        } else {
+            return Err(ZenonError::InvalidArg(
+                "build_i64_from_table expects integer col".into(),
+            ));
+        }
+        Self::build_i64_opt(build_table, keys, &is_null, track_matched, max_build_bytes)
+    }
+
     pub fn build_bytes(
         build_table: FlatTableBuffer,
         data: Vec<u8>,
         offsets: Vec<u32>,
         is_null: &[bool],
+        max_build_bytes: usize,
+    ) -> Result<Self> {
+        Self::build_bytes_opt(build_table, data, offsets, is_null, false, max_build_bytes)
+    }
+
+    pub fn build_bytes_opt(
+        build_table: FlatTableBuffer,
+        data: Vec<u8>,
+        offsets: Vec<u32>,
+        is_null: &[bool],
+        track_matched: bool,
         max_build_bytes: usize,
     ) -> Result<Self> {
         let row_count = offsets.len().saturating_sub(1);
@@ -270,6 +351,13 @@ impl FlatJoinBuildArena {
                 hashes.push(fast_hash_bytes_asm(&data[s..e]));
             }
         }
+        let matched_bits = if track_matched {
+            (0..row_count.div_ceil(64))
+                .map(|_| AtomicU64::new(0))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut arena = Self {
             slots: vec![EMPTY_SLOT; slot_count],
@@ -277,6 +365,7 @@ impl FlatJoinBuildArena {
             hashes,
             keys: FlatJoinKeys::CompositeBytes { data, offsets },
             build_table,
+            matched_bits,
             max_build_bytes,
         };
         arena.check_budget()?;
@@ -292,12 +381,49 @@ impl FlatJoinBuildArena {
         Ok(arena)
     }
 
+    #[inline(always)]
+    pub fn mark_matched(&self, build_idx: u32) {
+        if self.matched_bits.is_empty() || build_idx == EMPTY_SLOT {
+            return;
+        }
+        let bi = build_idx as usize;
+        let word = bi >> 6;
+        let bit = 1u64 << (bi & 63);
+        let slot = &self.matched_bits[word];
+        if (slot.load(Ordering::Relaxed) & bit) == 0 {
+            slot.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
+    pub fn unmatched_build_indices(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let row_count = self.build_table.row_count;
+        for (wi, slot) in self.matched_bits.iter().enumerate() {
+            let word = slot.load(Ordering::Relaxed);
+            let base = wi << 6;
+            let limit = (row_count.saturating_sub(base)).min(64);
+            let valid_mask = if limit == 64 {
+                u64::MAX
+            } else {
+                (1u64 << limit) - 1
+            };
+            let mut missing = (!word) & valid_mask;
+            while missing != 0 {
+                let tz = missing.trailing_zeros() as usize;
+                out.push((base + tz) as u32);
+                missing &= missing - 1;
+            }
+        }
+        out
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         self.slots.capacity() * 4
             + self.next.capacity() * 4
             + self.hashes.capacity() * 8
             + self.keys.estimated_bytes()
             + self.build_table.estimated_bytes()
+            + self.matched_bits.capacity() * 8
     }
 
     fn check_budget(&self) -> Result<()> {

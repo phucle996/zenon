@@ -199,6 +199,40 @@ impl ColumnVector {
         }
     }
 
+    #[inline]
+    pub fn push_null(&mut self) {
+        match self {
+            Self::Bool { data, nulls } => {
+                data.push(0);
+                nulls.push(true);
+            }
+            Self::Int32 { data, nulls } => {
+                data.push(0);
+                nulls.push(true);
+            }
+            Self::Int64 { data, nulls } | Self::Timestamp { data, nulls } => {
+                data.push(0);
+                nulls.push(true);
+            }
+            Self::Float64 { data, nulls } => {
+                data.push(0.0);
+                nulls.push(true);
+            }
+            Self::Text { data, nulls } => {
+                data.push(String::new());
+                nulls.push(true);
+            }
+            Self::Bytes { data, nulls } | Self::Jsonb { data, nulls } => {
+                data.push(Vec::new());
+                nulls.push(true);
+            }
+            Self::Uuid { data, nulls } | Self::Ulid { data, nulls } => {
+                data.push([0u8; 16]);
+                nulls.push(true);
+            }
+        }
+    }
+
     pub fn push_value(&mut self, val: &Value) -> Result<()> {
         match (self, val) {
             (Self::Bool { data, nulls }, Value::Null) => {

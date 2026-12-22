@@ -101,8 +101,21 @@ pub(super) fn pax_page_to_batch_direct(
     col_types: &[ColType],
     sel: Option<Vec<u16>>,
 ) -> Result<VectorBatch> {
+    pax_page_to_batch_projected(page, col_types, sel, None)
+}
+
+pub(super) fn pax_page_to_batch_projected(
+    page: &ColdPaxPage,
+    col_types: &[ColType],
+    sel: Option<Vec<u16>>,
+    needed_mask: Option<&[bool]>,
+) -> Result<VectorBatch> {
     let mut cols = Vec::with_capacity(col_types.len());
     for (ci, &ct) in col_types.iter().enumerate() {
+        if needed_mask.is_some_and(|m| !m.get(ci).copied().unwrap_or(false)) {
+            cols.push(ColumnVector::with_capacity(ct, 0));
+            continue;
+        }
         let pax_col = &page.columns[ci];
         let nulls = if pax_col_has_nulls(pax_col) {
             let mut m = NullMask::with_capacity(page.row_count);
@@ -216,6 +229,119 @@ pub(super) fn pax_page_to_batch_direct(
         row_count: page.row_count,
         sel: sel_vec,
         has_sel,
+    })
+}
+
+pub(super) fn decode_hot_slice_projected(
+    schema: &TableSchema,
+    col_types: &[ColType],
+    entries: &[&[u8]],
+    needed_mask: Option<&[bool]>,
+) -> Result<VectorBatch> {
+    let row_count = entries.len();
+    let fixed_len = schema.layout.fixed_region_bytes as usize;
+    let var_dir_len = (schema.layout.var_count as usize) * 4;
+    let mut cols: Vec<ColumnVector> = col_types
+        .iter()
+        .enumerate()
+        .map(|(ci, &ct)| {
+            let cap = if needed_mask.is_some_and(|m| !m.get(ci).copied().unwrap_or(false)) {
+                0
+            } else {
+                row_count
+            };
+            ColumnVector::with_capacity(ct, cap)
+        })
+        .collect();
+
+    for &raw in entries {
+        if raw.len() < fixed_len + var_dir_len {
+            return Err(zenon_core::ZenonError::Corruption(
+                "truncated tuple payload".into(),
+            ));
+        }
+        for (idx, col) in schema.cols.iter().enumerate() {
+            if needed_mask.is_some_and(|m| !m.get(idx).copied().unwrap_or(false)) {
+                continue;
+            }
+            let is_null = (raw[idx >> 3] & (1u8 << (idx & 7))) != 0;
+            let cv = &mut cols[idx];
+            if is_null {
+                cv.push_null();
+                continue;
+            }
+            if col.fixed_offset != u16::MAX {
+                let pos = col.fixed_offset as usize;
+                match (cv, col.col_type) {
+                    (ColumnVector::Bool { data, nulls }, ColType::Bool) => {
+                        data.push(raw[pos]);
+                        nulls.push(false);
+                    }
+                    (ColumnVector::Int32 { data, nulls }, ColType::Int32) => {
+                        data.push(i32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()));
+                        nulls.push(false);
+                    }
+                    (ColumnVector::Int64 { data, nulls }, ColType::Int64) => {
+                        data.push(i64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()));
+                        nulls.push(false);
+                    }
+                    (ColumnVector::Timestamp { data, nulls }, ColType::Timestamp) => {
+                        data.push(i64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()));
+                        nulls.push(false);
+                    }
+                    (ColumnVector::Float64 { data, nulls }, ColType::Float64) => {
+                        data.push(f64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap()));
+                        nulls.push(false);
+                    }
+                    (ColumnVector::Uuid { data, nulls }, ColType::Uuid)
+                    | (ColumnVector::Ulid { data, nulls }, ColType::Ulid) => {
+                        data.push(raw[pos..pos + 16].try_into().unwrap());
+                        nulls.push(false);
+                    }
+                    (cv, _) => cv.push_null(),
+                }
+            } else {
+                let dir_pos = fixed_len + (col.var_slot as usize) * 4;
+                let rel_off =
+                    u32::from_le_bytes(raw[dir_pos..dir_pos + 4].try_into().unwrap()) as usize;
+                if rel_off + 4 > raw.len() {
+                    return Err(zenon_core::ZenonError::Corruption(
+                        "corrupt var column offset".into(),
+                    ));
+                }
+                let len =
+                    u32::from_le_bytes(raw[rel_off..rel_off + 4].try_into().unwrap()) as usize;
+                let end = rel_off + 4 + len;
+                if end > raw.len() {
+                    return Err(zenon_core::ZenonError::Corruption(
+                        "corrupt var column length".into(),
+                    ));
+                }
+                let slice = &raw[rel_off + 4..end];
+                match (cv, col.col_type) {
+                    (ColumnVector::Text { data, nulls }, ColType::Text) => {
+                        let s = std::str::from_utf8(slice).map_err(|_| {
+                            zenon_core::ZenonError::Corruption("invalid utf8".into())
+                        })?;
+                        data.push(s.to_owned());
+                        nulls.push(false);
+                    }
+                    (ColumnVector::Bytes { data, nulls }, ColType::Bytes)
+                    | (ColumnVector::Jsonb { data, nulls }, ColType::Jsonb) => {
+                        data.push(slice.to_vec());
+                        nulls.push(false);
+                    }
+                    (cv, _) => cv.push_null(),
+                }
+            }
+        }
+    }
+
+    Ok(VectorBatch {
+        cols,
+        row_count,
+        sel: Vec::new(),
+        has_sel: false,
     })
 }
 

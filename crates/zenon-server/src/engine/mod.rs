@@ -153,13 +153,17 @@ pub(crate) enum ReadGate<'a> {
     },
 }
 
-pub struct ZenonScanCursor {
-    batches: std::vec::IntoIter<VectorBatch>,
+pub enum ZenonScanCursor {
+    Eager(std::vec::IntoIter<VectorBatch>),
+    Lazy(Box<read_snapshot::LazyScanCursor>),
 }
 
 impl BatchCursor for ZenonScanCursor {
     fn next_batch(&mut self) -> Result<Option<VectorBatch>> {
-        Ok(self.batches.next())
+        match self {
+            Self::Eager(iter) => Ok(iter.next()),
+            Self::Lazy(cursor) => cursor.next_batch(),
+        }
     }
 }
 

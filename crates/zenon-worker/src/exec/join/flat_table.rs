@@ -1,5 +1,7 @@
 use zenon_core::{ColType, Value, bootstrap_probe};
 
+use crate::batch::{ColumnVector, VectorBatch};
+
 pub const FLAT_CHUNK_TARGET_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_JOIN_BUILD_BYTES: usize = 64 * 1024 * 1024;
 pub const EMPTY_ROW_IDX: u32 = u32::MAX;
@@ -197,6 +199,294 @@ impl FlatCol {
                 offsets.clear();
                 offsets.push(0);
                 nulls.clear();
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bool { vals, .. } => vals.is_empty(),
+            Self::Int32 { vals, .. } => vals.is_empty(),
+            Self::Int64 { vals, .. } | Self::Timestamp { vals, .. } => vals.is_empty(),
+            Self::Float64 { vals, .. } => vals.is_empty(),
+            Self::Uuid { vals, .. } | Self::Ulid { vals, .. } => vals.is_empty(),
+            Self::VarBytes { offsets, .. } => offsets.len() <= 1,
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_nulls(&self) -> bool {
+        let nulls = match self {
+            Self::Bool { nulls, .. }
+            | Self::Int32 { nulls, .. }
+            | Self::Int64 { nulls, .. }
+            | Self::Float64 { nulls, .. }
+            | Self::Timestamp { nulls, .. }
+            | Self::Uuid { nulls, .. }
+            | Self::Ulid { nulls, .. }
+            | Self::VarBytes { nulls, .. } => nulls,
+        };
+        nulls.iter().any(|&w| w != 0)
+    }
+
+    #[inline(always)]
+    pub fn is_null(&self, idx: usize) -> bool {
+        let nulls = match self {
+            Self::Bool { nulls, .. }
+            | Self::Int32 { nulls, .. }
+            | Self::Int64 { nulls, .. }
+            | Self::Float64 { nulls, .. }
+            | Self::Timestamp { nulls, .. }
+            | Self::Uuid { nulls, .. }
+            | Self::Ulid { nulls, .. }
+            | Self::VarBytes { nulls, .. } => nulls,
+        };
+        is_null_bit(nulls, idx)
+    }
+
+    #[inline(always)]
+    pub fn as_i64_slice(&self) -> Option<&[i64]> {
+        match self {
+            Self::Int64 { vals, .. } | Self::Timestamp { vals, .. } => Some(vals.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_i32_slice(&self) -> Option<&[i32]> {
+        match self {
+            Self::Int32 { vals, .. } => Some(vals.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn append_from_vector(
+        &mut self,
+        src: &ColumnVector,
+        sel: Option<&[u16]>,
+        row_count: usize,
+    ) {
+        if let Some(sel_slice) = sel {
+            match (self, src) {
+                (Self::Bool { vals, nulls }, ColumnVector::Bool { data, nulls: sn }) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = vals.len();
+                        let n = has_n && sn.is_null(r);
+                        vals.push(if n { 0 } else { data[r] });
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (Self::Int32 { vals, nulls }, ColumnVector::Int32 { data, nulls: sn }) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = vals.len();
+                        let n = has_n && sn.is_null(r);
+                        vals.push(if n { 0 } else { data[r] });
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (Self::Int64 { vals, nulls }, ColumnVector::Int64 { data, nulls: sn })
+                | (Self::Timestamp { vals, nulls }, ColumnVector::Timestamp { data, nulls: sn }) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = vals.len();
+                        let n = has_n && sn.is_null(r);
+                        vals.push(if n { 0 } else { data[r] });
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (Self::Float64 { vals, nulls }, ColumnVector::Float64 { data, nulls: sn }) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = vals.len();
+                        let n = has_n && sn.is_null(r);
+                        vals.push(if n { 0.0 } else { data[r] });
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (Self::Uuid { vals, nulls }, ColumnVector::Uuid { data, nulls: sn })
+                | (Self::Ulid { vals, nulls }, ColumnVector::Ulid { data, nulls: sn }) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = vals.len();
+                        let n = has_n && sn.is_null(r);
+                        vals.push(if n { [0u8; 16] } else { data[r] });
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (
+                    Self::VarBytes {
+                        data,
+                        offsets,
+                        nulls,
+                        ..
+                    },
+                    ColumnVector::Text {
+                        data: sdata,
+                        nulls: sn,
+                    },
+                ) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = offsets.len() - 1;
+                        let n = has_n && sn.is_null(r);
+                        if !n {
+                            data.extend_from_slice(sdata[r].as_bytes());
+                        }
+                        offsets.push(data.len() as u32);
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (
+                    Self::VarBytes {
+                        data,
+                        offsets,
+                        nulls,
+                        ..
+                    },
+                    ColumnVector::Bytes {
+                        data: sdata,
+                        nulls: sn,
+                    }
+                    | ColumnVector::Jsonb {
+                        data: sdata,
+                        nulls: sn,
+                    },
+                ) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = offsets.len() - 1;
+                        let n = has_n && sn.is_null(r);
+                        if !n {
+                            data.extend_from_slice(&sdata[r]);
+                        }
+                        offsets.push(data.len() as u32);
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (dst, _) => {
+                    for _ in sel_slice {
+                        dst.push_null();
+                    }
+                }
+            }
+            return;
+        }
+
+        match (self, src) {
+            (Self::Bool { vals, nulls }, ColumnVector::Bool { data, nulls: sn }) => {
+                let base = vals.len();
+                vals.extend_from_slice(&data[..row_count.min(data.len())]);
+                if sn.has_nulls() {
+                    for r in 0..row_count {
+                        set_null_bit(nulls, base + r, sn.is_null(r));
+                    }
+                }
+            }
+            (Self::Int32 { vals, nulls }, ColumnVector::Int32 { data, nulls: sn }) => {
+                let base = vals.len();
+                vals.extend_from_slice(&data[..row_count.min(data.len())]);
+                if sn.has_nulls() {
+                    for r in 0..row_count {
+                        set_null_bit(nulls, base + r, sn.is_null(r));
+                    }
+                }
+            }
+            (Self::Int64 { vals, nulls }, ColumnVector::Int64 { data, nulls: sn })
+            | (Self::Timestamp { vals, nulls }, ColumnVector::Timestamp { data, nulls: sn }) => {
+                let base = vals.len();
+                vals.extend_from_slice(&data[..row_count.min(data.len())]);
+                if sn.has_nulls() {
+                    for r in 0..row_count {
+                        set_null_bit(nulls, base + r, sn.is_null(r));
+                    }
+                }
+            }
+            (Self::Float64 { vals, nulls }, ColumnVector::Float64 { data, nulls: sn }) => {
+                let base = vals.len();
+                vals.extend_from_slice(&data[..row_count.min(data.len())]);
+                if sn.has_nulls() {
+                    for r in 0..row_count {
+                        set_null_bit(nulls, base + r, sn.is_null(r));
+                    }
+                }
+            }
+            (Self::Uuid { vals, nulls }, ColumnVector::Uuid { data, nulls: sn })
+            | (Self::Ulid { vals, nulls }, ColumnVector::Ulid { data, nulls: sn }) => {
+                let base = vals.len();
+                vals.extend_from_slice(&data[..row_count.min(data.len())]);
+                if sn.has_nulls() {
+                    for r in 0..row_count {
+                        set_null_bit(nulls, base + r, sn.is_null(r));
+                    }
+                }
+            }
+            (
+                Self::VarBytes {
+                    data,
+                    offsets,
+                    nulls,
+                    ..
+                },
+                ColumnVector::Text {
+                    data: sdata,
+                    nulls: sn,
+                },
+            ) => {
+                let has_n = sn.has_nulls();
+                let base = offsets.len() - 1;
+                for (r, s) in sdata.iter().enumerate().take(row_count) {
+                    let n = has_n && sn.is_null(r);
+                    if !n {
+                        data.extend_from_slice(s.as_bytes());
+                    }
+                    offsets.push(data.len() as u32);
+                    if n {
+                        set_null_bit(nulls, base + r, true);
+                    }
+                }
+            }
+            (
+                Self::VarBytes {
+                    data,
+                    offsets,
+                    nulls,
+                    ..
+                },
+                ColumnVector::Bytes {
+                    data: sdata,
+                    nulls: sn,
+                }
+                | ColumnVector::Jsonb {
+                    data: sdata,
+                    nulls: sn,
+                },
+            ) => {
+                let has_n = sn.has_nulls();
+                let base = offsets.len() - 1;
+                for (r, s) in sdata.iter().enumerate().take(row_count) {
+                    let n = has_n && sn.is_null(r);
+                    if !n {
+                        data.extend_from_slice(s);
+                    }
+                    offsets.push(data.len() as u32);
+                    if n {
+                        set_null_bit(nulls, base + r, true);
+                    }
+                }
+            }
+            (dst, _) => {
+                for _ in 0..row_count {
+                    dst.push_null();
+                }
             }
         }
     }
@@ -579,6 +869,65 @@ impl FlatTableBuffer {
         Self::from_rows(&types, rows)
     }
 
+    pub fn append_from_vector_batch(&mut self, batch: &VectorBatch, active_mask: Option<&[bool]>) {
+        let count = if batch.has_sel {
+            batch.sel.len()
+        } else {
+            batch.row_count
+        };
+        if count == 0 {
+            return;
+        }
+        let sel = if batch.has_sel {
+            Some(batch.sel.as_slice())
+        } else {
+            None
+        };
+        for (ci, dst) in self.cols.iter_mut().enumerate() {
+            if active_mask.is_some_and(|m| !m.get(ci).copied().unwrap_or(false)) {
+                continue;
+            }
+            if let Some(src) = batch.cols.get(ci) {
+                if active_mask.is_none() && src.len() < batch.row_count {
+                    continue;
+                }
+                dst.append_from_vector(src, sel, batch.row_count);
+            }
+        }
+        self.row_count += count;
+    }
+
+    pub fn from_vector_batch_projected(
+        batch: &VectorBatch,
+        col_types: &[ColType],
+        active_mask: Option<&[bool]>,
+    ) -> Self {
+        let cap = if batch.has_sel {
+            batch.sel.len()
+        } else {
+            batch.row_count
+        };
+        let cols = col_types
+            .iter()
+            .enumerate()
+            .map(|(ci, &t)| {
+                let c = if active_mask.is_some_and(|m| !m.get(ci).copied().unwrap_or(false)) {
+                    0
+                } else {
+                    cap
+                };
+                FlatCol::with_capacity(t, c)
+            })
+            .collect();
+        let mut buf = Self {
+            cols,
+            col_types: col_types.to_vec(),
+            row_count: 0,
+        };
+        buf.append_from_vector_batch(batch, active_mask);
+        buf
+    }
+
     pub fn clear(&mut self) {
         for col in &mut self.cols {
             col.clear();
@@ -604,7 +953,11 @@ impl FlatTableBuffer {
         dst.clear();
         dst.reserve(self.cols.len());
         for col in &self.cols {
-            dst.push(col.get_value(idx));
+            if col.is_empty() {
+                dst.push(Value::Null);
+            } else {
+                dst.push(col.get_value(idx));
+            }
         }
     }
 
@@ -620,8 +973,11 @@ impl FlatTableBuffer {
         let n = probe_idxs.len().min(build_idxs.len());
         if semi_only {
             for c in 0..probe.cols.len() {
-                let dst = &mut self.cols[c];
                 let src = &probe.cols[c];
+                if probe.row_count > 0 && src.is_empty() {
+                    continue;
+                }
+                let dst = &mut self.cols[c];
                 for &pi in &probe_idxs[..n] {
                     dst.copy_from(src, pi as usize);
                 }
@@ -634,30 +990,42 @@ impl FlatTableBuffer {
         let build_w = build.cols.len();
         if emit_build_first {
             for c in 0..build_w {
-                let dst = &mut self.cols[c];
                 let src = &build.cols[c];
+                if build.row_count > 0 && src.is_empty() {
+                    continue;
+                }
+                let dst = &mut self.cols[c];
                 for &bi in &build_idxs[..n] {
                     dst.copy_from(src, bi as usize);
                 }
             }
             for c in 0..probe_w {
-                let dst = &mut self.cols[build_w + c];
                 let src = &probe.cols[c];
+                if probe.row_count > 0 && src.is_empty() {
+                    continue;
+                }
+                let dst = &mut self.cols[build_w + c];
                 for &pi in &probe_idxs[..n] {
                     dst.copy_from(src, pi as usize);
                 }
             }
         } else {
             for c in 0..probe_w {
-                let dst = &mut self.cols[c];
                 let src = &probe.cols[c];
+                if probe.row_count > 0 && src.is_empty() {
+                    continue;
+                }
+                let dst = &mut self.cols[c];
                 for &pi in &probe_idxs[..n] {
                     dst.copy_from(src, pi as usize);
                 }
             }
             for c in 0..build_w {
-                let dst = &mut self.cols[probe_w + c];
                 let src = &build.cols[c];
+                if build.row_count > 0 && src.is_empty() {
+                    continue;
+                }
+                let dst = &mut self.cols[probe_w + c];
                 for &bi in &build_idxs[..n] {
                     dst.copy_from(src, bi as usize);
                 }

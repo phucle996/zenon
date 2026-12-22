@@ -197,6 +197,7 @@ fn scan_plan(schema: &TableSchema) -> PhysicalPlan {
         zone_predicates: Vec::new(),
         filter: None,
         projection,
+        needed_cols: None,
         output_cols,
     }
 }
@@ -256,6 +257,7 @@ fn build_direct_join_plan(
         left_keys,
         right_keys,
         on_filter,
+        build_side: zenon_planner::JoinBuildSide::Right,
         sink: JoinSink::OrderedMaterialize,
         output_swapped: false,
         limit_hint: None,

@@ -134,6 +134,7 @@ pub(super) struct TableScanArgs<'a> {
     pub(super) zone_predicates: &'a [ZonePredicate],
     pub(super) filter: Option<&'a BoundExpr>,
     pub(super) projection: &'a [BoundExpr],
+    pub(super) needed_cols: Option<&'a [u16]>,
 }
 
 pub(super) fn exec_index_lookup<B: QueryBackend>(
@@ -190,6 +191,7 @@ pub(super) fn exec_parallel_table_scan<B: QueryBackend>(
         zone_predicates,
         filter,
         projection,
+        needed_cols,
     } = args;
     let schema = backend
         .table_by_id(table_id)
@@ -210,7 +212,7 @@ pub(super) fn exec_parallel_table_scan<B: QueryBackend>(
         });
     }
 
-    let mut cursor = backend.open_scan(table_id, bucket, &eval_zps)?;
+    let mut cursor = backend.open_scan_projected(table_id, bucket, &eval_zps, needed_cols)?;
     let mut out = Vec::new();
     let mut sel_scratch = vec![0u16; VECTOR_BATCH_SIZE];
     while let Some(mut batch) = cursor.next_batch()? {
@@ -312,7 +314,9 @@ pub(super) fn apply_vectorized_filter(
             for &r_u16 in &batch.sel {
                 let r = r_u16 as usize;
                 for (ci, col) in batch.cols.iter().enumerate() {
-                    row_buf[ci] = col.get_value(r);
+                    if !col.is_empty() {
+                        row_buf[ci] = col.get_value(r);
+                    }
                 }
                 if eval_pred(conj, &row_buf, params)? {
                     next_sel.push(r_u16);
@@ -321,7 +325,9 @@ pub(super) fn apply_vectorized_filter(
         } else {
             for r in 0..batch.row_count {
                 for (ci, col) in batch.cols.iter().enumerate() {
-                    row_buf[ci] = col.get_value(r);
+                    if !col.is_empty() {
+                        row_buf[ci] = col.get_value(r);
+                    }
                 }
                 if eval_pred(conj, &row_buf, params)? {
                     next_sel.push(r as u16);
@@ -464,14 +470,18 @@ fn project_batch_into(
         for &r_u16 in &batch.sel {
             let r = r_u16 as usize;
             for (ci, col) in batch.cols.iter().enumerate() {
-                row_buf[ci] = col.get_value(r);
+                if !col.is_empty() {
+                    row_buf[ci] = col.get_value(r);
+                }
             }
             out.push(eval_projection(projection, &row_buf, params)?);
         }
     } else {
         for r in 0..batch.row_count {
             for (ci, col) in batch.cols.iter().enumerate() {
-                row_buf[ci] = col.get_value(r);
+                if !col.is_empty() {
+                    row_buf[ci] = col.get_value(r);
+                }
             }
             out.push(eval_projection(projection, &row_buf, params)?);
         }
