@@ -13,12 +13,12 @@ use zenon_core::{
     AutoIdKind, ColDef, ColType, DbId, NamespaceId, SECTOR_SIZE, TableId, TableSchema, Value,
     ZenonError,
 };
+use zenon_engine::ZenonEngine;
 use zenon_identity::{ActorContext, IdentityEngine, PermMask, check_perm_fast};
 use zenon_planner::{
     BoundExpr, CatalogProvider, MicroPlanCache, PhysicalPlan, Statement, WriteCteStepKind,
     compute_micro_query_hash, parse_sql, plan_statement_with_micro_cache, required_permissions,
 };
-use zenon_server::ZenonEngine;
 use zenon_sim::{SimRng, SimulatedEnv};
 use zenon_wal::WalConfig;
 

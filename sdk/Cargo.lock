@@ -626,6 +626,7 @@ version = "0.1.0"
 dependencies = [
  "zenon-core",
  "zenon-identity",
+ "zenon-wal",
 ]
 
 [[package]]

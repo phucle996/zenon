@@ -1,0 +1,18 @@
+[package]
+name = "zenon-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+zenon-wal = { workspace = true }
+zenon-storage = { workspace = true }
+zenon-planner = { workspace = true }
+zenon-worker = { workspace = true }
+zenon-backup = { workspace = true }
+zenon-observability = { workspace = true }
+hashbrown = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

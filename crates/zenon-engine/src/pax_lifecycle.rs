@@ -50,11 +50,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.tx_mgr.run_shadow_maintenance()
     }
 
-    pub(crate) fn run_maintenance_without_wal_gc(&mut self) -> Result<MaintenanceReport> {
+    pub fn run_maintenance_without_wal_gc(&mut self) -> Result<MaintenanceReport> {
         self.tx_mgr.run_maintenance_without_wal_gc()
     }
 
-    pub(crate) fn seal_and_checkpoint_pax(
+    pub fn seal_and_checkpoint_pax(
         &mut self,
         hot_row_threshold: Option<usize>,
     ) -> Result<SealCheckpointOutcome> {
@@ -98,7 +98,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         })
     }
 
-    pub(crate) fn seal_single_tablet_and_checkpoint(
+    pub fn seal_single_tablet_and_checkpoint(
         &mut self,
         table_id: TableId,
         tablet_id: TabletId,
@@ -112,7 +112,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         Ok((true, ckpt))
     }
 
-    pub(crate) fn repack_single_tablet_and_checkpoint(
+    pub fn repack_single_tablet_and_checkpoint(
         &mut self,
         table_id: TableId,
         tablet_id: TabletId,
@@ -126,7 +126,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         Ok((true, ckpt))
     }
 
-    pub(crate) fn commit_pax_checkpoint(&mut self) -> Result<Option<Lsn>> {
+    pub fn commit_pax_checkpoint(&mut self) -> Result<Option<Lsn>> {
         if self.pax_store.is_none() {
             return Ok(None);
         }
@@ -176,7 +176,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         Ok(Some(manifest.checkpoint_lsn))
     }
 
-    pub(crate) fn reclaim_wal_for_active_manifest(&mut self, requested_lsn: Lsn) -> Result<usize> {
+    pub fn reclaim_wal_for_active_manifest(&mut self, requested_lsn: Lsn) -> Result<usize> {
         let Some(store) = self.pax_store.as_ref() else {
             return Ok(0);
         };

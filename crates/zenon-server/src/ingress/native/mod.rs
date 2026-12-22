@@ -25,8 +25,8 @@ use zenon_worker::CHUNK_SLOT_BYTES;
 
 use crate::config::ServerConfig;
 use crate::ingress::{ConnHandle, WorkerCtx, write_fd_nonblocking};
-use crate::server::DEFAULT_TENANT_ID;
-use crate::stream_hub::fallback_producer_id;
+use crate::runtime::server::DEFAULT_TENANT_ID;
+use crate::runtime::stream_hub::fallback_producer_id;
 use crate::topology_runtime::DATA_TABLET_ID;
 
 pub(in crate::ingress) use session::{

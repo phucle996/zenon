@@ -18,7 +18,7 @@ use zenon_wal::{
 };
 
 use crate::ingress::ConnHandle;
-use crate::server::EventFd;
+use crate::runtime::server::EventFd;
 
 pub(crate) struct StreamPushMsg {
     pub(crate) handle: ConnHandle,

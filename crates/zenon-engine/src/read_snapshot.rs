@@ -248,13 +248,13 @@ impl TabletSnapshot {
 type IndexKeyMap = HashMap<Vec<u8>, Vec<Vec<u8>>>;
 
 #[derive(Clone)]
-pub(crate) struct TableSnapshot {
-    pub(crate) schema: TableSchema,
+pub struct TableSnapshot {
+    pub schema: TableSchema,
     pub(crate) buckets: Vec<BucketRangeTable>,
     pub(crate) tablets: HashMap<TabletId, Arc<TabletSnapshot>>,
     pub(crate) pre_aggregates: Option<Vec<PreAggregates>>,
     pub(crate) indexes: HashMap<IndexId, Arc<IndexKeyMap>>,
-    pub(crate) row_count: u64,
+    pub row_count: u64,
 }
 
 impl TableSnapshot {
@@ -460,22 +460,22 @@ pub(crate) struct RollupSnapshot {
 }
 
 #[derive(Clone)]
-pub(crate) struct ReadSnapshot {
-    pub(crate) by_name: HashMap<(NamespaceId, String), TableId>,
-    pub(crate) tables: HashMap<TableId, Arc<TableSnapshot>>,
+pub struct ReadSnapshot {
+    pub by_name: HashMap<(NamespaceId, String), TableId>,
+    pub tables: HashMap<TableId, Arc<TableSnapshot>>,
     pub(crate) rollups: HashMap<(NamespaceId, String), Arc<RollupSnapshot>>,
-    pub(crate) ns_by_name: HashMap<String, u32>,
-    pub(crate) namespaces: Vec<NamespaceSnapshotEntry>,
-    pub(crate) active_namespaces: HashSet<u32>,
-    pub(crate) wal_checkpoint_lsn: u64,
-    pub(crate) pax_checkpoint_lsn: u64,
-    pub(crate) pax_manifest_gen: u64,
-    pub(crate) epoch: u64,
-    pub(crate) last_tx_id: TxId,
+    pub ns_by_name: HashMap<String, u32>,
+    pub namespaces: Vec<NamespaceSnapshotEntry>,
+    pub active_namespaces: HashSet<u32>,
+    pub wal_checkpoint_lsn: u64,
+    pub pax_checkpoint_lsn: u64,
+    pub pax_manifest_gen: u64,
+    pub epoch: u64,
+    pub last_tx_id: TxId,
 }
 
 impl ReadSnapshot {
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         let mut ns_by_name = HashMap::new();
         ns_by_name.insert("system".into(), SYSTEM_NS_ID);
         ns_by_name.insert("default".into(), DEFAULT_NS_ID);
@@ -512,22 +512,18 @@ impl ReadSnapshot {
     }
 
     #[inline]
-    pub(crate) fn table_by_name_in_ns(
-        &self,
-        ns_id: NamespaceId,
-        name: &str,
-    ) -> Option<&TableSchema> {
+    pub fn table_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<&TableSchema> {
         let id = lookup_catalog_table_id(&self.by_name, ns_id, name)?;
         self.tables.get(&id).map(|t| &t.schema)
     }
 
     #[inline]
-    pub(crate) fn table_id_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<TableId> {
+    pub fn table_id_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<TableId> {
         lookup_catalog_table_id(&self.by_name, ns_id, name)
     }
 
     #[inline]
-    pub(crate) fn ns_id_by_name(&self, name: &str) -> Option<u32> {
+    pub fn ns_id_by_name(&self, name: &str) -> Option<u32> {
         if let Some(&id) = self.ns_by_name.get(name) {
             return Some(id);
         }
@@ -921,7 +917,7 @@ impl QueryBackend for SnapshotBackend<'_> {
 }
 
 impl<E: StorageEnv> ZenonEngine<E> {
-    pub(crate) fn build_read_snapshot(&self) -> ReadSnapshot {
+    pub fn build_read_snapshot(&self) -> ReadSnapshot {
         let mut tables = HashMap::with_capacity(self.catalog.by_id.len());
         for &tid in self.catalog.by_id.keys() {
             if let Some(store) = self.tx_mgr.table(tid) {
@@ -966,7 +962,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
     }
 
-    pub(crate) fn apply_dirty_keys_to_snapshot(
+    pub fn apply_dirty_keys_to_snapshot(
         &self,
         base: &ReadSnapshot,
         dirty_keys: &[(TableId, Vec<u8>)],

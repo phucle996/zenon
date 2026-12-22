@@ -309,7 +309,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.ns_mgr.drop_snapshot(ns_id.0, snap_name)
     }
 
-    pub(crate) fn prepare_backup_snapshot_view(
+    pub fn prepare_backup_snapshot_view(
         &mut self,
         backup_id: u64,
         namespace_filter: Option<NamespaceId>,
@@ -425,13 +425,13 @@ impl<E: StorageEnv> ZenonEngine<E> {
         })
     }
 
-    pub(crate) fn cleanup_backup_snapshots(&self, snap_name: &str, ns_ids: &[u32]) {
+    pub fn cleanup_backup_snapshots(&self, snap_name: &str, ns_ids: &[u32]) {
         for &ns_id in ns_ids {
             let _ = self.ns_mgr.drop_snapshot(ns_id, snap_name);
         }
     }
 
-    pub(crate) fn mount_restored_namespace(
+    pub fn mount_restored_namespace(
         &mut self,
         ns_name: &str,
         archived_ns_id: u32,

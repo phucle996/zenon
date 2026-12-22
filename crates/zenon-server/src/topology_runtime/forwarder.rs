@@ -21,8 +21,8 @@ use zenon_transport::{
 use zenon_worker::ExecResult;
 
 use crate::config::AuthMode;
-use crate::engine::wal_writer::{ReplyMeta, WriteReply, WriterWake};
 use crate::ingress::ConnHandle;
+use crate::runtime::writer::{ReplyMeta, WriteReply, WriterWake};
 
 use super::{DATA_TABLET_ID, LocalRaftView};
 

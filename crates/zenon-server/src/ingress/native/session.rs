@@ -10,9 +10,9 @@ use zenon_transport::{
 };
 use zenon_worker::IsolatedWorkerArena;
 
-use crate::engine::wal_writer::{ReplyMeta, WriteReply, WriteReq};
 use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
-use crate::stream_hub::{StreamHub, StreamPushMsg, session_key_for_conn};
+use crate::runtime::stream_hub::{StreamHub, StreamPushMsg, session_key_for_conn};
+use crate::runtime::writer::{ReplyMeta, WriteReply, WriteReq};
 
 use super::auth::{
     handle_auth_password, handle_auth_scram_continue, handle_auth_scram_start, handle_hello,

@@ -7,16 +7,16 @@ use zenon_transport::{
 };
 use zenon_worker::ExecResult;
 
-use crate::engine::dml::{format_describe_table_result, format_show_tables_result};
+use zenon_engine::dml::{format_describe_table_result, format_show_tables_result};
 
-use crate::engine::wal_writer::{ReplyMeta, WriteReq};
-use crate::engine::{
-    LocalReadCtx, LocalTryResult, prepare_statement_on_snapshot, try_execute_local,
-};
 use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
+use crate::runtime::writer::{ReplyMeta, WriteReq};
 use crate::sql::ddl_namespace::exec_show_namespaces_for_user;
 use crate::sql::ddl_rbac::{exec_show_roles, exec_show_users};
 use crate::sql::system_views::{exec_system_view_for_user, match_system_view_query};
+use zenon_engine::{
+    LocalReadCtx, LocalTryResult, prepare_statement_on_snapshot, try_execute_local,
+};
 
 use super::wire::{
     FrameBufs, WireHeader, col_type_to_wire, convert_wire_params, send_error_resp,

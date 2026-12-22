@@ -1,15 +1,14 @@
 mod bootstrap;
 mod catalog;
-pub(crate) mod dml;
+pub mod dml;
 mod local_read;
-pub(crate) mod namespace_ops;
+mod namespace_ops;
 mod pax_agg;
-pub(crate) mod pax_lifecycle;
-pub(crate) mod pax_scan;
+mod pax_lifecycle;
+mod pax_scan;
 mod prepare;
-pub(crate) mod read_snapshot;
-pub(crate) mod snapshot_backup;
-pub(crate) mod wal_writer;
+mod read_snapshot;
+mod snapshot_backup;
 
 use std::cell::Cell;
 use std::fs::{self, File};
@@ -28,12 +27,10 @@ use zenon_storage::{NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, Tab
 use zenon_wal::{PartitionedWalCluster, WalChangeOp, WalRingBroker};
 use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
-use crate::topology_runtime::LocalRaftView;
-
 pub use bootstrap::EngineOpenOptions;
-pub(crate) use local_read::{LocalReadCtx, try_execute_local};
-pub(crate) use prepare::prepare_statement_on_snapshot;
-pub(crate) use read_snapshot::ReadSnapshot;
+pub use local_read::{LocalReadCtx, try_execute_local};
+pub use prepare::prepare_statement_on_snapshot;
+pub use read_snapshot::{ReadSnapshot, TableSnapshot};
 
 use catalog::{Catalog, NS_CATALOG_FILE_NAME, PersistedNamespaceCatalog, lookup_catalog_table_id};
 use pax_scan::format_rollup_result;
@@ -58,12 +55,12 @@ pub struct NamespaceSnapshotEntry {
     pub pax_disk_bytes: u64,
 }
 
-pub(crate) struct PreparedBackupView {
-    pub(crate) view_dir: PathBuf,
-    pub(crate) snap_name: String,
-    pub(crate) snapshotted_ns_ids: Vec<u32>,
-    pub(crate) checkpoint_lsn: u64,
-    pub(crate) namespace_filter: Option<NamespaceId>,
+pub struct PreparedBackupView {
+    pub view_dir: PathBuf,
+    pub snap_name: String,
+    pub snapshotted_ns_ids: Vec<u32>,
+    pub checkpoint_lsn: u64,
+    pub namespace_filter: Option<NamespaceId>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,44 +104,44 @@ pub struct EngineStats {
 
 #[repr(align(64))]
 #[derive(Default)]
-pub(crate) struct WorkerReadMetrics {
-    pub(crate) active_connections: AtomicUsize,
-    pub(crate) queries_executed: AtomicU64,
-    pub(crate) plan_cache_hits: AtomicU64,
-    pub(crate) plan_cache_misses: AtomicU64,
-    pub(crate) plan_cache_entries: AtomicUsize,
-    pub(crate) micro_plan_cache_hits: AtomicU64,
-    pub(crate) micro_plan_cache_misses: AtomicU64,
-    pub(crate) micro_plan_cache_entries: AtomicUsize,
-    pub(crate) pre_agg_hits: AtomicU64,
-    pub(crate) pages_pruned: AtomicU64,
-    pub(crate) batches_yielded: AtomicU64,
-    pub(crate) parallel_batch_scans: AtomicU64,
-    pub(crate) guard_pages_active: AtomicBool,
+pub struct WorkerReadMetrics {
+    pub active_connections: AtomicUsize,
+    pub queries_executed: AtomicU64,
+    pub plan_cache_hits: AtomicU64,
+    pub plan_cache_misses: AtomicU64,
+    pub plan_cache_entries: AtomicUsize,
+    pub micro_plan_cache_hits: AtomicU64,
+    pub micro_plan_cache_misses: AtomicU64,
+    pub micro_plan_cache_entries: AtomicUsize,
+    pub pre_agg_hits: AtomicU64,
+    pub pages_pruned: AtomicU64,
+    pub batches_yielded: AtomicU64,
+    pub parallel_batch_scans: AtomicU64,
+    pub guard_pages_active: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PendingRowChange {
-    pub(crate) ns_id: NamespaceId,
-    pub(crate) table_id: TableId,
-    pub(crate) bucket_id: BucketId,
-    pub(crate) op: WalChangeOp,
-    pub(crate) pk: Vec<u8>,
-    pub(crate) before: Option<Vec<u8>>,
-    pub(crate) after: Option<Vec<u8>>,
+pub struct PendingRowChange {
+    pub ns_id: NamespaceId,
+    pub table_id: TableId,
+    pub bucket_id: BucketId,
+    pub op: WalChangeOp,
+    pub pk: Vec<u8>,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
 }
 
-pub(crate) struct DeferredExecOutcome {
-    pub(crate) result: ExecResult,
-    pub(crate) wal_dirty: bool,
-    pub(crate) full_snapshot_rebuild: bool,
-    pub(crate) dirty_keys: Vec<(TableId, Vec<u8>)>,
-    pub(crate) committed_changes: Vec<PendingRowChange>,
+pub struct DeferredExecOutcome {
+    pub result: ExecResult,
+    pub wal_dirty: bool,
+    pub full_snapshot_rebuild: bool,
+    pub dirty_keys: Vec<(TableId, Vec<u8>)>,
+    pub committed_changes: Vec<PendingRowChange>,
 }
 
 impl DeferredExecOutcome {
     #[inline]
-    pub(crate) fn clean(result: ExecResult, full_snapshot_rebuild: bool) -> Self {
+    pub fn clean(result: ExecResult, full_snapshot_rebuild: bool) -> Self {
         Self {
             result,
             wal_dirty: false,
@@ -155,13 +152,13 @@ impl DeferredExecOutcome {
     }
 }
 
-pub(crate) enum LocalTryResult {
+pub enum LocalTryResult {
     Handled(Result<ExecResult>),
     NeedsWriter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SqlClusterKind {
+pub enum SqlClusterKind {
     ReadOnly,
     TxBegin,
     TxCommit,
@@ -169,12 +166,13 @@ pub(crate) enum SqlClusterKind {
     Mutating,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ReadGate<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadGate {
     Standalone,
     Cluster {
-        view: &'a LocalRaftView,
-        max_staleness_ns: u64,
+        is_leader: bool,
+        lease_valid: bool,
+        within_staleness: bool,
     },
 }
 
@@ -192,9 +190,9 @@ impl BatchCursor for ZenonScanCursor {
     }
 }
 
-pub(crate) struct SealCheckpointOutcome {
-    pub(crate) sealed_count: usize,
-    pub(crate) checkpoint_lsn: Option<Lsn>,
+pub struct SealCheckpointOutcome {
+    pub sealed_count: usize,
+    pub checkpoint_lsn: Option<Lsn>,
 }
 
 pub struct ZenonEngine<E: StorageEnv> {
@@ -232,31 +230,31 @@ pub struct ZenonEngine<E: StorageEnv> {
 
 impl<E: StorageEnv> ZenonEngine<E> {
     #[inline(always)]
-    pub(crate) fn boot_recovery_ms(&self) -> u64 {
+    pub fn boot_recovery_ms(&self) -> u64 {
         self.boot_recovery_ms
     }
 
     #[inline(always)]
-    pub(crate) fn pax_manifest_gen(&self) -> u64 {
+    pub fn pax_manifest_gen(&self) -> u64 {
         self.pax_store
             .as_ref()
             .map_or(0, |s| s.active_manifest().manifest_gen)
     }
 
     #[inline(always)]
-    pub(crate) fn pax_checkpoint_lsn(&self) -> Lsn {
+    pub fn pax_checkpoint_lsn(&self) -> Lsn {
         self.pax_store
             .as_ref()
             .map_or(Lsn(0), PaxDiskStore::checkpoint_lsn)
     }
 
     #[inline(always)]
-    pub(crate) fn wal_checkpoint_lsn(&self) -> Lsn {
+    pub fn wal_checkpoint_lsn(&self) -> Lsn {
         self.tx_mgr.wal().synced_lsn()
     }
 
     #[inline(always)]
-    pub(crate) fn next_wal_prealloc_target(&self) -> Option<(PathBuf, u64)> {
+    pub fn next_wal_prealloc_target(&self) -> Option<(PathBuf, u64)> {
         self.tx_mgr.wal().next_prealloc_target()
     }
 
@@ -276,12 +274,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 
     #[inline(always)]
-    pub(crate) fn set_wal_broker(&mut self, broker: Arc<WalRingBroker>) {
+    pub fn set_wal_broker(&mut self, broker: Arc<WalRingBroker>) {
         self.wal_broker = Some(broker);
     }
 
     #[inline(always)]
-    pub(super) fn should_capture_wal_changes(&self) -> bool {
+    pub(crate) fn should_capture_wal_changes(&self) -> bool {
         self.wal_broker
             .as_ref()
             .is_some_and(|b| b.active_reader_mask() != 0)
@@ -355,7 +353,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 
     #[inline]
-    pub(super) fn record_tx_change(&mut self, tx_id: TxId, change: PendingRowChange) {
+    pub(crate) fn record_tx_change(&mut self, tx_id: TxId, change: PendingRowChange) {
         self.tx_row_changes.entry(tx_id).or_default().push(change);
     }
 

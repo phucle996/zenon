@@ -30,19 +30,19 @@ use super::{
 use zenon_wal::WalChangeOp;
 
 impl<E: StorageEnv> ZenonEngine<E> {
-    pub(crate) fn flush_wal_group_commit(&mut self) -> Result<()> {
+    pub fn flush_wal_group_commit(&mut self) -> Result<()> {
         self.tx_mgr.wal_mut().flush_group_commit(true)?;
         self.wal_sync_barriers += 1;
         Ok(())
     }
 
-    pub(crate) fn table_id_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<u32> {
+    pub fn table_id_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<u32> {
         self.catalog
             .table_by_name_in_ns(ns_id, name)
             .map(|s| s.id.0)
     }
 
-    pub(crate) fn classify_sql(&mut self, ns_id: NamespaceId, sql: &str) -> SqlClusterKind {
+    pub fn classify_sql(&mut self, ns_id: NamespaceId, sql: &str) -> SqlClusterKind {
         let trimmed = strip_trailing_semis(sql);
         if trimmed.is_empty()
             || try_probe_query_common(trimmed, None, self.tx_mgr.hlc().current()).is_some()
@@ -92,7 +92,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 }
 
-pub(crate) fn format_show_tables_result(entries: Vec<(u32, String, usize, usize)>) -> ExecResult {
+pub fn format_show_tables_result(entries: Vec<(u32, String, usize, usize)>) -> ExecResult {
     let rows: Vec<Vec<Value>> = entries
         .into_iter()
         .map(|(id, name, cols, idxs)| {
@@ -131,7 +131,7 @@ pub(crate) fn format_show_tables_result(entries: Vec<(u32, String, usize, usize)
     }
 }
 
-pub(crate) fn format_describe_table_result(schema: &TableSchema) -> ExecResult {
+pub fn format_describe_table_result(schema: &TableSchema) -> ExecResult {
     let rows: Vec<Vec<Value>> = schema
         .cols
         .iter()
@@ -207,7 +207,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         Ok(outcome.result)
     }
 
-    pub(crate) fn execute_sql_statement_deferred(
+    pub fn execute_sql_statement_deferred(
         &mut self,
         ns_id: NamespaceId,
         conn_tx: &mut Option<TxId>,

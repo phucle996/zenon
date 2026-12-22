@@ -13,7 +13,7 @@ use zenon_wal::{
     WalReaderPolicy, WalReaderSpec, WalRingBroker,
 };
 
-use crate::engine::ReadSnapshot;
+use zenon_engine::ReadSnapshot;
 
 const CKPT_FILENAME: &str = "wal_readers.ckpt";
 const INITIAL_RETRY_BACKOFF_MS: u64 = 25;

@@ -9,8 +9,8 @@ use zenon_core::{BootstrapHardwareProfile, ZenonError};
 use zenon_identity::IdentityEngine;
 use zenon_topology::{NodeId, TopologyWatch};
 
-use crate::engine::wal_writer::{EngineCmd, WriterWake};
-use crate::server::POLL_TIMEOUT_MS;
+use crate::runtime::server::POLL_TIMEOUT_MS;
+use crate::runtime::writer::{EngineCmd, WriterWake};
 use crate::topology_runtime::{LocalRaftView, format_topology_json};
 
 pub(crate) struct AdminHttpCtx {

@@ -4,8 +4,8 @@ use zenon_planner::{OutputCol, Statement};
 use zenon_pool::ZenonPoolManager;
 use zenon_worker::ExecResult;
 
-use crate::engine::ZenonEngine;
 use crate::topology_runtime::NativeForwardConn;
+use zenon_engine::ZenonEngine;
 
 pub(crate) fn rbac_ok_result(tag: &'static str) -> ExecResult {
     ExecResult {

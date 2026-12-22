@@ -22,4 +22,5 @@ zenon-storage = { workspace = true }
 zenon-pool = { workspace = true }
 zenon-planner = { workspace = true }
 zenon-worker = { workspace = true }
+zenon-engine = { workspace = true }
 zenon-server = { workspace = true }

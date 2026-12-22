@@ -24,6 +24,7 @@ zenon-topology = { workspace = true }
 zenon-storage = { workspace = true }
 zenon-stream = { workspace = true }
 zenon-backup = { workspace = true }
+zenon-engine = { workspace = true }
 zenon-pool = { workspace = true }
 zenon-planner = { workspace = true }
 zenon-worker = { workspace = true }

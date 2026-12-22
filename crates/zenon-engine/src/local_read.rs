@@ -4,7 +4,6 @@ use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Value, ZenonError};
 use zenon_observability::{LogLevel, LogProducer, ObservabilityRuntime};
 use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached};
-use zenon_topology::RaftRole;
 use zenon_worker::{ExecResult, execute_compiled_plan};
 
 use super::pax_agg::try_exec_pax_hash_aggregate;
@@ -15,19 +14,19 @@ use super::{
     try_lenient_set_map, try_probe_query_common,
 };
 
-pub(crate) struct LocalReadCtx<'a> {
-    pub(crate) worker_id: usize,
-    pub(crate) snap: &'a ReadSnapshot,
-    pub(crate) ns_id: NamespaceId,
-    pub(crate) plan_cache: &'a mut PlanCache,
-    pub(crate) session_vars: &'a mut HashMap<String, String>,
-    pub(crate) metrics: &'a WorkerReadMetrics,
-    pub(crate) observability: &'a ObservabilityRuntime,
-    pub(crate) log_tx: &'a LogProducer,
-    pub(crate) gate: ReadGate<'a>,
+pub struct LocalReadCtx<'a> {
+    pub worker_id: usize,
+    pub snap: &'a ReadSnapshot,
+    pub ns_id: NamespaceId,
+    pub plan_cache: &'a mut PlanCache,
+    pub session_vars: &'a mut HashMap<String, String>,
+    pub metrics: &'a WorkerReadMetrics,
+    pub observability: &'a ObservabilityRuntime,
+    pub log_tx: &'a LogProducer,
+    pub gate: ReadGate,
 }
 
-pub(crate) fn try_execute_local(
+pub fn try_execute_local(
     ctx: &mut LocalReadCtx<'_>,
     sql: &str,
     params: &[Value],
@@ -90,8 +89,8 @@ pub(crate) fn try_execute_local(
                 metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
                 return LocalTryResult::Handled(Ok(set_res));
             }
-            if let ReadGate::Cluster { view, .. } = gate
-                && view.role() != RaftRole::Leader
+            if let ReadGate::Cluster { is_leader, .. } = gate
+                && !is_leader
                 && looks_like_write_sql(trimmed)
             {
                 return LocalTryResult::NeedsWriter;
@@ -223,20 +222,20 @@ pub(crate) fn try_execute_local(
 }
 
 #[inline]
-pub(super) fn check_read_gate(gate: ReadGate<'_>) -> Option<LocalTryResult> {
+pub(super) fn check_read_gate(gate: ReadGate) -> Option<LocalTryResult> {
     let ReadGate::Cluster {
-        view,
-        max_staleness_ns,
+        is_leader,
+        lease_valid,
+        within_staleness,
     } = gate
     else {
         return None;
     };
-    let now_ns = CoreClock::now_ns();
-    if view.role() == RaftRole::Leader {
-        if !view.is_lease_valid(now_ns) {
+    if is_leader {
+        if !lease_valid {
             return Some(LocalTryResult::NeedsWriter);
         }
-    } else if !view.is_within_staleness(now_ns, max_staleness_ns) {
+    } else if !within_staleness {
         return Some(LocalTryResult::Handled(Err(ZenonError::Timeout(
             "replica exceeds max_staleness_ms".into(),
         ))));

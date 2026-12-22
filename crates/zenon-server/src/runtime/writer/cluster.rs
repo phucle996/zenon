@@ -7,13 +7,13 @@ use zenon_identity::{IdentityEngine, IdentityOp, PermMask, decode_identity_op};
 use zenon_planner::AlterNamespaceAction;
 use zenon_pool::ZenonPoolManager;
 
-use crate::engine::{SqlClusterKind, ZenonEngine};
-use crate::server::EventFd;
+use crate::runtime::server::EventFd;
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::{identity_op_affected_tenant, prepare_rbac_ddl_op, rbac_ok_result};
 use crate::topology_runtime::{
     ClusterRuntime, ForwardReq, NativeForwardConn, ReplicatedSqlOp, ReplicatedStmt,
 };
+use zenon_engine::{SqlClusterKind, ZenonEngine};
 
 use super::{
     PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, SnapshotSlot,

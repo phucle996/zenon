@@ -12,7 +12,7 @@ use zenon_identity::ActorContext;
 use zenon_storage::{NamespaceQuota, decode_registry_bin, namespace_dir};
 use zenon_transport::CtlStatus;
 
-use crate::engine::wal_writer::{EngineCmd, WriterWake};
+use crate::runtime::writer::{EngineCmd, WriterWake};
 
 use super::{UdsCtlServer, ctl_error_json, map_zenon_err_to_ctl, resolve_ctl_ns_id};
 

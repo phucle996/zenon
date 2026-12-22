@@ -7,7 +7,7 @@ use zenon_planner::{
 use super::read_snapshot::{NsSnapshotView, ReadSnapshot};
 use super::{PreparedPlanInfo, strip_trailing_semis, try_probe_query_common};
 
-pub(crate) fn prepare_statement_on_snapshot(
+pub fn prepare_statement_on_snapshot(
     snap: &ReadSnapshot,
     ns_id: NamespaceId,
     plan_cache: &mut PlanCache,

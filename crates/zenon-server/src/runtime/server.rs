@@ -26,18 +26,18 @@ use zenon_transport::{SockListener, UdsListener};
 use zenon_wal::WalRingBroker;
 use zenon_worker::IsolatedWorkerArena;
 
-use crate::cdc_egress::spawn_cdc_egress_thread;
 use crate::config::{AuthMode, ServerConfig};
 use crate::control::{AdminHttpCtx, UdsCtlServer, run_admin_http};
-use crate::engine::wal_writer::{EngineCmd, WriterCoreArgs, WriterWake, run_writer_core};
-use crate::engine::{EngineStats, NamespaceSnapshotEntry, ReadSnapshot, WorkerReadMetrics};
 use crate::ingress::{FrontlineWorkerArgs, run_frontline_worker};
-use crate::logistics::{LogisticsLaneArgs, run_logistics_lane};
-use crate::stream_hub::StreamHub;
+use crate::runtime::cdc_egress::spawn_cdc_egress_thread;
+use crate::runtime::logistics::{LogisticsLaneArgs, run_logistics_lane};
+use crate::runtime::stream_hub::StreamHub;
+use crate::runtime::writer::{EngineCmd, WriterCoreArgs, WriterWake, run_writer_core};
 use crate::topology_runtime::{
     ForwardReq, ForwardedReply, ForwarderArgs, LocalRaftView, NativeForwardConn,
     run_forwarder_thread,
 };
+use zenon_engine::{EngineStats, NamespaceSnapshotEntry, ReadSnapshot, WorkerReadMetrics};
 
 pub(crate) const POLL_TIMEOUT_MS: i32 = 20;
 pub(crate) const CLUSTER_POLL_TIMEOUT_MS: i32 = 1;

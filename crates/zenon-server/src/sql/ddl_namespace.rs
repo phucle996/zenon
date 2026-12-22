@@ -9,11 +9,11 @@ use zenon_pool::ZenonPoolManager;
 use zenon_storage::NamespaceQuota;
 use zenon_worker::ExecResult;
 
-use crate::engine::{NamespaceSnapshotEntry, ZenonEngine};
 use crate::ingress::WorkerCtx;
 use crate::sql::ddl_rbac::rbac_ok_result;
 use crate::sql::ddl_snapshot_backup::exec_snapshot_backup_ddl;
 use crate::topology_runtime::NativeForwardConn;
+use zenon_engine::{NamespaceSnapshotEntry, ZenonEngine};
 
 pub(crate) struct NamespaceDdlCtx<'a> {
     pub(crate) identity: &'a IdentityEngine,

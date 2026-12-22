@@ -21,11 +21,11 @@ use zenon_transport::SockListener;
 use zenon_worker::{CHUNK_SLOT_BYTES, IsolatedWorkerArena};
 
 use crate::config::ServerConfig;
-use crate::engine::wal_writer::{WriteReply, WriteReq, WriterWake};
-use crate::engine::{ReadGate, ReadSnapshot, WorkerReadMetrics};
-use crate::server::{EventFd, POLL_TIMEOUT_MS, WORKER_PLAN_CACHE_CAP};
-use crate::stream_hub::{StreamHub, StreamPushMsg};
+use crate::runtime::server::{EventFd, POLL_TIMEOUT_MS, WORKER_PLAN_CACHE_CAP};
+use crate::runtime::stream_hub::{StreamHub, StreamPushMsg};
+use crate::runtime::writer::{WriteReply, WriteReq, WriterWake};
 use crate::topology_runtime::{LocalRaftView, NativeForwardConn};
+use zenon_engine::{ReadGate, ReadSnapshot, WorkerReadMetrics};
 
 use native::{
     NativeConnSlab, accept_pending_native, close_native_connection, deliver_stream_push,
@@ -63,15 +63,18 @@ pub(crate) struct WorkerCtx<'a> {
     pub(crate) pushed_to_writer: bool,
 }
 
-impl<'a> WorkerCtx<'a> {
+impl WorkerCtx<'_> {
     #[inline(always)]
-    pub(crate) fn read_gate(&self) -> ReadGate<'a> {
+    pub(crate) fn read_gate(&self) -> ReadGate {
         if self.cfg.topology_mode == TopologyMode::Standalone {
             ReadGate::Standalone
         } else {
+            let now_ns = CoreClock::now_ns();
+            let max_staleness_ns = self.cfg.max_staleness_ms.saturating_mul(1_000_000);
             ReadGate::Cluster {
-                view: self.raft_view,
-                max_staleness_ns: self.cfg.max_staleness_ms.saturating_mul(1_000_000),
+                is_leader: self.raft_view.role() == zenon_topology::RaftRole::Leader,
+                lease_valid: self.raft_view.is_lease_valid(now_ns),
+                within_staleness: self.raft_view.is_within_staleness(now_ns, max_staleness_ns),
             }
         }
     }

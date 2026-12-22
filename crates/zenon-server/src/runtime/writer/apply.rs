@@ -6,11 +6,11 @@ use zenon_core::{CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId
 use zenon_topology::{EntryPayload, LogEntry};
 use zenon_wal::{TX_FLAG_DURABLE, WalChangeRecord};
 
-use crate::engine::{PendingRowChange, ZenonEngine};
-use crate::server::{AdminStats, PoolStatsSnapshot};
+use crate::runtime::server::{AdminStats, PoolStatsSnapshot};
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::exec_rbac_ddl_standalone;
 use crate::topology_runtime::{ClusterRuntime, LocalRaftView, ReplicatedSqlOp};
+use zenon_engine::{PendingRowChange, ZenonEngine};
 
 use super::{
     EngineCmd, LogisticsHandle, PendingProposal, PendingProposalKind, PendingReply, SnapshotSlot,

@@ -595,6 +595,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenon-engine"
+version = "0.1.0"
+dependencies = [
+ "hashbrown",
+ "serde",
+ "serde_json",
+ "zenon-backup",
+ "zenon-core",
+ "zenon-observability",
+ "zenon-planner",
+ "zenon-storage",
+ "zenon-wal",
+ "zenon-worker",
+]
+
+[[package]]
 name = "zenon-identity"
 version = "0.1.0"
 dependencies = [
@@ -652,6 +668,7 @@ dependencies = [
  "zenon-backup",
  "zenon-config",
  "zenon-core",
+ "zenon-engine",
  "zenon-identity",
  "zenon-observability",
  "zenon-planner",
@@ -674,6 +691,7 @@ dependencies = [
  "zenon-backup",
  "zenon-config",
  "zenon-core",
+ "zenon-engine",
  "zenon-identity",
  "zenon-planner",
  "zenon-pool",
@@ -707,6 +725,7 @@ version = "0.1.0"
 dependencies = [
  "zenon-core",
  "zenon-identity",
+ "zenon-wal",
 ]
 
 [[package]]

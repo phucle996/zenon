@@ -4,7 +4,7 @@ use zenon_core::{
     BloomFilter64, BucketId, ColDef, ColType, DbId, PreAggregates, SECTOR_SIZE, StorageEnv,
     TableId, TableSchema, TabletId, TenantId, TxId, Value, ZenonError, ZoneMap, encode_tuple_into,
 };
-use zenon_server::ZenonEngine;
+use zenon_engine::ZenonEngine;
 use zenon_sim::SimulatedEnv;
 use zenon_storage::TableStore;
 use zenon_wal::{LinuxKernelEnv, WalConfig};
