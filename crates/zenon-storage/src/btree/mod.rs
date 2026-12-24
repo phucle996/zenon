@@ -182,7 +182,10 @@ impl HotBTree {
         let Some((leaf_idx, slot)) = self.find_slot(key) else {
             return false;
         };
-        self.leaves[leaf_idx as usize].set_lock_bits(slot, locked_ex, locked_sh, has_waiters);
+        let Some(leaf) = self.leaves.get_mut(leaf_idx as usize) else {
+            return false;
+        };
+        leaf.set_lock_bits(slot, locked_ex, locked_sh, has_waiters);
         true
     }
 

@@ -401,19 +401,9 @@ impl ColdDeltaOverlay {
         let words = self.total_cold_rows.div_ceil(64);
         let word = global_row_idx >> 6;
         let mask = 1u64 << (global_row_idx & 63);
-        let update_vec = |vec: &mut Vec<u64>, val: bool| {
-            if val {
-                if vec.is_empty() {
-                    vec.resize(words, 0);
-                }
-                vec[word] |= mask;
-            } else if let Some(slot) = vec.get_mut(word) {
-                *slot &= !mask;
-            }
-        };
-        update_vec(&mut self.lock_ex_bits, locked_ex);
-        update_vec(&mut self.lock_sh_bits, locked_sh);
-        update_vec(&mut self.waiter_bits, has_waiters);
+        update_lock_bitmap(&mut self.lock_ex_bits, words, word, mask, locked_ex);
+        update_lock_bitmap(&mut self.lock_sh_bits, words, word, mask, locked_sh);
+        update_lock_bitmap(&mut self.waiter_bits, words, word, mask, has_waiters);
     }
 
     #[inline]
@@ -467,4 +457,24 @@ impl ColdDeltaOverlay {
 #[inline(always)]
 fn set_null_bit(nulls: &mut [u64], row_idx: usize) {
     nulls[row_idx >> 6] |= 1u64 << (row_idx & 63);
+}
+
+#[cold]
+#[inline(never)]
+fn grow_lock_bitmap(vec: &mut Vec<u64>, words: usize) {
+    vec.resize(words, 0);
+}
+
+#[inline(always)]
+fn update_lock_bitmap(vec: &mut Vec<u64>, words: usize, word: usize, mask: u64, val: bool) {
+    if val {
+        if vec.len() <= word {
+            grow_lock_bitmap(vec, words);
+        }
+        if let Some(slot) = vec.get_mut(word) {
+            *slot |= mask;
+        }
+    } else if let Some(slot) = vec.get_mut(word) {
+        *slot &= !mask;
+    }
 }

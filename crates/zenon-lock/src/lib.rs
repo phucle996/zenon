@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 
-use hashbrown::{HashMap, HashSet};
+use hashbrown::hash_map::Entry;
+use hashbrown::{Equivalent, HashMap, HashSet};
 use zenon_core::{
     FenceToken, LockOwner, NamespaceId, ProducerId, RowLockMode, RowLockPolicy, TableId,
 };
@@ -8,10 +10,71 @@ use zenon_core::{
 pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_PRODUCER_GRACE_MS: u64 = 15_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockKey {
     Row { table_id: TableId, pk: Box<[u8]> },
     Advisory { ns_id: NamespaceId, key: i64 },
+}
+
+impl Hash for LockKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Row { table_id, pk } => {
+                0u8.hash(state);
+                table_id.hash(state);
+                pk.as_ref().hash(state);
+            }
+            Self::Advisory { ns_id, key } => {
+                1u8.hash(state);
+                ns_id.hash(state);
+                key.hash(state);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowLockKeyRef<'a> {
+    table_id: TableId,
+    pk: &'a [u8],
+}
+
+impl Hash for RowLockKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0u8.hash(state);
+        self.table_id.hash(state);
+        self.pk.hash(state);
+    }
+}
+
+impl Equivalent<LockKey> for RowLockKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &LockKey) -> bool {
+        matches!(
+            key,
+            LockKey::Row { table_id, pk } if *table_id == self.table_id && pk.as_ref() == self.pk
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowModKeyRef<'a>(TableId, &'a [u8]);
+
+impl Hash for RowModKeyRef<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl Equivalent<(TableId, Vec<u8>)> for RowModKeyRef<'_> {
+    #[inline]
+    fn equivalent(&self, key: &(TableId, Vec<u8>)) -> bool {
+        key.0 == self.0 && key.1.as_slice() == self.1
+    }
 }
 
 impl LockKey {
@@ -197,6 +260,56 @@ struct ProducerPresence {
     grace_ms: u64,
 }
 
+struct ContendedWaitReq {
+    owner: LockOwner,
+    key: LockKey,
+    is_row: bool,
+    mode: RowLockMode,
+    now_ns: u64,
+    timeout_ms: u64,
+    lease_ms: u64,
+    auto_grant_on_wake: bool,
+}
+
+#[inline(always)]
+fn next_fence_token(next_fence: &mut u64) -> FenceToken {
+    let f = *next_fence;
+    *next_fence = f.wrapping_add(1).max(1);
+    FenceToken(f)
+}
+
+#[inline]
+fn grant_into_entry(
+    entry: &mut LockEntry,
+    next_fence: &mut u64,
+    owner: LockOwner,
+    mode: RowLockMode,
+    lease_ms: u64,
+) -> (FenceToken, bool) {
+    if let Some(existing) = entry.holders.iter_mut().find(|h| h.owner == owner) {
+        existing.count = existing.count.saturating_add(1);
+        if mode == RowLockMode::Exclusive && existing.mode == RowLockMode::Shared {
+            existing.mode = RowLockMode::Exclusive;
+            let new_fence = next_fence_token(next_fence);
+            existing.fence_token = new_fence;
+            return (new_fence, false);
+        }
+        if lease_ms > 0 {
+            existing.lease_ms = lease_ms;
+        }
+        return (existing.fence_token, false);
+    }
+    let fence = next_fence_token(next_fence);
+    entry.holders.push(HolderSlot {
+        owner,
+        mode,
+        count: 1,
+        fence_token: fence,
+        lease_ms,
+    });
+    (fence, true)
+}
+
 pub struct LockManager {
     entries: HashMap<LockKey, LockEntry>,
     by_owner: HashMap<LockOwner, HashSet<LockKey>>,
@@ -239,17 +352,16 @@ impl LockManager {
     }
 
     #[inline(always)]
-    fn alloc_fence(&mut self) -> FenceToken {
-        let f = self.next_fence;
-        self.next_fence = self.next_fence.wrapping_add(1).max(1);
-        FenceToken(f)
-    }
-
-    #[inline(always)]
     fn alloc_waiter_id(&mut self) -> WaiterId {
         let id = self.next_waiter_id;
         self.next_waiter_id = self.next_waiter_id.wrapping_add(1).max(1);
         WaiterId(id)
+    }
+
+    #[inline(never)]
+    fn set_producer_lease(&mut self, ns_id: NamespaceId, producer_id: ProducerId, lease_ms: u64) {
+        let p = self.producers.entry((ns_id, producer_id)).or_default();
+        p.grace_ms = lease_ms;
     }
 
     pub fn on_producer_connect(&mut self, ns_id: NamespaceId, producer_id: ProducerId) {
@@ -312,7 +424,7 @@ impl LockManager {
         if self.entries.is_empty() {
             return false;
         }
-        let key = LockKey::row(table_id, pk);
+        let key = RowLockKeyRef { table_id, pk };
         let Some(entry) = self.entries.get(&key) else {
             return false;
         };
@@ -334,34 +446,77 @@ impl LockManager {
         if let LockOwner::Producer { ns_id, producer_id } = owner
             && lease_ms > 0
         {
-            let p = self.producers.entry((ns_id, producer_id)).or_default();
-            p.grace_ms = lease_ms;
+            self.set_producer_lease(ns_id, producer_id, lease_ms);
         }
 
-        let can_grant = self
-            .entries
-            .get(&key)
-            .is_none_or(|e| e.can_grant_immediately(owner, mode));
-
-        if can_grant {
-            let fence = self.grant_holder(owner, &key, mode, lease_ms);
-            let row_bits = if is_row {
-                self.entries.get(&key).map(LockEntry::row_bits)
-            } else {
-                None
-            };
-            return LockAcquireOutcome::Acquired {
-                fence_token: fence,
-                row_bits,
-            };
+        match self.entries.entry(key) {
+            Entry::Vacant(slot) => {
+                let fence = next_fence_token(&mut self.next_fence);
+                let mut entry = LockEntry::default();
+                entry.holders.push(HolderSlot {
+                    owner,
+                    mode,
+                    count: 1,
+                    fence_token: fence,
+                    lease_ms,
+                });
+                let row_bits = if is_row { Some(entry.row_bits()) } else { None };
+                let owned_key = slot.key().clone();
+                slot.insert(entry);
+                self.by_owner.entry(owner).or_default().insert(owned_key);
+                LockAcquireOutcome::Acquired {
+                    fence_token: fence,
+                    row_bits,
+                }
+            }
+            Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                if entry.can_grant_immediately(owner, mode) {
+                    let (fence, is_new) =
+                        grant_into_entry(entry, &mut self.next_fence, owner, mode, lease_ms);
+                    let row_bits = if is_row { Some(entry.row_bits()) } else { None };
+                    if is_new {
+                        let owned_key = occ.key().clone();
+                        self.by_owner.entry(owner).or_default().insert(owned_key);
+                    }
+                    return LockAcquireOutcome::Acquired {
+                        fence_token: fence,
+                        row_bits,
+                    };
+                }
+                match policy {
+                    RowLockPolicy::SkipLocked => return LockAcquireOutcome::Skipped,
+                    RowLockPolicy::NoWait => return LockAcquireOutcome::Conflict,
+                    RowLockPolicy::Wait => {}
+                }
+                let key = occ.key().clone();
+                self.acquire_contended_wait(ContendedWaitReq {
+                    owner,
+                    key,
+                    is_row,
+                    mode,
+                    now_ns,
+                    timeout_ms,
+                    lease_ms,
+                    auto_grant_on_wake,
+                })
+            }
         }
+    }
 
-        match policy {
-            RowLockPolicy::SkipLocked => return LockAcquireOutcome::Skipped,
-            RowLockPolicy::NoWait => return LockAcquireOutcome::Conflict,
-            RowLockPolicy::Wait => {}
-        }
-
+    #[cold]
+    #[inline(never)]
+    fn acquire_contended_wait(&mut self, req: ContendedWaitReq) -> LockAcquireOutcome {
+        let ContendedWaitReq {
+            owner,
+            key,
+            is_row,
+            mode,
+            now_ns,
+            timeout_ms,
+            lease_ms,
+            auto_grant_on_wake,
+        } = req;
         let blockers: Vec<LockOwner> = self
             .entries
             .get(&key)
@@ -409,36 +564,25 @@ impl LockManager {
         mode: RowLockMode,
         lease_ms: u64,
     ) -> FenceToken {
-        let entry = self.entries.entry(key.clone()).or_default();
-        if let Some(existing) = entry.holders.iter_mut().find(|h| h.owner == owner) {
-            existing.count = existing.count.saturating_add(1);
-            if mode == RowLockMode::Exclusive && existing.mode == RowLockMode::Shared {
-                existing.mode = RowLockMode::Exclusive;
-                let new_fence = self.alloc_fence();
-                if let Some(slot) = self
-                    .entries
-                    .get_mut(key)
-                    .and_then(|e| e.holders.iter_mut().find(|h| h.owner == owner))
-                {
-                    slot.fence_token = new_fence;
-                }
-                return new_fence;
+        let (fence, is_new) = match self.entries.get_mut(key) {
+            Some(entry) => grant_into_entry(entry, &mut self.next_fence, owner, mode, lease_ms),
+            None => {
+                let fence = next_fence_token(&mut self.next_fence);
+                let mut entry = LockEntry::default();
+                entry.holders.push(HolderSlot {
+                    owner,
+                    mode,
+                    count: 1,
+                    fence_token: fence,
+                    lease_ms,
+                });
+                self.entries.insert(key.clone(), entry);
+                (fence, true)
             }
-            if lease_ms > 0 {
-                existing.lease_ms = lease_ms;
-            }
-            return existing.fence_token;
+        };
+        if is_new {
+            self.by_owner.entry(owner).or_default().insert(key.clone());
         }
-        let fence = self.alloc_fence();
-        let entry = self.entries.entry(key.clone()).or_default();
-        entry.holders.push(HolderSlot {
-            owner,
-            mode,
-            count: 1,
-            fence_token: fence,
-            lease_ms,
-        });
-        self.by_owner.entry(owner).or_default().insert(key.clone());
         fence
     }
 
@@ -520,7 +664,8 @@ impl LockManager {
             }
             let was_modified = match &key {
                 LockKey::Row { table_id, pk } => {
-                    !modified_rows.is_empty() && modified_rows.contains(&(*table_id, pk.to_vec()))
+                    !modified_rows.is_empty()
+                        && modified_rows.contains(&RowModKeyRef(*table_id, pk.as_ref()))
                 }
                 LockKey::Advisory { .. } => false,
             };
@@ -616,8 +761,9 @@ impl LockManager {
             let mut idx = 0usize;
             while idx < entry.waiters.len() {
                 if now_ns >= entry.waiters[idx].deadline_ns {
-                    let w = entry.waiters.remove(idx).unwrap();
-                    expired_waiters.push((w.waiter_id, w.owner, key.clone()));
+                    if let Some(w) = entry.waiters.remove(idx) {
+                        expired_waiters.push((w.waiter_id, w.owner, key.clone()));
+                    }
                 } else {
                     idx += 1;
                 }
@@ -637,6 +783,42 @@ impl LockManager {
     }
 
     fn process_waiters_after_release(
+        &mut self,
+        key: &LockKey,
+        was_modified: bool,
+        report: &mut LockReleaseReport,
+    ) {
+        let Some(entry) = self.entries.get(key) else {
+            if let LockKey::Row { table_id, pk } = key {
+                report.row_updates.push(RowBitUpdate {
+                    table_id: *table_id,
+                    pk: pk.clone(),
+                    bits: RowLockBits::default(),
+                });
+            }
+            return;
+        };
+        if entry.waiters.is_empty() {
+            let bits = entry.row_bits();
+            let empty = entry.holders.is_empty();
+            if empty {
+                self.entries.remove(key);
+            }
+            if let LockKey::Row { table_id, pk } = key {
+                report.row_updates.push(RowBitUpdate {
+                    table_id: *table_id,
+                    pk: pk.clone(),
+                    bits,
+                });
+            }
+            return;
+        }
+        self.wake_waiters_cold(key, was_modified, report);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_waiters_cold(
         &mut self,
         key: &LockKey,
         was_modified: bool,
@@ -679,7 +861,9 @@ impl LockManager {
                     if !compatible {
                         break;
                     }
-                    let w = entry.waiters.pop_front().unwrap();
+                    let Some(w) = entry.waiters.pop_front() else {
+                        break;
+                    };
                     if w.mode == RowLockMode::Exclusive {
                         granted_any_exclusive = true;
                     }
@@ -710,12 +894,11 @@ impl LockManager {
             }
         }
 
-        let bits = self
-            .entries
-            .get(key)
-            .map(LockEntry::row_bits)
-            .unwrap_or_default();
-        if self.entries.get(key).is_some_and(LockEntry::is_empty) {
+        let (bits, empty) = match self.entries.get(key) {
+            Some(e) => (e.row_bits(), e.is_empty()),
+            None => (RowLockBits::default(), false),
+        };
+        if empty {
             self.entries.remove(key);
         }
         if let LockKey::Row { table_id, pk } = key {

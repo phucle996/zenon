@@ -69,6 +69,26 @@ impl BoxInstance {
         }
     }
 
+    #[inline(always)]
+    fn maybe_reclaim_head_slabs(&mut self, data_dir: Option<&Path>, now_ms: u64) {
+        let Some(front) = self.slabs.front() else {
+            return;
+        };
+        let needs = front.live_count == 0
+            || (self.schema.ttl_ms > 0
+                && front.max_created_ms > 0
+                && now_ms.saturating_sub(front.max_created_ms) >= self.schema.ttl_ms)
+            || (self.schema.mode == BoxMode::Ring
+                && self.schema.max_bytes > 0
+                && self.total_bytes > self.schema.max_bytes
+                && self.slabs.len() > 1);
+        if needs {
+            self.reclaim_head_slabs(data_dir, now_ms);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn reclaim_head_slabs(&mut self, data_dir: Option<&Path>, now_ms: u64) {
         while let Some(front) = self.slabs.front() {
             let empty_live = front.live_count == 0;
@@ -98,6 +118,8 @@ impl BoxInstance {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn on_slab_dropped(&mut self, slab: BoxSlab, data_dir: Option<&Path>) {
         self.total_bytes = self.total_bytes.saturating_sub(slab.data.len() as u64);
         if slab.first_seq > 0 {
@@ -109,6 +131,13 @@ impl BoxInstance {
         {
             unlink_segment(dir, self.schema.ns_id, self.schema.id, seg_seq);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_new_slab(&mut self, min_cap: usize) {
+        self.slabs
+            .push_back(BoxSlab::new(self.schema.dedup, min_cap));
     }
 
     fn contains_dedup(&self, key: &[u8]) -> bool {
@@ -130,21 +159,21 @@ impl BoxInstance {
             .is_none_or(|s| !s.can_fit(input.key.len(), input.payload.len()));
         if need_new {
             let min_cap = BOX_RECORD_HEADER_SIZE + input.key.len() + input.payload.len();
-            self.slabs
-                .push_back(BoxSlab::new(self.schema.dedup, min_cap));
+            self.push_new_slab(min_cap);
         }
         let rec_bytes = (BOX_RECORD_HEADER_SIZE + input.key.len() + input.payload.len()) as u64;
-        let tail = self.slabs.back_mut().unwrap();
-        tail.append(
-            input.seq,
-            input.created_ms,
-            input.source_table,
-            input.op,
-            input.key,
-            input.payload,
-        );
-        self.total_bytes = self.total_bytes.saturating_add(rec_bytes);
-        self.reclaim_head_slabs(data_dir, input.created_ms);
+        if let Some(tail) = self.slabs.back_mut() {
+            tail.append(
+                input.seq,
+                input.created_ms,
+                input.source_table,
+                input.op,
+                input.key,
+                input.payload,
+            );
+            self.total_bytes = self.total_bytes.saturating_add(rec_bytes);
+        }
+        self.maybe_reclaim_head_slabs(data_dir, input.created_ms);
     }
 
     fn ack_seq(&mut self, seq: u64, lsn: Lsn, data_dir: Option<&Path>, now_ms: u64) -> bool {
@@ -153,7 +182,7 @@ impl BoxInstance {
         for slab in &mut self.slabs {
             if let Some(slot) = slab.find_slot_by_seq(seq) {
                 let changed = slab.mark_acked(slot);
-                self.reclaim_head_slabs(data_dir, now_ms);
+                self.maybe_reclaim_head_slabs(data_dir, now_ms);
                 return changed;
             }
         }
@@ -227,7 +256,7 @@ impl BoxStore {
             .boxes
             .get_mut(&box_id)
             .ok_or_else(|| ZenonError::NotFound(format!("box {} not found", box_id.0)))?;
-        inst.reclaim_head_slabs(None, now_ms);
+        inst.maybe_reclaim_head_slabs(None, now_ms);
         Ok(inst.contains_dedup(key))
     }
 
@@ -245,7 +274,7 @@ impl BoxStore {
         if input.key.len() > u16::MAX as usize {
             return Err(ZenonError::InvalidArg("box key exceeds u16::MAX".into()));
         }
-        inst.reclaim_head_slabs(data_dir, input.created_ms);
+        inst.maybe_reclaim_head_slabs(data_dir, input.created_ms);
         if inst.contains_dedup(input.key) {
             return Ok(false);
         }
@@ -266,8 +295,10 @@ impl BoxStore {
             .boxes
             .get_mut(&box_id)
             .ok_or_else(|| ZenonError::NotFound(format!("box {} not found", box_id.0)))?;
-        inst.reclaim_head_slabs(None, now_ms);
-        inst.claims.retain(|_, c| c.deadline_ns > now_ns);
+        inst.maybe_reclaim_head_slabs(None, now_ms);
+        if !inst.claims.is_empty() {
+            inst.claims.retain(|_, c| c.deadline_ns > now_ns);
+        }
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -277,19 +308,31 @@ impl BoxStore {
             if slab.live_count == 0 {
                 continue;
             }
-            for slot in 0..slab.record_count() {
-                if out.len() >= limit {
-                    return Ok(out);
+            let total_slots = slab.record_count();
+            for (word_idx, &acked_word) in slab.acked_bits.iter().enumerate() {
+                let mut live_bits = !acked_word;
+                let base = word_idx << 6;
+                while live_bits != 0 {
+                    let slot = base + live_bits.trailing_zeros() as usize;
+                    if slot >= total_slots {
+                        break;
+                    }
+                    live_bits &= live_bits - 1;
+                    let Some(seq) = slab.read_seq(slot) else {
+                        continue;
+                    };
+                    if inst.claims.contains_key(&seq) {
+                        continue;
+                    }
+                    let Some(rec) = slab.read_owned(slot) else {
+                        continue;
+                    };
+                    inst.claims.insert(seq, BoxClaim { owner, deadline_ns });
+                    out.push(rec);
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
                 }
-                if slab.is_acked(slot) {
-                    continue;
-                }
-                let rec = slab.read_owned(slot);
-                if inst.claims.contains_key(&rec.seq) {
-                    continue;
-                }
-                inst.claims.insert(rec.seq, BoxClaim { owner, deadline_ns });
-                out.push(rec);
             }
         }
         Ok(out)
@@ -332,20 +375,32 @@ impl BoxStore {
             .boxes
             .get_mut(&box_id)
             .ok_or_else(|| ZenonError::NotFound(format!("box {} not found", box_id.0)))?;
-        inst.reclaim_head_slabs(None, now_ms);
+        inst.maybe_reclaim_head_slabs(None, now_ms);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(limit.min(64));
         for slab in &inst.slabs {
             if slab.live_count == 0 {
                 continue;
             }
-            for slot in 0..slab.record_count() {
-                if out.len() >= limit {
-                    return Ok(out);
+            let total_slots = slab.record_count();
+            for (word_idx, &acked_word) in slab.acked_bits.iter().enumerate() {
+                let mut live_bits = !acked_word;
+                let base = word_idx << 6;
+                while live_bits != 0 {
+                    let slot = base + live_bits.trailing_zeros() as usize;
+                    if slot >= total_slots {
+                        break;
+                    }
+                    live_bits &= live_bits - 1;
+                    if let Some(rec) = slab.read_owned(slot) {
+                        out.push(rec);
+                        if out.len() >= limit {
+                            return Ok(out);
+                        }
+                    }
                 }
-                if slab.is_acked(slot) {
-                    continue;
-                }
-                out.push(slab.read_owned(slot));
             }
         }
         Ok(out)

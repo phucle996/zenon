@@ -22,16 +22,28 @@ pub struct BoxWalPush {
 }
 
 pub fn encode_wal_box_push(rec: &BoxWalPush) -> Vec<u8> {
-    let mut out = Vec::with_capacity(31 + rec.key.len() + rec.payload.len());
-    out.extend_from_slice(&rec.box_id.0.to_le_bytes());
-    out.extend_from_slice(&rec.seq.to_le_bytes());
-    out.extend_from_slice(&rec.created_ms.to_le_bytes());
-    out.extend_from_slice(&rec.source_table.0.to_le_bytes());
-    out.push(rec.op as u8);
-    out.extend_from_slice(&(rec.key.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(rec.payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&rec.key);
-    out.extend_from_slice(&rec.payload);
+    let mut hdr = [0u8; 31];
+    hdr[0..4].copy_from_slice(&rec.box_id.0.to_le_bytes());
+    hdr[4..12].copy_from_slice(&rec.seq.to_le_bytes());
+    hdr[12..20].copy_from_slice(&rec.created_ms.to_le_bytes());
+    hdr[20..24].copy_from_slice(&rec.source_table.0.to_le_bytes());
+    hdr[24] = rec.op as u8;
+    hdr[25..27].copy_from_slice(&(rec.key.len() as u16).to_le_bytes());
+    hdr[27..31].copy_from_slice(&(rec.payload.len() as u32).to_le_bytes());
+
+    let total = 31 + rec.key.len() + rec.payload.len();
+    let mut out = Vec::with_capacity(total);
+    // SAFETY: `out` was just allocated with capacity `total` (>= 31) and is uniquely owned,
+    // so `dst` is valid for `total` bytes and cannot overlap `hdr`, `rec.key`, or `rec.payload`.
+    unsafe {
+        let mut dst = out.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(hdr.as_ptr(), dst, 31);
+        dst = dst.add(31);
+        std::ptr::copy_nonoverlapping(rec.key.as_ptr(), dst, rec.key.len());
+        dst = dst.add(rec.key.len());
+        std::ptr::copy_nonoverlapping(rec.payload.as_ptr(), dst, rec.payload.len());
+        out.set_len(total);
+    }
     out
 }
 
@@ -66,10 +78,10 @@ pub fn decode_wal_box_push(buf: &[u8]) -> Result<BoxWalPush> {
 }
 
 pub fn encode_wal_box_ack(box_id: BoxId, seq: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12);
-    out.extend_from_slice(&box_id.0.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    out
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&box_id.0.to_le_bytes());
+    hdr[4..12].copy_from_slice(&seq.to_le_bytes());
+    hdr.to_vec()
 }
 
 pub fn decode_wal_box_ack(buf: &[u8]) -> Result<(BoxId, u64)> {
@@ -105,12 +117,14 @@ pub(crate) fn remove_box_dir(data_dir: &Path, ns_id: NamespaceId, box_id: BoxId)
 }
 
 pub(crate) fn write_segment_file(dir: &Path, slab: &BoxSlab) -> Result<()> {
+    let mut hdr = [0u8; 16];
+    hdr[0..4].copy_from_slice(&BOX_SEG_MAGIC.to_le_bytes());
+    hdr[4] = BOX_DISK_VERSION;
+    hdr[8..12].copy_from_slice(&(slab.acked_bits.len() as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&(slab.data.len() as u32).to_le_bytes());
+
     let mut buf = Vec::with_capacity(16 + slab.acked_bits.len() * 8 + slab.data.len() + 4);
-    buf.extend_from_slice(&BOX_SEG_MAGIC.to_le_bytes());
-    buf.push(BOX_DISK_VERSION);
-    buf.extend_from_slice(&[0u8; 3]);
-    buf.extend_from_slice(&(slab.acked_bits.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(slab.data.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&hdr);
     for &w in &slab.acked_bits {
         buf.extend_from_slice(&w.to_le_bytes());
     }
@@ -166,13 +180,15 @@ pub(crate) struct BoxDiskMeta {
 }
 
 pub(crate) fn write_box_meta(dir: &Path, meta: &BoxDiskMeta) -> Result<()> {
+    let mut hdr = [0u8; 28];
+    hdr[0..4].copy_from_slice(&BOX_META_MAGIC.to_le_bytes());
+    hdr[4] = BOX_DISK_VERSION;
+    hdr[8..16].copy_from_slice(&meta.checkpoint_lsn.0.to_le_bytes());
+    hdr[16..24].copy_from_slice(&meta.next_seq.to_le_bytes());
+    hdr[24..28].copy_from_slice(&(meta.seg_seqs.len() as u32).to_le_bytes());
+
     let mut buf = Vec::with_capacity(28 + meta.seg_seqs.len() * 8 + 4);
-    buf.extend_from_slice(&BOX_META_MAGIC.to_le_bytes());
-    buf.push(BOX_DISK_VERSION);
-    buf.extend_from_slice(&[0u8; 3]);
-    buf.extend_from_slice(&meta.checkpoint_lsn.0.to_le_bytes());
-    buf.extend_from_slice(&meta.next_seq.to_le_bytes());
-    buf.extend_from_slice(&(meta.seg_seqs.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&hdr);
     for &s in &meta.seg_seqs {
         buf.extend_from_slice(&s.to_le_bytes());
     }

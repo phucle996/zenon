@@ -118,11 +118,8 @@ impl BoxSlab {
             op_flags: op as u8,
             _pad: [0u8; 5],
         };
-        let start = self.data.len();
-        self.data.resize(start + BOX_RECORD_HEADER_SIZE, 0);
-        write_hdr_le(&hdr, &mut self.data[start..start + BOX_RECORD_HEADER_SIZE]);
-        self.data.extend_from_slice(key);
-        self.data.extend_from_slice(payload);
+        let hdr_bytes = encode_hdr_le(&hdr);
+        append_record_bytes(&mut self.data, &hdr_bytes, key, payload);
 
         self.offsets.push(offset);
         let word = slot >> 6;
@@ -137,39 +134,50 @@ impl BoxSlab {
         self.live_count += 1;
         self.dirty = true;
 
-        if let Some(dedup) = self.dedup.as_mut()
-            && !key.is_empty()
-        {
-            let h = fast_hash_bytes_asm(key);
-            dedup.entry(h).or_default().push(slot as u32);
+        if self.dedup.is_some() && !key.is_empty() {
+            self.insert_dedup(key, slot as u32);
         }
     }
 
-    #[inline]
-    pub(crate) fn read_slot(&self, slot: usize) -> (BoxRecordHeader, &[u8], &[u8]) {
-        let off = self.offsets[slot] as usize;
-        let hdr = read_hdr_le(&self.data[off..off + BOX_RECORD_HEADER_SIZE]);
-        let key_start = off + BOX_RECORD_HEADER_SIZE;
-        let key_end = key_start + hdr.key_len as usize;
-        let pay_end = key_end + hdr.payload_len as usize;
-        (
-            hdr,
-            &self.data[key_start..key_end],
-            &self.data[key_end..pay_end],
-        )
+    #[inline(never)]
+    fn insert_dedup(&mut self, key: &[u8], slot: u32) {
+        if let Some(dedup) = self.dedup.as_mut() {
+            let h = fast_hash_bytes_asm(key);
+            dedup.entry(h).or_default().push(slot);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_seq(&self, slot: usize) -> Option<u64> {
+        let off = *self.offsets.get(slot)? as usize;
+        let bytes: [u8; 8] = self.data.get(off..off + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
     }
 
     #[inline]
-    pub(crate) fn read_owned(&self, slot: usize) -> BoxRecordOwned {
-        let (hdr, key, payload) = self.read_slot(slot);
-        BoxRecordOwned {
+    pub(crate) fn read_slot(&self, slot: usize) -> Option<(BoxRecordHeader, &[u8], &[u8])> {
+        let off = *self.offsets.get(slot)? as usize;
+        let hdr_slice = self.data.get(off..off + BOX_RECORD_HEADER_SIZE)?;
+        let hdr = read_hdr_le(hdr_slice)?;
+        let key_start = off + BOX_RECORD_HEADER_SIZE;
+        let key_end = key_start + hdr.key_len as usize;
+        let pay_end = key_end + hdr.payload_len as usize;
+        let key = self.data.get(key_start..key_end)?;
+        let payload = self.data.get(key_end..pay_end)?;
+        Some((hdr, key, payload))
+    }
+
+    #[inline]
+    pub(crate) fn read_owned(&self, slot: usize) -> Option<BoxRecordOwned> {
+        let (hdr, key, payload) = self.read_slot(slot)?;
+        Some(BoxRecordOwned {
             seq: hdr.seq,
             created_ms: hdr.created_ms,
             source_table: TableId(hdr.source_table),
             op: BoxOpKind::from_u8(hdr.op_flags).unwrap_or(BoxOpKind::Manual),
             key: key.to_vec(),
             payload: payload.to_vec(),
-        }
+        })
     }
 
     pub(crate) fn find_slot_by_seq(&self, seq: u64) -> Option<usize> {
@@ -179,7 +187,10 @@ impl BoxSlab {
         self.offsets
             .binary_search_by_key(&seq, |&off| {
                 let o = off as usize;
-                u64::from_le_bytes(self.data[o..o + 8].try_into().unwrap())
+                self.data
+                    .get(o..o + 8)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map_or(0, u64::from_le_bytes)
             })
             .ok()
     }
@@ -192,8 +203,19 @@ impl BoxSlab {
             return false;
         };
         for &slot in slots {
-            let (_, k, _) = self.read_slot(slot as usize);
-            if k == key {
+            let Some(&off) = self.offsets.get(slot as usize) else {
+                continue;
+            };
+            let o = off as usize;
+            let Some(len_bytes) = self.data.get(o + 24..o + 26) else {
+                continue;
+            };
+            let key_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
+            if key_len != key.len() {
+                continue;
+            }
+            let key_start = o + BOX_RECORD_HEADER_SIZE;
+            if self.data.get(key_start..key_start + key_len) == Some(key) {
                 return true;
             }
         }
@@ -212,7 +234,9 @@ impl BoxSlab {
         self.max_created_ms = 0;
         let mut cursor = 0usize;
         while cursor + BOX_RECORD_HEADER_SIZE <= self.data.len() {
-            let hdr = read_hdr_le(&self.data[cursor..cursor + BOX_RECORD_HEADER_SIZE]);
+            let Some(hdr) = read_hdr_le(&self.data[cursor..cursor + BOX_RECORD_HEADER_SIZE]) else {
+                break;
+            };
             let key_start = cursor + BOX_RECORD_HEADER_SIZE;
             let key_end = key_start + hdr.key_len as usize;
             let end = key_end + hdr.payload_len as usize;
@@ -249,26 +273,55 @@ impl BoxSlab {
     }
 }
 
-#[inline]
-fn write_hdr_le(hdr: &BoxRecordHeader, dst: &mut [u8]) {
+#[inline(always)]
+fn append_record_bytes(
+    buf: &mut Vec<u8>,
+    hdr: &[u8; BOX_RECORD_HEADER_SIZE],
+    key: &[u8],
+    payload: &[u8],
+) {
+    let total = BOX_RECORD_HEADER_SIZE + key.len() + payload.len();
+    buf.reserve(total);
+    let old_len = buf.len();
+    // SAFETY: `buf.reserve(total)` guarantees `buf.capacity() - old_len >= total` and a non-null
+    // buffer pointer; `&mut Vec<u8>` guarantees `buf` does not alias `hdr`, `key`, or `payload`.
+    unsafe {
+        let mut dst = buf.as_mut_ptr().add(old_len);
+        std::ptr::copy_nonoverlapping(hdr.as_ptr(), dst, BOX_RECORD_HEADER_SIZE);
+        dst = dst.add(BOX_RECORD_HEADER_SIZE);
+        std::ptr::copy_nonoverlapping(key.as_ptr(), dst, key.len());
+        dst = dst.add(key.len());
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), dst, payload.len());
+        buf.set_len(old_len + total);
+    }
+}
+
+#[inline(always)]
+fn encode_hdr_le(hdr: &BoxRecordHeader) -> [u8; BOX_RECORD_HEADER_SIZE] {
+    let mut dst = [0u8; BOX_RECORD_HEADER_SIZE];
     dst[0..8].copy_from_slice(&hdr.seq.to_le_bytes());
     dst[8..16].copy_from_slice(&hdr.created_ms.to_le_bytes());
     dst[16..20].copy_from_slice(&hdr.source_table.to_le_bytes());
     dst[20..24].copy_from_slice(&hdr.payload_len.to_le_bytes());
     dst[24..26].copy_from_slice(&hdr.key_len.to_le_bytes());
     dst[26] = hdr.op_flags;
-    dst[27..32].fill(0);
+    dst
 }
 
-#[inline]
-fn read_hdr_le(src: &[u8]) -> BoxRecordHeader {
-    BoxRecordHeader {
-        seq: u64::from_le_bytes(src[0..8].try_into().unwrap()),
-        created_ms: u64::from_le_bytes(src[8..16].try_into().unwrap()),
-        source_table: u32::from_le_bytes(src[16..20].try_into().unwrap()),
-        payload_len: u32::from_le_bytes(src[20..24].try_into().unwrap()),
-        key_len: u16::from_le_bytes([src[24], src[25]]),
-        op_flags: src[26],
+#[inline(always)]
+fn read_hdr_le(src: &[u8]) -> Option<BoxRecordHeader> {
+    let hdr: &[u8; BOX_RECORD_HEADER_SIZE] = src.try_into().ok()?;
+    Some(BoxRecordHeader {
+        seq: u64::from_le_bytes([
+            hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+        ]),
+        created_ms: u64::from_le_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]),
+        source_table: u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]),
+        payload_len: u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]),
+        key_len: u16::from_le_bytes([hdr[24], hdr[25]]),
+        op_flags: hdr[26],
         _pad: [0u8; 5],
-    }
+    })
 }

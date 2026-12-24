@@ -418,12 +418,13 @@ pub struct LockAcquireReq {
 
 impl LockAcquireReq {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.reserve(LOCK_ACQUIRE_REQ_SIZE);
-        out.extend_from_slice(&self.key.to_le_bytes());
-        out.push(encode_lock_mode(self.mode));
-        out.push(encode_lock_policy(self.policy));
-        out.extend_from_slice(&self.timeout_ms.to_le_bytes());
-        out.extend_from_slice(&self.lease_ms.to_le_bytes());
+        let mut buf = [0u8; LOCK_ACQUIRE_REQ_SIZE];
+        buf[0..8].copy_from_slice(&self.key.to_le_bytes());
+        buf[8] = encode_lock_mode(self.mode);
+        buf[9] = encode_lock_policy(self.policy);
+        buf[10..18].copy_from_slice(&self.timeout_ms.to_le_bytes());
+        buf[18..26].copy_from_slice(&self.lease_ms.to_le_bytes());
+        out.extend_from_slice(&buf);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -457,10 +458,11 @@ pub struct LockReleaseReq {
 
 impl LockReleaseReq {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.reserve(LOCK_RELEASE_REQ_SIZE);
-        out.extend_from_slice(&self.key.to_le_bytes());
-        out.push(self.mode.map_or(0, encode_lock_mode));
-        out.push(u8::from(self.release_all));
+        let mut buf = [0u8; LOCK_RELEASE_REQ_SIZE];
+        buf[0..8].copy_from_slice(&self.key.to_le_bytes());
+        buf[8] = self.mode.map_or(0, encode_lock_mode);
+        buf[9] = u8::from(self.release_all);
+        out.extend_from_slice(&buf);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -555,12 +557,13 @@ pub struct LockEventPayload {
 
 impl LockEventPayload {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.reserve(LOCK_EVENT_PAYLOAD_SIZE);
-        out.push(self.status as u8);
-        out.extend_from_slice(&self.key.to_le_bytes());
-        out.extend_from_slice(&self.fence_token.to_le_bytes());
-        out.extend_from_slice(&self.waiter_id.to_le_bytes());
-        out.extend_from_slice(&self.lease_ms.to_le_bytes());
+        let mut buf = [0u8; LOCK_EVENT_PAYLOAD_SIZE];
+        buf[0] = self.status as u8;
+        buf[1..9].copy_from_slice(&self.key.to_le_bytes());
+        buf[9..17].copy_from_slice(&self.fence_token.to_le_bytes());
+        buf[17..25].copy_from_slice(&self.waiter_id.to_le_bytes());
+        buf[25..33].copy_from_slice(&self.lease_ms.to_le_bytes());
+        out.extend_from_slice(&buf);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -602,13 +605,14 @@ impl BoxPushReq {
             .map_err(|_| ZenonError::InvalidArg("box key exceeds u16::MAX".into()))?;
         let pay_len = u32::try_from(self.payload.len())
             .map_err(|_| ZenonError::InvalidArg("box payload exceeds u32::MAX".into()))?;
-        out.reserve(8 + self.box_name.len() + self.key.len() + self.payload.len());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&key_len.to_le_bytes());
-        out.extend_from_slice(&pay_len.to_le_bytes());
-        out.extend_from_slice(self.box_name.as_bytes());
-        out.extend_from_slice(&self.key);
-        out.extend_from_slice(&self.payload);
+        let mut hdr = [0u8; 8];
+        hdr[0..2].copy_from_slice(&name_len.to_le_bytes());
+        hdr[2..4].copy_from_slice(&key_len.to_le_bytes());
+        hdr[4..8].copy_from_slice(&pay_len.to_le_bytes());
+        append_slices(
+            out,
+            &[&hdr, self.box_name.as_bytes(), &self.key, &self.payload],
+        );
         Ok(())
     }
 
@@ -646,11 +650,11 @@ impl BoxWatchOpenReq {
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         let name_len = u16::try_from(self.box_name.len())
             .map_err(|_| ZenonError::InvalidArg("box_name exceeds u16::MAX".into()))?;
-        out.reserve(14 + self.box_name.len());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(&self.max_inflight.to_le_bytes());
-        out.extend_from_slice(&self.lease_ms.to_le_bytes());
-        out.extend_from_slice(self.box_name.as_bytes());
+        let mut hdr = [0u8; 14];
+        hdr[0..2].copy_from_slice(&name_len.to_le_bytes());
+        hdr[2..6].copy_from_slice(&self.max_inflight.to_le_bytes());
+        hdr[6..14].copy_from_slice(&self.lease_ms.to_le_bytes());
+        append_slices(out, &[&hdr, self.box_name.as_bytes()]);
         Ok(())
     }
 
@@ -692,16 +696,15 @@ pub struct BoxEventPayload {
 
 impl BoxEventPayload {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.reserve(31 + self.key.len() + self.payload.len());
-        out.extend_from_slice(&self.box_id.to_le_bytes());
-        out.extend_from_slice(&self.seq.to_le_bytes());
-        out.extend_from_slice(&self.created_ms.to_le_bytes());
-        out.extend_from_slice(&self.source_table.to_le_bytes());
-        out.push(self.op_flags);
-        out.extend_from_slice(&(self.key.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.key);
-        out.extend_from_slice(&self.payload);
+        let mut hdr = [0u8; 31];
+        hdr[0..4].copy_from_slice(&self.box_id.to_le_bytes());
+        hdr[4..12].copy_from_slice(&self.seq.to_le_bytes());
+        hdr[12..20].copy_from_slice(&self.created_ms.to_le_bytes());
+        hdr[20..24].copy_from_slice(&self.source_table.to_le_bytes());
+        hdr[24] = self.op_flags;
+        hdr[25..27].copy_from_slice(&(self.key.len() as u16).to_le_bytes());
+        hdr[27..31].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        append_slices(out, &[&hdr, &self.key, &self.payload]);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -743,12 +746,25 @@ impl BoxAckReq {
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         let count = u16::try_from(self.seqs.len())
             .map_err(|_| ZenonError::InvalidArg("box ack seqs exceeds u16::MAX".into()))?;
-        out.reserve(7 + self.seqs.len() * 8);
-        out.extend_from_slice(&self.box_id.to_le_bytes());
-        out.push(u8::from(self.nack));
-        out.extend_from_slice(&count.to_le_bytes());
-        for &s in &self.seqs {
-            out.extend_from_slice(&s.to_le_bytes());
+        let mut hdr = [0u8; 7];
+        hdr[0..4].copy_from_slice(&self.box_id.to_le_bytes());
+        hdr[4] = u8::from(self.nack);
+        hdr[5..7].copy_from_slice(&count.to_le_bytes());
+        let total = 7 + self.seqs.len() * 8;
+        out.reserve(total);
+        let old_len = out.len();
+        // SAFETY: `out.reserve(total)` guarantees `capacity - old_len >= total` (>= 7),
+        // and `out` is uniquely borrowed so it cannot alias `hdr` or `self.seqs`.
+        unsafe {
+            let mut dst = out.as_mut_ptr().add(old_len);
+            std::ptr::copy_nonoverlapping(hdr.as_ptr(), dst, 7);
+            dst = dst.add(7);
+            for &s in &self.seqs {
+                let b = s.to_le_bytes();
+                std::ptr::copy_nonoverlapping(b.as_ptr(), dst, 8);
+                dst = dst.add(8);
+            }
+            out.set_len(old_len + total);
         }
         Ok(())
     }
@@ -800,5 +816,25 @@ impl BoxWatchCloseReq {
         Ok(Self {
             box_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
         })
+    }
+}
+
+#[inline(always)]
+fn append_slices(out: &mut Vec<u8>, parts: &[&[u8]]) {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    if total == 0 {
+        return;
+    }
+    out.reserve(total);
+    let old_len = out.len();
+    // SAFETY: `out.reserve(total)` guarantees `capacity - old_len >= total` (> 0) and a non-null
+    // buffer pointer; `&mut Vec<u8>` guarantees `out` does not alias any slice in `parts`.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(old_len);
+        for &p in parts {
+            std::ptr::copy_nonoverlapping(p.as_ptr(), dst, p.len());
+            dst = dst.add(p.len());
+        }
+        out.set_len(old_len + total);
     }
 }
