@@ -77,7 +77,7 @@ impl Parser {
         self.expect_kw(Keyword::When)?;
         let trigger = if self.consume_kw(Keyword::Table) {
             let table = self.expect_ident()?;
-            self.expect_kw(Keyword::On)?;
+            let _ = self.consume_kw(Keyword::On);
             let mut on_insert = false;
             let mut on_update = false;
             let mut on_delete = false;
@@ -105,7 +105,7 @@ impl Parser {
             }
         } else if self.consume_ident_ci("box") {
             let box_name = self.expect_ident()?;
-            self.expect_kw(Keyword::On)?;
+            let _ = self.consume_kw(Keyword::On);
             if !self.consume_ident_ci("push") {
                 return Err(ZenonError::InvalidSql(
                     "CREATE BOX RULE WHEN BOX requires ON PUSH".into(),
@@ -119,7 +119,8 @@ impl Parser {
         };
 
         let action = if self.consume_ident_ci("push") {
-            self.expect_kw(Keyword::Into)?;
+            let _ = self.consume_kw(Keyword::Into);
+            let _ = self.consume_ident_ci("box");
             let box_name = self.expect_ident()?;
             let mut key_col = None;
             let mut payload_col = None;
@@ -232,9 +233,7 @@ impl Parser {
         }
         if self.consume_ident_ci("ack") {
             let box_name = self.expect_ident()?;
-            if !self.consume_ident_ci("seq") {
-                return Err(ZenonError::InvalidSql("BOX ACK requires SEQ <n>".into()));
-            }
+            let _ = self.consume_ident_ci("seq");
             let mut seqs = Vec::new();
             loop {
                 seqs.push(self.expect_u64()?);

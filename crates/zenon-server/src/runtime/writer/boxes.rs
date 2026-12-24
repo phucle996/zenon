@@ -392,7 +392,8 @@ fn push_zenon_err(stream_hub: &StreamHub, target: BoxClientTarget, e: &ZenonErro
         ZenonError::NotFound(_) => (*b"42P01", 404),
         ZenonError::DuplicateKey(_) => (*b"23505", 409),
         ZenonError::AuthFailed(_) => (*b"42501", 403),
-        ZenonError::InvalidSql(_) | ZenonError::InvalidArg(_) => (*b"42601", 400),
+        ZenonError::InvalidSql(_) => (*b"42601", 400),
+        ZenonError::InvalidArg(_) => (*b"22023", 400),
         _ => (*b"XX000", 500),
     };
     push_err(stream_hub, target, sqlstate, code, &e.to_string());

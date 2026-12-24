@@ -211,6 +211,14 @@ impl fmt::Debug for ZenonConn {
     }
 }
 
+#[inline]
+fn strip_err_prefix(msg: String, prefix: &str) -> String {
+    match msg.strip_prefix(prefix) {
+        Some(rest) => rest.to_owned(),
+        None => msg,
+    }
+}
+
 pub(crate) fn map_server_error(payload: &[u8]) -> ZenonError {
     let err = match ErrorRespPayload::decode(payload) {
         Ok(e) => e,
@@ -218,16 +226,37 @@ pub(crate) fn map_server_error(payload: &[u8]) -> ZenonError {
     };
     let sqlstate = std::str::from_utf8(&err.sqlstate).unwrap_or("XX000");
     match (sqlstate, err.code) {
-        ("28P01" | "28000", _) | (_, 401) => ZenonError::AuthFailed(err.message),
-        ("42501", _) | (_, 403) => {
-            ZenonError::AuthFailed(format!("42501 permission denied: {}", err.message))
+        ("28P01" | "28000", _) | (_, 401) => {
+            ZenonError::AuthFailed(strip_err_prefix(err.message, "auth failed: "))
         }
-        ("42P01", _) | (_, 404) => ZenonError::NotFound(err.message),
-        ("23505", _) => ZenonError::DuplicateKey(err.message),
-        ("40001", _) | (_, 409) => ZenonError::TxConflict(err.message),
-        ("25P02", _) => ZenonError::TxAborted(err.message),
-        ("42601" | "22023", _) | (_, 400) => ZenonError::InvalidSql(err.message),
-        ("53300", _) | (_, 429) => ZenonError::QuotaExceeded(err.message),
+        ("42501", _) | (_, 403) => ZenonError::AuthFailed(format!(
+            "42501 permission denied: {}",
+            strip_err_prefix(err.message, "auth failed: ")
+        )),
+        ("42P01", _) | (_, 404) => {
+            ZenonError::NotFound(strip_err_prefix(err.message, "not found: "))
+        }
+        ("23505", _) => ZenonError::DuplicateKey(strip_err_prefix(err.message, "duplicate key: ")),
+        ("40P01", _) => {
+            ZenonError::DeadlockDetected(strip_err_prefix(err.message, "deadlock detected: "))
+        }
+        ("55P03", _) => {
+            ZenonError::LockNotAvailable(strip_err_prefix(err.message, "lock not available: "))
+        }
+        ("57014", _) => ZenonError::Timeout(strip_err_prefix(err.message, "timeout: ")),
+        ("40001", _) | (_, 409) => {
+            ZenonError::TxConflict(strip_err_prefix(err.message, "tx conflict: "))
+        }
+        ("25P02", _) => ZenonError::TxAborted(strip_err_prefix(err.message, "tx aborted: ")),
+        ("22000" | "22023", _) => {
+            ZenonError::InvalidArg(strip_err_prefix(err.message, "invalid arg: "))
+        }
+        ("42601", _) | (_, 400) => {
+            ZenonError::InvalidSql(strip_err_prefix(err.message, "invalid sql: "))
+        }
+        ("53300", _) | (_, 429) => {
+            ZenonError::QuotaExceeded(strip_err_prefix(err.message, "quota exceeded: "))
+        }
         _ => ZenonError::WireProtocol(format!(
             "server error [{sqlstate}/{}]: {}",
             err.code, err.message

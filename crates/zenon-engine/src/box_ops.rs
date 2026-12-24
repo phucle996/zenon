@@ -487,7 +487,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     ZenonError::NotFound(format!("table {} not found", target_table_id.0))
                 })?
                 .clone();
-            let row = decode_tuple(&target_schema, payload)?;
+            let row = decode_tuple(&target_schema, payload).map_err(|e| {
+                ZenonError::InvalidArg(format!(
+                    "cannot apply box payload into table '{}': {e}",
+                    target_schema.name
+                ))
+            })?;
             match self.insert_row(target_table_id, row)? {
                 InsertOutcome::Inserted(_) => {}
                 InsertOutcome::Conflict { .. } => {

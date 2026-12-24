@@ -68,8 +68,13 @@ fn shell_help() -> &'static str {
      \x20 /dt                                                 List tables in current namespace\n\
      \x20 /d <table>                                          Describe table schema\n\
      \x20 /dn                                                 List accessible namespaces\n\
+     \x20 /db                                                 List boxes and live stats (SHOW BOXES)\n\
+     \x20 /dr                                                 List table<->box rules (SHOW BOX RULES)\n\
+     \x20 /dl                                                 List active row & advisory locks (zenon_locks)\n\
      \x20 /watch <table> [--group <g>] [--coalesced] [--resume <lsn>]\n\
      \x20                                                     Stream live commits (Ctrl+C returns to prompt)\n\
+     \x20 /watch-box <box> [--lease <ms>] [--max-inflight <n>] [--auto-ack]\n\
+     \x20                                                     Stream 1-of-N box records (Ctrl+C returns)\n\
      \x20 /listen <channel> [--group <g>]                     Stream live NOTIFY pushes (Ctrl+C returns)\n\
      \x20 /notify <channel> <payload>                         Send NOTIFY (transactional if in BEGIN)\n\
      \x20 /timing                                             Toggle query timing display\n\
@@ -309,6 +314,19 @@ impl Session {
             .collect()
     }
 
+    fn fetch_box_names(&mut self) -> Vec<String> {
+        let Ok(res) = self.conn.query("SHOW BOXES") else {
+            return Vec::new();
+        };
+        res.rows
+            .iter()
+            .filter_map(|row| match row.get(1) {
+                Some(WireValue::Text(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn exec_slash(&mut self, line: &str) -> Result<SlashOutcome, String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         let Some(&cmd) = parts.first() else {
@@ -327,6 +345,9 @@ impl Session {
             }
             "/dt" => self.exec_sql("SHOW TABLES")?,
             "/dn" => self.exec_sql("SHOW NAMESPACES")?,
+            "/db" => self.exec_sql("SHOW BOXES")?,
+            "/dr" => self.exec_sql("SHOW BOX RULES")?,
+            "/dl" => self.exec_sql("SELECT * FROM zenon_locks")?,
             "/d" => {
                 let Some(&table) = parts.get(1) else {
                     return Err("usage: /d <table>".into());
@@ -334,11 +355,88 @@ impl Session {
                 self.exec_sql(&format!("DESCRIBE {table}"))?;
             }
             "/watch" => self.run_watch(&parts[1..])?,
+            "/watch-box" => self.run_watch_box(&parts[1..])?,
             "/listen" => self.run_listen(&parts[1..])?,
             "/notify" => self.run_notify(line)?,
             _ => return Err(format!("unknown command: {cmd} (try /help)")),
         }
         Ok(SlashOutcome::Continue)
+    }
+
+    fn run_watch_box(&mut self, args: &[&str]) -> Result<(), String> {
+        let Some(&box_name) = args.first() else {
+            return Err(
+                "usage: /watch-box <box> [--lease <ms>] [--max-inflight <n>] [--auto-ack]".into(),
+            );
+        };
+        let mut lease_ms = 30_000u64;
+        let mut max_inflight = 16u32;
+        let mut auto_ack = false;
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i] {
+                "--lease" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "--lease requires milliseconds".to_owned())?;
+                    lease_ms = raw.parse().map_err(|_| format!("invalid lease: {raw}"))?;
+                }
+                "--max-inflight" => {
+                    i += 1;
+                    let raw = args
+                        .get(i)
+                        .ok_or_else(|| "--max-inflight requires a count".to_owned())?;
+                    max_inflight = raw
+                        .parse()
+                        .map_err(|_| format!("invalid max-inflight: {raw}"))?;
+                }
+                "--auto-ack" => auto_ack = true,
+                other => return Err(format!("unknown /watch-box flag: {other}")),
+            }
+            i += 1;
+        }
+        let handle = self
+            .conn
+            .box_watch_open(box_name, max_inflight, lease_ms)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Watching box '{box_name}' (#{}, max_inflight={max_inflight}, lease_ms={lease_ms}, auto_ack={auto_ack}, Ctrl+C to stop)...",
+            handle.box_id
+        );
+        let _sig = SigintGuard::install();
+        while !SIGINT_FLAG.load(Ordering::SeqCst) {
+            match self.conn.next_box_event(Some(Duration::from_millis(150))) {
+                Ok(None) => continue,
+                Ok(Some((_sid, ev))) => {
+                    let op = match ev.op_flags {
+                        0 => "MANUAL",
+                        1 => "INSERT",
+                        2 => "UPDATE",
+                        3 => "DELETE",
+                        _ => "UNKNOWN",
+                    };
+                    let key_disp = format_bytes_preview(&ev.key);
+                    let pay_disp = format_bytes_preview(&ev.payload);
+                    println!(
+                        "[box] box={box_name}(#{}) seq={} op={op} src_table={} key={} payload={}",
+                        ev.box_id, ev.seq, ev.source_table, key_disp, pay_disp
+                    );
+                    if auto_ack {
+                        let _ = self.conn.box_ack(ev.box_id, &[ev.seq]);
+                    }
+                }
+                Err(e) => {
+                    let _ = self.conn.box_watch_close(handle);
+                    return Err(e.to_string());
+                }
+            }
+        }
+        if SIGINT_FLAG.load(Ordering::SeqCst) {
+            println!("^C (box watch closed)");
+        }
+        let _ = self.conn.box_watch_close(handle);
+        Ok(())
     }
 
     fn run_watch(&self, args: &[&str]) -> Result<(), String> {
@@ -565,6 +663,23 @@ impl Session {
     }
 }
 
+fn format_bytes_preview(b: &[u8]) -> String {
+    if b.is_empty() {
+        return "\"\"".into();
+    }
+    if let Ok(s) = std::str::from_utf8(b)
+        && s.bytes().all(|c| (0x20..=0x7e).contains(&c))
+    {
+        return format!("{s:?}");
+    }
+    let mut out = String::with_capacity(2 + b.len() * 2);
+    out.push_str("\\x");
+    for byte in b {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 fn format_cell(v: &WireValue) -> String {
     match v {
         WireValue::Null => "NULL".into(),
@@ -690,6 +805,7 @@ pub fn run_connect(args: &[String]) -> i32 {
     let mut editor = LineEditor::new();
     if interactive {
         editor.set_tables(sess.fetch_table_names());
+        editor.set_boxes(sess.fetch_box_names());
         println!(
             "Connected to {addr} (ns={}, user={}, producer={})",
             sess.ns_name,
@@ -697,7 +813,7 @@ pub fn run_connect(args: &[String]) -> i32 {
             sess.pool.producer_id()
         );
         println!(
-            "Type SQL ending with ';', or /c <ns> [user], /dt, /d <table>, /watch <table>, /listen <ch>, /notify <ch> <msg>, /help, /q"
+            "Type SQL ending with ';', or /dt, /db, /dr, /dl, /watch <table>, /watch-box <box>, /c <ns>, /help, /q"
         );
     }
 
@@ -735,6 +851,7 @@ pub fn run_connect(args: &[String]) -> i32 {
                     Ok(SlashOutcome::Quit) => break,
                     Ok(SlashOutcome::Reconnected) => {
                         editor.set_tables(sess.fetch_table_names());
+                        editor.set_boxes(sess.fetch_box_names());
                     }
                     Ok(SlashOutcome::Continue) => {}
                     Err(msg) => eprintln!("error: {msg}"),
@@ -753,6 +870,7 @@ pub fn run_connect(args: &[String]) -> i32 {
                 eprintln!("error: {msg}");
             } else if may_change_catalog(&stmt) {
                 editor.set_tables(sess.fetch_table_names());
+                editor.set_boxes(sess.fetch_box_names());
             }
         }
     } else {

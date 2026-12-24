@@ -1,23 +1,44 @@
 use std::io::{self, Read, Write};
 
 const SLASH_CMDS: &[&str] = &[
-    "/c", "/d", "/dn", "/dt", "/help", "/listen", "/notify", "/q", "/timing", "/watch",
+    "/c",
+    "/d",
+    "/db",
+    "/dl",
+    "/dn",
+    "/dr",
+    "/dt",
+    "/help",
+    "/listen",
+    "/notify",
+    "/q",
+    "/timing",
+    "/watch",
+    "/watch-box",
 ];
 
 const SQL_KEYWORDS: &[&str] = &[
+    "ACK",
     "ALTER",
     "ANALYZE",
     "AND",
+    "APPLY",
     "AS",
     "ASC",
     "BEGIN",
     "BIGINT",
     "BIGSERIAL",
     "BOOLEAN",
+    "BOX",
+    "BOXES",
     "BY",
+    "CLAIM",
     "COMMIT",
+    "CONFLICT",
+    "CONSUME",
     "COUNT",
     "CREATE",
+    "DEDUP",
     "DELETE",
     "DESC",
     "DESCRIBE",
@@ -26,6 +47,7 @@ const SQL_KEYWORDS: &[&str] = &[
     "DROP",
     "EXPLAIN",
     "FALSE",
+    "FOR",
     "FROM",
     "GRANT",
     "GROUP",
@@ -36,32 +58,58 @@ const SQL_KEYWORDS: &[&str] = &[
     "INTO",
     "IS",
     "JOIN",
+    "JSON",
+    "KEY",
+    "LEASE",
     "LEFT",
     "LIMIT",
+    "LOCKED",
+    "MAX_BYTES",
     "MAX_CONNS",
     "MAX_DISK_MB",
     "MAX_RAM_MB",
+    "MODE",
+    "NACK",
     "NAMESPACE",
     "NAMESPACES",
     "NOT",
+    "NOTHING",
+    "NOWAIT",
     "NULL",
     "ON",
     "OR",
     "ORDER",
     "OWNER",
     "PASSWORD",
+    "PAYLOAD",
+    "PEEK",
     "PERMISSIONS",
+    "PG_ADVISORY_LOCK",
+    "PG_ADVISORY_LOCK_SHARED",
+    "PG_ADVISORY_UNLOCK",
+    "PG_ADVISORY_UNLOCK_ALL",
+    "PG_ADVISORY_XACT_LOCK",
+    "PG_TRY_ADVISORY_LOCK",
+    "POP",
     "PRIMARY KEY",
+    "PUSH",
+    "QUEUE",
     "RESET",
     "RESUME",
     "RETURNING",
     "REVOKE",
+    "RING",
     "ROLE",
     "ROLES",
     "ROLLBACK",
+    "RULE",
+    "RULES",
     "SELECT",
+    "SEQ",
     "SET",
+    "SHARE",
     "SHOW",
+    "SKIP",
     "SNOWFLAKE",
     "SUSPEND",
     "TABLE",
@@ -70,6 +118,7 @@ const SQL_KEYWORDS: &[&str] = &[
     "TIMESTAMP",
     "TRANSFER",
     "TRUE",
+    "TTL",
     "ULID",
     "UPDATE",
     "USER",
@@ -77,8 +126,10 @@ const SQL_KEYWORDS: &[&str] = &[
     "UUID4",
     "UUID7",
     "VALUES",
+    "WHEN",
     "WHERE",
     "WITH",
+    "ZENON_LOCKS",
 ];
 
 pub enum ReadOutcome {
@@ -129,6 +180,7 @@ impl Drop for RawTermGuard {
 pub struct LineEditor {
     history: Vec<String>,
     tables: Vec<String>,
+    boxes: Vec<String>,
 }
 
 impl LineEditor {
@@ -136,6 +188,7 @@ impl LineEditor {
         Self {
             history: Vec::with_capacity(64),
             tables: Vec::new(),
+            boxes: Vec::new(),
         }
     }
 
@@ -143,6 +196,12 @@ impl LineEditor {
         self.tables = tables;
         self.tables.sort();
         self.tables.dedup();
+    }
+
+    pub fn set_boxes(&mut self, boxes: Vec<String>) {
+        self.boxes = boxes;
+        self.boxes.sort();
+        self.boxes.dedup();
     }
 
     pub fn push_history(&mut self, line: &str) {
@@ -393,6 +452,27 @@ impl LineEditor {
                 .collect();
         }
         let prev = before.split_whitespace().last().unwrap_or("");
+        let expect_box = prev.eq_ignore_ascii_case("/watch-box")
+            || prev.eq_ignore_ascii_case("box")
+            || prev.eq_ignore_ascii_case("peek")
+            || prev.eq_ignore_ascii_case("push")
+            || prev.eq_ignore_ascii_case("claim")
+            || prev.eq_ignore_ascii_case("pop")
+            || prev.eq_ignore_ascii_case("ack")
+            || prev.eq_ignore_ascii_case("nack");
+        if expect_box {
+            let low = prefix.to_ascii_lowercase();
+            let mut matches: Vec<&str> = self
+                .boxes
+                .iter()
+                .map(String::as_str)
+                .filter(|b| b.to_ascii_lowercase().starts_with(&low))
+                .collect();
+            if !matches.is_empty() {
+                matches.sort_unstable();
+                return matches;
+            }
+        }
         let expect_table = prev.eq_ignore_ascii_case("/watch")
             || prev.eq_ignore_ascii_case("/d")
             || prev.eq_ignore_ascii_case("from")
