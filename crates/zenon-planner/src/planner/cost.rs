@@ -73,6 +73,7 @@ pub(super) fn collect_referenced_tables(plan: &PhysicalPlan, out: &mut Vec<Table
         PhysicalPlan::Explain { inner, .. } => collect_referenced_tables(inner, out),
         PhysicalPlan::Values { .. }
         | PhysicalPlan::CteScan { .. }
+        | PhysicalPlan::BoxOp(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => {}
     }

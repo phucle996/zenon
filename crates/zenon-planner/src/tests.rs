@@ -2138,3 +2138,46 @@ fn flat_plan_arena_linear_passes() {
     let roundtrip = arena.into_physical();
     assert_eq!(roundtrip, plan);
 }
+
+#[test]
+fn plan_box_and_with_dml() {
+    let cat = make_catalog();
+    let mut cache = PlanCache::new(32);
+
+    let push_plan = plan_sql_cached(&cat, &mut cache, "BOX PUSH events KEY $1 PAYLOAD $2").unwrap();
+    assert!(matches!(
+        push_plan.plan,
+        PhysicalPlan::BoxOp(BoxOpPlan::Push {
+            ref box_name,
+            key_expr: BoundExpr::Param { idx: ParamIdx(0), .. },
+            payload_expr: BoundExpr::Param { idx: ParamIdx(1), .. },
+            ..
+        }) if box_name == "events"
+    ));
+    assert_eq!(push_plan.output_cols.len(), 1);
+    assert_eq!(push_plan.output_cols[0].name, "seq");
+
+    let push_hit = plan_sql_cached(&cat, &mut cache, "BOX PUSH events KEY $1 PAYLOAD $2").unwrap();
+    assert_eq!(push_hit.plan, push_plan.plan);
+    assert!(cache.hits() >= 1);
+
+    let with_ins = plan_sql_cached(
+        &cat,
+        &mut cache,
+        "WITH popped AS (BOX POP events LIMIT 2) INSERT INTO users (id, tenant_id, email, tier, balance) SELECT seq, 1, 'a@b', 'pro', 0 FROM popped",
+    )
+    .unwrap();
+    let PhysicalPlan::WriteCtePipeline(pipe) = &with_ins.plan else {
+        panic!("expected WriteCtePipeline, got {:?}", with_ins.plan);
+    };
+    assert_eq!(pipe.steps.len(), 2);
+    assert_eq!(pipe.outer_dml, Some(OuterDmlKind::Insert));
+    assert!(matches!(
+        pipe.steps[0].kind,
+        WriteCteStepKind::BoxPop { limit: 2, .. }
+    ));
+    assert!(matches!(
+        pipe.steps[1].kind,
+        WriteCteStepKind::InsertFromCte { src_cte_idx: 0, .. }
+    ));
+}

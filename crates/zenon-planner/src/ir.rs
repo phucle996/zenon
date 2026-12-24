@@ -358,6 +358,87 @@ pub fn box_record_output_cols() -> Vec<OutputCol> {
     ]
 }
 
+pub fn box_record_json_output_cols() -> Vec<OutputCol> {
+    vec![
+        OutputCol {
+            name: "seq".into(),
+            col_type: ColType::Int64,
+        },
+        OutputCol {
+            name: "key".into(),
+            col_type: ColType::Text,
+        },
+        OutputCol {
+            name: "payload_json".into(),
+            col_type: ColType::Text,
+        },
+        OutputCol {
+            name: "source_table".into(),
+            col_type: ColType::Int64,
+        },
+        OutputCol {
+            name: "op".into(),
+            col_type: ColType::Text,
+        },
+        OutputCol {
+            name: "created_at".into(),
+            col_type: ColType::Timestamp,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoxOpPlan {
+    Push {
+        box_name: String,
+        key_expr: BoundExpr,
+        payload_expr: BoundExpr,
+        output_cols: Vec<OutputCol>,
+    },
+    Claim {
+        box_name: String,
+        limit: usize,
+        lease_ms: u64,
+        output_cols: Vec<OutputCol>,
+    },
+    Ack {
+        box_name: String,
+        seqs: Vec<u64>,
+    },
+    Pop {
+        box_name: String,
+        limit: usize,
+        output_cols: Vec<OutputCol>,
+    },
+    Peek {
+        box_name: String,
+        limit: usize,
+        as_json: bool,
+        output_cols: Vec<OutputCol>,
+    },
+}
+
+impl BoxOpPlan {
+    #[inline]
+    pub fn output_cols(&self) -> &[OutputCol] {
+        match self {
+            Self::Push { output_cols, .. }
+            | Self::Claim { output_cols, .. }
+            | Self::Pop { output_cols, .. }
+            | Self::Peek { output_cols, .. } => output_cols,
+            Self::Ack { .. } => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OuterDmlKind {
+    Insert,
+    Update,
+    Delete,
+    BoxOp,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteCteStep {
     pub cte_idx: u16,
@@ -381,6 +462,7 @@ pub struct WriteCtePipeline {
     pub required_perms: Vec<(TableId, PermMask)>,
     pub output_cols: Vec<OutputCol>,
     pub micro_cache_hits: u32,
+    pub outer_dml: Option<OuterDmlKind>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -559,6 +641,7 @@ pub enum PhysicalPlan {
         output_cols: Vec<OutputCol>,
     },
     WriteCtePipeline(WriteCtePipeline),
+    BoxOp(BoxOpPlan),
     Ddl(DdlPlan),
     TxControl(TxControlPlan),
     Explain {
@@ -589,6 +672,7 @@ impl PhysicalPlan {
             | Self::DmlDelete { output_cols, .. }
             | Self::Explain { output_cols, .. } => output_cols,
             Self::WriteCtePipeline(pipe) => &pipe.output_cols,
+            Self::BoxOp(op) => op.output_cols(),
             Self::Filter { input, .. }
             | Self::Distinct { input }
             | Self::Sort { input, .. }
@@ -838,6 +922,44 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             }
             fmt_plan_node(&pipe.final_query.plan, depth + 1, out);
         }
+        PhysicalPlan::BoxOp(op) => match op {
+            BoxOpPlan::Push { box_name, .. } => {
+                out.push(format!("{indent}BoxOp::Push (box={box_name})"));
+            }
+            BoxOpPlan::Claim {
+                box_name,
+                limit,
+                lease_ms,
+                ..
+            } => {
+                out.push(format!(
+                    "{indent}BoxOp::Claim (box={box_name}, limit={limit}, lease_ms={lease_ms})"
+                ));
+            }
+            BoxOpPlan::Ack { box_name, seqs } => {
+                out.push(format!(
+                    "{indent}BoxOp::Ack (box={box_name}, seqs={})",
+                    seqs.len()
+                ));
+            }
+            BoxOpPlan::Pop {
+                box_name, limit, ..
+            } => {
+                out.push(format!(
+                    "{indent}BoxOp::Pop (box={box_name}, limit={limit})"
+                ));
+            }
+            BoxOpPlan::Peek {
+                box_name,
+                limit,
+                as_json,
+                ..
+            } => {
+                out.push(format!(
+                    "{indent}BoxOp::Peek (box={box_name}, limit={limit}, as_json={as_json})"
+                ));
+            }
+        },
         PhysicalPlan::Ddl(d) => out.push(format!("{indent}Ddl ({d:?})")),
         PhysicalPlan::TxControl(t) => out.push(format!("{indent}TxControl ({t:?})")),
         PhysicalPlan::Explain {

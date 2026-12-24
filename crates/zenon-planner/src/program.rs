@@ -187,6 +187,7 @@ pub fn primary_table_id(plan: &PhysicalPlan) -> Option<TableId> {
         PhysicalPlan::Explain { inner, .. } => primary_table_id(inner),
         PhysicalPlan::Values { .. }
         | PhysicalPlan::CteScan { .. }
+        | PhysicalPlan::BoxOp(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => None,
     }
@@ -309,6 +310,13 @@ fn classify_tx_kind(plan: &PhysicalPlan, schema: Option<&TableSchema>) -> TxPlan
                 }
             }
         }
+        PhysicalPlan::BoxOp(op) => match op {
+            crate::ir::BoxOpPlan::Peek { .. } => TxPlanKind::ReadOnly,
+            _ => TxPlanKind::ParallelCommits2Pc {
+                tables: Vec::new(),
+                global_indexes: Vec::new(),
+            },
+        },
         _ => TxPlanKind::ReadOnly,
     }
 }
@@ -336,6 +344,7 @@ fn plan_can_stream(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::DmlUpdate { .. }
         | PhysicalPlan::DmlDelete { .. }
         | PhysicalPlan::WriteCtePipeline(_)
+        | PhysicalPlan::BoxOp(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::RowLock { .. }
         | PhysicalPlan::TxControl(_) => false,
@@ -352,7 +361,7 @@ fn literal_i64(expr: &BoundExpr) -> Option<i64> {
 
 fn emit_plan_ops(plan: &PhysicalPlan, tx_kind: &TxPlanKind, ops: &mut Vec<OpCode>) {
     match plan {
-        PhysicalPlan::Ddl(_) | PhysicalPlan::TxControl(_) => {}
+        PhysicalPlan::Ddl(_) | PhysicalPlan::TxControl(_) | PhysicalPlan::BoxOp(_) => {}
         PhysicalPlan::DmlInsert {
             table_id,
             returning,
@@ -719,6 +728,7 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
         | PhysicalPlan::DmlUpdate { .. }
         | PhysicalPlan::DmlDelete { .. }
         | PhysicalPlan::WriteCtePipeline(_)
+        | PhysicalPlan::BoxOp(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::RowLock { .. }
         | PhysicalPlan::TxControl(_) => {}

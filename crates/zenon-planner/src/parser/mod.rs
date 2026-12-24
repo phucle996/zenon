@@ -247,9 +247,8 @@ impl Parser {
 
     fn parse_statement(&mut self) -> Result<Statement> {
         match self.peek_kind() {
-            TokenKind::Keyword(Keyword::Select) | TokenKind::Keyword(Keyword::With) => {
-                Ok(Statement::Query(self.parse_query()?))
-            }
+            TokenKind::Keyword(Keyword::Select) => Ok(Statement::Query(self.parse_query()?)),
+            TokenKind::Keyword(Keyword::With) => self.parse_with_statement(),
             TokenKind::Keyword(Keyword::Create) => self.parse_create(),
             TokenKind::Keyword(Keyword::Drop) => self.parse_drop(),
             TokenKind::Keyword(Keyword::Insert) => Ok(Statement::Insert(self.parse_insert()?)),

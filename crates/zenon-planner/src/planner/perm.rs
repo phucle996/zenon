@@ -167,10 +167,54 @@ fn collect_query_perms<'a>(
     }
 }
 
+fn collect_cte_body_perms<'a>(
+    body: &'a CteBody,
+    visible: &[&'a str],
+    out: &mut Vec<(PermMask, Option<&'a str>)>,
+) {
+    match body {
+        CteBody::Query(subq) => collect_query_perms(subq, visible, out),
+        CteBody::Insert(ins) => {
+            push_perm(out, insert_perm_mask(ins), Some(ins.table.as_str()));
+            if let InsertSource::Query(subq) = &ins.source {
+                collect_query_perms(subq, visible, out);
+            }
+        }
+        CteBody::Update(upd) => {
+            push_perm(out, PermMask::UPDATE, Some(upd.table.as_str()));
+            if let Some(from) = &upd.from
+                && !visible.iter().any(|c| c.eq_ignore_ascii_case(&from.name))
+            {
+                push_perm(out, PermMask::SELECT, Some(from.name.as_str()));
+            }
+            if let Some(f) = &upd.filter {
+                collect_expr_perms(f, visible, out);
+            }
+        }
+        CteBody::Delete(del) => {
+            push_perm(out, PermMask::DELETE, Some(del.table.as_str()));
+            if let Some(f) = &del.filter {
+                collect_expr_perms(f, visible, out);
+            }
+        }
+        CteBody::BoxPop { .. } | CteBody::BoxClaim { .. } | CteBody::BoxPushFromCte { .. } => {
+            push_perm(out, PermMask::INSERT | PermMask::SELECT, None);
+        }
+    }
+}
+
 pub fn required_permissions(stmt: &Statement) -> Vec<(PermMask, Option<&str>)> {
     let mut out = Vec::new();
     match stmt {
         Statement::Query(q) => collect_query_perms(q, &[], &mut out),
+        Statement::WithDml { ctes, target } => {
+            let mut visible: Vec<&str> = Vec::with_capacity(ctes.len());
+            for cte in ctes {
+                collect_cte_body_perms(&cte.body, &visible, &mut out);
+                visible.push(cte.name.as_str());
+            }
+            collect_cte_body_perms(target, &visible, &mut out);
+        }
         Statement::Insert(ins) => {
             push_perm(&mut out, insert_perm_mask(ins), Some(ins.table.as_str()));
             if let InsertSource::Query(subq) = &ins.source {
@@ -213,6 +257,10 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
             collect_query_perms(q, &[], &mut perms);
             perms.into_iter().next().unwrap_or((PermMask::NONE, None))
         }
+        Statement::WithDml { .. } => required_permissions(stmt)
+            .into_iter()
+            .next()
+            .unwrap_or((PermMask::NONE, None)),
         Statement::Insert(s) => (insert_perm_mask(s), Some(s.table.as_str())),
         Statement::Update(s) => (PermMask::UPDATE, Some(s.table.as_str())),
         Statement::Delete(s) => (PermMask::DELETE, Some(s.table.as_str())),

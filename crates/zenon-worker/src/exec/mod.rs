@@ -366,6 +366,9 @@ pub fn execute_plan<B: QueryBackend>(
         PhysicalPlan::WriteCtePipeline(pipeline) => {
             wcte::exec_write_cte_pipeline(backend, pipeline, params)
         }
+        PhysicalPlan::BoxOp(_) => Err(ZenonError::InvalidSql(
+            "BOX operations must be executed by the storage engine".into(),
+        )),
         PhysicalPlan::RowLock {
             input,
             table_id,

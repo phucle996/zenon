@@ -141,6 +141,39 @@ fn box_rules_many_to_many_cte_dedup_and_debug_json() {
     assert_eq!(audit_rows.rows[0][1], WireValue::Bytes(vec![0xDE, 0xAD]));
     assert_eq!(audit_rows.rows[1][1], WireValue::Bytes(vec![0xBE, 0xEF]));
 
+    let explain = c
+        .query("EXPLAIN BOX PUSH cte_box KEY $1 PAYLOAD $2")
+        .unwrap();
+    assert!(
+        explain
+            .rows
+            .iter()
+            .any(|r| matches!(r.first(), Some(WireValue::Text(s)) if s.contains("BoxOp::Push")))
+    );
+    let prep = c.prepare("BOX PUSH cte_box KEY $1 PAYLOAD $2").unwrap();
+    let p1 = c
+        .exec_prepared(
+            prep.stmt_id,
+            &[
+                WireValue::Text("pk3".into()),
+                WireValue::Bytes(vec![0xCA, 0xFE]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(p1.rows, vec![vec![WireValue::Int64(3)]]);
+
+    let direct_dml = c
+        .query(
+            "WITH popped AS (BOX POP cte_box LIMIT 1) \
+             INSERT INTO audit (id, body) SELECT seq, payload FROM popped",
+        )
+        .unwrap();
+    assert_eq!(direct_dml.rows_affected, 1);
+    assert_eq!(direct_dml.tag, "INSERT 0 1");
+    let audit_after = c.query("SELECT id, body FROM audit ORDER BY id").unwrap();
+    assert_eq!(audit_after.rows.len(), 3);
+    assert_eq!(audit_after.rows[2][1], WireValue::Bytes(vec![0xCA, 0xFE]));
+
     c.query("DROP TABLE payments").unwrap();
     let boxes = c.query("SHOW BOXES").unwrap();
     assert_eq!(boxes.rows.len(), 3, "dropping table must not drop boxes");

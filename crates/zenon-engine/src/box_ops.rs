@@ -9,11 +9,11 @@ use zenon_core::{
     wal_box_tablet_id,
 };
 use zenon_planner::{
-    BoxOpStmt, BoxRuleActionAst, BoxRuleTriggerAst, CreateBoxRuleStmt, CreateBoxStmt, Expr,
-    LiteralAst, OutputCol, Statement, box_record_output_cols, parse_sql,
+    BoxOpPlan, BoxRuleActionAst, BoxRuleTriggerAst, CreateBoxRuleStmt, CreateBoxStmt, OutputCol,
+    Statement, box_record_output_cols, parse_sql,
 };
 use zenon_wal::{WalRecord, WalRecordKind};
-use zenon_worker::{ExecResult, InsertOutcome, QueryBackend};
+use zenon_worker::{ExecResult, InsertOutcome, QueryBackend, eval_expr};
 
 use super::{DeferredExecOutcome, ZenonEngine};
 
@@ -573,12 +573,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
     pub(crate) fn try_exec_box_sql(
         &mut self,
         ns_id: NamespaceId,
-        conn_tx: &mut Option<TxId>,
+        _conn_tx: &mut Option<TxId>,
         trimmed: &str,
-        params: &[Value],
-        sync_wal: bool,
+        _params: &[Value],
+        _sync_wal: bool,
     ) -> Option<Result<DeferredExecOutcome>> {
-        if !looks_like_box_statement(trimmed) {
+        if !looks_like_box_ddl(trimmed) {
             return None;
         }
         let stmt = match parse_sql(trimmed) {
@@ -602,9 +602,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 self.exec_show_box_rules(ns_id),
                 false,
             ))),
-            Statement::BoxOp(op) => {
-                Some(self.exec_box_op_stmt(ns_id, conn_tx, &op, params, sync_wal))
-            }
             _ => None,
         }
     }
@@ -997,19 +994,20 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
     }
 
-    fn exec_box_op_stmt(
+    pub(crate) fn exec_box_op_plan(
         &mut self,
         ns_id: NamespaceId,
         conn_tx: &mut Option<TxId>,
-        op: &BoxOpStmt,
+        op: &BoxOpPlan,
         params: &[Value],
         sync_wal: bool,
     ) -> Result<DeferredExecOutcome> {
         match op {
-            BoxOpStmt::Peek {
+            BoxOpPlan::Peek {
                 box_name,
                 limit,
                 as_json,
+                ..
             } => {
                 let box_id = self
                     .box_id_by_name(ns_id, box_name)
@@ -1026,10 +1024,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     false,
                 ))
             }
-            BoxOpStmt::Claim {
+            BoxOpPlan::Claim {
                 box_name,
                 limit,
                 lease_ms,
+                ..
             } => {
                 let recs = self.exec_box_claim_rows(ns_id, box_name, *limit, *lease_ms)?;
                 Ok(DeferredExecOutcome::clean(
@@ -1037,16 +1036,19 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     false,
                 ))
             }
-            BoxOpStmt::Push {
+            BoxOpPlan::Push {
                 box_name,
-                key,
-                payload,
+                key_expr,
+                payload_expr,
+                ..
             } => {
                 let box_id = self
                     .box_id_by_name(ns_id, box_name)
                     .ok_or_else(|| ZenonError::NotFound(format!("box '{box_name}' not found")))?;
-                let key_bytes = eval_simple_box_expr(key, params)?;
-                let pay_bytes = eval_simple_box_expr(payload, params)?;
+                let key_val = eval_expr(key_expr, &[], params)?;
+                let pay_val = eval_expr(payload_expr, &[], params)?;
+                let key_bytes = value_to_box_bytes(&key_val);
+                let pay_bytes = value_to_box_bytes(&pay_val);
                 let (tx_id, auto_commit) = match *conn_tx {
                     Some(tx) => (tx, false),
                     None => (self.tx_mgr.begin_tx(), true),
@@ -1115,7 +1117,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     }
                 }
             }
-            BoxOpStmt::Ack { box_name, seqs } => {
+            BoxOpPlan::Ack { box_name, seqs } => {
                 let box_id = self
                     .box_id_by_name(ns_id, box_name)
                     .ok_or_else(|| ZenonError::NotFound(format!("box '{box_name}' not found")))?;
@@ -1150,7 +1152,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     blocked_autocommit_tx: None,
                 })
             }
-            BoxOpStmt::Pop { box_name, limit } => {
+            BoxOpPlan::Pop {
+                box_name, limit, ..
+            } => {
                 let (tx_id, auto_commit) = match *conn_tx {
                     Some(tx) => (tx, false),
                     None => (self.tx_mgr.begin_tx(), true),
@@ -1249,14 +1253,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
 }
 
 #[inline]
-pub(crate) fn looks_like_box_statement(trimmed: &str) -> bool {
-    let b = trimmed.as_bytes();
-    if b.len() < 4 {
-        return false;
-    }
-    if b[..4].eq_ignore_ascii_case(b"box ") {
-        return true;
-    }
+pub(crate) fn looks_like_box_ddl(trimmed: &str) -> bool {
     let mut parts = trimmed.split_whitespace();
     let Some(first) = parts.next() else {
         return false;
@@ -1296,32 +1293,6 @@ pub(crate) fn box_records_to_rows(recs: &[BoxRecordOwned]) -> Vec<Vec<Value>> {
             ]
         })
         .collect()
-}
-
-fn eval_simple_box_expr(expr: &Expr, params: &[Value]) -> Result<Vec<u8>> {
-    match expr {
-        Expr::Literal(LiteralAst::String(s)) => Ok(s.as_bytes().to_vec()),
-        Expr::Literal(LiteralAst::Int(n)) => Ok(n.to_string().into_bytes()),
-        Expr::Literal(LiteralAst::Float(f)) => Ok(f.to_string().into_bytes()),
-        Expr::Literal(LiteralAst::Bool(b)) => Ok(if *b {
-            b"true".to_vec()
-        } else {
-            b"false".to_vec()
-        }),
-        Expr::Literal(LiteralAst::Null) => Ok(Vec::new()),
-        Expr::Param(idx) => {
-            let p_idx = usize::from(*idx);
-            if p_idx == 0 || p_idx > params.len() {
-                return Err(ZenonError::InvalidArg(format!(
-                    "parameter ${idx} out of range"
-                )));
-            }
-            Ok(value_to_box_bytes(&params[p_idx - 1]))
-        }
-        _ => Err(ZenonError::InvalidSql(
-            "BOX PUSH KEY/PAYLOAD requires literal or $param".into(),
-        )),
-    }
 }
 
 #[inline]

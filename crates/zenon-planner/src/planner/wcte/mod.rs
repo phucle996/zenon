@@ -7,8 +7,8 @@ use zenon_identity::PermMask;
 
 use crate::ast::{CteBody, CteDef, DeleteStmt, InsertSource, InsertStmt, QueryStmt, UpdateStmt};
 use crate::ir::{
-    BoundExpr, BoundOnConflict, CteGuard, CtePlan, OutputCol, PhysicalPlan, WriteCteFinal,
-    WriteCtePipeline, WriteCteStep, WriteCteStepKind, box_record_output_cols,
+    BoundExpr, BoundOnConflict, CteGuard, CtePlan, OuterDmlKind, OutputCol, PhysicalPlan,
+    WriteCteFinal, WriteCtePipeline, WriteCteStep, WriteCteStepKind, box_record_output_cols,
 };
 
 use super::CatalogProvider;
@@ -75,6 +75,7 @@ fn collect_plan_read_perms(plan: &PhysicalPlan, perms: &mut Vec<(TableId, PermMa
         | PhysicalPlan::DmlUpdate { .. }
         | PhysicalPlan::DmlDelete { .. }
         | PhysicalPlan::WriteCtePipeline(_)
+        | PhysicalPlan::BoxOp(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => {}
     }
@@ -239,6 +240,151 @@ pub(super) fn plan_write_cte_pipeline<C: CatalogProvider>(
         required_perms,
         output_cols,
         micro_cache_hits,
+        outer_dml: None,
+    }))
+}
+
+pub(super) fn plan_with_dml<C: CatalogProvider>(
+    catalog: &C,
+    ctes: &[CteDef],
+    target: &CteBody,
+    mut micro_cache: Option<&mut MicroPlanCache>,
+) -> Result<PhysicalPlan> {
+    let schema_epoch = catalog.schema_epoch();
+    let ns_id = catalog.namespace_id();
+
+    let mut steps = Vec::with_capacity(ctes.len() + 1);
+    let mut visible_meta: Vec<CteScopeMeta> = Vec::with_capacity(ctes.len() + 1);
+    let mut visible_plans: Vec<CtePlan> = Vec::with_capacity(ctes.len() + 1);
+    let mut required_perms: Vec<(TableId, PermMask)> = Vec::new();
+    let mut micro_cache_hits = 0u32;
+
+    for (i, cte) in ctes.iter().enumerate() {
+        let cte_idx = i as u16;
+        let visible_names: Vec<&str> = visible_meta.iter().map(|c| c.name.as_str()).collect();
+        let mut shape_sig = Vec::with_capacity(128);
+        encode_micro_shape(
+            ns_id,
+            &cte.body,
+            &cte.col_aliases,
+            &visible_names,
+            &mut shape_sig,
+        );
+        let micro_hash = fast_hash_u64_asm(fast_hash_bytes_asm(&shape_sig));
+
+        let mut cached_step = None;
+        if let Some(cache) = micro_cache.as_deref_mut()
+            && let Some(mut tpl) = cache.lookup(micro_hash, &shape_sig, schema_epoch)
+        {
+            tpl.cte_idx = cte_idx;
+            tpl.cte_name = cte.name.clone();
+            if patch_step_from_ast(catalog, &mut tpl, &cte.body, &visible_meta).is_ok() {
+                micro_cache_hits += 1;
+                cached_step = Some(tpl);
+            }
+        }
+
+        let step = match cached_step {
+            Some(s) => s,
+            None => {
+                let built = compile_cte_step(
+                    catalog,
+                    cte,
+                    cte_idx,
+                    micro_hash,
+                    &visible_meta,
+                    &visible_plans,
+                )?;
+                if let Some(cache) = micro_cache.as_deref_mut()
+                    && is_cacheable_step(&built)
+                {
+                    cache.insert(micro_hash, shape_sig, built.clone(), schema_epoch);
+                }
+                built
+            }
+        };
+
+        collect_step_perms(&step, &mut required_perms);
+        visible_meta.push(CteScopeMeta {
+            name: cte.name.clone(),
+            output_cols: step.output_cols.clone(),
+        });
+        visible_plans.push(CtePlan {
+            name: cte.name.clone(),
+            plan: PhysicalPlan::Values {
+                rows: Vec::new(),
+                output_cols: step.output_cols.clone(),
+            },
+            output_cols: step.output_cols.clone(),
+        });
+        steps.push(step);
+    }
+
+    let outer_idx = steps.len() as u16;
+    let outer_cte = CteDef {
+        name: "__wcte_outer".into(),
+        col_aliases: Vec::new(),
+        body: target.clone(),
+    };
+    let outer_step = compile_cte_step(
+        catalog,
+        &outer_cte,
+        outer_idx,
+        0,
+        &visible_meta,
+        &visible_plans,
+    )?;
+    collect_step_perms(&outer_step, &mut required_perms);
+    required_perms.sort_by_key(|(tid, _)| tid.0);
+
+    let output_cols = outer_step.output_cols.clone();
+    let final_plan = if output_cols.is_empty() {
+        PhysicalPlan::Values {
+            rows: Vec::new(),
+            output_cols: Vec::new(),
+        }
+    } else {
+        let proj: Vec<BoundExpr> = output_cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| BoundExpr::Col {
+                idx: i as u16,
+                col_type: c.col_type,
+            })
+            .collect();
+        PhysicalPlan::CteScan {
+            cte_idx: outer_idx,
+            filter: None,
+            projection: proj,
+            output_cols: output_cols.clone(),
+        }
+    };
+    steps.push(outer_step);
+
+    let outer_kind = match target {
+        CteBody::Insert(_) => OuterDmlKind::Insert,
+        CteBody::Update(_) => OuterDmlKind::Update,
+        CteBody::Delete(_) => OuterDmlKind::Delete,
+        CteBody::BoxPop { .. } | CteBody::BoxClaim { .. } | CteBody::BoxPushFromCte { .. } => {
+            OuterDmlKind::BoxOp
+        }
+        CteBody::Query(_) => {
+            return Err(ZenonError::InvalidSql(
+                "WITH DML target must be INSERT, UPDATE, DELETE, or BOX".into(),
+            ));
+        }
+    };
+
+    Ok(PhysicalPlan::WriteCtePipeline(WriteCtePipeline {
+        steps,
+        final_query: WriteCteFinal {
+            plan: Box::new(final_plan),
+            output_cols: output_cols.clone(),
+        },
+        required_perms,
+        output_cols,
+        micro_cache_hits,
+        outer_dml: Some(outer_kind),
     }))
 }
 

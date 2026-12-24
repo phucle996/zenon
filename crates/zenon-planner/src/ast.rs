@@ -12,6 +12,10 @@ pub enum Statement {
     Update(UpdateStmt),
     Delete(DeleteStmt),
     Query(QueryStmt),
+    WithDml {
+        ctes: Vec<CteDef>,
+        target: Box<CteBody>,
+    },
     Explain {
         analyze: bool,
         perf: bool,

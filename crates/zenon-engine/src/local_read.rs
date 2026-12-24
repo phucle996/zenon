@@ -6,7 +6,7 @@ use zenon_observability::{LogLevel, LogProducer, ObservabilityRuntime};
 use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached_arc};
 use zenon_worker::{ExecResult, execute_compiled_plan};
 
-use super::box_ops::looks_like_box_statement;
+use super::box_ops::looks_like_box_ddl;
 use super::lock_ops::{sql_mentions_lock_builtin, sql_sets_lock_timeout};
 use super::pax_agg::try_exec_pax_hash_aggregate;
 use super::pax_scan::try_select_rollup_snapshot;
@@ -69,7 +69,7 @@ pub fn try_execute_local(
 
     if sql_mentions_lock_builtin(trimmed)
         || sql_sets_lock_timeout(trimmed)
-        || looks_like_box_statement(trimmed)
+        || looks_like_box_ddl(trimmed)
     {
         return LocalTryResult::NeedsWriter;
     }
@@ -322,6 +322,7 @@ pub(super) fn is_read_only_plan(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::DmlDelete { .. }
         | PhysicalPlan::RowLock { .. }
         | PhysicalPlan::WriteCtePipeline(_)
+        | PhysicalPlan::BoxOp(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => false,
     }

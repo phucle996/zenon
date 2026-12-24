@@ -9,8 +9,11 @@ mod wcte;
 
 use zenon_core::{ColType, Result, TableSchema, ZenonError};
 
-use crate::ast::Statement;
-use crate::ir::{DdlPlan, OutputCol, PhysicalPlan, TxControlPlan};
+use crate::ast::{BoxOpStmt, Statement};
+use crate::ir::{
+    BoxOpPlan, DdlPlan, OutputCol, PhysicalPlan, TxControlPlan, box_record_json_output_cols,
+    box_record_output_cols,
+};
 use crate::parser::parse_sql;
 
 pub use cache::{PlanCache, plan_sql_cached, plan_sql_cached_arc};
@@ -57,6 +60,10 @@ fn plan_statement_inner<C: CatalogProvider>(
 ) -> Result<PhysicalPlan> {
     match stmt {
         Statement::Query(q) => bind::plan_query(catalog, q, &[], micro_cache),
+        Statement::WithDml { ctes, target } => {
+            wcte::plan_with_dml(catalog, ctes, target, micro_cache)
+        }
+        Statement::BoxOp(op) => plan_box_op(op),
         Statement::CreateTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateTable(s.clone()))),
         Statement::DropTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::DropTable(s.clone()))),
         Statement::CreateIndex(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateIndex(s.clone()))),
@@ -129,9 +136,61 @@ fn plan_statement_inner<C: CatalogProvider>(
         | Statement::ShowBoxes
         | Statement::CreateBoxRule(_)
         | Statement::DropBoxRule { .. }
-        | Statement::ShowBoxRules
-        | Statement::BoxOp(_) => Err(ZenonError::InvalidSql(
-            "BOX statements must be executed by the engine coordinator".into(),
+        | Statement::ShowBoxRules => Err(ZenonError::InvalidSql(
+            "BOX DDL statements must be executed by the engine coordinator".into(),
         )),
     }
+}
+
+fn plan_box_op(op: &BoxOpStmt) -> Result<PhysicalPlan> {
+    let empty_scope = expr::Scope::default();
+    let plan = match op {
+        BoxOpStmt::Push {
+            box_name,
+            key,
+            payload,
+        } => BoxOpPlan::Push {
+            box_name: box_name.clone(),
+            key_expr: expr::bind_expr(key, &empty_scope)?,
+            payload_expr: expr::bind_expr(payload, &empty_scope)?,
+            output_cols: vec![OutputCol {
+                name: "seq".into(),
+                col_type: ColType::Int64,
+            }],
+        },
+        BoxOpStmt::Claim {
+            box_name,
+            limit,
+            lease_ms,
+        } => BoxOpPlan::Claim {
+            box_name: box_name.clone(),
+            limit: *limit,
+            lease_ms: *lease_ms,
+            output_cols: box_record_output_cols(),
+        },
+        BoxOpStmt::Ack { box_name, seqs } => BoxOpPlan::Ack {
+            box_name: box_name.clone(),
+            seqs: seqs.clone(),
+        },
+        BoxOpStmt::Pop { box_name, limit } => BoxOpPlan::Pop {
+            box_name: box_name.clone(),
+            limit: *limit,
+            output_cols: box_record_output_cols(),
+        },
+        BoxOpStmt::Peek {
+            box_name,
+            limit,
+            as_json,
+        } => BoxOpPlan::Peek {
+            box_name: box_name.clone(),
+            limit: *limit,
+            as_json: *as_json,
+            output_cols: if *as_json {
+                box_record_json_output_cols()
+            } else {
+                box_record_output_cols()
+            },
+        },
+    };
+    Ok(PhysicalPlan::BoxOp(plan))
 }

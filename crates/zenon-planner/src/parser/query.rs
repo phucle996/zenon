@@ -293,41 +293,75 @@ impl Parser {
         Ok(out)
     }
 
-    pub(super) fn parse_query(&mut self) -> Result<QueryStmt> {
+    pub(super) fn parse_with_statement(&mut self) -> Result<Statement> {
+        let ctes = self.parse_cte_list()?;
+        match self.peek_kind() {
+            TokenKind::Keyword(Keyword::Insert) => Ok(Statement::WithDml {
+                ctes,
+                target: Box::new(CteBody::Insert(self.parse_insert()?)),
+            }),
+            TokenKind::Keyword(Keyword::Update) => Ok(Statement::WithDml {
+                ctes,
+                target: Box::new(CteBody::Update(self.parse_update()?)),
+            }),
+            TokenKind::Keyword(Keyword::Delete) => Ok(Statement::WithDml {
+                ctes,
+                target: Box::new(CteBody::Delete(self.parse_delete()?)),
+            }),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("box") => Ok(Statement::WithDml {
+                ctes,
+                target: Box::new(self.parse_box_cte_body()?),
+            }),
+            _ => Ok(Statement::Query(self.parse_select_tail(ctes)?)),
+        }
+    }
+
+    fn parse_cte_list(&mut self) -> Result<Vec<CteDef>> {
+        self.expect_kw(Keyword::With)?;
         let mut ctes = Vec::new();
-        if self.consume_kw(Keyword::With) {
-            loop {
-                let name = self.expect_ident()?;
-                let col_aliases = if self.consume_kind(&TokenKind::LParen) {
-                    let cols = self.parse_ident_list()?;
-                    self.expect_kind(TokenKind::RParen)?;
-                    cols
-                } else {
-                    Vec::new()
-                };
-                self.expect_kw(Keyword::As)?;
-                self.expect_kind(TokenKind::LParen)?;
-                let body = match self.peek_kind() {
-                    TokenKind::Keyword(Keyword::Insert) => CteBody::Insert(self.parse_insert()?),
-                    TokenKind::Keyword(Keyword::Update) => CteBody::Update(self.parse_update()?),
-                    TokenKind::Keyword(Keyword::Delete) => CteBody::Delete(self.parse_delete()?),
-                    TokenKind::Ident(s) if s.eq_ignore_ascii_case("box") => {
-                        self.parse_box_cte_body()?
-                    }
-                    _ => CteBody::Query(Box::new(self.parse_query()?)),
-                };
+        loop {
+            let name = self.expect_ident()?;
+            let col_aliases = if self.consume_kind(&TokenKind::LParen) {
+                let cols = self.parse_ident_list()?;
                 self.expect_kind(TokenKind::RParen)?;
-                ctes.push(CteDef {
-                    name,
-                    col_aliases,
-                    body,
-                });
-                if !self.consume_kind(&TokenKind::Comma) {
-                    break;
+                cols
+            } else {
+                Vec::new()
+            };
+            self.expect_kw(Keyword::As)?;
+            self.expect_kind(TokenKind::LParen)?;
+            let body = match self.peek_kind() {
+                TokenKind::Keyword(Keyword::Insert) => CteBody::Insert(self.parse_insert()?),
+                TokenKind::Keyword(Keyword::Update) => CteBody::Update(self.parse_update()?),
+                TokenKind::Keyword(Keyword::Delete) => CteBody::Delete(self.parse_delete()?),
+                TokenKind::Ident(s) if s.eq_ignore_ascii_case("box") => {
+                    self.parse_box_cte_body()?
                 }
+                _ => CteBody::Query(Box::new(self.parse_query()?)),
+            };
+            self.expect_kind(TokenKind::RParen)?;
+            ctes.push(CteDef {
+                name,
+                col_aliases,
+                body,
+            });
+            if !self.consume_kind(&TokenKind::Comma) {
+                break;
             }
         }
+        Ok(ctes)
+    }
 
+    pub(super) fn parse_query(&mut self) -> Result<QueryStmt> {
+        let ctes = if self.is_kw(Keyword::With) {
+            self.parse_cte_list()?
+        } else {
+            Vec::new()
+        };
+        self.parse_select_tail(ctes)
+    }
+
+    fn parse_select_tail(&mut self, ctes: Vec<CteDef>) -> Result<QueryStmt> {
         self.expect_kw(Keyword::Select)?;
         let distinct = self.consume_kw(Keyword::Distinct);
         let projection = self.parse_select_items()?;

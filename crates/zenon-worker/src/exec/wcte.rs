@@ -2,7 +2,9 @@ use zenon_core::{
     AutoIdKind, Result, TableId, TableSchema, UlidGen, Uuid4Gen, Uuid7Gen, VECTOR_BATCH_SIZE,
     Value, ZenonError, next_global_snowflake,
 };
-use zenon_planner::{BoundExpr, BoundOnConflict, CteGuard, WriteCtePipeline, WriteCteStepKind};
+use zenon_planner::{
+    BoundExpr, BoundOnConflict, CteGuard, OuterDmlKind, WriteCtePipeline, WriteCteStepKind,
+};
 
 use super::dml;
 use super::scan::BatchCursor;
@@ -110,6 +112,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
         batches_yielded: 0,
     };
 
+    let mut last_step_affected = 0u64;
     for step in &pipeline.steps {
         let guard_ok = match step.guard {
             CteGuard::Always => true,
@@ -121,10 +124,11 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
         };
         if !guard_ok {
             ctx.ctes.push(Vec::new());
+            last_step_affected = 0;
             continue;
         }
 
-        let step_rows = match &step.kind {
+        let (step_rows, step_affected) = match &step.kind {
             WriteCteStepKind::InsertValues {
                 table_id,
                 col_indices,
@@ -137,6 +141,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                     .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?
                     .clone();
                 let mut ret_rows = Vec::with_capacity(rows.len());
+                let mut affected = 0u64;
                 for row_exprs in rows {
                     let mut full_row = vec![Value::Null; schema.cols.len()];
                     for (&col_idx, expr) in col_indices.iter().zip(row_exprs.iter()) {
@@ -149,7 +154,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         full_row[col_idx as usize] =
                             coerce_value(v, schema.cols[col_idx as usize].col_type)?;
                     }
-                    apply_insert_row(
+                    affected += apply_insert_row(
                         backend,
                         InsertRowArgs {
                             schema: &schema,
@@ -163,7 +168,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         &mut ret_rows,
                     )?;
                 }
-                ret_rows
+                (ret_rows, affected)
             }
             WriteCteStepKind::InsertFromCte {
                 table_id,
@@ -177,7 +182,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
             } => {
                 let src_len = ctx.ctes.get(*src_cte_idx as usize).map_or(0, Vec::len);
                 if src_len == 0 {
-                    Vec::new()
+                    (Vec::new(), 0)
                 } else {
                     let schema = backend
                         .table_by_id(*table_id)
@@ -186,6 +191,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         })?
                         .clone();
                     let mut ret_rows = Vec::with_capacity(src_len);
+                    let mut affected = 0u64;
                     for row_i in 0..src_len {
                         let src_row = &ctx.ctes[*src_cte_idx as usize][row_i];
                         if let Some(pred) = filter
@@ -204,7 +210,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             full_row[col_idx as usize] =
                                 coerce_value(v, schema.cols[col_idx as usize].col_type)?;
                         }
-                        apply_insert_row(
+                        affected += apply_insert_row(
                             backend,
                             InsertRowArgs {
                                 schema: &schema,
@@ -218,7 +224,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             &mut ret_rows,
                         )?;
                     }
-                    ret_rows
+                    (ret_rows, affected)
                 }
             }
             WriteCteStepKind::InsertSelectConst {
@@ -234,7 +240,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                     None => true,
                 };
                 if !pass {
-                    Vec::new()
+                    (Vec::new(), 0)
                 } else {
                     let schema = backend
                         .table_by_id(*table_id)
@@ -254,7 +260,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             coerce_value(v, schema.cols[col_idx as usize].col_type)?;
                     }
                     let mut ret_rows = Vec::with_capacity(1);
-                    apply_insert_row(
+                    let affected = apply_insert_row(
                         backend,
                         InsertRowArgs {
                             schema: &schema,
@@ -267,7 +273,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         full_row,
                         &mut ret_rows,
                     )?;
-                    ret_rows
+                    (ret_rows, affected)
                 }
             }
             WriteCteStepKind::InsertFromQuery {
@@ -280,7 +286,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
             } => {
                 let in_rows = exec_read_plan(&*backend, input, params, &mut ctx)?;
                 if in_rows.is_empty() {
-                    Vec::new()
+                    (Vec::new(), 0)
                 } else {
                     let schema = backend
                         .table_by_id(*table_id)
@@ -289,6 +295,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         })?
                         .clone();
                     let mut ret_rows = Vec::with_capacity(in_rows.len());
+                    let mut affected = 0u64;
                     for in_row in in_rows {
                         let mut full_row = vec![Value::Null; schema.cols.len()];
                         for (&col_idx, val) in col_indices.iter().zip(in_row) {
@@ -300,7 +307,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             full_row[col_idx as usize] =
                                 coerce_value(v, schema.cols[col_idx as usize].col_type)?;
                         }
-                        apply_insert_row(
+                        affected += apply_insert_row(
                             backend,
                             InsertRowArgs {
                                 schema: &schema,
@@ -314,7 +321,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             &mut ret_rows,
                         )?;
                     }
-                    ret_rows
+                    (ret_rows, affected)
                 }
             }
             WriteCteStepKind::Update {
@@ -339,12 +346,12 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         params,
                     )?;
                     ctx.batches_yielded += res.batches_yielded;
-                    res.rows
+                    (res.rows, res.rows_affected)
                 }
                 Some(src_idx) => {
                     let src_len = ctx.ctes.get(*src_idx as usize).map_or(0, Vec::len);
                     if src_len == 0 {
-                        Vec::new()
+                        (Vec::new(), 0)
                     } else {
                         let schema = backend
                             .table_by_id(*table_id)
@@ -370,6 +377,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             }
                         }
                         let mut ret_rows = Vec::new();
+                        let mut affected = 0u64;
                         let mut combined = Vec::with_capacity(
                             schema.cols.len() + ctx.ctes[*src_idx as usize][0].len(),
                         );
@@ -392,6 +400,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                                         coerce_value(v, schema.cols[*col_idx as usize].col_type)?;
                                 }
                                 let updated = backend.update_row(*table_id, &old_pk, new_row)?;
+                                affected += 1;
                                 if !returning.is_empty() {
                                     combined.clear();
                                     combined.extend_from_slice(&updated);
@@ -404,7 +413,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             }
                         }
                         let _ = VECTOR_BATCH_SIZE;
-                        ret_rows
+                        (ret_rows, affected)
                     }
                 }
             },
@@ -424,17 +433,27 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                     params,
                 )?;
                 ctx.batches_yielded += res.batches_yielded;
-                res.rows
+                (res.rows, res.rows_affected)
             }
             WriteCteStepKind::SelectCte { plan } => {
-                exec_read_plan(&*backend, plan, params, &mut ctx)?
+                let rows = exec_read_plan(&*backend, plan, params, &mut ctx)?;
+                let n = rows.len() as u64;
+                (rows, n)
             }
-            WriteCteStepKind::BoxPop { box_name, limit } => backend.box_pop(box_name, *limit)?,
+            WriteCteStepKind::BoxPop { box_name, limit } => {
+                let rows = backend.box_pop(box_name, *limit)?;
+                let n = rows.len() as u64;
+                (rows, n)
+            }
             WriteCteStepKind::BoxClaim {
                 box_name,
                 limit,
                 lease_ms,
-            } => backend.box_claim(box_name, *limit, *lease_ms)?,
+            } => {
+                let rows = backend.box_claim(box_name, *limit, *lease_ms)?;
+                let n = rows.len() as u64;
+                (rows, n)
+            }
             WriteCteStepKind::BoxPushFromCte {
                 box_name,
                 src_cte_idx,
@@ -456,20 +475,33 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         out_rows.push(vec![Value::Int64(seq as i64), Value::Bytes(k_bytes)]);
                     }
                 }
-                out_rows
+                let n = out_rows.len() as u64;
+                (out_rows, n)
             }
         };
 
+        last_step_affected = step_affected;
         ctx.ctes.push(step_rows);
     }
 
     let rows = exec_read_plan(&*backend, &pipeline.final_query.plan, params, &mut ctx)?;
-    let count = rows.len() as u64;
+    let (rows_affected, command_tag) = match pipeline.outer_dml {
+        Some(OuterDmlKind::Insert) => {
+            (last_step_affected, format!("INSERT 0 {last_step_affected}"))
+        }
+        Some(OuterDmlKind::Update) => (last_step_affected, format!("UPDATE {last_step_affected}")),
+        Some(OuterDmlKind::Delete) => (last_step_affected, format!("DELETE {last_step_affected}")),
+        Some(OuterDmlKind::BoxOp) => (last_step_affected, format!("BOX {last_step_affected}")),
+        None => {
+            let count = rows.len() as u64;
+            (count, format!("SELECT {count}"))
+        }
+    };
     Ok(ExecResult {
         columns: pipeline.output_cols.clone(),
         rows,
-        rows_affected: count,
-        command_tag: format!("SELECT {count}"),
+        rows_affected,
+        command_tag,
         batches_yielded: ctx.batches_yielded,
     })
 }

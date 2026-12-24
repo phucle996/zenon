@@ -1,7 +1,7 @@
 use zenon_core::{ColType, NamespaceId, Result, TxId};
 use zenon_planner::{
-    BoundExpr, BoundOnConflict, CatalogProvider, OutputCol, PhysicalPlan, PlanCache, Statement,
-    TxControlPlan, WriteCteStepKind, parse_sql, plan_sql_cached,
+    BoundExpr, BoundOnConflict, BoxOpPlan, CatalogProvider, OutputCol, PhysicalPlan, PlanCache,
+    Statement, TxControlPlan, WriteCteStepKind, parse_sql, plan_sql_cached,
 };
 
 use super::read_snapshot::{NsSnapshotView, ReadSnapshot};
@@ -665,6 +665,17 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                 }
             }
             collect_plan_params(&pipe.final_query.plan, out);
+        }
+        PhysicalPlan::BoxOp(op) => {
+            if let BoxOpPlan::Push {
+                key_expr,
+                payload_expr,
+                ..
+            } = op
+            {
+                collect_expr_params(key_expr, out);
+                collect_expr_params(payload_expr, out);
+            }
         }
         PhysicalPlan::Explain { inner, .. } => {
             collect_plan_params(inner, out);

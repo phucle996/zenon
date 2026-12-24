@@ -20,7 +20,7 @@ use zenon_worker::{
     execute_compiled_plan, execute_plan, parallel_encode_write_shards, partition_indices_by_key,
 };
 
-use super::box_ops::{box_records_to_rows, looks_like_box_statement};
+use super::box_ops::{box_records_to_rows, looks_like_box_ddl};
 use super::catalog::NsCatalogView;
 use super::local_read::{is_read_only_plan, looks_like_write_sql};
 use super::lock_ops::sql_mentions_lock_builtin;
@@ -54,7 +54,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         {
             return SqlClusterKind::ReadOnly;
         }
-        if sql_mentions_lock_builtin(trimmed) || looks_like_box_statement(trimmed) {
+        if sql_mentions_lock_builtin(trimmed) || looks_like_box_ddl(trimmed) {
             return SqlClusterKind::Mutating;
         }
         let view = NsCatalogView {
@@ -432,6 +432,9 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             PhysicalPlan::Ddl(_) => {
                 let result = execute_plan(self, &compiled.plan, params)?;
                 Ok(DeferredExecOutcome::clean(result, true))
+            }
+            PhysicalPlan::BoxOp(op) => {
+                self.exec_box_op_plan(self.active_ns, conn_tx, op, params, sync_wal)
             }
             _ => {
                 let (tx_id, auto_commit) = match *conn_tx {

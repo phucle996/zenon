@@ -19,11 +19,12 @@ pub use ast::{
 };
 pub use flat_ir::{ExprId, FlatExprArena, FlatExprNode, FlatPlanArena, FlatPlanOp, PlanId};
 pub use ir::{
-    AggSpec, BoundExpr, BoundOnConflict, CompiledPlan, CteGuard, CtePlan, DdlPlan, JoinBuildSide,
-    JoinSink, OutputCol, ParamIdx, PhysicalPlan, PlanCache, PreAggSpec, ScalarFuncKind, SortKey,
-    TxControlPlan, WriteCteFinal, WriteCtePipeline, WriteCteStep, WriteCteStepKind, ZoneOp,
-    ZonePredicate, box_record_output_cols, format_explain, normalize_sql_fingerprint,
-    sql_fingerprint_hash, value_col_type,
+    AggSpec, BoundExpr, BoundOnConflict, BoxOpPlan, CompiledPlan, CteGuard, CtePlan, DdlPlan,
+    JoinBuildSide, JoinSink, OuterDmlKind, OutputCol, ParamIdx, PhysicalPlan, PlanCache,
+    PreAggSpec, ScalarFuncKind, SortKey, TxControlPlan, WriteCteFinal, WriteCtePipeline,
+    WriteCteStep, WriteCteStepKind, ZoneOp, ZonePredicate, box_record_json_output_cols,
+    box_record_output_cols, format_explain, normalize_sql_fingerprint, sql_fingerprint_hash,
+    value_col_type,
 };
 pub use lexer::{Keyword, Token, TokenKind, lookup_keyword, tokenize};
 pub use parser::{parse_multi, parse_sql};

@@ -3,8 +3,8 @@ use zenon_identity::PermMask;
 
 use crate::ast::{DeleteStmt, InsertSource, InsertStmt, OnConflictAction, SelectItem, UpdateStmt};
 use crate::ir::{
-    BoundExpr, BoundOnConflict, CteGuard, OutputCol, PhysicalPlan, WriteCteFinal, WriteCtePipeline,
-    WriteCteStep, WriteCteStepKind,
+    BoundExpr, BoundOnConflict, CteGuard, OuterDmlKind, OutputCol, PhysicalPlan, WriteCteFinal,
+    WriteCtePipeline, WriteCteStep, WriteCteStepKind,
 };
 
 use super::CatalogProvider;
@@ -154,6 +154,7 @@ pub(super) fn plan_insert<C: CatalogProvider>(
                 required_perms: vec![(schema.id, mask)],
                 output_cols,
                 micro_cache_hits: 0,
+                outer_dml: Some(OuterDmlKind::Insert),
             }))
         }
     }
