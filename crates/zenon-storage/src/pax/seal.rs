@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use zenon_core::{
-    BloomFilter64, PageId, PreAggregates, Result, TX_ID_NONE, TableSchema, TabletId, TxId, Value,
-    ZenonError, ZoneMap, decode_tuple,
+    BloomFilter64, PageId, PreAggregates, Result, TableSchema, TabletId, TxId, Value, ZenonError,
+    ZoneMap, decode_tuple,
 };
 
 use crate::undo::RowVersionMeta;
@@ -29,7 +29,7 @@ impl ColdPaxTablet {
                     tablet_id.0, r.meta.intent_tx.0
                 )));
             }
-            if !r.meta.deleted {
+            if r.meta.is_live() {
                 live_indices.push(i);
             }
         }
@@ -158,19 +158,14 @@ impl ColdDeltaOverlay {
                 page.encode_row_tuple(schema, local_row, &mut tuple_buf)?;
                 owned_rows.push((
                     page.pk_keys[local_row].clone(),
-                    RowVersionMeta {
-                        tx_id: page.row_tx_id(local_row),
-                        undo_ptr: 0,
-                        deleted: false,
-                        intent_tx: TxId(TX_ID_NONE),
-                    },
+                    RowVersionMeta::live(page.row_tx_id(local_row)),
                     tuple_buf.clone(),
                 ));
             }
         }
 
         for (key, meta, payload) in self.overlay.scan_raw() {
-            if !meta.deleted {
+            if meta.is_live() {
                 owned_rows.push((key.to_vec(), meta, payload.to_vec()));
             }
         }

@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use zenon_core::{TX_ID_NONE, TxId};
+use zenon_core::{RowMetaFlags, TX_ID_NONE, TxId};
 
 use crate::undo::RowVersionMeta;
 
@@ -21,8 +21,12 @@ pub(crate) struct LeafNode {
     pub(crate) prefix_inline: u64,
     pub(crate) prefix_len: u16,
     pub(crate) len: u16,
-    pub(crate) deleted_mask: u16,
+    pub(crate) live_mask: u16,
+    pub(crate) lock_ex_mask: u16,
+    pub(crate) lock_sh_mask: u16,
+    pub(crate) waiter_mask: u16,
     pub(crate) intent_mask: u16,
+    pub(crate) _pad: u16,
     pub(crate) prev: NodeIdx,
     pub(crate) next: NodeIdx,
     pub(crate) keys: [ByteSpan; NODE_CAP],
@@ -39,8 +43,12 @@ impl LeafNode {
             prefix_inline: 0,
             prefix_len: 0,
             len: 0,
-            deleted_mask: 0,
+            live_mask: 0,
+            lock_ex_mask: 0,
+            lock_sh_mask: 0,
+            waiter_mask: 0,
             intent_mask: 0,
+            _pad: 0,
             prev: NODE_NONE,
             next: NODE_NONE,
             keys: [ByteSpan::EMPTY; NODE_CAP],
@@ -59,10 +67,16 @@ impl LeafNode {
     #[inline(always)]
     pub(crate) fn meta_at(&self, slot: usize) -> RowVersionMeta {
         let bit = 1u16 << slot;
+        let mut flags = RowMetaFlags::from_live((self.live_mask & bit) != 0);
+        flags.set_lock_bits(
+            (self.lock_ex_mask & bit) != 0,
+            (self.lock_sh_mask & bit) != 0,
+            (self.waiter_mask & bit) != 0,
+        );
         RowVersionMeta {
             tx_id: TxId(self.tx_ids[slot]),
             undo_ptr: self.undo_ptrs[slot],
-            deleted: (self.deleted_mask & bit) != 0,
+            flags,
             intent_tx: TxId(self.intent_txs[slot]),
         }
     }
@@ -73,8 +87,27 @@ impl LeafNode {
         self.tx_ids[slot] = meta.tx_id.0;
         self.undo_ptrs[slot] = meta.undo_ptr;
         self.intent_txs[slot] = meta.intent_tx.0;
-        self.deleted_mask = (self.deleted_mask & !bit) | ((meta.deleted as u16) << slot);
+        self.live_mask = (self.live_mask & !bit) | ((meta.flags.is_live() as u16) << slot);
+        self.lock_ex_mask =
+            (self.lock_ex_mask & !bit) | ((meta.flags.is_locked_ex() as u16) << slot);
+        self.lock_sh_mask =
+            (self.lock_sh_mask & !bit) | ((meta.flags.is_locked_sh() as u16) << slot);
+        self.waiter_mask = (self.waiter_mask & !bit) | ((meta.flags.has_waiters() as u16) << slot);
         self.intent_mask = (self.intent_mask & !bit) | ((meta.has_intent() as u16) << slot);
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_lock_bits(
+        &mut self,
+        slot: usize,
+        locked_ex: bool,
+        locked_sh: bool,
+        has_waiters: bool,
+    ) {
+        let bit = 1u16 << slot;
+        self.lock_ex_mask = (self.lock_ex_mask & !bit) | ((locked_ex as u16) << slot);
+        self.lock_sh_mask = (self.lock_sh_mask & !bit) | ((locked_sh as u16) << slot);
+        self.waiter_mask = (self.waiter_mask & !bit) | ((has_waiters as u16) << slot);
     }
 
     #[inline(always)]
@@ -129,7 +162,10 @@ impl LeafNode {
             self.undo_ptrs[i + 1] = self.undo_ptrs[i];
             self.intent_txs[i + 1] = self.intent_txs[i];
         }
-        self.deleted_mask = insert_bit_u16(self.deleted_mask, pos, meta.deleted);
+        self.live_mask = insert_bit_u16(self.live_mask, pos, meta.flags.is_live());
+        self.lock_ex_mask = insert_bit_u16(self.lock_ex_mask, pos, meta.flags.is_locked_ex());
+        self.lock_sh_mask = insert_bit_u16(self.lock_sh_mask, pos, meta.flags.is_locked_sh());
+        self.waiter_mask = insert_bit_u16(self.waiter_mask, pos, meta.flags.has_waiters());
         self.intent_mask = insert_bit_u16(self.intent_mask, pos, meta.has_intent());
         self.keys[pos] = key_span;
         self.vals[pos] = val_span;
@@ -167,7 +203,10 @@ impl LeafNode {
             self.undo_ptrs[i] = self.undo_ptrs[i + 1];
             self.intent_txs[i] = self.intent_txs[i + 1];
         }
-        self.deleted_mask = remove_bit_u16(self.deleted_mask, pos);
+        self.live_mask = remove_bit_u16(self.live_mask, pos);
+        self.lock_ex_mask = remove_bit_u16(self.lock_ex_mask, pos);
+        self.lock_sh_mask = remove_bit_u16(self.lock_sh_mask, pos);
+        self.waiter_mask = remove_bit_u16(self.waiter_mask, pos);
         self.intent_mask = remove_bit_u16(self.intent_mask, pos);
         self.len = (len - 1) as u16;
         self.heads[len - 1] = i32::MAX;

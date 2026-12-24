@@ -4,7 +4,8 @@ pub mod rows;
 
 pub use codec::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
-    ErrorRespPayload, ExecPreparedReq, HelloAck, HelloReq, OkAckPayload, PrepareAck, PrepareReq,
+    ErrorRespPayload, ExecPreparedReq, HelloAck, HelloReq, LockAcquireReq, LockCancelReq,
+    LockEventPayload, LockEventStatus, LockReleaseReq, OkAckPayload, PrepareAck, PrepareReq,
     TopologyHintPayload,
 };
 pub use header::{

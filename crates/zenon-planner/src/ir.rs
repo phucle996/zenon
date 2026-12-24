@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use zenon_core::vocab::{fast_hash_bytes_asm, keyword_str};
-use zenon_core::{AutoIdKind, ColType, IndexId, TableId, Value};
+use zenon_core::{AutoIdKind, ColType, IndexId, RowLockClause, TableId, Value};
 use zenon_identity::PermMask;
 
 use crate::ast::{
@@ -481,6 +481,16 @@ pub enum PhysicalPlan {
         limit: Option<usize>,
         offset: usize,
     },
+    RowLock {
+        input: Box<PhysicalPlan>,
+        table_id: TableId,
+        lock: RowLockClause,
+        pk_offset: usize,
+        pk_len: usize,
+        limit: Option<usize>,
+        offset: usize,
+        output_cols: Vec<OutputCol>,
+    },
     DmlInsert {
         table_id: TableId,
         col_indices: Vec<u16>,
@@ -529,6 +539,7 @@ impl PhysicalPlan {
             | Self::CoLocatedJoin { output_cols, .. }
             | Self::HashAggregate { output_cols, .. }
             | Self::Project { output_cols, .. }
+            | Self::RowLock { output_cols, .. }
             | Self::DmlInsert { output_cols, .. }
             | Self::DmlUpdate { output_cols, .. }
             | Self::DmlDelete { output_cols, .. }
@@ -717,6 +728,20 @@ fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
             offset,
         } => {
             out.push(format!("{indent}Limit (limit={limit:?}, offset={offset})"));
+            fmt_plan_node(input, depth + 1, out);
+        }
+        PhysicalPlan::RowLock {
+            input,
+            table_id,
+            lock,
+            limit,
+            offset,
+            ..
+        } => {
+            out.push(format!(
+                "{indent}RowLock (table_id={}, mode={:?}, policy={:?}, limit={limit:?}, offset={offset})",
+                table_id.0, lock.mode, lock.policy
+            ));
             fmt_plan_node(input, depth + 1, out);
         }
         PhysicalPlan::DmlInsert {

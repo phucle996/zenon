@@ -514,7 +514,14 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                             ring.unregister_conn_fd(h.index);
                         }
                     }
-                    if close_native_connection(h, &mut native_slab, None, &to_writer, &stream_hub) {
+                    if close_native_connection(
+                        worker_id,
+                        h,
+                        &mut native_slab,
+                        None,
+                        &to_writer,
+                        &stream_hub,
+                    ) {
                         sent_abort = true;
                     }
                     if let Some(pos) = native_active_handles.iter().position(|&x| x == h) {
@@ -536,7 +543,14 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
 
         let mut sent_abort = false;
         for h in native_active_handles {
-            if close_native_connection(h, &mut native_slab, None, &to_writer, &stream_hub) {
+            if close_native_connection(
+                worker_id,
+                h,
+                &mut native_slab,
+                None,
+                &to_writer,
+                &stream_hub,
+            ) {
                 sent_abort = true;
             }
         }
@@ -733,6 +747,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
             let mut sent_abort = false;
             for &h in &native_to_close {
                 if close_native_connection(
+                    worker_id,
                     h,
                     &mut native_slab,
                     Some(&worker_epoll),
@@ -757,6 +772,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     let mut sent_abort = false;
     for h in native_active_handles {
         if close_native_connection(
+            worker_id,
             h,
             &mut native_slab,
             Some(&worker_epoll),

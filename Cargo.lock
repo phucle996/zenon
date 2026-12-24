@@ -603,6 +603,7 @@ dependencies = [
  "serde_json",
  "zenon-backup",
  "zenon-core",
+ "zenon-lock",
  "zenon-observability",
  "zenon-planner",
  "zenon-storage",
@@ -618,6 +619,14 @@ dependencies = [
  "base64",
  "hashbrown",
  "ring",
+ "zenon-core",
+]
+
+[[package]]
+name = "zenon-lock"
+version = "0.1.0"
+dependencies = [
+ "hashbrown",
  "zenon-core",
 ]
 
@@ -671,6 +680,7 @@ dependencies = [
  "zenon-core",
  "zenon-engine",
  "zenon-identity",
+ "zenon-lock",
  "zenon-observability",
  "zenon-planner",
  "zenon-pool",

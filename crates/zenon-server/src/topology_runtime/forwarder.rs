@@ -625,6 +625,8 @@ fn error_from_sqlstate(code: &str, msg: String) -> ZenonError {
         "42P01" => ZenonError::NotFound(msg),
         "28P01" | "42501" => ZenonError::AuthFailed(msg),
         "57014" => ZenonError::Timeout(msg),
+        "55P03" => ZenonError::LockNotAvailable(msg),
+        "40P01" => ZenonError::DeadlockDetected(msg),
         _ => ZenonError::InvalidSql(msg),
     }
 }

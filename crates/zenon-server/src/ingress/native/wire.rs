@@ -696,6 +696,8 @@ fn sqlstate_and_code_for_error(err: &ZenonError) -> ([u8; 5], u16) {
         ZenonError::QuotaExceeded(_) | ZenonError::Full(_) => (*b"53300", 429),
         ZenonError::WireProtocol(_) => (*b"08P01", 400),
         ZenonError::Timeout(_) => (*b"57014", 408),
+        ZenonError::LockNotAvailable(_) => (*b"55P03", 409),
+        ZenonError::DeadlockDetected(_) => (*b"40P01", 409),
         ZenonError::InvalidArg(_) => (*b"22000", 400),
         ZenonError::Io(_) | ZenonError::KernelUnsupported(_) | ZenonError::Corruption(_) => {
             (*b"XX000", 500)

@@ -272,7 +272,7 @@ fn seal_cow_tablet(
             RowVersionMeta {
                 tx_id: TxId(ver as u64),
                 undo_ptr: 0,
-                deleted: false,
+                flags: zenon_core::RowMetaFlags::LIVE,
                 intent_tx: TxId(0),
             },
             payload,

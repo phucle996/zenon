@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zenon_core::{TX_ID_NONE, TxId};
+use zenon_core::{RowMetaFlags, TX_ID_NONE, TxId};
 
 pub const UNDO_PTR_NONE: u64 = 0;
 
@@ -7,14 +7,39 @@ pub const UNDO_PTR_NONE: u64 = 0;
 pub struct RowVersionMeta {
     pub tx_id: TxId,
     pub undo_ptr: u64,
-    pub deleted: bool,
+    pub flags: RowMetaFlags,
     pub intent_tx: TxId,
 }
 
 impl RowVersionMeta {
     #[inline(always)]
+    pub const fn live(tx_id: TxId) -> Self {
+        Self {
+            tx_id,
+            undo_ptr: UNDO_PTR_NONE,
+            flags: RowMetaFlags::LIVE,
+            intent_tx: TxId(TX_ID_NONE),
+        }
+    }
+
+    #[inline(always)]
     pub const fn has_intent(&self) -> bool {
         self.intent_tx.0 != TX_ID_NONE
+    }
+
+    #[inline(always)]
+    pub const fn is_live(&self) -> bool {
+        self.flags.is_live()
+    }
+
+    #[inline(always)]
+    pub const fn is_deleted(&self) -> bool {
+        self.flags.is_deleted()
+    }
+
+    #[inline(always)]
+    pub const fn is_locked(&self) -> bool {
+        self.flags.is_locked()
     }
 }
 

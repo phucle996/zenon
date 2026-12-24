@@ -261,7 +261,7 @@ impl<E: StorageEnv> TxManager<E> {
             match self.tx_table.status_for_intent(meta.intent_tx) {
                 Some(TxState::Committed(commit_ts)) => {
                     if self.is_ts_visible(*commit_ts, snap) {
-                        return if meta.deleted {
+                        return if meta.is_deleted() {
                             KeyVisibility::Deleted
                         } else {
                             KeyVisibility::Visible(payload.to_vec())
@@ -275,7 +275,7 @@ impl<E: StorageEnv> TxManager<E> {
                     if self.all_participants_staged(meta.intent_tx, *commit_ts, participants)
                         && self.is_ts_visible(*commit_ts, snap)
                     {
-                        return if meta.deleted {
+                        return if meta.is_deleted() {
                             KeyVisibility::Deleted
                         } else {
                             KeyVisibility::Visible(payload.to_vec())
@@ -285,7 +285,7 @@ impl<E: StorageEnv> TxManager<E> {
                 Some(TxState::Pending | TxState::Aborted) | None => {}
             }
         } else if self.is_ts_visible(meta.tx_id, snap) {
-            return if meta.deleted {
+            return if meta.is_deleted() {
                 KeyVisibility::Deleted
             } else {
                 KeyVisibility::Visible(payload.to_vec())

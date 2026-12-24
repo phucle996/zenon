@@ -18,6 +18,8 @@ pub enum ZenonError {
     InvalidArg(String),
     Full(String),
     Timeout(String),
+    LockNotAvailable(String),
+    DeadlockDetected(String),
 }
 
 impl fmt::Display for ZenonError {
@@ -37,6 +39,8 @@ impl fmt::Display for ZenonError {
             Self::InvalidArg(m) => write!(f, "invalid arg: {m}"),
             Self::Full(m) => write!(f, "full: {m}"),
             Self::Timeout(m) => write!(f, "timeout: {m}"),
+            Self::LockNotAvailable(m) => write!(f, "lock not available: {m}"),
+            Self::DeadlockDetected(m) => write!(f, "deadlock detected: {m}"),
         }
     }
 }

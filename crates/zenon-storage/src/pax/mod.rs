@@ -345,6 +345,9 @@ impl ColdPaxTablet {
 #[derive(Debug, Clone, Default)]
 pub struct ColdDeltaOverlay {
     deleted_bits: Vec<u64>,
+    lock_ex_bits: Vec<u64>,
+    lock_sh_bits: Vec<u64>,
+    waiter_bits: Vec<u64>,
     total_cold_rows: usize,
     pub(super) dead_count: usize,
     pub overlay: HotBTree,
@@ -354,10 +357,63 @@ impl ColdDeltaOverlay {
     pub fn new(total_cold_rows: usize) -> Self {
         Self {
             deleted_bits: vec![0u64; total_cold_rows.div_ceil(64)],
+            lock_ex_bits: Vec::new(),
+            lock_sh_bits: Vec::new(),
+            waiter_bits: Vec::new(),
             total_cold_rows,
             dead_count: 0,
             overlay: HotBTree::new(),
         }
+    }
+
+    #[inline(always)]
+    pub fn row_flags(&self, global_row_idx: usize) -> zenon_core::RowMetaFlags {
+        if global_row_idx >= self.total_cold_rows {
+            return zenon_core::RowMetaFlags::DEAD;
+        }
+        let word = global_row_idx >> 6;
+        let mask = 1u64 << (global_row_idx & 63);
+        let mut flags = zenon_core::RowMetaFlags::from_live((self.deleted_bits[word] & mask) == 0);
+        let ex = self
+            .lock_ex_bits
+            .get(word)
+            .is_some_and(|w| (*w & mask) != 0);
+        let sh = self
+            .lock_sh_bits
+            .get(word)
+            .is_some_and(|w| (*w & mask) != 0);
+        let wt = self.waiter_bits.get(word).is_some_and(|w| (*w & mask) != 0);
+        flags.set_lock_bits(ex, sh, wt);
+        flags
+    }
+
+    #[inline]
+    pub fn set_lock_bits(
+        &mut self,
+        global_row_idx: usize,
+        locked_ex: bool,
+        locked_sh: bool,
+        has_waiters: bool,
+    ) {
+        if global_row_idx >= self.total_cold_rows {
+            return;
+        }
+        let words = self.total_cold_rows.div_ceil(64);
+        let word = global_row_idx >> 6;
+        let mask = 1u64 << (global_row_idx & 63);
+        let update_vec = |vec: &mut Vec<u64>, val: bool| {
+            if val {
+                if vec.is_empty() {
+                    vec.resize(words, 0);
+                }
+                vec[word] |= mask;
+            } else if let Some(slot) = vec.get_mut(word) {
+                *slot &= !mask;
+            }
+        };
+        update_vec(&mut self.lock_ex_bits, locked_ex);
+        update_vec(&mut self.lock_sh_bits, locked_sh);
+        update_vec(&mut self.waiter_bits, has_waiters);
     }
 
     #[inline]

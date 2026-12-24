@@ -1,5 +1,6 @@
 mod apply;
 mod cluster;
+mod locks;
 mod loop_core;
 
 use std::path::PathBuf;
@@ -14,11 +15,13 @@ use zenon_core::{
     Value,
 };
 use zenon_identity::{ActorContext, IdentityEngine};
+use zenon_lock::WaiterId;
 use zenon_planner::Statement;
 use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_stream::ProducerId;
 use zenon_topology::NodeId;
+use zenon_transport::{LockAcquireReq, LockReleaseReq};
 use zenon_wal::TxDurabilityBits;
 use zenon_worker::ExecResult;
 
@@ -173,6 +176,41 @@ pub(crate) enum WriteReq {
     },
     AbortTx {
         tx_id: TxId,
+    },
+    ProducerConnect {
+        ns_id: NamespaceId,
+        producer: ProducerId,
+    },
+    ConnClosed {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        now_ns: u64,
+    },
+    LockAcquire {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        stream_id: u32,
+        req: LockAcquireReq,
+    },
+    LockRelease {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        stream_id: u32,
+        req: LockReleaseReq,
+    },
+    LockCancel {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        stream_id: u32,
+        waiter_id: WaiterId,
     },
 }
 

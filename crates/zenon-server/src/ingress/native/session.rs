@@ -1,12 +1,13 @@
 use zenon_core::{CoreClock, Lsn, NamespaceId, SpscRing, TxId};
 use zenon_identity::SessionIdentityCache;
+use zenon_lock::WaiterId;
 use zenon_stream::{
     ConnStreamTarget, ListenOpenReq, StageNotifyReq, WatchOpenReq, WatchOpenStatus, WireListenOpen,
     WireNotifySend, WireWatchAck, WireWatchOpen,
 };
 use zenon_transport::{
-    NativeFlags, NativeFrameHeader, NativeOp, ZNW1_HEADER_SIZE, ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES,
-    ZNW1_MAX_PAYLOAD, decode_znw1_frame,
+    LockAcquireReq, LockCancelReq, LockReleaseReq, NativeFlags, NativeFrameHeader, NativeOp,
+    ZNW1_HEADER_SIZE, ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES, ZNW1_MAX_PAYLOAD, decode_znw1_frame,
 };
 use zenon_worker::IsolatedWorkerArena;
 
@@ -67,6 +68,7 @@ pub(in crate::ingress) fn deliver_stream_push(
 }
 
 pub(in crate::ingress) fn close_native_connection(
+    worker_id: usize,
     handle: ConnHandle,
     native_slab: &mut NativeConnSlab,
     epoll: Option<&WorkerEpoll>,
@@ -79,8 +81,22 @@ pub(in crate::ingress) fn close_native_connection(
     if let Some(ep) = epoll {
         ep.del(conn.io.as_raw_fd());
     }
-    stream_hub.detach_connection(conn.session_id, CoreClock::coarse_ns());
+    let now_ns = CoreClock::coarse_ns();
+    stream_hub.detach_connection(conn.session_id, now_ns);
     let mut sent_abort = false;
+    if conn.is_authenticated() {
+        push_to_writer_ring(
+            to_writer,
+            WriteReq::ConnClosed {
+                worker_id,
+                handle,
+                ns_id: conn.ns_id,
+                producer: conn.cold.producer_id,
+                now_ns,
+            },
+        );
+        sent_abort = true;
+    }
     for (_, active_tx) in conn.cold.active_txs.drain() {
         stream_hub.notify_rollback_tx(active_tx.engine_tx_id);
         push_to_writer_ring(
@@ -92,6 +108,25 @@ pub(in crate::ingress) fn close_native_connection(
         sent_abort = true;
     }
     sent_abort
+}
+
+#[inline]
+fn register_authed_producer(handle: ConnHandle, conn: &NativeConn, ctx: &mut WorkerCtx<'_>) {
+    ctx.stream_hub.register_producer_conn(
+        conn.ns_id,
+        conn.cold.producer_id,
+        ctx.worker_id,
+        handle,
+        conn.session_id,
+    );
+    push_to_writer_ring(
+        ctx.to_writer,
+        WriteReq::ProducerConnect {
+            ns_id: conn.ns_id,
+            producer: conn.cold.producer_id,
+        },
+    );
+    ctx.pushed_to_writer = true;
 }
 
 pub(in crate::ingress) fn drive_native_connection(
@@ -526,6 +561,7 @@ fn handle_single_frame(
 
     match op {
         NativeOp::Hello => {
+            let was_authed = conn.is_authenticated();
             let close = handle_hello(
                 conn,
                 hdr,
@@ -534,9 +570,13 @@ fn handle_single_frame(
                 bufs.payload_scratch,
                 ctx,
             );
+            if !was_authed && conn.is_authenticated() {
+                register_authed_producer(handle, conn, ctx);
+            }
             (close, false)
         }
         NativeOp::AuthPassword => {
+            let was_authed = conn.is_authenticated();
             let close = handle_auth_password(
                 conn,
                 hdr,
@@ -545,6 +585,9 @@ fn handle_single_frame(
                 bufs.payload_scratch,
                 ctx,
             );
+            if !was_authed && conn.is_authenticated() {
+                register_authed_producer(handle, conn, ctx);
+            }
             (close, false)
         }
         NativeOp::AuthScramStart => {
@@ -559,6 +602,7 @@ fn handle_single_frame(
             (close, false)
         }
         NativeOp::AuthScramContinue => {
+            let was_authed = conn.is_authenticated();
             let close = handle_auth_scram_continue(
                 conn,
                 hdr,
@@ -567,6 +611,9 @@ fn handle_single_frame(
                 bufs.payload_scratch,
                 ctx,
             );
+            if !was_authed && conn.is_authenticated() {
+                register_authed_producer(handle, conn, ctx);
+            }
             (close, false)
         }
         NativeOp::Ping => {
@@ -604,7 +651,10 @@ fn handle_single_frame(
         | NativeOp::WatchClose
         | NativeOp::ListenOpen
         | NativeOp::NotifySend
-        | NativeOp::ListenClose => {
+        | NativeOp::ListenClose
+        | NativeOp::LockAcquire
+        | NativeOp::LockRelease
+        | NativeOp::LockCancel => {
             let (target_ns, req_identity) = match validate_authed_request(conn, hdr, bufs, ctx) {
                 Ok(pair) => pair,
                 Err(close) => return (close, false),
@@ -933,6 +983,72 @@ fn handle_single_frame(
                     let close = send_ok_ack(conn, target, 0, "LISTEN CLOSE", bufs);
                     (close, false)
                 }
+                NativeOp::LockAcquire => {
+                    let req = match LockAcquireReq::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::LockAcquire {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            ns_id: target_ns,
+                            producer: conn.cold.producer_id,
+                            stream_id: hdr.stream_id,
+                            req,
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    (false, false)
+                }
+                NativeOp::LockRelease => {
+                    let req = match LockReleaseReq::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::LockRelease {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            ns_id: target_ns,
+                            producer: conn.cold.producer_id,
+                            stream_id: hdr.stream_id,
+                            req,
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    (false, false)
+                }
+                NativeOp::LockCancel => {
+                    let req = match LockCancelReq::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::LockCancel {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            ns_id: target_ns,
+                            producer: conn.cold.producer_id,
+                            stream_id: hdr.stream_id,
+                            waiter_id: WaiterId(req.waiter_id),
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    (false, false)
+                }
                 _ => (false, false),
             }
         }
@@ -941,7 +1057,8 @@ fn handle_single_frame(
         | NativeOp::OkAck
         | NativeOp::ErrorResp
         | NativeOp::WatchEvent
-        | NativeOp::NotifyPush => {
+        | NativeOp::NotifyPush
+        | NativeOp::LockEvent => {
             let close = send_error_resp(
                 conn,
                 target,

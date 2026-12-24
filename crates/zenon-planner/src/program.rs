@@ -162,7 +162,8 @@ pub fn primary_table_id(plan: &PhysicalPlan) -> Option<TableId> {
         | PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Distinct { input }
         | PhysicalPlan::Sort { input, .. }
-        | PhysicalPlan::Limit { input, .. } => primary_table_id(input),
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::RowLock { input, .. } => primary_table_id(input),
         PhysicalPlan::HashJoin { left, .. } | PhysicalPlan::CoLocatedJoin { left, .. } => {
             primary_table_id(left)
         }
@@ -333,6 +334,7 @@ fn plan_can_stream(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::DmlDelete { .. }
         | PhysicalPlan::WriteCtePipeline(_)
         | PhysicalPlan::Ddl(_)
+        | PhysicalPlan::RowLock { .. }
         | PhysicalPlan::TxControl(_) => false,
     }
 }
@@ -712,6 +714,7 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
         | PhysicalPlan::DmlDelete { .. }
         | PhysicalPlan::WriteCtePipeline(_)
         | PhysicalPlan::Ddl(_)
+        | PhysicalPlan::RowLock { .. }
         | PhysicalPlan::TxControl(_) => {}
     }
 }

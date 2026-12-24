@@ -87,7 +87,8 @@ fn push_down_filters(plan: &mut PhysicalPlan) {
         | PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Distinct { input }
         | PhysicalPlan::Sort { input, .. }
-        | PhysicalPlan::Limit { input, .. } => push_down_filters(input),
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::RowLock { input, .. } => push_down_filters(input),
         PhysicalPlan::HashJoin { left, right, .. }
         | PhysicalPlan::CoLocatedJoin { left, right, .. } => {
             push_down_filters(left);
@@ -215,6 +216,7 @@ pub(super) fn prune_scan_columns(plan: &mut PhysicalPlan, used: Option<&[u16]>) 
             prune_scan_columns(input, Some(&needed));
         }
         PhysicalPlan::Limit { input, .. } => prune_scan_columns(input, used),
+        PhysicalPlan::RowLock { input, .. } => prune_scan_columns(input, None),
         PhysicalPlan::Distinct { input } => prune_scan_columns(input, None),
         PhysicalPlan::HashJoin {
             left,

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use arc_swap::{ArcSwap, Guard};
 use hashbrown::HashMap;
 use zenon_core::{
-    BucketId, LSN_NONE, Lsn, RaftTerm, Result, TX_ID_NONE, TableId, TableSchema, TabletId, TxId,
-    ZenonError, hash_partition_bucket,
+    BucketId, LSN_NONE, Lsn, RaftTerm, Result, TableId, TableSchema, TabletId, TxId, ZenonError,
+    hash_partition_bucket,
 };
 
 use crate::btree::{HotBTree, VisibleLookup};
@@ -63,6 +63,51 @@ impl Tablet {
             undo: UndoLog::new(),
             last_lsn: Lsn(LSN_NONE),
             raft_term: RaftTerm(0),
+        }
+    }
+
+    #[inline]
+    pub fn row_flags(&self, pk_bytes: &[u8]) -> Option<zenon_core::RowMetaFlags> {
+        if let Some((meta, _)) = self.hot.get_raw(pk_bytes) {
+            return Some(meta.flags);
+        }
+        if let Some((meta, _)) = self.delta.overlay.get_raw(pk_bytes) {
+            return Some(meta.flags);
+        }
+        if let Some(cold) = self.cold.as_ref()
+            && let Some((_, _, global_idx)) = cold.find_row_by_key(pk_bytes)
+        {
+            return Some(self.delta.row_flags(global_idx));
+        }
+        None
+    }
+
+    #[inline]
+    pub fn set_row_lock_bits(
+        &mut self,
+        pk_bytes: &[u8],
+        locked_ex: bool,
+        locked_sh: bool,
+        has_waiters: bool,
+    ) {
+        if self
+            .hot
+            .set_row_lock_bits(pk_bytes, locked_ex, locked_sh, has_waiters)
+        {
+            return;
+        }
+        if self
+            .delta
+            .overlay
+            .set_row_lock_bits(pk_bytes, locked_ex, locked_sh, has_waiters)
+        {
+            return;
+        }
+        if let Some(cold) = self.cold.as_ref()
+            && let Some((_, _, global_idx)) = cold.find_row_by_key(pk_bytes)
+        {
+            self.delta
+                .set_lock_bits(global_idx, locked_ex, locked_sh, has_waiters);
         }
     }
 
@@ -250,12 +295,7 @@ impl Tablet {
                     page.encode_row_tuple(schema, local_row, &mut tuple_buf)?;
                     rows.push((
                         page.pk_keys[local_row].clone(),
-                        RowVersionMeta {
-                            tx_id: page.row_tx_id(local_row),
-                            undo_ptr: 0,
-                            deleted: false,
-                            intent_tx: TxId(TX_ID_NONE),
-                        },
+                        RowVersionMeta::live(page.row_tx_id(local_row)),
                         tuple_buf.clone(),
                     ));
                 }
@@ -263,12 +303,12 @@ impl Tablet {
         }
 
         for (k, m, p) in self.delta.overlay.scan_raw() {
-            if !m.deleted {
+            if m.is_live() {
                 rows.push((k.to_vec(), m, p.to_vec()));
             }
         }
         for (k, m, p) in self.hot.scan_raw() {
-            if !m.deleted {
+            if m.is_live() {
                 rows.push((k.to_vec(), m, p.to_vec()));
             }
         }
@@ -412,6 +452,25 @@ impl TableStore {
 
     pub fn tablets_iter(&self) -> impl Iterator<Item = &Tablet> {
         self.tablets.values()
+    }
+
+    pub fn set_row_lock_bits(
+        &mut self,
+        pk_bytes: &[u8],
+        lock_ex: bool,
+        lock_sh: bool,
+        has_waiters: bool,
+    ) {
+        if self.schema.layout.partition_cols == self.schema.layout.pk_cols {
+            let tid = self.route_tablet(pk_bytes, pk_bytes);
+            if let Some(tablet) = self.tablets.get_mut(&tid) {
+                tablet.set_row_lock_bits(pk_bytes, lock_ex, lock_sh, has_waiters);
+            }
+            return;
+        }
+        for tablet in self.tablets.values_mut() {
+            tablet.set_row_lock_bits(pk_bytes, lock_ex, lock_sh, has_waiters);
+        }
     }
 
     pub fn put(

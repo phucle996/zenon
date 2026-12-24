@@ -236,6 +236,11 @@ impl<E: StorageEnv> TxManager<E> {
     }
 
     #[inline(always)]
+    pub fn table_mut(&mut self, table_id: TableId) -> Option<&mut TableStore> {
+        self.tables.get_mut(&table_id)
+    }
+
+    #[inline(always)]
     pub fn rollup(&self, name: &str) -> Option<&RollupStore> {
         self.rollups.get(name)
     }

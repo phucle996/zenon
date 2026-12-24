@@ -1,4 +1,4 @@
-use zenon_core::{Result, ZenonError};
+use zenon_core::{Result, RowLockClause, RowLockMode, RowLockPolicy, ZenonError};
 
 use crate::ast::*;
 use crate::lexer::{Keyword, TokenKind};
@@ -431,6 +431,8 @@ impl Parser {
             None
         };
 
+        let row_lock = self.parse_row_lock_clause()?;
+
         Ok(QueryStmt {
             ctes,
             distinct,
@@ -443,7 +445,69 @@ impl Parser {
             order_by,
             limit,
             offset,
+            row_lock,
         })
+    }
+
+    #[inline]
+    fn is_row_lock_start(&self) -> bool {
+        let is_for = matches!(
+            self.peek_kind(),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("for")
+        );
+        if !is_for {
+            return false;
+        }
+        matches!(self.peek_at(1), TokenKind::Keyword(Keyword::Update))
+            || matches!(
+                self.peek_at(1),
+                TokenKind::Ident(s) if s.eq_ignore_ascii_case("share")
+            )
+    }
+
+    fn parse_row_lock_clause(&mut self) -> Result<Option<RowLockClause>> {
+        if !self.is_row_lock_start() {
+            return Ok(None);
+        }
+        self.advance();
+        let mode = if self.consume_kw(Keyword::Update) {
+            RowLockMode::Exclusive
+        } else if matches!(
+            self.peek_kind(),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("share")
+        ) {
+            self.advance();
+            RowLockMode::Shared
+        } else {
+            return Err(ZenonError::InvalidSql(
+                "FOR locking clause requires UPDATE or SHARE".into(),
+            ));
+        };
+        let policy = if matches!(
+            self.peek_kind(),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("nowait")
+        ) {
+            self.advance();
+            RowLockPolicy::NoWait
+        } else if matches!(
+            self.peek_kind(),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("skip")
+        ) {
+            self.advance();
+            if !matches!(
+                self.peek_kind(),
+                TokenKind::Ident(s) if s.eq_ignore_ascii_case("locked")
+            ) {
+                return Err(ZenonError::InvalidSql(
+                    "SKIP must be followed by LOCKED".into(),
+                ));
+            }
+            self.advance();
+            RowLockPolicy::SkipLocked
+        } else {
+            RowLockPolicy::Wait
+        };
+        Ok(Some(RowLockClause { mode, policy }))
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
@@ -454,10 +518,11 @@ impl Parser {
             name.push_str(&sub);
         }
         let alias = if self.consume_kw(Keyword::As)
-            || matches!(
-                self.peek_kind(),
-                TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
-            ) {
+            || (!self.is_row_lock_start()
+                && matches!(
+                    self.peek_kind(),
+                    TokenKind::Ident(_) | TokenKind::QuotedIdent(_)
+                )) {
             Some(self.expect_ident()?)
         } else {
             None

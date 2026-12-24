@@ -1,48 +1,6 @@
-use zenon_core::{NamespaceId, Result, ZenonError};
+use zenon_core::NamespaceId;
+pub use zenon_core::{MAX_PRODUCER_ID_LEN, ProducerId};
 use zenon_identity::UserId;
-
-pub const MAX_PRODUCER_ID_LEN: usize = 32;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ProducerId {
-    len: u8,
-    bytes: [u8; MAX_PRODUCER_ID_LEN],
-    hash: u64,
-}
-
-impl ProducerId {
-    pub fn new(raw: &str) -> Result<Self> {
-        let b = raw.as_bytes();
-        if b.is_empty() || b.len() > MAX_PRODUCER_ID_LEN {
-            return Err(ZenonError::InvalidArg(format!(
-                "producer_id length must be 1..={MAX_PRODUCER_ID_LEN}"
-            )));
-        }
-        let mut bytes = [0u8; MAX_PRODUCER_ID_LEN];
-        bytes[..b.len()].copy_from_slice(b);
-        Ok(Self {
-            len: b.len() as u8,
-            bytes,
-            hash: fnv1a_64(b),
-        })
-    }
-
-    #[inline(always)]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
-    }
-
-    #[inline(always)]
-    pub fn as_str(&self) -> &str {
-        // SAFETY: `ProducerId::new` only initializes `bytes[..len]` from a valid `&str`.
-        unsafe { std::str::from_utf8_unchecked(self.as_bytes()) }
-    }
-
-    #[inline(always)]
-    pub const fn hash_u64(&self) -> u64 {
-        self.hash
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientSessionKey {

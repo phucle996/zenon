@@ -239,7 +239,7 @@ fn pax_preagg_codec() {
             RowVersionMeta {
                 tx_id: TxId(5),
                 undo_ptr: 0,
-                deleted: false,
+                flags: zenon_core::RowMetaFlags::LIVE,
                 intent_tx: TxId(0),
             },
             payload,
@@ -546,7 +546,7 @@ fn seal_all_types_tablet(
             RowVersionMeta {
                 tx_id: TxId(10 + (offset as u64 % 5)),
                 undo_ptr: 0,
-                deleted: false,
+                flags: zenon_core::RowMetaFlags::LIVE,
                 intent_tx: TxId(0),
             },
             payload,
@@ -1263,7 +1263,7 @@ fn pax_uuid_ulid() {
             RowVersionMeta {
                 tx_id: TxId(1),
                 undo_ptr: 0,
-                deleted: false,
+                flags: zenon_core::RowMetaFlags::LIVE,
                 intent_tx: TxId(0),
             },
             payload,

@@ -3,10 +3,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use hashbrown::HashSet;
 use zenon_core::{
-    AutoIdKind, BucketId, ColType, IndexId, NamespaceId, PreAggregates, Result, StorageEnv,
-    TableId, TableSchema, TxId, VECTOR_BATCH_SIZE, Value, ZenonError, decode_tuple,
-    encode_key_into, encode_tuple_into, hash_partition_bucket,
+    AutoIdKind, BucketId, ColType, CoreClock, IndexId, LockOwner, NamespaceId, PreAggregates,
+    Result, RowLockMode, RowLockPolicy, StorageEnv, TableId, TableSchema, TxId, VECTOR_BATCH_SIZE,
+    Value, ZenonError, decode_tuple, encode_key_into, encode_tuple_into, hash_partition_bucket,
 };
+use zenon_lock::{LockAcquireOutcome, LockKey, LockRequest};
 use zenon_planner::{
     BoundExpr, CatalogProvider, CompiledPlan, DdlPlan, OutputCol, PhysicalPlan, Statement,
     TxControlPlan, parse_sql, plan_sql_cached,
@@ -14,12 +15,13 @@ use zenon_planner::{
 use zenon_storage::{PAX_PAGE_ROWS, Tablet};
 use zenon_worker::{
     EvaluatedZonePred, ExecResult, InsertOutcome, PARALLEL_WRITE_MIN_ROWS, PreEncodedPutRow,
-    QueryBackend, TxExecResult, VectorBatch, coerce_value, eval_expr, execute_compiled_plan,
-    execute_plan, parallel_encode_write_shards, partition_indices_by_key,
+    QueryBackend, RowLockStep, TxExecResult, VectorBatch, coerce_value, eval_expr,
+    execute_compiled_plan, execute_plan, parallel_encode_write_shards, partition_indices_by_key,
 };
 
 use super::catalog::NsCatalogView;
 use super::local_read::{is_read_only_plan, looks_like_write_sql};
+use super::lock_ops::sql_mentions_lock_builtin;
 use super::pax_scan::{
     PageSelResult, extract_key_bytes, pax_page_live_sel, pax_page_to_batch_direct,
 };
@@ -49,6 +51,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
             || self.is_select_rollup(ns_id, trimmed)
         {
             return SqlClusterKind::ReadOnly;
+        }
+        if sql_mentions_lock_builtin(trimmed) {
+            return SqlClusterKind::Mutating;
         }
         let view = NsCatalogView {
             ns_id,
@@ -275,6 +280,13 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             }
         }
 
+        if let Some(lock_res) = self.try_exec_lock_sql(ns_id, conn_tx, trimmed, params) {
+            return lock_res.map(|mut outcome| {
+                outcome.full_snapshot_rebuild |= reactivated;
+                outcome
+            });
+        }
+
         if let Some(rollup_res) = self.try_select_rollup(ns_id, trimmed) {
             return Ok(DeferredExecOutcome::clean(rollup_res?, reactivated));
         }
@@ -352,6 +364,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             self.tx_mgr.commit_tx_deferred(tx_id)?;
                             wal_dirty = !dirty_keys.is_empty();
                         }
+                        self.release_tx_locks(tx_id, &dirty_keys);
                     }
                     Ok(DeferredExecOutcome {
                         result: ExecResult {
@@ -365,6 +378,8 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         full_snapshot_rebuild: false,
                         dirty_keys,
                         committed_changes,
+                        blocked_waiter: None,
+                        blocked_autocommit_tx: None,
                     })
                 }
                 TxControlPlan::Rollback => {
@@ -373,6 +388,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         self.tx_dirty_keys.remove(&tx_id);
                         self.tx_row_changes.remove(&tx_id);
                         self.tx_use_partitioned_wal.remove(&tx_id);
+                        self.release_tx_locks(tx_id, &[]);
                         let _ = self.tx_mgr.abort_tx(tx_id);
                     }
                     Ok(DeferredExecOutcome::clean(
@@ -411,6 +427,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     None => (self.tx_mgr.begin_tx(), true),
                 };
                 self.active_tx = Some(tx_id);
+                self.pending_lock_waiter = None;
                 let exec_res = match &compiled.plan {
                     PhysicalPlan::DmlInsert {
                         table_id,
@@ -432,6 +449,27 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     _ => execute_compiled_plan(self, compiled, params),
                 };
                 self.active_tx = None;
+                let blocked_waiter = self.pending_lock_waiter.take();
+
+                if let Some(waiter_id) = blocked_waiter
+                    && exec_res.is_ok()
+                {
+                    return Ok(DeferredExecOutcome {
+                        result: ExecResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: String::new(),
+                            batches_yielded: 0,
+                        },
+                        wal_dirty: false,
+                        full_snapshot_rebuild: false,
+                        dirty_keys: Vec::new(),
+                        committed_changes: Vec::new(),
+                        blocked_waiter: Some(waiter_id),
+                        blocked_autocommit_tx: if auto_commit { Some(tx_id) } else { None },
+                    });
+                }
 
                 if auto_commit {
                     self.tx_dirty_tables.remove(&tx_id);
@@ -462,15 +500,19 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                                     self.tx_mgr.commit_tx_deferred(tx_id)?;
                                     !dirty_keys.is_empty()
                                 };
+                            self.release_tx_locks(tx_id, &dirty_keys);
                             Ok(DeferredExecOutcome {
                                 result: res,
                                 wal_dirty,
                                 full_snapshot_rebuild: false,
                                 dirty_keys,
                                 committed_changes,
+                                blocked_waiter: None,
+                                blocked_autocommit_tx: None,
                             })
                         }
                         Err(e) => {
+                            self.release_tx_locks(tx_id, &[]);
                             let _ = self.tx_mgr.abort_tx(tx_id);
                             Err(e)
                         }
@@ -491,6 +533,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                                 self.tx_dirty_keys.remove(&tx_id);
                                 self.tx_row_changes.remove(&tx_id);
                                 self.tx_use_partitioned_wal.remove(&tx_id);
+                                self.release_tx_locks(tx_id, &[]);
                                 let _ = self.tx_mgr.abort_tx(tx_id);
                                 *conn_tx = None;
                             }
@@ -891,14 +934,14 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
 
                 if !tablet.delta.overlay.is_empty() {
                     for (k, meta, payload) in tablet.delta.overlay.scan_raw() {
-                        if !meta.deleted && tablet.hot.get_raw(k).is_none() {
+                        if meta.is_live() && tablet.hot.get_raw(k).is_none() {
                             hot_rows.push(decode_tuple(schema, payload)?);
                         }
                     }
                 }
                 if !tablet.hot.is_empty() {
                     for (_k, meta, payload) in tablet.hot.scan_raw() {
-                        if !meta.deleted {
+                        if meta.is_live() {
                             hot_rows.push(decode_tuple(schema, payload)?);
                         }
                     }
@@ -1276,6 +1319,53 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             TxControlPlan::Copy(_) => Err(ZenonError::InvalidSql(
                 "COPY is not supported over ZNW1".into(),
             )),
+        }
+    }
+
+    fn acquire_row_lock(
+        &mut self,
+        table_id: TableId,
+        pk_bytes: &[u8],
+        mode: RowLockMode,
+        policy: RowLockPolicy,
+    ) -> Result<RowLockStep> {
+        let tx_id = self
+            .active_tx
+            .ok_or_else(|| ZenonError::InvalidArg("no active tx for acquire_row_lock".into()))?;
+        let outcome = self.lock_mgr.acquire(LockRequest {
+            key: LockKey::row(table_id, pk_bytes),
+            owner: LockOwner::Tx(tx_id),
+            mode,
+            policy,
+            now_ns: CoreClock::coarse_ns(),
+            timeout_ms: self.lock_timeout_ms(),
+            lease_ms: 0,
+            auto_grant_on_wake: false,
+        });
+        match outcome {
+            LockAcquireOutcome::Acquired { row_bits, .. } => {
+                if let Some(bits) = row_bits {
+                    self.apply_row_bit(table_id, pk_bytes, bits);
+                }
+                Ok(RowLockStep::Acquired)
+            }
+            LockAcquireOutcome::Skipped => Ok(RowLockStep::Skipped),
+            LockAcquireOutcome::Conflict => Err(ZenonError::LockNotAvailable(
+                "could not obtain lock on row".into(),
+            )),
+            LockAcquireOutcome::Deadlock => Err(ZenonError::DeadlockDetected(
+                "deadlock detected while acquiring row lock".into(),
+            )),
+            LockAcquireOutcome::Queued {
+                waiter_id,
+                row_bits,
+            } => {
+                if let Some(bits) = row_bits {
+                    self.apply_row_bit(table_id, pk_bytes, bits);
+                }
+                self.pending_lock_waiter = Some(waiter_id);
+                Ok(RowLockStep::Queued(waiter_id.0))
+            }
         }
     }
 }

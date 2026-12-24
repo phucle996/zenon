@@ -51,12 +51,7 @@ impl TableStore {
                             page.encode_row_tuple(&self.schema, r, &mut buf)?;
                             let item = (
                                 page.pk_keys[r].clone(),
-                                RowVersionMeta {
-                                    tx_id: page.row_tx_id(r),
-                                    undo_ptr: 0,
-                                    deleted: false,
-                                    intent_tx: TxId(TX_ID_NONE),
-                                },
+                                RowVersionMeta::live(page.row_tx_id(r)),
                                 buf.clone(),
                             );
                             if item.0.as_slice() < split_key.as_slice() {
@@ -68,7 +63,7 @@ impl TableStore {
                     }
                 }
                 for (k, m, p) in left.delta.overlay.scan_raw() {
-                    if !m.deleted {
+                    if m.is_live() {
                         let item = (k.to_vec(), m, p.to_vec());
                         if k < split_key.as_slice() {
                             left_rows.push(item);

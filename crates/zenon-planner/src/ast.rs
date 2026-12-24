@@ -1,4 +1,4 @@
-use zenon_core::{AutoIdKind, ColType};
+use zenon_core::{AutoIdKind, ColType, RowLockClause};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -345,6 +345,7 @@ pub struct QueryStmt {
     pub order_by: Vec<OrderByItem>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    pub row_lock: Option<RowLockClause>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -29,7 +29,9 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::thread;
 
-    use zenon_core::{CoreId, SelectedSockIoPath, ZenonError, bootstrap_probe};
+    use zenon_core::{
+        CoreId, RowLockMode, RowLockPolicy, SelectedSockIoPath, ZenonError, bootstrap_probe,
+    };
     use zenon_pool::{
         PoolConfig, PoolMode, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager,
     };
@@ -426,11 +428,11 @@ mod tests {
     #[test]
     fn znw1_header_roundtrip_crc_and_ktls_skip() {
         assert_eq!(std::mem::size_of::<NativeFrameHeader>(), ZNW1_HEADER_SIZE);
-        for op_id in 1..=26u8 {
+        for op_id in 1..=30u8 {
             assert!(NativeOp::from_u8(op_id).is_some());
         }
         assert_eq!(NativeOp::from_u8(0), None);
-        assert_eq!(NativeOp::from_u8(27), None);
+        assert_eq!(NativeOp::from_u8(31), None);
 
         let payload = b"SELECT id, amount FROM ledger WHERE id = $1";
         let hdr_crc = NativeFrameHeader {
@@ -680,5 +682,41 @@ mod tests {
         buf.clear();
         ok.encode(&mut buf).unwrap();
         assert_eq!(OkAckPayload::decode(&buf).unwrap(), ok);
+
+        let lock_acq = LockAcquireReq {
+            key: -999_123,
+            mode: RowLockMode::Exclusive,
+            policy: RowLockPolicy::NoWait,
+            timeout_ms: 5_000,
+            lease_ms: 30_000,
+        };
+        buf.clear();
+        lock_acq.encode(&mut buf);
+        assert_eq!(LockAcquireReq::decode(&buf).unwrap(), lock_acq);
+
+        let lock_rel = LockReleaseReq {
+            key: 42,
+            mode: Some(RowLockMode::Shared),
+            release_all: false,
+        };
+        buf.clear();
+        lock_rel.encode(&mut buf);
+        assert_eq!(LockReleaseReq::decode(&buf).unwrap(), lock_rel);
+
+        let lock_cancel = LockCancelReq { waiter_id: 77 };
+        buf.clear();
+        lock_cancel.encode(&mut buf);
+        assert_eq!(LockCancelReq::decode(&buf).unwrap(), lock_cancel);
+
+        let lock_evt = LockEventPayload {
+            status: LockEventStatus::Granted,
+            key: 42,
+            fence_token: 9,
+            waiter_id: 0,
+            lease_ms: 30_000,
+        };
+        buf.clear();
+        lock_evt.encode(&mut buf);
+        assert_eq!(LockEventPayload::decode(&buf).unwrap(), lock_evt);
     }
 }

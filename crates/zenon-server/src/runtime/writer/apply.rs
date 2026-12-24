@@ -7,11 +7,13 @@ use zenon_topology::{EntryPayload, LogEntry};
 use zenon_wal::{TX_FLAG_DURABLE, WalChangeRecord};
 
 use crate::runtime::server::{AdminStats, PoolStatsSnapshot};
+use crate::runtime::stream_hub::StreamHub;
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::exec_rbac_ddl_standalone;
 use crate::topology_runtime::{ClusterRuntime, LocalRaftView, ReplicatedSqlOp};
 use zenon_engine::{PendingRowChange, ZenonEngine};
 
+use super::locks::{LockWaiterTable, ParkedSqlWaiter, StreamLockTarget};
 use super::{
     EngineCmd, LogisticsHandle, PendingProposal, PendingProposalKind, PendingReply, SnapshotSlot,
     WriteReply, WriteReq, WriterServices, WriterTelemetry,
@@ -288,6 +290,8 @@ pub(super) struct StandaloneBatchBufs<'a> {
     pub(super) pending_replies: &'a mut Vec<PendingReply>,
     pub(super) dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
     pub(super) wal_changes: &'a mut Vec<WalChangeRecord>,
+    pub(super) lock_waiters: &'a mut LockWaiterTable,
+    pub(super) stream_hub: &'a StreamHub,
 }
 
 fn push_committed_changes(
@@ -324,6 +328,8 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
         pending_replies,
         dirty_keys: batch_dirty_keys,
         wal_changes,
+        lock_waiters,
+        stream_hub,
     } = bufs;
     pending_replies.clear();
     batch_dirty_keys.clear();
@@ -335,6 +341,81 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
         match req {
             WriteReq::AbortTx { tx_id } => {
                 engine.abort_tx(tx_id);
+            }
+            WriteReq::ProducerConnect { ns_id, producer } => {
+                engine.on_producer_connect(ns_id, producer);
+            }
+            WriteReq::ConnClosed {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                now_ns,
+            } => {
+                lock_waiters.on_conn_closed(engine, worker_id, handle, ns_id, producer, now_ns);
+            }
+            WriteReq::LockAcquire {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                lock_waiters.handle_lock_acquire(
+                    engine,
+                    stream_hub,
+                    StreamLockTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
+                );
+            }
+            WriteReq::LockRelease {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                lock_waiters.handle_lock_release(
+                    engine,
+                    stream_hub,
+                    StreamLockTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
+                );
+            }
+            WriteReq::LockCancel {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                waiter_id,
+            } => {
+                lock_waiters.handle_lock_cancel(
+                    engine,
+                    stream_hub,
+                    StreamLockTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    waiter_id,
+                );
             }
             WriteReq::RbacDdl {
                 worker_id,
@@ -403,50 +484,73 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                 sql,
                 params,
                 meta,
-            } => match engine.execute_sql_statement_deferred(ns_id, &mut conn_tx, &sql, &params) {
-                Ok(outcome) => {
-                    let durability = if outcome.wal_dirty {
-                        0
-                    } else {
-                        TX_FLAG_DURABLE
-                    };
-                    wal_dirty |= outcome.wal_dirty;
-                    full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                    if !outcome.committed_changes.is_empty() {
-                        push_committed_changes(
-                            outcome.committed_changes,
-                            producer.as_bytes(),
-                            wal_changes,
-                        );
+            } => {
+                engine.set_active_producer(Some((ns_id, producer)));
+                let exec_res =
+                    engine.execute_sql_statement_deferred(ns_id, &mut conn_tx, &sql, &params);
+                engine.set_active_producer(None);
+                match exec_res {
+                    Ok(outcome) => {
+                        if let Some(waiter_id) = outcome.blocked_waiter {
+                            lock_waiters.sql_waiters.insert(
+                                waiter_id,
+                                ParkedSqlWaiter {
+                                    worker_id,
+                                    handle,
+                                    ns_id,
+                                    conn_tx,
+                                    autocommit_tx: outcome.blocked_autocommit_tx,
+                                    producer,
+                                    sql,
+                                    params,
+                                    meta,
+                                },
+                            );
+                            continue;
+                        }
+                        let durability = if outcome.wal_dirty {
+                            0
+                        } else {
+                            TX_FLAG_DURABLE
+                        };
+                        wal_dirty |= outcome.wal_dirty;
+                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                        if !outcome.committed_changes.is_empty() {
+                            push_committed_changes(
+                                outcome.committed_changes,
+                                producer.as_bytes(),
+                                wal_changes,
+                            );
+                        }
+                        batch_dirty_keys.extend(outcome.dirty_keys);
+                        pending_replies.push(PendingReply {
+                            worker_id,
+                            durability,
+                            reply: WriteReply {
+                                handle,
+                                meta,
+                                conn_tx,
+                                tx_still_pending: false,
+                                result: Ok(outcome.result),
+                            },
+                        });
                     }
-                    batch_dirty_keys.extend(outcome.dirty_keys);
-                    pending_replies.push(PendingReply {
-                        worker_id,
-                        durability,
-                        reply: WriteReply {
-                            handle,
-                            meta,
-                            conn_tx,
-                            tx_still_pending: false,
-                            result: Ok(outcome.result),
-                        },
-                    });
+                    Err(e) => {
+                        let tx_still_pending = conn_tx.is_some_and(|t| engine.is_tx_pending(t));
+                        pending_replies.push(PendingReply {
+                            worker_id,
+                            durability: TX_FLAG_DURABLE,
+                            reply: WriteReply {
+                                handle,
+                                meta,
+                                conn_tx,
+                                tx_still_pending,
+                                result: Err(e),
+                            },
+                        });
+                    }
                 }
-                Err(e) => {
-                    let tx_still_pending = conn_tx.is_some_and(|t| engine.is_tx_pending(t));
-                    pending_replies.push(PendingReply {
-                        worker_id,
-                        durability: TX_FLAG_DURABLE,
-                        reply: WriteReply {
-                            handle,
-                            meta,
-                            conn_tx,
-                            tx_still_pending,
-                            result: Err(e),
-                        },
-                    });
-                }
-            },
+            }
         }
     }
 

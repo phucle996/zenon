@@ -1,8 +1,13 @@
-use zenon_core::{AutoIdKind, Result, TableId, VECTOR_BATCH_SIZE, Value, ZenonError};
+use zenon_core::{
+    AutoIdKind, Result, RowLockMode, RowLockPolicy, TableId, VECTOR_BATCH_SIZE, Value, ZenonError,
+    encode_key_into,
+};
 use zenon_planner::{BoundExpr, BoundOnConflict, OutputCol};
 
 use super::scan::{BatchCursor, apply_vectorized_filter};
-use super::{ExecResult, InsertOutcome, QueryBackend, coerce_value, eval_expr, eval_projection};
+use super::{
+    ExecResult, InsertOutcome, QueryBackend, RowLockStep, coerce_value, eval_expr, eval_projection,
+};
 
 pub(super) struct InsertArgs<'a> {
     pub(super) table_id: TableId,
@@ -161,6 +166,29 @@ pub(super) fn exec_update<B: QueryBackend>(
         }
     }
 
+    let mut pk_buf = Vec::with_capacity(64);
+    for (old_pk, _) in &targets {
+        pk_buf.clear();
+        encode_key_into(old_pk, &mut pk_buf);
+        if matches!(
+            backend.acquire_row_lock(
+                table_id,
+                &pk_buf,
+                RowLockMode::Exclusive,
+                RowLockPolicy::Wait,
+            )?,
+            RowLockStep::Queued(_)
+        ) {
+            return Ok(ExecResult {
+                columns: output_cols.to_vec(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                command_tag: String::new(),
+                batches_yielded,
+            });
+        }
+    }
+
     let mut affected = 0u64;
     let mut ret_rows = Vec::new();
     for (old_pk, old_row) in targets {
@@ -230,6 +258,29 @@ pub(super) fn exec_delete<B: QueryBackend>(
             }
             batches_yielded += 1;
             backend.cooperative_yield();
+        }
+    }
+
+    let mut pk_buf = Vec::with_capacity(64);
+    for (pk, _) in &targets {
+        pk_buf.clear();
+        encode_key_into(pk, &mut pk_buf);
+        if matches!(
+            backend.acquire_row_lock(
+                table_id,
+                &pk_buf,
+                RowLockMode::Exclusive,
+                RowLockPolicy::Wait,
+            )?,
+            RowLockStep::Queued(_)
+        ) {
+            return Ok(ExecResult {
+                columns: output_cols.to_vec(),
+                rows: Vec::new(),
+                rows_affected: 0,
+                command_tag: String::new(),
+                batches_yielded,
+            });
         }
     }
 

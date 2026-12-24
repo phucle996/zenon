@@ -456,7 +456,9 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                 collect_expr_params(e, out);
             }
         }
-        PhysicalPlan::Distinct { input } | PhysicalPlan::Limit { input, .. } => {
+        PhysicalPlan::Distinct { input }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::RowLock { input, .. } => {
             collect_plan_params(input, out);
         }
         PhysicalPlan::Sort { input, keys } => {

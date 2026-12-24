@@ -49,7 +49,8 @@ pub(super) fn collect_referenced_tables(plan: &PhysicalPlan, out: &mut Vec<Table
         | PhysicalPlan::Project { input, .. }
         | PhysicalPlan::Distinct { input }
         | PhysicalPlan::Sort { input, .. }
-        | PhysicalPlan::Limit { input, .. } => collect_referenced_tables(input, out),
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::RowLock { input, .. } => collect_referenced_tables(input, out),
         PhysicalPlan::HashJoin { left, right, .. }
         | PhysicalPlan::CoLocatedJoin { left, right, .. } => {
             collect_referenced_tables(left, out);

@@ -37,6 +37,10 @@ pub enum NativeOp {
     NotifySend = 24,
     NotifyPush = 25,
     ListenClose = 26,
+    LockAcquire = 27,
+    LockRelease = 28,
+    LockEvent = 29,
+    LockCancel = 30,
 }
 
 impl NativeOp {
@@ -69,6 +73,10 @@ impl NativeOp {
             24 => Some(Self::NotifySend),
             25 => Some(Self::NotifyPush),
             26 => Some(Self::ListenClose),
+            27 => Some(Self::LockAcquire),
+            28 => Some(Self::LockRelease),
+            29 => Some(Self::LockEvent),
+            30 => Some(Self::LockCancel),
             _ => None,
         }
     }

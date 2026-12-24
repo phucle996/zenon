@@ -6,6 +6,7 @@ use zenon_observability::{LogLevel, LogProducer, ObservabilityRuntime};
 use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached_arc};
 use zenon_worker::{ExecResult, execute_compiled_plan};
 
+use super::lock_ops::{sql_mentions_lock_builtin, sql_sets_lock_timeout};
 use super::pax_agg::try_exec_pax_hash_aggregate;
 use super::pax_scan::try_select_rollup_snapshot;
 use super::read_snapshot::{NsSnapshotView, ReadSnapshot, SnapshotBackend};
@@ -63,6 +64,10 @@ pub fn try_execute_local(
     if let Some(probe_res) = try_probe_query_common(trimmed, None, snap.last_tx_id) {
         metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
         return LocalTryResult::Handled(Ok(probe_res));
+    }
+
+    if sql_mentions_lock_builtin(trimmed) || sql_sets_lock_timeout(trimmed) {
+        return LocalTryResult::NeedsWriter;
     }
 
     if !ns_id.is_system() && !snap.active_namespaces.contains(&ns_id.0) {
@@ -311,6 +316,7 @@ pub(super) fn is_read_only_plan(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::DmlInsert { .. }
         | PhysicalPlan::DmlUpdate { .. }
         | PhysicalPlan::DmlDelete { .. }
+        | PhysicalPlan::RowLock { .. }
         | PhysicalPlan::WriteCtePipeline(_)
         | PhysicalPlan::Ddl(_)
         | PhysicalPlan::TxControl(_) => false,

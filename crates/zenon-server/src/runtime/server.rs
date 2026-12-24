@@ -397,6 +397,7 @@ impl ZenonServer {
         let wr_backup_profiles = Arc::clone(&backup_profiles);
         let wr_backup_redacted = Arc::clone(&backup_profiles_redacted);
         let wr_wal_broker = Arc::clone(&wal_broker);
+        let wr_stream_hub = Arc::clone(&stream_hub);
 
         let writer_handle =
             thread::Builder::new()
@@ -427,6 +428,7 @@ impl ZenonServer {
                         backup_profiles: wr_backup_profiles,
                         backup_profiles_redacted: wr_backup_redacted,
                         wal_broker: wr_wal_broker,
+                        stream_hub: wr_stream_hub,
                         ready_tx,
                     });
                 })?;

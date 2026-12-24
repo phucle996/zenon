@@ -706,7 +706,7 @@ fn joint_consensus_snap() {
             meta: RowVersionMeta {
                 tx_id: TxId(1),
                 undo_ptr: 0,
-                deleted: false,
+                flags: zenon_core::RowMetaFlags::LIVE,
                 intent_tx: TxId(0),
             },
             payload: &row,

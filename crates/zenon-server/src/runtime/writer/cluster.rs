@@ -8,6 +8,7 @@ use zenon_planner::AlterNamespaceAction;
 use zenon_pool::ZenonPoolManager;
 
 use crate::runtime::server::EventFd;
+use crate::runtime::stream_hub::StreamHub;
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::{identity_op_affected_tenant, prepare_rbac_ddl_op, rbac_ok_result};
 use crate::topology_runtime::{
@@ -15,6 +16,7 @@ use crate::topology_runtime::{
 };
 use zenon_engine::{SqlClusterKind, ZenonEngine};
 
+use super::locks::{LockWaiterTable, StreamLockTarget};
 use super::{
     PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, SnapshotSlot,
     WorkerReplyBus, WriteReply, WriteReq, WriterServices, flush_worker_signals,
@@ -141,6 +143,8 @@ pub(super) struct ClusterBatchState<'a> {
     pub(super) pending_reads: &'a mut Vec<PendingRead>,
     pub(super) snap: &'a mut SnapshotSlot<'a>,
     pub(super) reply_bus: &'a mut WorkerReplyBus<'a>,
+    pub(super) lock_waiters: &'a mut LockWaiterTable,
+    pub(super) stream_hub: &'a StreamHub,
 }
 
 pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
@@ -166,12 +170,89 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
     let out_rings = state.reply_bus.out_rings;
     let out_efds = state.reply_bus.out_efds;
     let notify_workers = &mut *state.reply_bus.notify_workers;
+    let lock_waiters = &mut *state.lock_waiters;
+    let stream_hub = state.stream_hub;
     let now_ns = CoreClock::now_ns();
     for req in batch.drain(..) {
         match req {
             WriteReq::AbortTx { tx_id } => {
                 tx_buffered_stmts.remove(&tx_id);
                 engine.abort_tx(tx_id);
+            }
+            WriteReq::ProducerConnect { ns_id, producer } => {
+                engine.on_producer_connect(ns_id, producer);
+            }
+            WriteReq::ConnClosed {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                now_ns,
+            } => {
+                lock_waiters.on_conn_closed(engine, worker_id, handle, ns_id, producer, now_ns);
+            }
+            WriteReq::LockAcquire {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                lock_waiters.handle_lock_acquire(
+                    engine,
+                    stream_hub,
+                    StreamLockTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
+                );
+            }
+            WriteReq::LockRelease {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                lock_waiters.handle_lock_release(
+                    engine,
+                    stream_hub,
+                    StreamLockTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
+                );
+            }
+            WriteReq::LockCancel {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                waiter_id,
+            } => {
+                lock_waiters.handle_lock_cancel(
+                    engine,
+                    stream_hub,
+                    StreamLockTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    waiter_id,
+                );
             }
             WriteReq::RbacDdl {
                 worker_id,

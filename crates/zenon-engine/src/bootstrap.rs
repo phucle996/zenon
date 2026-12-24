@@ -9,6 +9,7 @@ use zenon_core::{
     AutoIdKind, CoreClock, IndexDef, MAX_BATCH_WORKERS, NamespaceId, Result, StorageEnv, TableId,
     TableSchema, Value, ZenonError, crc32c, decode_tuple,
 };
+use zenon_lock::LockManager;
 use zenon_planner::PlanCache;
 use zenon_storage::{NamespaceLifecycleManager, PaxDiskStore, SYSTEM_NS_ID, namespace_dir};
 use zenon_wal::{PartitionedWalCluster, WalConfig};
@@ -315,6 +316,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
             bigserial_counters: HashMap::new(),
             plan_cache: PlanCache::new(DEFAULT_PLAN_CACHE_CAP),
             active_tx: None,
+            active_producer: None,
+            lock_mgr: LockManager::new(),
+            pending_lock_waiter: None,
+            pending_lock_wakeups: Vec::new(),
             tx_dirty_tables: HashMap::new(),
             tx_dirty_keys: HashMap::new(),
             tx_row_changes: HashMap::new(),
@@ -379,7 +384,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             }
             if !tablet.delta.overlay.is_empty() {
                 for (_k, meta, payload) in tablet.delta.overlay.scan_raw() {
-                    if !meta.deleted
+                    if meta.is_live()
                         && let Ok(row) = decode_tuple(&store.schema, payload)
                     {
                         for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
@@ -394,7 +399,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             }
             if !tablet.hot.is_empty() {
                 for (_k, meta, payload) in tablet.hot.scan_raw() {
-                    if !meta.deleted
+                    if meta.is_live()
                         && let Ok(row) = decode_tuple(&store.schema, payload)
                     {
                         for (slot, &col_idx) in bigserial_cols.iter().enumerate() {

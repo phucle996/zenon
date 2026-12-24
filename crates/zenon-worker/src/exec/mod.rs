@@ -7,7 +7,10 @@ mod wcte;
 
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 
-use zenon_core::{BucketId, CoreClock, IndexId, PreAggregates, Result, TableId, Value, ZenonError};
+use zenon_core::{
+    BucketId, CoreClock, IndexId, PreAggregates, Result, RowLockMode, RowLockPolicy, TableId,
+    Value, ZenonError, encode_key_into,
+};
 use zenon_observability::{AnalyzeMode, PmuSession};
 use zenon_planner::{
     CatalogProvider, CompiledPlan, CompiledProgram, DdlPlan, OutputCol, PhysicalPlan,
@@ -29,6 +32,13 @@ pub enum InsertOutcome {
         existing_pk: Vec<Value>,
         existing_row: Vec<Value>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLockStep {
+    Acquired,
+    Skipped,
+    Queued(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +144,16 @@ pub trait QueryBackend: CatalogProvider {
     fn exec_ddl(&mut self, ddl: &DdlPlan) -> Result<String>;
 
     fn exec_tx(&mut self, tx: &TxControlPlan) -> Result<TxExecResult>;
+
+    fn acquire_row_lock(
+        &mut self,
+        _table_id: TableId,
+        _pk_bytes: &[u8],
+        _mode: RowLockMode,
+        _policy: RowLockPolicy,
+    ) -> Result<RowLockStep> {
+        Ok(RowLockStep::Acquired)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,6 +342,61 @@ pub fn execute_plan<B: QueryBackend>(
         ),
         PhysicalPlan::WriteCtePipeline(pipeline) => {
             wcte::exec_write_cte_pipeline(backend, pipeline, params)
+        }
+        PhysicalPlan::RowLock {
+            input,
+            table_id,
+            lock,
+            pk_offset,
+            pk_len,
+            limit,
+            offset,
+            output_cols,
+        } => {
+            let mut ctx = ExecCtx {
+                ctes: Vec::new(),
+                batches_yielded: 0,
+            };
+            let candidates = exec_read_plan(&*backend, input, params, &mut ctx)?;
+            let mut pk_buf = Vec::with_capacity(64);
+            let mut skipped_offset = 0usize;
+            let cap = limit.unwrap_or(candidates.len()).min(candidates.len());
+            let mut locked_rows = Vec::with_capacity(cap);
+            for mut row in candidates {
+                if limit.is_some_and(|lim| locked_rows.len() >= lim) {
+                    break;
+                }
+                pk_buf.clear();
+                encode_key_into(&row[*pk_offset..*pk_offset + *pk_len], &mut pk_buf);
+                match backend.acquire_row_lock(*table_id, &pk_buf, lock.mode, lock.policy)? {
+                    RowLockStep::Acquired => {
+                        if skipped_offset < *offset {
+                            skipped_offset += 1;
+                            continue;
+                        }
+                        row.truncate(*pk_offset);
+                        locked_rows.push(row);
+                    }
+                    RowLockStep::Skipped => continue,
+                    RowLockStep::Queued(_) => {
+                        return Ok(ExecResult {
+                            columns: output_cols.clone(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: String::new(),
+                            batches_yielded: ctx.batches_yielded,
+                        });
+                    }
+                }
+            }
+            let count = locked_rows.len() as u64;
+            Ok(ExecResult {
+                columns: output_cols.clone(),
+                rows: locked_rows,
+                rows_affected: count,
+                command_tag: format!("SELECT {count}"),
+                batches_yielded: ctx.batches_yielded,
+            })
         }
         _ => {
             let mut ctx = ExecCtx {

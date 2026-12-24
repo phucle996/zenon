@@ -1,6 +1,7 @@
 pub mod auto_id;
 pub mod error;
 pub mod ids;
+pub mod lock;
 pub mod schema;
 pub mod vocab;
 
@@ -11,6 +12,11 @@ pub use auto_id::{
 };
 pub use error::{Result, ZenonError};
 pub use ids::*;
+pub use lock::{
+    FenceToken, LockOwner, MAX_PRODUCER_ID_LEN, ProducerId, ROW_FLAG_HAS_WAITERS, ROW_FLAG_LIVE,
+    ROW_FLAG_LOCK_EX, ROW_FLAG_LOCK_MASK, ROW_FLAG_LOCK_SH, RowLockClause, RowLockMode,
+    RowLockPolicy, RowMetaFlags,
+};
 pub use schema::{
     ColDef, ColType, IndexDef, IndexKind, PartitionSpec, TableSchema, TupleLayout, Value,
     decode_tuple, encode_key_into, encode_tuple_into, hash_partition_bucket,

@@ -1,0 +1,9 @@
+[package]
+name = "zenon-lock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+hashbrown = { workspace = true }

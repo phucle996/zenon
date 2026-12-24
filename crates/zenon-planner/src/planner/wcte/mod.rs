@@ -65,6 +65,7 @@ fn collect_plan_read_perms(plan: &PhysicalPlan, perms: &mut Vec<(TableId, PermMa
         | PhysicalPlan::Distinct { input }
         | PhysicalPlan::Sort { input, .. }
         | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::RowLock { input, .. }
         | PhysicalPlan::Explain { inner: input, .. } => {
             collect_plan_read_perms(input, perms);
         }
@@ -218,6 +219,7 @@ pub(super) fn plan_write_cte_pipeline<C: CatalogProvider>(
         order_by: q.order_by.clone(),
         limit: q.limit,
         offset: q.offset,
+        row_lock: q.row_lock,
     };
     let final_plan =
         plan_query_with_ctes(catalog, &final_query_stmt, &visible_plans, &visible_meta)?;

@@ -2,7 +2,7 @@ mod arena;
 mod node;
 mod simd;
 
-use zenon_core::{Result, TX_ID_NONE, TxId, ZenonError};
+use zenon_core::{Result, RowMetaFlags, TX_ID_NONE, TxId, ZenonError};
 
 use crate::page::PAGE_PAYLOAD_MAX;
 use crate::undo::{RowVersionMeta, Snapshot, UNDO_PTR_NONE, UndoLog, UndoRecord};
@@ -163,12 +163,27 @@ impl HotBTree {
         if (leaf.intent_mask & bit) == 0
             && snap.is_visible(TxId(leaf.tx_ids[slot]), &committed_check)
         {
-            if (leaf.deleted_mask & bit) != 0 {
+            if (leaf.live_mask & bit) == 0 {
                 return VisibleLookup::Deleted;
             }
             return VisibleLookup::Value(self.arena.get(leaf.vals[slot]));
         }
         resolve_undo_visible(leaf.undo_ptrs[slot], snap, undo, &committed_check)
+    }
+
+    #[inline]
+    pub fn set_row_lock_bits(
+        &mut self,
+        key: &[u8],
+        locked_ex: bool,
+        locked_sh: bool,
+        has_waiters: bool,
+    ) -> bool {
+        let Some((leaf_idx, slot)) = self.find_slot(key) else {
+            return false;
+        };
+        self.leaves[leaf_idx as usize].set_lock_bits(slot, locked_ex, locked_sh, has_waiters);
+        true
     }
 
     pub fn put_version(
@@ -178,12 +193,7 @@ impl HotBTree {
         tx_id: TxId,
         undo: &mut UndoLog,
     ) -> Result<()> {
-        let meta = RowVersionMeta {
-            tx_id,
-            undo_ptr: UNDO_PTR_NONE,
-            deleted: false,
-            intent_tx: TxId(TX_ID_NONE),
-        };
+        let meta = RowVersionMeta::live(tx_id);
         if self.root == NODE_NONE {
             self.insert_root_entry(key, meta, payload)?;
             self.approx_bytes += key.len() + payload.len() + ENTRY_OVERHEAD_BYTES;
@@ -215,9 +225,15 @@ impl HotBTree {
                     UndoRecord {
                         prev_tx_id: existing.tx_id,
                         prev_undo_ptr: existing.undo_ptr,
-                        prev_deleted: existing.deleted,
+                        prev_deleted: existing.is_deleted(),
                         prev_payload: old_payload,
                     },
+                );
+                let mut flags = RowMetaFlags::LIVE;
+                flags.set_lock_bits(
+                    existing.flags.is_locked_ex(),
+                    existing.flags.is_locked_sh(),
+                    existing.flags.has_waiters(),
                 );
                 let leaf = &mut self.leaves[leaf_idx as usize];
                 leaf.vals[slot] = new_span;
@@ -226,7 +242,7 @@ impl HotBTree {
                     RowVersionMeta {
                         tx_id,
                         undo_ptr,
-                        deleted: false,
+                        flags,
                         intent_tx: TxId(TX_ID_NONE),
                     },
                 );
@@ -253,7 +269,7 @@ impl HotBTree {
                 meta.intent_tx.0
             )));
         }
-        if meta.deleted && !meta.has_intent() {
+        if meta.is_deleted() && !meta.has_intent() {
             return Ok(false);
         }
         let old_span = self.leaves[leaf_idx as usize].vals[slot];
@@ -265,9 +281,15 @@ impl HotBTree {
             UndoRecord {
                 prev_tx_id: meta.tx_id,
                 prev_undo_ptr: meta.undo_ptr,
-                prev_deleted: meta.deleted,
+                prev_deleted: meta.is_deleted(),
                 prev_payload: old_payload,
             },
+        );
+        let mut flags = RowMetaFlags::DEAD;
+        flags.set_lock_bits(
+            meta.flags.is_locked_ex(),
+            meta.flags.is_locked_sh(),
+            meta.flags.has_waiters(),
         );
         let leaf = &mut self.leaves[leaf_idx as usize];
         leaf.vals[slot] = ByteSpan::EMPTY;
@@ -276,7 +298,7 @@ impl HotBTree {
             RowVersionMeta {
                 tx_id,
                 undo_ptr,
-                deleted: true,
+                flags,
                 intent_tx: TxId(TX_ID_NONE),
             },
         );
@@ -289,7 +311,7 @@ impl HotBTree {
         let meta = RowVersionMeta {
             tx_id,
             undo_ptr: UNDO_PTR_NONE,
-            deleted: true,
+            flags: RowMetaFlags::DEAD,
             intent_tx: TxId(TX_ID_NONE),
         };
         if self.root == NODE_NONE {
@@ -342,12 +364,12 @@ impl HotBTree {
                 "intent tx_id must be non-zero".into(),
             ));
         }
-        let deleted = payload.is_none();
+        let flags = RowMetaFlags::from_live(payload.is_some());
         let new_bytes = payload.unwrap_or(&[]);
         let new_meta = RowVersionMeta {
             tx_id,
             undo_ptr: UNDO_PTR_NONE,
-            deleted,
+            flags,
             intent_tx: tx_id,
         };
         if self.root == NODE_NONE {
@@ -383,11 +405,17 @@ impl HotBTree {
                         UndoRecord {
                             prev_tx_id: meta.tx_id,
                             prev_undo_ptr: meta.undo_ptr,
-                            prev_deleted: meta.deleted,
+                            prev_deleted: meta.is_deleted(),
                             prev_payload: old_payload,
                         },
                     )
                 };
+                let mut updated_flags = flags;
+                updated_flags.set_lock_bits(
+                    meta.flags.is_locked_ex(),
+                    meta.flags.is_locked_sh(),
+                    meta.flags.has_waiters(),
+                );
                 let new_span = self.arena.replace_unique(old_span, new_bytes)?;
                 let leaf = &mut self.leaves[leaf_idx as usize];
                 leaf.vals[slot] = new_span;
@@ -396,7 +424,7 @@ impl HotBTree {
                     RowVersionMeta {
                         tx_id,
                         undo_ptr,
-                        deleted,
+                        flags: updated_flags,
                         intent_tx: tx_id,
                     },
                 );
@@ -471,7 +499,7 @@ impl HotBTree {
             RowVersionMeta {
                 tx_id: prev.prev_tx_id,
                 undo_ptr: prev.prev_undo_ptr,
-                deleted: prev.prev_deleted,
+                flags: RowMetaFlags::from_deleted(prev.prev_deleted),
                 intent_tx: TxId(TX_ID_NONE),
             },
         );
@@ -902,7 +930,7 @@ impl HotBTree {
         let mut tmp_tx_ids = [0u64; NODE_CAP + 1];
         let mut tmp_undo_ptrs = [0u64; NODE_CAP + 1];
         let mut tmp_intent_txs = [TX_ID_NONE; NODE_CAP + 1];
-        let (old_next, tmp_deleted, tmp_intent) = {
+        let (old_next, tmp_live, tmp_lock_ex, tmp_lock_sh, tmp_waiter, tmp_intent) = {
             let leaf = &self.leaves[leaf_idx as usize];
             tmp_keys[..pos].copy_from_slice(&leaf.keys[..pos]);
             tmp_vals[..pos].copy_from_slice(&leaf.vals[..pos]);
@@ -921,13 +949,19 @@ impl HotBTree {
             tmp_intent_txs[pos + 1..NODE_CAP + 1].copy_from_slice(&leaf.intent_txs[pos..NODE_CAP]);
 
             let low_mask = (1u32 << pos) - 1;
-            let del = ((leaf.deleted_mask as u32) & low_mask)
-                | ((meta.deleted as u32) << pos)
-                | (((leaf.deleted_mask as u32) & !low_mask) << 1);
-            let int = ((leaf.intent_mask as u32) & low_mask)
-                | ((meta.has_intent() as u32) << pos)
-                | (((leaf.intent_mask as u32) & !low_mask) << 1);
-            (leaf.next, del, int)
+            let insert_bit = |mask: u16, val: bool| -> u32 {
+                ((mask as u32) & low_mask)
+                    | ((val as u32) << pos)
+                    | (((mask as u32) & !low_mask) << 1)
+            };
+            (
+                leaf.next,
+                insert_bit(leaf.live_mask, meta.flags.is_live()),
+                insert_bit(leaf.lock_ex_mask, meta.flags.is_locked_ex()),
+                insert_bit(leaf.lock_sh_mask, meta.flags.is_locked_sh()),
+                insert_bit(leaf.waiter_mask, meta.flags.has_waiters()),
+                insert_bit(leaf.intent_mask, meta.has_intent()),
+            )
         };
 
         let mid = if old_next == NODE_NONE && pos == NODE_CAP {
@@ -945,7 +979,10 @@ impl HotBTree {
         right.tx_ids[..right_len].copy_from_slice(&tmp_tx_ids[mid..NODE_CAP + 1]);
         right.undo_ptrs[..right_len].copy_from_slice(&tmp_undo_ptrs[mid..NODE_CAP + 1]);
         right.intent_txs[..right_len].copy_from_slice(&tmp_intent_txs[mid..NODE_CAP + 1]);
-        right.deleted_mask = (tmp_deleted >> mid) as u16;
+        right.live_mask = (tmp_live >> mid) as u16;
+        right.lock_ex_mask = (tmp_lock_ex >> mid) as u16;
+        right.lock_sh_mask = (tmp_lock_sh >> mid) as u16;
+        right.waiter_mask = (tmp_waiter >> mid) as u16;
         right.intent_mask = (tmp_intent >> mid) as u16;
         right.len = right_len as u16;
         right.prev = leaf_idx;
@@ -966,7 +1003,10 @@ impl HotBTree {
             left.undo_ptrs[mid..NODE_CAP].fill(0);
             left.intent_txs[mid..NODE_CAP].fill(TX_ID_NONE);
             let left_mask = (1u32 << mid) - 1;
-            left.deleted_mask = (tmp_deleted & left_mask) as u16;
+            left.live_mask = (tmp_live & left_mask) as u16;
+            left.lock_ex_mask = (tmp_lock_ex & left_mask) as u16;
+            left.lock_sh_mask = (tmp_lock_sh & left_mask) as u16;
+            left.waiter_mask = (tmp_waiter & left_mask) as u16;
             left.intent_mask = (tmp_intent & left_mask) as u16;
             left.len = mid as u16;
             left.next = right_idx;
@@ -1196,7 +1236,7 @@ where
     F: Fn(TxId) -> bool,
 {
     if !meta.has_intent() && snap.is_visible(meta.tx_id, committed_check) {
-        if meta.deleted {
+        if meta.is_deleted() {
             return VisibleLookup::Deleted;
         }
         return VisibleLookup::Value(payload);

@@ -303,6 +303,11 @@ fn bind_query_body<C: CatalogProvider>(
     visible_meta: &[CteScopeMeta],
 ) -> Result<PhysicalPlan> {
     let Some(from_ref) = &q.from else {
+        if q.row_lock.is_some() {
+            return Err(ZenonError::InvalidSql(
+                "FOR UPDATE/SHARE requires a FROM table".into(),
+            ));
+        }
         let scope = Scope::default();
         let expanded = expand_select_items(&q.projection, &scope)?;
         let mut row = Vec::with_capacity(expanded.len());
@@ -361,7 +366,9 @@ fn bind_query_body<C: CatalogProvider>(
             .table_by_name(&from_ref.name)
             .ok_or_else(|| ZenonError::NotFound(format!("table '{}' not found", from_ref.name)))?;
         let sc = Scope::from_table(schema, from_ref.alias.as_deref());
-        if let Some(shortcut) = try_pre_aggregate_shortcut(schema, &sc, q)? {
+        if q.row_lock.is_none()
+            && let Some(shortcut) = try_pre_aggregate_shortcut(schema, &sc, q)?
+        {
             let mut p = shortcut;
             if q.limit.is_some() || q.offset.is_some() {
                 p = PhysicalPlan::Limit {
@@ -571,6 +578,29 @@ fn bind_query_body<C: CatalogProvider>(
             });
             proj_exprs.push(b);
         }
+        if q.row_lock.is_some() {
+            let Some(schema) = left_base_schema else {
+                return Err(ZenonError::InvalidSql(
+                    "FOR UPDATE/SHARE is only supported on a single base table".into(),
+                ));
+            };
+            if q.distinct {
+                return Err(ZenonError::InvalidSql(
+                    "FOR UPDATE/SHARE is not allowed with DISTINCT".into(),
+                ));
+            }
+            for &pk_col in &schema.layout.pk_cols {
+                let col_def = &schema.cols[pk_col as usize];
+                proj_exprs.push(BoundExpr::Col {
+                    idx: pk_col,
+                    col_type: col_def.col_type,
+                });
+                out_cols.push(OutputCol {
+                    name: col_def.name.clone(),
+                    col_type: col_def.col_type,
+                });
+            }
+        }
         let can_fold_into_leaf = q.order_by.is_empty();
         if can_fold_into_leaf {
             match base_plan {
@@ -691,7 +721,32 @@ fn bind_query_body<C: CatalogProvider>(
         }
     }
 
-    if q.limit.is_some() || q.offset.is_some() {
+    if let Some(lock) = q.row_lock {
+        if is_agg || !q.group_by.is_empty() {
+            return Err(ZenonError::InvalidSql(
+                "FOR UPDATE/SHARE is not allowed with GROUP BY or aggregates".into(),
+            ));
+        }
+        let Some(schema) = left_base_schema else {
+            return Err(ZenonError::InvalidSql(
+                "FOR UPDATE/SHARE is only supported on a single base table".into(),
+            ));
+        };
+        let pk_len = schema.layout.pk_cols.len();
+        let full_cols = plan.output_cols();
+        let pk_offset = full_cols.len().saturating_sub(pk_len);
+        let visible_cols = full_cols[..pk_offset].to_vec();
+        plan = PhysicalPlan::RowLock {
+            input: Box::new(plan),
+            table_id: schema.id,
+            lock,
+            pk_offset,
+            pk_len,
+            limit: q.limit,
+            offset: q.offset.unwrap_or(0),
+            output_cols: visible_cols,
+        };
+    } else if q.limit.is_some() || q.offset.is_some() {
         plan = PhysicalPlan::Limit {
             input: Box::new(plan),
             limit: q.limit,

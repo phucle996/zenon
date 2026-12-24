@@ -136,7 +136,7 @@ fn seal_current_table_store(
                 RowVersionMeta {
                     tx_id: read_ts,
                     undo_ptr: 0,
-                    deleted: false,
+                    flags: zenon_core::RowMetaFlags::LIVE,
                     intent_tx: TxId(0),
                 },
                 payload,

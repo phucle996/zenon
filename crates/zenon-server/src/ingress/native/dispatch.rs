@@ -613,6 +613,13 @@ fn check_native_stmt_perm(
     if !ctx.cfg.auth.is_identity() {
         return true;
     }
+    if let Statement::Query(q) = stmt
+        && q.from
+            .as_ref()
+            .is_some_and(|f| f.name.eq_ignore_ascii_case("zenon_locks"))
+    {
+        return true;
+    }
     let perms = required_permissions(stmt);
     if perms.is_empty() {
         return true;

@@ -2,6 +2,7 @@ mod bootstrap;
 mod catalog;
 pub mod dml;
 mod local_read;
+mod lock_ops;
 mod namespace_ops;
 mod pax_agg;
 mod pax_lifecycle;
@@ -20,8 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    BucketId, ColType, Lsn, NamespaceId, PreAggregates, Result, StorageEnv, TableId, TxId, Value,
+    BucketId, ColType, Lsn, NamespaceId, PreAggregates, ProducerId, Result, StorageEnv, TableId,
+    TxId, Value,
 };
+use zenon_lock::{LockManager, LockWakeup, WaiterId};
 use zenon_planner::{CatalogProvider, OutputCol, PlanCache};
 use zenon_storage::{NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, TableStore};
 use zenon_wal::{PartitionedWalCluster, WalChangeOp, WalRingBroker};
@@ -29,6 +32,7 @@ use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
 pub use bootstrap::EngineOpenOptions;
 pub use local_read::{LocalReadCtx, try_execute_local};
+pub use lock_ops::ProducerLockAcquire;
 pub use prepare::prepare_statement_on_snapshot;
 pub use read_snapshot::{ReadSnapshot, TableSnapshot};
 
@@ -137,6 +141,8 @@ pub struct DeferredExecOutcome {
     pub full_snapshot_rebuild: bool,
     pub dirty_keys: Vec<(TableId, Vec<u8>)>,
     pub committed_changes: Vec<PendingRowChange>,
+    pub blocked_waiter: Option<WaiterId>,
+    pub blocked_autocommit_tx: Option<TxId>,
 }
 
 impl DeferredExecOutcome {
@@ -148,6 +154,8 @@ impl DeferredExecOutcome {
             full_snapshot_rebuild,
             dirty_keys: Vec::new(),
             committed_changes: Vec::new(),
+            blocked_waiter: None,
+            blocked_autocommit_tx: None,
         }
     }
 }
@@ -212,6 +220,10 @@ pub struct ZenonEngine<E: StorageEnv> {
     bigserial_counters: HashMap<(TableId, u16), Arc<AtomicI64>>,
     plan_cache: PlanCache,
     active_tx: Option<TxId>,
+    active_producer: Option<(NamespaceId, ProducerId)>,
+    lock_mgr: LockManager,
+    pending_lock_waiter: Option<WaiterId>,
+    pending_lock_wakeups: Vec<LockWakeup>,
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
     tx_dirty_keys: HashMap<TxId, Vec<(TableId, Vec<u8>)>>,
     tx_row_changes: HashMap<TxId, Vec<PendingRowChange>>,
@@ -290,6 +302,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.tx_dirty_keys.remove(&tx_id);
         self.tx_row_changes.remove(&tx_id);
         self.tx_use_partitioned_wal.remove(&tx_id);
+        self.release_tx_locks(tx_id, &[]);
         let _ = self.tx_mgr.abort_tx(tx_id);
     }
 

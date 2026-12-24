@@ -36,10 +36,28 @@ struct WorkerPushSlot {
     efd: Arc<EventFd>,
 }
 
+#[derive(Clone, Copy)]
+struct ProducerConnRoute {
+    worker_id: usize,
+    handle: ConnHandle,
+    session_id: u64,
+}
+
+pub(crate) struct ProducerPush {
+    pub(crate) ns_id: NamespaceId,
+    pub(crate) producer: ProducerId,
+    pub(crate) preferred: Option<(usize, ConnHandle)>,
+    pub(crate) stream_id: u32,
+    pub(crate) op: NativeOp,
+    pub(crate) flags: u8,
+    pub(crate) payload: Vec<u8>,
+}
+
 struct StreamHubInner {
     watch: WatchEngine,
     notify: NotifyEngine,
     conn_routes: HashMap<u64, (usize, ConnHandle)>,
+    producer_conns: HashMap<(NamespaceId, ProducerId), Vec<ProducerConnRoute>>,
     coalesce_interval_ns: u64,
     last_flush_ns: u64,
     watch_out_scratch: Vec<WatchOutbound>,
@@ -95,6 +113,7 @@ impl StreamHub {
                 watch: WatchEngine::new(watch_cfg),
                 notify: NotifyEngine::new(watch_cfg.resume_ttl_ns),
                 conn_routes: HashMap::new(),
+                producer_conns: HashMap::new(),
                 coalesce_interval_ns: cfg.coalesce_interval_ms.saturating_mul(1_000_000),
                 last_flush_ns: 0,
                 watch_out_scratch: Vec::with_capacity(32),
@@ -221,11 +240,66 @@ impl StreamHub {
         let _ = g.notify.rollback_tx(tx_id);
     }
 
+    pub(crate) fn register_producer_conn(
+        &self,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        worker_id: usize,
+        handle: ConnHandle,
+        session_id: u64,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        g.conn_routes.insert(session_id, (worker_id, handle));
+        let list = g.producer_conns.entry((ns_id, producer)).or_default();
+        if !list.iter().any(|r| r.session_id == session_id) {
+            list.push(ProducerConnRoute {
+                worker_id,
+                handle,
+                session_id,
+            });
+        }
+    }
+
+    pub(crate) fn push_to_producer(&self, msg: ProducerPush) -> bool {
+        let target = {
+            let g = self.inner.lock().unwrap();
+            let Some(list) = g.producer_conns.get(&(msg.ns_id, msg.producer)) else {
+                return false;
+            };
+            if let Some((pw, ph)) = msg.preferred
+                && list.iter().any(|r| r.worker_id == pw && r.handle == ph)
+            {
+                (pw, ph)
+            } else if let Some(first) = list.first() {
+                (first.worker_id, first.handle)
+            } else {
+                return false;
+            }
+        };
+        self.push_to_worker(
+            target.0,
+            StreamPushMsg {
+                handle: target.1,
+                stream_id: msg.stream_id,
+                ns_id: msg.ns_id.0,
+                bucket_id: 0,
+                op: msg.op,
+                flags: msg.flags,
+                payload: msg.payload,
+            },
+        );
+        true
+    }
+
     pub(crate) fn detach_connection(&self, conn_id: u64, now_ns: u64) {
         let mut g = self.inner.lock().unwrap();
         let _ = g.watch.detach_connection(conn_id, now_ns);
         let _ = g.notify.detach_connection(conn_id, now_ns);
         g.conn_routes.remove(&conn_id);
+        g.producer_conns.retain(|_, list| {
+            list.retain(|r| r.session_id != conn_id);
+            !list.is_empty()
+        });
     }
 
     pub(crate) fn drain_wal_and_tick(

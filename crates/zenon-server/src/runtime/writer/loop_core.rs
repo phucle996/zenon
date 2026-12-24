@@ -23,6 +23,7 @@ use crate::config::ServerConfig;
 use crate::runtime::server::{
     CLUSTER_POLL_TIMEOUT_MS, EventFd, MAX_GROUP_COMMIT_BATCH, POLL_TIMEOUT_MS,
 };
+use crate::runtime::stream_hub::StreamHub;
 use crate::topology_runtime::{
     ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn, ReplicatedStmt,
 };
@@ -36,6 +37,7 @@ use super::cluster::{
     ClusterBatchState, complete_pending_reads, fail_lost_leadership_proposals,
     poll_cluster_and_meta, submit_cluster_batch,
 };
+use super::locks::LockWaiterTable;
 use super::{
     EngineCmd, LogisticsHandle, PendingMetaProposal, PendingProposal, PendingRead, PendingReply,
     ShadowCounters, SnapshotSlot, WorkerReplyBus, WriteReply, WriteReq, WriterServices,
@@ -67,6 +69,7 @@ pub(crate) struct WriterCoreArgs {
     pub(crate) backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
     pub(crate) backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
     pub(crate) wal_broker: Arc<WalRingBroker>,
+    pub(crate) stream_hub: Arc<StreamHub>,
     pub(crate) ready_tx: mpsc::SyncSender<Result<Option<SocketAddr>>>,
 }
 
@@ -123,6 +126,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         backup_profiles,
         backup_profiles_redacted,
         wal_broker,
+        stream_hub,
         ready_tx,
     } = args;
     let mut engine = match ZenonEngine::open_with_wal_cluster(
@@ -192,6 +196,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let mut pending_meta_proposals: Vec<PendingMetaProposal> = Vec::new();
     let mut pending_reads: Vec<PendingRead> = Vec::new();
     let mut tx_buffered_stmts: HashMap<TxId, Vec<ReplicatedStmt>> = HashMap::new();
+    let mut lock_waiters = LockWaiterTable::default();
     let mut shadow_stats = ShadowCounters {
         repacked_tablets: 0,
         coalesced_pairs: 0,
@@ -272,6 +277,12 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
 
         batch.clear();
         while batch.len() < MAX_GROUP_COMMIT_BATCH {
+            let Some(retry_req) = lock_waiters.ready_sql_retries.pop_front() else {
+                break;
+            };
+            batch.push(retry_req);
+        }
+        while batch.len() < MAX_GROUP_COMMIT_BATCH {
             let mut popped_any = false;
             let mut w = rr_cursor;
             for _ in 0..worker_count {
@@ -317,6 +328,8 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                     pending_reads: &mut pending_reads,
                     snap: &mut snap,
                     reply_bus: &mut reply_bus,
+                    lock_waiters: &mut lock_waiters,
+                    stream_hub: &stream_hub,
                 };
                 submit_cluster_batch(cl, &mut engine, &svc, &mut batch, &mut state);
             }
@@ -401,6 +414,8 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 pending_replies: &mut pending_replies,
                 dirty_keys: &mut batch_dirty_keys,
                 wal_changes: &mut batch_wal_changes,
+                lock_waiters: &mut lock_waiters,
+                stream_hub: &stream_hub,
             };
             let (wal_dirty, full_snapshot_rebuild) =
                 apply_standalone_batch(&mut engine, &svc, &mut bufs);
@@ -430,7 +445,25 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 reply_bus: &mut reply_bus,
             };
             flush_wal_and_publish(&mut engine, &mut flush_ctx);
+            let mut wakeup_bus = WorkerReplyBus {
+                out_rings: &out_rings,
+                out_efds: &out_efds,
+                notify_workers: &mut notify_workers,
+            };
+            lock_waiters.process_wakeups(&mut engine, &stream_hub, &mut wakeup_bus);
             continue;
+        }
+
+        if !engine.lock_manager().is_empty() || lock_waiters.has_waiters() {
+            engine.sweep_expired_locks(CoreClock::coarse_ns());
+            let mut wakeup_bus = WorkerReplyBus {
+                out_rings: &out_rings,
+                out_efds: &out_efds,
+                notify_workers: &mut notify_workers,
+            };
+            if lock_waiters.process_wakeups(&mut engine, &stream_hub, &mut wakeup_bus) {
+                continue;
+            }
         }
 
         if stop {
@@ -438,7 +471,12 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         }
 
         if !did_work {
-            sleep_writer_until_event(&writer_wake, &in_rings, POLL_TIMEOUT_MS);
+            let poll_ms = if lock_waiters.has_waiters() || !engine.lock_manager().is_empty() {
+                5
+            } else {
+                POLL_TIMEOUT_MS
+            };
+            sleep_writer_until_event(&writer_wake, &in_rings, poll_ms);
         }
     }
 

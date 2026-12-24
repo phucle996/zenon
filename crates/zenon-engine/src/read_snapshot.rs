@@ -150,14 +150,14 @@ impl TabletSnapshot {
 
         let mut hot_overlay = HotOverlayMap::empty();
         for (k, meta, payload) in tablet.delta.overlay.scan_raw() {
-            if meta.deleted {
+            if meta.is_deleted() {
                 hot_overlay.upsert(k.to_vec(), None);
             } else {
                 hot_overlay.upsert(k.to_vec(), Some(payload.to_vec()));
             }
         }
         for (k, meta, payload) in tablet.hot.scan_raw() {
-            if meta.deleted {
+            if meta.is_deleted() {
                 hot_overlay.upsert(k.to_vec(), None);
             } else {
                 hot_overlay.upsert(k.to_vec(), Some(payload.to_vec()));
@@ -1041,13 +1041,13 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 };
 
                 let latest_val = if let Some((meta, payload)) = src_tablet.hot.get_raw(pk_bytes) {
-                    if meta.deleted {
+                    if meta.is_deleted() {
                         Some(None)
                     } else {
                         Some(Some(payload.to_vec()))
                     }
                 } else if let Some((meta, payload)) = src_tablet.delta.overlay.get_raw(pk_bytes) {
-                    if meta.deleted {
+                    if meta.is_deleted() {
                         Some(None)
                     } else {
                         Some(Some(payload.to_vec()))
