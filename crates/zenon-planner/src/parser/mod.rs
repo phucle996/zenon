@@ -1,4 +1,5 @@
 mod ddl_admin;
+mod ddl_box;
 mod ddl_table;
 mod query;
 
@@ -329,6 +330,19 @@ impl Parser {
                         self.advance();
                         return Ok(Statement::ShowTables);
                     }
+                    if s.eq_ignore_ascii_case("boxes") {
+                        self.advance();
+                        return Ok(Statement::ShowBoxes);
+                    }
+                    if s.eq_ignore_ascii_case("box") {
+                        self.advance();
+                        if self.consume_ident_ci("rules") {
+                            return Ok(Statement::ShowBoxRules);
+                        }
+                        return Err(ZenonError::InvalidSql(
+                            "expected SHOW BOXES or SHOW BOX RULES".into(),
+                        ));
+                    }
                 }
                 let key = self.expect_ident()?;
                 Ok(Statement::Show { key })
@@ -347,6 +361,7 @@ impl Parser {
                 let name = self.expect_ident()?;
                 Ok(Statement::DescribeTable { name })
             }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("box") => self.parse_box_op(),
             other => Err(ZenonError::InvalidSql(format!(
                 "unexpected token {:?} at start of statement (offset {})",
                 other,
@@ -359,6 +374,9 @@ impl Parser {
         self.expect_kw(Keyword::Create)?;
         if self.consume_kw(Keyword::Table) {
             return Ok(Statement::CreateTable(self.parse_create_table()?));
+        }
+        if self.is_ident_ci("box") {
+            return self.parse_create_box_or_rule();
         }
         if self.consume_kw(Keyword::Materialized) {
             self.expect_kw(Keyword::Rollup)?;
@@ -446,6 +464,8 @@ impl Parser {
         } else if self.consume_kw(Keyword::Role) {
             let name = self.expect_ident()?;
             Ok(Statement::DropRole(DropRoleStmt { name }))
+        } else if self.is_ident_ci("box") {
+            self.parse_drop_box_or_rule()
         } else {
             Err(ZenonError::InvalidSql(
                 "DROP requires TABLE, INDEX, SNAPSHOT, BACKUP PROFILE, NAMESPACE, ROLE, or USER"

@@ -1,8 +1,8 @@
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    ColDef, DbId, IndexDef, IndexId, IndexKind, NamespaceId, Result, StorageEnv, TableId,
-    TableSchema, ZenonError,
+    BoxId, BoxRuleDef, BoxRuleTrigger, BoxSchema, ColDef, DbId, IndexDef, IndexId, IndexKind,
+    NamespaceId, Result, StorageEnv, TableId, TableSchema, ZenonError,
 };
 use zenon_planner::{CatalogProvider, DdlPlan, PartitionSpec};
 use zenon_worker::RollupDef;
@@ -22,6 +22,14 @@ pub(super) struct PersistedCatalog {
     pub(super) rollups: Vec<RollupDef>,
     #[serde(default)]
     pub(super) hibernated_ns: Vec<u32>,
+    #[serde(default)]
+    pub(super) next_box_id: u32,
+    #[serde(default)]
+    pub(super) next_box_rule_id: u32,
+    #[serde(default)]
+    pub(super) boxes: Vec<BoxSchema>,
+    #[serde(default)]
+    pub(super) box_rules: Vec<BoxRuleDef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,8 +47,13 @@ pub(super) struct Catalog {
     pub(super) by_id: HashMap<TableId, TableSchema>,
     pub(super) index_by_name: HashMap<(NamespaceId, String), (TableId, IndexId)>,
     pub(super) rollups: Vec<RollupDef>,
+    pub(super) boxes: HashMap<BoxId, BoxSchema>,
+    pub(super) box_by_name: HashMap<(NamespaceId, String), BoxId>,
+    pub(super) box_rules: Vec<BoxRuleDef>,
     pub(super) next_table_id: u32,
     pub(super) next_index_id: u32,
+    pub(super) next_box_id: u32,
+    pub(super) next_box_rule_id: u32,
     pub(super) epoch: u64,
 }
 
@@ -51,10 +64,47 @@ impl Catalog {
             by_id: HashMap::new(),
             index_by_name: HashMap::new(),
             rollups: Vec::new(),
+            boxes: HashMap::new(),
+            box_by_name: HashMap::new(),
+            box_rules: Vec::new(),
             next_table_id: 1,
             next_index_id: 1,
+            next_box_id: 1,
+            next_box_rule_id: 1,
             epoch: 1,
         }
+    }
+
+    pub(super) fn insert_box(&mut self, schema: BoxSchema) {
+        let lower = schema.name.to_ascii_lowercase();
+        self.box_by_name.insert((schema.ns_id, lower), schema.id);
+        self.boxes.insert(schema.id, schema);
+        self.epoch += 1;
+    }
+
+    pub(super) fn box_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<&BoxSchema> {
+        let lower = name.to_ascii_lowercase();
+        let id = self.box_by_name.get(&(ns_id, lower)).copied()?;
+        self.boxes.get(&id)
+    }
+
+    pub(super) fn remove_box(&mut self, box_id: BoxId) -> Option<BoxSchema> {
+        let removed = self.boxes.remove(&box_id)?;
+        self.box_by_name
+            .remove(&(removed.ns_id, removed.name.to_ascii_lowercase()));
+        self.box_rules.retain(|r| {
+            !matches!(r.trigger, BoxRuleTrigger::BoxPush { box_id: b } if b == box_id)
+                && !matches!(r.action, zenon_core::BoxRuleAction::PushIntoBox { box_id: b, .. } if b == box_id)
+        });
+        self.epoch += 1;
+        Some(removed)
+    }
+
+    pub(super) fn remove_rules_for_table(&mut self, table_id: TableId) {
+        self.box_rules.retain(|r| {
+            !matches!(r.trigger, BoxRuleTrigger::TableWrite { table_id: t, .. } if t == table_id)
+                && !matches!(r.action, zenon_core::BoxRuleAction::ApplyIntoTable { table_id: t, .. } if t == table_id)
+        });
     }
 
     pub(super) fn insert_table(&mut self, schema: TableSchema) {
@@ -84,12 +134,18 @@ impl Catalog {
         tables.sort_by_key(|t| t.id);
         let mut hibernated: Vec<u32> = hibernated_ns.iter().copied().collect();
         hibernated.sort_unstable();
+        let mut boxes: Vec<BoxSchema> = self.boxes.values().cloned().collect();
+        boxes.sort_by_key(|b| b.id);
         PersistedCatalog {
             next_table_id: self.next_table_id,
             next_index_id: self.next_index_id,
             tables,
             rollups: self.rollups.clone(),
             hibernated_ns: hibernated,
+            next_box_id: self.next_box_id,
+            next_box_rule_id: self.next_box_rule_id,
+            boxes,
+            box_rules: self.box_rules.clone(),
         }
     }
 }
@@ -306,6 +362,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     }
                 }
                 self.catalog.rollups.retain(|r| r.table_id != table_id);
+                self.catalog.remove_rules_for_table(table_id);
                 self.catalog.epoch += 1;
                 self.persist_catalog()?;
                 Ok("DROP TABLE".into())

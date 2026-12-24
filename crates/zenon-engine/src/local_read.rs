@@ -6,6 +6,7 @@ use zenon_observability::{LogLevel, LogProducer, ObservabilityRuntime};
 use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached_arc};
 use zenon_worker::{ExecResult, execute_compiled_plan};
 
+use super::box_ops::looks_like_box_statement;
 use super::lock_ops::{sql_mentions_lock_builtin, sql_sets_lock_timeout};
 use super::pax_agg::try_exec_pax_hash_aggregate;
 use super::pax_scan::try_select_rollup_snapshot;
@@ -66,7 +67,10 @@ pub fn try_execute_local(
         return LocalTryResult::Handled(Ok(probe_res));
     }
 
-    if sql_mentions_lock_builtin(trimmed) || sql_sets_lock_timeout(trimmed) {
+    if sql_mentions_lock_builtin(trimmed)
+        || sql_sets_lock_timeout(trimmed)
+        || looks_like_box_statement(trimmed)
+    {
         return LocalTryResult::NeedsWriter;
     }
 

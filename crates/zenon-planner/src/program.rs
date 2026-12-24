@@ -179,6 +179,9 @@ pub fn primary_table_id(plan: &PhysicalPlan) -> Option<TableId> {
                 | WriteCteStepKind::Update { table_id, .. }
                 | WriteCteStepKind::Delete { table_id, .. } => Some(*table_id),
                 WriteCteStepKind::SelectCte { plan } => primary_table_id(plan),
+                WriteCteStepKind::BoxPop { .. }
+                | WriteCteStepKind::BoxClaim { .. }
+                | WriteCteStepKind::BoxPushFromCte { .. } => None,
             })
             .or_else(|| primary_table_id(&pipe.final_query.plan)),
         PhysicalPlan::Explain { inner, .. } => primary_table_id(inner),
@@ -464,6 +467,9 @@ fn emit_plan_ops(plan: &PhysicalPlan, tx_kind: &TxPlanKind, ops: &mut Vec<OpCode
                         });
                     }
                     WriteCteStepKind::SelectCte { plan } => emit_query_ops(plan, ops),
+                    WriteCteStepKind::BoxPop { .. }
+                    | WriteCteStepKind::BoxClaim { .. }
+                    | WriteCteStepKind::BoxPushFromCte { .. } => {}
                 }
             }
             emit_query_ops(&pipe.final_query.plan, ops);

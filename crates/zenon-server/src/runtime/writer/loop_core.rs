@@ -33,6 +33,7 @@ use super::apply::{
     CmdCtx, StandaloneBatchBufs, apply_committed_cluster_entries, apply_standalone_batch,
     handle_engine_cmd,
 };
+use super::boxes::BoxWatchHub;
 use super::cluster::{
     ClusterBatchState, complete_pending_reads, fail_lost_leadership_proposals,
     poll_cluster_and_meta, submit_cluster_batch,
@@ -197,6 +198,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let mut pending_reads: Vec<PendingRead> = Vec::new();
     let mut tx_buffered_stmts: HashMap<TxId, Vec<ReplicatedStmt>> = HashMap::new();
     let mut lock_waiters = LockWaiterTable::default();
+    let mut box_hub = BoxWatchHub::default();
     let mut shadow_stats = ShadowCounters {
         repacked_tablets: 0,
         coalesced_pairs: 0,
@@ -329,6 +331,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                     snap: &mut snap,
                     reply_bus: &mut reply_bus,
                     lock_waiters: &mut lock_waiters,
+                    box_hub: &mut box_hub,
                     stream_hub: &stream_hub,
                 };
                 submit_cluster_batch(cl, &mut engine, &svc, &mut batch, &mut state);
@@ -415,6 +418,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 dirty_keys: &mut batch_dirty_keys,
                 wal_changes: &mut batch_wal_changes,
                 lock_waiters: &mut lock_waiters,
+                box_hub: &mut box_hub,
                 stream_hub: &stream_hub,
             };
             let (wal_dirty, full_snapshot_rebuild) =
@@ -451,11 +455,20 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 notify_workers: &mut notify_workers,
             };
             lock_waiters.process_wakeups(&mut engine, &stream_hub, &mut wakeup_bus);
+            box_hub.dispatch_ready_boxes(&mut engine, &stream_hub);
             continue;
         }
 
-        if !engine.lock_manager().is_empty() || lock_waiters.has_waiters() {
-            engine.sweep_expired_locks(CoreClock::coarse_ns());
+        if !engine.lock_manager().is_empty()
+            || lock_waiters.has_waiters()
+            || engine.has_boxes()
+            || box_hub.has_watchers()
+        {
+            let now_ns = CoreClock::coarse_ns();
+            engine.sweep_expired_locks(now_ns);
+            engine.sweep_expired_boxes(now_ns, CoreClock::wall_ms());
+            box_hub.sweep_expired_claims(now_ns);
+            box_hub.dispatch_ready_boxes(&mut engine, &stream_hub);
             let mut wakeup_bus = WorkerReplyBus {
                 out_rings: &out_rings,
                 out_efds: &out_efds,
@@ -471,7 +484,10 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         }
 
         if !did_work {
-            let poll_ms = if lock_waiters.has_waiters() || !engine.lock_manager().is_empty() {
+            let poll_ms = if lock_waiters.has_waiters()
+                || !engine.lock_manager().is_empty()
+                || box_hub.has_watchers()
+            {
                 5
             } else {
                 POLL_TIMEOUT_MS

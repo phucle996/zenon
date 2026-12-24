@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -16,9 +16,10 @@ use zenon_tls::{
 };
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
-    ErrorRespPayload, HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload,
-    PrepareAck, PrepareReq, TopologyHintPayload, WireColDesc, WireValue, ZNW1_HEADER_SIZE,
-    ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES, decode_znw1_frame, decode_znw1_header_asm, encode_params,
+    BoxAckReq, BoxEventPayload, BoxPushReq, BoxWatchCloseReq, BoxWatchOpenReq, ErrorRespPayload,
+    HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload, PrepareAck,
+    PrepareReq, TopologyHintPayload, WireColDesc, WireValue, ZNW1_HEADER_SIZE, ZNW1_MAGIC,
+    ZNW1_MAX_FRAME_BYTES, decode_znw1_frame, decode_znw1_header_asm, encode_params,
     encode_znw1_frame,
 };
 
@@ -185,6 +186,13 @@ pub struct ZenonConn {
     rx_buf: Box<[u8; ZNW1_MAX_FRAME_BYTES]>,
     pub(crate) payload_scratch: Vec<u8>,
     pub stmt_cache: HashMap<String, PreparedStmtInfo>,
+    pending_box_events: VecDeque<(u32, BoxEventPayload)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxWatchHandle {
+    pub stream_id: u32,
+    pub box_id: u32,
 }
 
 impl fmt::Debug for ZenonConn {
@@ -270,6 +278,7 @@ impl ZenonConn {
             rx_buf: Box::new([0u8; ZNW1_MAX_FRAME_BYTES]),
             payload_scratch: Vec::with_capacity(4096),
             stmt_cache: HashMap::new(),
+            pending_box_events: VecDeque::new(),
         };
 
         conn.handshake(cfg)?;
@@ -499,6 +508,11 @@ impl ZenonConn {
                 if !hint.leader_native_addr.is_empty() {
                     self.leader_hint = Some(hint.leader_native_addr);
                 }
+                continue;
+            }
+            if hdr.op == NativeOp::BoxEvent as u8 {
+                let ev = BoxEventPayload::decode(&self.rx_buf[ZNW1_HEADER_SIZE..frame_len])?;
+                self.pending_box_events.push_back((hdr.stream_id, ev));
                 continue;
             }
             return Ok((hdr, frame_len));
@@ -959,6 +973,144 @@ impl ZenonConn {
         };
         self.last_used_ms = now_ms();
         Ok(delivered)
+    }
+
+    pub fn box_push(&mut self, box_name: &str, key: &[u8], payload: &[u8]) -> Result<u64> {
+        let req = BoxPushReq {
+            box_name: box_name.to_owned(),
+            key: key.to_vec(),
+            payload: payload.to_vec(),
+        };
+        self.payload_scratch.clear();
+        req.encode(&mut self.payload_scratch)?;
+        let sid = self.alloc_stream_id();
+        self.send_scratch(sid, self.ns_id, NativeOp::BoxPush, NativeFlags::EOS, 0)?;
+        let (hdr, frame_len) = self.recv_frame()?;
+        let body = self.rx_payload(frame_len);
+        if hdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_server_error(body));
+        }
+        if hdr.op != NativeOp::OkAck as u8 {
+            return Err(ZenonError::WireProtocol(format!(
+                "expected OkAck for BoxPush, got op {}",
+                hdr.op
+            )));
+        }
+        let ack = OkAckPayload::decode(body)?;
+        self.last_used_ms = now_ms();
+        Ok(ack.rows_affected)
+    }
+
+    pub fn box_watch_open(
+        &mut self,
+        box_name: &str,
+        max_inflight: u32,
+        lease_ms: u64,
+    ) -> Result<BoxWatchHandle> {
+        let req = BoxWatchOpenReq {
+            box_name: box_name.to_owned(),
+            max_inflight: max_inflight.max(1),
+            lease_ms: lease_ms.max(100),
+        };
+        self.payload_scratch.clear();
+        req.encode(&mut self.payload_scratch)?;
+        let sid = self.alloc_stream_id();
+        self.send_scratch(sid, self.ns_id, NativeOp::BoxWatchOpen, NativeFlags::EOS, 0)?;
+        let (hdr, frame_len) = self.recv_frame()?;
+        let body = self.rx_payload(frame_len);
+        if hdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_server_error(body));
+        }
+        if hdr.op != NativeOp::OkAck as u8 {
+            return Err(ZenonError::WireProtocol(format!(
+                "expected OkAck for BoxWatchOpen, got op {}",
+                hdr.op
+            )));
+        }
+        let ack = OkAckPayload::decode(body)?;
+        self.last_used_ms = now_ms();
+        Ok(BoxWatchHandle {
+            stream_id: sid,
+            box_id: ack.tx_id as u32,
+        })
+    }
+
+    pub fn next_box_event(
+        &mut self,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(u32, BoxEventPayload)>> {
+        if let Some(ev) = self.pending_box_events.pop_front() {
+            return Ok(Some(ev));
+        }
+        loop {
+            let Some((hdr, frame_len)) = self.try_recv_frame(timeout)? else {
+                return Ok(None);
+            };
+            let body = &self.rx_buf[ZNW1_HEADER_SIZE..frame_len];
+            if hdr.op == NativeOp::BoxEvent as u8 {
+                let ev = BoxEventPayload::decode(body)?;
+                return Ok(Some((hdr.stream_id, ev)));
+            }
+            if hdr.op == NativeOp::ErrorResp as u8 {
+                return Err(map_server_error(body));
+            }
+        }
+    }
+
+    pub fn box_ack(&mut self, box_id: u32, seqs: &[u64]) -> Result<u64> {
+        self.box_ack_inner(box_id, false, seqs)
+    }
+
+    pub fn box_nack(&mut self, box_id: u32, seqs: &[u64]) -> Result<u64> {
+        self.box_ack_inner(box_id, true, seqs)
+    }
+
+    fn box_ack_inner(&mut self, box_id: u32, nack: bool, seqs: &[u64]) -> Result<u64> {
+        let req = BoxAckReq {
+            box_id,
+            nack,
+            seqs: seqs.to_vec(),
+        };
+        self.payload_scratch.clear();
+        req.encode(&mut self.payload_scratch)?;
+        let sid = self.alloc_stream_id();
+        self.send_scratch(sid, self.ns_id, NativeOp::BoxAck, NativeFlags::EOS, 0)?;
+        let (hdr, frame_len) = self.recv_frame()?;
+        let body = self.rx_payload(frame_len);
+        if hdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_server_error(body));
+        }
+        if hdr.op != NativeOp::OkAck as u8 {
+            return Err(ZenonError::WireProtocol(format!(
+                "expected OkAck for BoxAck, got op {}",
+                hdr.op
+            )));
+        }
+        let ack = OkAckPayload::decode(body)?;
+        self.last_used_ms = now_ms();
+        Ok(ack.rows_affected)
+    }
+
+    pub fn box_watch_close(&mut self, handle: BoxWatchHandle) -> Result<()> {
+        let req = BoxWatchCloseReq {
+            box_id: handle.box_id,
+        };
+        self.payload_scratch.clear();
+        req.encode(&mut self.payload_scratch);
+        self.send_scratch(
+            handle.stream_id,
+            self.ns_id,
+            NativeOp::BoxWatchClose,
+            NativeFlags::EOS,
+            0,
+        )?;
+        let (hdr, frame_len) = self.recv_frame()?;
+        let body = self.rx_payload(frame_len);
+        if hdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_server_error(body));
+        }
+        self.last_used_ms = now_ms();
+        Ok(())
     }
 
     pub fn close(&mut self) {

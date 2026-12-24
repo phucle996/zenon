@@ -25,6 +25,7 @@ pub(crate) struct StreamPushMsg {
     pub(crate) stream_id: u32,
     pub(crate) ns_id: u32,
     pub(crate) bucket_id: u16,
+    pub(crate) tx_id: u64,
     pub(crate) op: NativeOp,
     pub(crate) flags: u8,
     pub(crate) payload: Vec<u8>,
@@ -283,6 +284,7 @@ impl StreamHub {
                 stream_id: msg.stream_id,
                 ns_id: msg.ns_id.0,
                 bucket_id: 0,
+                tx_id: 0,
                 op: msg.op,
                 flags: msg.flags,
                 payload: msg.payload,
@@ -396,6 +398,7 @@ impl StreamHub {
                             stream_id: target.stream_id,
                             ns_id: ns_id.0,
                             bucket_id: bucket_id.0,
+                            tx_id: 0,
                             op: NativeOp::WatchEvent,
                             flags,
                             payload,
@@ -426,6 +429,7 @@ impl StreamHub {
                             stream_id: target.stream_id,
                             ns_id: ns_id.0,
                             bucket_id: 0,
+                            tx_id: 0,
                             op: NativeOp::WatchEvent,
                             flags: NativeFlags::PUSH | NativeFlags::GAP,
                             payload,
@@ -448,6 +452,7 @@ impl StreamHub {
                             stream_id: target.stream_id,
                             ns_id: ns_id.0,
                             bucket_id: 0,
+                            tx_id: 0,
                             op: NativeOp::WatchClose,
                             flags: NativeFlags::PUSH | NativeFlags::EOS | NativeFlags::ERROR,
                             payload: msg.into_bytes(),
@@ -493,6 +498,7 @@ impl StreamHub {
                             stream_id: target.stream_id,
                             ns_id: ns_id.0,
                             bucket_id: 0,
+                            tx_id: 0,
                             op: NativeOp::NotifyPush,
                             flags: NativeFlags::PUSH,
                             payload: encoded,
@@ -510,6 +516,7 @@ impl StreamHub {
                             stream_id: target.stream_id,
                             ns_id: ns_id.0,
                             bucket_id: 0,
+                            tx_id: 0,
                             op: NativeOp::ListenClose,
                             flags: NativeFlags::PUSH | NativeFlags::EOS | NativeFlags::ERROR,
                             payload: b"listen revoked".to_vec(),
@@ -518,6 +525,10 @@ impl StreamHub {
                 }
             }
         }
+    }
+
+    pub(crate) fn push_to_conn(&self, worker_id: usize, msg: StreamPushMsg) {
+        self.push_to_worker(worker_id, msg);
     }
 
     fn push_to_worker(&self, worker_id: usize, msg: StreamPushMsg) {

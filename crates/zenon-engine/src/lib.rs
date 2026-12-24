@@ -1,4 +1,5 @@
 mod bootstrap;
+mod box_ops;
 mod catalog;
 pub mod dml;
 mod local_read;
@@ -20,9 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
+use zenon_box::BoxStore;
 use zenon_core::{
-    BucketId, ColType, Lsn, NamespaceId, PreAggregates, ProducerId, Result, StorageEnv, TableId,
-    TxId, Value,
+    BoxId, BucketId, ColType, Lsn, NamespaceId, PreAggregates, ProducerId, Result, StorageEnv,
+    TableId, TxId, Value,
 };
 use zenon_lock::{LockManager, LockWakeup, WaiterId};
 use zenon_planner::{CatalogProvider, OutputCol, PlanCache};
@@ -31,6 +33,7 @@ use zenon_wal::{PartitionedWalCluster, WalChangeOp, WalRingBroker};
 use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
 pub use bootstrap::EngineOpenOptions;
+pub use box_ops::BoxPushOutcome;
 pub use local_read::{LocalReadCtx, try_execute_local};
 pub use lock_ops::ProducerLockAcquire;
 pub use prepare::prepare_statement_on_snapshot;
@@ -222,6 +225,9 @@ pub struct ZenonEngine<E: StorageEnv> {
     active_tx: Option<TxId>,
     active_producer: Option<(NamespaceId, ProducerId)>,
     lock_mgr: LockManager,
+    box_store: BoxStore,
+    tx_box_ops: HashMap<TxId, Vec<box_ops::PendingBoxOp>>,
+    pending_box_ready: Vec<BoxId>,
     pending_lock_waiter: Option<WaiterId>,
     pending_lock_wakeups: Vec<LockWakeup>,
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
@@ -302,6 +308,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.tx_dirty_keys.remove(&tx_id);
         self.tx_row_changes.remove(&tx_id);
         self.tx_use_partitioned_wal.remove(&tx_id);
+        self.abort_tx_box_ops(tx_id);
         self.release_tx_locks(tx_id, &[]);
         let _ = self.tx_mgr.abort_tx(tx_id);
     }

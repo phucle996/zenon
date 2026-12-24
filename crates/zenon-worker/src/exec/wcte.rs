@@ -429,6 +429,35 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
             WriteCteStepKind::SelectCte { plan } => {
                 exec_read_plan(&*backend, plan, params, &mut ctx)?
             }
+            WriteCteStepKind::BoxPop { box_name, limit } => backend.box_pop(box_name, *limit)?,
+            WriteCteStepKind::BoxClaim {
+                box_name,
+                limit,
+                lease_ms,
+            } => backend.box_claim(box_name, *limit, *lease_ms)?,
+            WriteCteStepKind::BoxPushFromCte {
+                box_name,
+                src_cte_idx,
+                key_expr,
+                payload_expr,
+            } => {
+                let src_rows = ctx
+                    .ctes
+                    .get(*src_cte_idx as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut out_rows = Vec::with_capacity(src_rows.len());
+                for row in &src_rows {
+                    let k_val = eval_expr_with_ctes(key_expr, row, params, &ctx.ctes)?;
+                    let p_val = eval_expr_with_ctes(payload_expr, row, params, &ctx.ctes)?;
+                    let k_bytes = value_to_raw_bytes(&k_val);
+                    let p_bytes = value_to_raw_bytes(&p_val);
+                    if let Some(seq) = backend.box_push(box_name, &k_bytes, &p_bytes)? {
+                        out_rows.push(vec![Value::Int64(seq as i64), Value::Bytes(k_bytes)]);
+                    }
+                }
+                out_rows
+            }
         };
 
         ctx.ctes.push(step_rows);
@@ -443,4 +472,25 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
         command_tag: format!("SELECT {count}"),
         batches_yielded: ctx.batches_yielded,
     })
+}
+
+#[inline]
+fn value_to_raw_bytes(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Null => Vec::new(),
+        Value::Bytes(b) | Value::Jsonb(b) => b.clone(),
+        Value::Text(s) => s.as_bytes().to_vec(),
+        Value::Int64(n) | Value::Timestamp(n) => n.to_string().into_bytes(),
+        Value::Int32(n) => n.to_string().into_bytes(),
+        Value::Float64(f) => f.to_string().into_bytes(),
+        Value::Bool(b) => {
+            if *b {
+                b"true".to_vec()
+            } else {
+                b"false".to_vec()
+            }
+        }
+        Value::Uuid(u) => u.to_vec(),
+        Value::Ulid(u) => u.to_vec(),
+    }
 }

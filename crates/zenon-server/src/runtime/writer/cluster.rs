@@ -16,6 +16,7 @@ use crate::topology_runtime::{
 };
 use zenon_engine::{SqlClusterKind, ZenonEngine};
 
+use super::boxes::{BoxClientTarget, BoxWatchHub};
 use super::locks::{LockWaiterTable, StreamLockTarget};
 use super::{
     PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, SnapshotSlot,
@@ -144,6 +145,7 @@ pub(super) struct ClusterBatchState<'a> {
     pub(super) snap: &'a mut SnapshotSlot<'a>,
     pub(super) reply_bus: &'a mut WorkerReplyBus<'a>,
     pub(super) lock_waiters: &'a mut LockWaiterTable,
+    pub(super) box_hub: &'a mut BoxWatchHub,
     pub(super) stream_hub: &'a StreamHub,
 }
 
@@ -171,6 +173,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
     let out_efds = state.reply_bus.out_efds;
     let notify_workers = &mut *state.reply_bus.notify_workers;
     let lock_waiters = &mut *state.lock_waiters;
+    let box_hub = &mut *state.box_hub;
     let stream_hub = state.stream_hub;
     let now_ns = CoreClock::now_ns();
     for req in batch.drain(..) {
@@ -190,6 +193,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                 now_ns,
             } => {
                 lock_waiters.on_conn_closed(engine, worker_id, handle, ns_id, producer, now_ns);
+                box_hub.on_conn_closed(engine, stream_hub, worker_id, handle);
             }
             WriteReq::LockAcquire {
                 worker_id,
@@ -252,6 +256,91 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                         stream_id,
                     },
                     waiter_id,
+                );
+            }
+            WriteReq::BoxPush {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                let _ = box_hub.handle_box_push(
+                    engine,
+                    stream_hub,
+                    BoxClientTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
+                );
+                box_hub.dispatch_ready_boxes(engine, stream_hub);
+            }
+            WriteReq::BoxWatchOpen {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                box_hub.handle_box_watch_open(
+                    engine,
+                    stream_hub,
+                    BoxClientTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
+                );
+            }
+            WriteReq::BoxAck {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                let _ = box_hub.handle_box_ack(
+                    engine,
+                    stream_hub,
+                    BoxClientTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
+                );
+            }
+            WriteReq::BoxWatchClose {
+                worker_id,
+                handle,
+                ns_id,
+                producer,
+                stream_id,
+                req,
+            } => {
+                box_hub.handle_box_watch_close(
+                    engine,
+                    stream_hub,
+                    BoxClientTarget {
+                        worker_id,
+                        handle,
+                        ns_id,
+                        producer,
+                        stream_id,
+                    },
+                    req,
                 );
             }
             WriteReq::RbacDdl {

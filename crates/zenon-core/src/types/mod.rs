@@ -1,4 +1,5 @@
 pub mod auto_id;
+pub mod box_types;
 pub mod error;
 pub mod ids;
 pub mod lock;
@@ -9,6 +10,10 @@ pub use auto_id::{
     AutoIdKind, SnowflakeGen, UlidGen, Uuid4Gen, Uuid7Gen, ZENON_EPOCH_MS, decode_ulid_26_asm,
     encode_ulid_26_asm, format_ulid_string, format_uuid_36_asm, format_uuid_string, global_node_id,
     next_global_snowflake, next_snowflake_asm, parse_ulid_str, parse_uuid_str, set_global_node_id,
+};
+pub use box_types::{
+    BOX_WAL_TABLET_TAG, BoxMode, BoxOpKind, BoxRuleAction, BoxRuleDef, BoxRuleTrigger, BoxSchema,
+    DEFAULT_BOX_LEASE_MS, DEFAULT_BOX_MAX_BYTES, wal_box_tablet_id,
 };
 pub use error::{Result, ZenonError};
 pub use ids::*;

@@ -6,8 +6,9 @@ use zenon_stream::{
     WireNotifySend, WireWatchAck, WireWatchOpen,
 };
 use zenon_transport::{
-    LockAcquireReq, LockCancelReq, LockReleaseReq, NativeFlags, NativeFrameHeader, NativeOp,
-    ZNW1_HEADER_SIZE, ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES, ZNW1_MAX_PAYLOAD, decode_znw1_frame,
+    BoxAckReq, BoxPushReq, BoxWatchCloseReq, BoxWatchOpenReq, LockAcquireReq, LockCancelReq,
+    LockReleaseReq, NativeFlags, NativeFrameHeader, NativeOp, ZNW1_HEADER_SIZE, ZNW1_MAGIC,
+    ZNW1_MAX_FRAME_BYTES, ZNW1_MAX_PAYLOAD, decode_znw1_frame,
 };
 use zenon_worker::IsolatedWorkerArena;
 
@@ -54,7 +55,7 @@ pub(in crate::ingress) fn deliver_stream_push(
         op: push.op as u8,
         flags,
         bucket_id: push.bucket_id,
-        tx_id: 0,
+        tx_id: push.tx_id,
         payload_len: push.payload.len() as u32,
         crc32c: 0,
     };
@@ -654,7 +655,11 @@ fn handle_single_frame(
         | NativeOp::ListenClose
         | NativeOp::LockAcquire
         | NativeOp::LockRelease
-        | NativeOp::LockCancel => {
+        | NativeOp::LockCancel
+        | NativeOp::BoxPush
+        | NativeOp::BoxWatchOpen
+        | NativeOp::BoxAck
+        | NativeOp::BoxWatchClose => {
             let (target_ns, req_identity) = match validate_authed_request(conn, hdr, bufs, ctx) {
                 Ok(pair) => pair,
                 Err(close) => return (close, false),
@@ -1049,6 +1054,94 @@ fn handle_single_frame(
                     ctx.pushed_to_writer = true;
                     (false, false)
                 }
+                NativeOp::BoxPush => {
+                    let req = match BoxPushReq::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::BoxPush {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            ns_id: target_ns,
+                            producer: conn.cold.producer_id,
+                            stream_id: hdr.stream_id,
+                            req,
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    (false, false)
+                }
+                NativeOp::BoxWatchOpen => {
+                    let req = match BoxWatchOpenReq::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::BoxWatchOpen {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            ns_id: target_ns,
+                            producer: conn.cold.producer_id,
+                            stream_id: hdr.stream_id,
+                            req,
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    (false, false)
+                }
+                NativeOp::BoxAck => {
+                    let req = match BoxAckReq::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::BoxAck {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            ns_id: target_ns,
+                            producer: conn.cold.producer_id,
+                            stream_id: hdr.stream_id,
+                            req,
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    (false, false)
+                }
+                NativeOp::BoxWatchClose => {
+                    let req = match BoxWatchCloseReq::decode(payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let close = send_zenon_error(conn, target, &e, bufs);
+                            return (close, false);
+                        }
+                    };
+                    push_to_writer_ring(
+                        ctx.to_writer,
+                        WriteReq::BoxWatchClose {
+                            worker_id: ctx.worker_id,
+                            handle,
+                            ns_id: target_ns,
+                            producer: conn.cold.producer_id,
+                            stream_id: hdr.stream_id,
+                            req,
+                        },
+                    );
+                    ctx.pushed_to_writer = true;
+                    (false, false)
+                }
                 _ => (false, false),
             }
         }
@@ -1058,7 +1151,8 @@ fn handle_single_frame(
         | NativeOp::ErrorResp
         | NativeOp::WatchEvent
         | NativeOp::NotifyPush
-        | NativeOp::LockEvent => {
+        | NativeOp::LockEvent
+        | NativeOp::BoxEvent => {
             let close = send_error_resp(
                 conn,
                 target,

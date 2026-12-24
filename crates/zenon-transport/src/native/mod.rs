@@ -4,9 +4,9 @@ pub mod rows;
 
 pub use codec::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
-    ErrorRespPayload, ExecPreparedReq, HelloAck, HelloReq, LockAcquireReq, LockCancelReq,
-    LockEventPayload, LockEventStatus, LockReleaseReq, OkAckPayload, PrepareAck, PrepareReq,
-    TopologyHintPayload,
+    BoxAckReq, BoxEventPayload, BoxPushReq, BoxWatchCloseReq, BoxWatchOpenReq, ErrorRespPayload,
+    ExecPreparedReq, HelloAck, HelloReq, LockAcquireReq, LockCancelReq, LockEventPayload,
+    LockEventStatus, LockReleaseReq, OkAckPayload, PrepareAck, PrepareReq, TopologyHintPayload,
 };
 pub use header::{
     NativeFlags, NativeFrameHeader, NativeOp, ZNW1_HEADER_SIZE, ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES,

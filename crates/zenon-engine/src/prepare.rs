@@ -653,6 +653,15 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                     WriteCteStepKind::SelectCte { plan } => {
                         collect_plan_params(plan, out);
                     }
+                    WriteCteStepKind::BoxPop { .. } | WriteCteStepKind::BoxClaim { .. } => {}
+                    WriteCteStepKind::BoxPushFromCte {
+                        key_expr,
+                        payload_expr,
+                        ..
+                    } => {
+                        collect_expr_params(key_expr, out);
+                        collect_expr_params(payload_expr, out);
+                    }
                 }
             }
             collect_plan_params(&pipe.final_query.plan, out);

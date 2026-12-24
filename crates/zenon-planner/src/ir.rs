@@ -312,6 +312,50 @@ pub enum WriteCteStepKind {
     SelectCte {
         plan: Box<PhysicalPlan>,
     },
+    BoxPop {
+        box_name: String,
+        limit: usize,
+    },
+    BoxClaim {
+        box_name: String,
+        limit: usize,
+        lease_ms: u64,
+    },
+    BoxPushFromCte {
+        box_name: String,
+        src_cte_idx: u16,
+        key_expr: BoundExpr,
+        payload_expr: BoundExpr,
+    },
+}
+
+pub fn box_record_output_cols() -> Vec<OutputCol> {
+    vec![
+        OutputCol {
+            name: "seq".into(),
+            col_type: ColType::Int64,
+        },
+        OutputCol {
+            name: "key".into(),
+            col_type: ColType::Bytes,
+        },
+        OutputCol {
+            name: "payload".into(),
+            col_type: ColType::Bytes,
+        },
+        OutputCol {
+            name: "source_table".into(),
+            col_type: ColType::Int64,
+        },
+        OutputCol {
+            name: "op".into(),
+            col_type: ColType::Text,
+        },
+        OutputCol {
+            name: "created_at".into(),
+            col_type: ColType::Timestamp,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq)]

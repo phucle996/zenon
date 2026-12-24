@@ -428,11 +428,11 @@ mod tests {
     #[test]
     fn znw1_header_roundtrip_crc_and_ktls_skip() {
         assert_eq!(std::mem::size_of::<NativeFrameHeader>(), ZNW1_HEADER_SIZE);
-        for op_id in 1..=30u8 {
+        for op_id in 1..=35u8 {
             assert!(NativeOp::from_u8(op_id).is_some());
         }
         assert_eq!(NativeOp::from_u8(0), None);
-        assert_eq!(NativeOp::from_u8(31), None);
+        assert_eq!(NativeOp::from_u8(36), None);
 
         let payload = b"SELECT id, amount FROM ledger WHERE id = $1";
         let hdr_crc = NativeFrameHeader {
@@ -718,5 +718,50 @@ mod tests {
         buf.clear();
         lock_evt.encode(&mut buf);
         assert_eq!(LockEventPayload::decode(&buf).unwrap(), lock_evt);
+
+        let bp = BoxPushReq {
+            box_name: "orders_box".into(),
+            key: b"k1".to_vec(),
+            payload: vec![0, 1, 2, 255],
+        };
+        buf.clear();
+        bp.encode(&mut buf).unwrap();
+        assert_eq!(BoxPushReq::decode(&buf).unwrap(), bp);
+
+        let bw = BoxWatchOpenReq {
+            box_name: "orders_box".into(),
+            max_inflight: 16,
+            lease_ms: 30_000,
+        };
+        buf.clear();
+        bw.encode(&mut buf).unwrap();
+        assert_eq!(BoxWatchOpenReq::decode(&buf).unwrap(), bw);
+
+        let be = BoxEventPayload {
+            box_id: 7,
+            seq: 99,
+            created_ms: 1_700_000_000,
+            source_table: 3,
+            op_flags: 1,
+            key: b"k1".to_vec(),
+            payload: vec![9, 8, 7],
+        };
+        buf.clear();
+        be.encode(&mut buf);
+        assert_eq!(BoxEventPayload::decode(&buf).unwrap(), be);
+
+        let ba = BoxAckReq {
+            box_id: 7,
+            nack: false,
+            seqs: vec![99, 100],
+        };
+        buf.clear();
+        ba.encode(&mut buf).unwrap();
+        assert_eq!(BoxAckReq::decode(&buf).unwrap(), ba);
+
+        let bc = BoxWatchCloseReq { box_id: 7 };
+        buf.clear();
+        bc.encode(&mut buf);
+        assert_eq!(BoxWatchCloseReq::decode(&buf).unwrap(), bc);
     }
 }

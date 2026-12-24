@@ -2,7 +2,9 @@ use std::fs;
 
 use hashbrown::HashMap;
 
-use zenon_core::{Lsn, NamespaceId, Result, StorageEnv, TableId, TabletId, ZenonError, crc32c};
+use zenon_core::{
+    Lsn, NamespaceId, Result, StorageEnv, TableId, TabletId, ZenonError, crc32c, wal_box_tablet_id,
+};
 use zenon_storage::{ColdPaxTablet, CowSnapshotManifest, SYSTEM_NS_ID, Tablet};
 use zenon_worker::MaintenanceReport;
 
@@ -163,6 +165,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             return Ok(None);
         };
         let manifest = store.commit_checkpoint(&sealed_refs, checkpoint_lsn)?;
+        let _ = self.checkpoint_boxes(manifest.checkpoint_lsn);
         if self.wal_cluster.is_some() {
             let wal_shards_dir = self.data_dir.join("wal_shards");
             fs::create_dir_all(&wal_shards_dir)?;
@@ -209,8 +212,19 @@ impl<E: StorageEnv> ZenonEngine<E> {
             }
         }
 
-        self.tx_mgr
-            .reclaim_wal_before(effective_lsn, &persisted_tables, &persisted_tablets)
+        let box_ckpts: Vec<(TabletId, Lsn)> = self
+            .checkpoint_boxes(effective_lsn)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(bid, lsn)| (wal_box_tablet_id(bid), lsn.min(effective_lsn)))
+            .collect();
+        let mut reclaimed =
+            self.tx_mgr
+                .reclaim_wal_before(effective_lsn, &persisted_tables, &persisted_tablets)?;
+        if !box_ckpts.is_empty() {
+            reclaimed += self.tx_mgr.reclaim_box_wal_before(&box_ckpts)?;
+        }
+        Ok(reclaimed)
     }
 
     fn seal_dirty_cold_tables(&mut self) -> Result<usize> {

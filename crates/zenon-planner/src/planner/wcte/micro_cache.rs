@@ -199,6 +199,28 @@ pub(super) fn encode_micro_shape(
         CteBody::Update(upd) => encode_update_shape(upd, visible_ctes, out),
         CteBody::Delete(del) => encode_delete_shape(del, visible_ctes, out),
         CteBody::Query(q) => encode_query_shape(q, visible_ctes, out),
+        CteBody::BoxPop { box_name, limit } => {
+            out.push(0xB1);
+            encode_ident(box_name, out);
+            out.extend_from_slice(&(*limit as u64).to_le_bytes());
+        }
+        CteBody::BoxClaim {
+            box_name,
+            limit,
+            lease_ms,
+        } => {
+            out.push(0xB2);
+            encode_ident(box_name, out);
+            out.extend_from_slice(&(*limit as u64).to_le_bytes());
+            out.extend_from_slice(&lease_ms.to_le_bytes());
+        }
+        CteBody::BoxPushFromCte {
+            box_name, from_cte, ..
+        } => {
+            out.push(0xB3);
+            encode_ident(box_name, out);
+            encode_ident(from_cte, out);
+        }
     }
 }
 

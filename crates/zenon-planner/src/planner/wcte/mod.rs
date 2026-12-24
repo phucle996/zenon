@@ -7,8 +7,8 @@ use zenon_identity::PermMask;
 
 use crate::ast::{CteBody, CteDef, DeleteStmt, InsertSource, InsertStmt, QueryStmt, UpdateStmt};
 use crate::ir::{
-    BoundExpr, BoundOnConflict, CteGuard, CtePlan, PhysicalPlan, WriteCteFinal, WriteCtePipeline,
-    WriteCteStep, WriteCteStepKind,
+    BoundExpr, BoundOnConflict, CteGuard, CtePlan, OutputCol, PhysicalPlan, WriteCteFinal,
+    WriteCtePipeline, WriteCteStep, WriteCteStepKind, box_record_output_cols,
 };
 
 use super::CatalogProvider;
@@ -127,6 +127,9 @@ fn collect_step_perms(step: &WriteCteStep, perms: &mut Vec<(TableId, PermMask)>)
         WriteCteStepKind::SelectCte { plan } => {
             collect_plan_read_perms(plan, perms);
         }
+        WriteCteStepKind::BoxPop { .. }
+        | WriteCteStepKind::BoxClaim { .. }
+        | WriteCteStepKind::BoxPushFromCte { .. } => {}
     }
 }
 
@@ -243,7 +246,11 @@ pub(super) fn plan_write_cte_pipeline<C: CatalogProvider>(
 fn is_cacheable_step(step: &WriteCteStep) -> bool {
     !matches!(
         step.kind,
-        WriteCteStepKind::InsertFromQuery { .. } | WriteCteStepKind::SelectCte { .. }
+        WriteCteStepKind::InsertFromQuery { .. }
+            | WriteCteStepKind::SelectCte { .. }
+            | WriteCteStepKind::BoxPop { .. }
+            | WriteCteStepKind::BoxClaim { .. }
+            | WriteCteStepKind::BoxPushFromCte { .. }
     )
 }
 
@@ -282,6 +289,82 @@ fn compile_cte_step<C: CatalogProvider>(
                 micro_hash,
                 kind: WriteCteStepKind::SelectCte {
                     plan: Box::new(plan),
+                },
+                output_cols,
+            })
+        }
+        CteBody::BoxPop { box_name, limit } => {
+            let mut output_cols = box_record_output_cols();
+            apply_col_aliases(&cte.name, &cte.col_aliases, &mut output_cols)?;
+            Ok(WriteCteStep {
+                cte_idx,
+                cte_name: cte.name.clone(),
+                guard: CteGuard::Always,
+                micro_hash,
+                kind: WriteCteStepKind::BoxPop {
+                    box_name: box_name.clone(),
+                    limit: *limit,
+                },
+                output_cols,
+            })
+        }
+        CteBody::BoxClaim {
+            box_name,
+            limit,
+            lease_ms,
+        } => {
+            let mut output_cols = box_record_output_cols();
+            apply_col_aliases(&cte.name, &cte.col_aliases, &mut output_cols)?;
+            Ok(WriteCteStep {
+                cte_idx,
+                cte_name: cte.name.clone(),
+                guard: CteGuard::Always,
+                micro_hash,
+                kind: WriteCteStepKind::BoxClaim {
+                    box_name: box_name.clone(),
+                    limit: *limit,
+                    lease_ms: *lease_ms,
+                },
+                output_cols,
+            })
+        }
+        CteBody::BoxPushFromCte {
+            box_name,
+            from_cte,
+            key_expr,
+            payload_expr,
+        } => {
+            let src_idx = visible_meta
+                .iter()
+                .rposition(|c| c.name.eq_ignore_ascii_case(from_cte))
+                .ok_or_else(|| {
+                    ZenonError::NotFound(format!("CTE '{from_cte}' not found for BOX PUSH"))
+                })?;
+            let src_meta = &visible_meta[src_idx];
+            let scope = Scope::from_outputs(&src_meta.output_cols, &src_meta.name);
+            let bound_key = bind_expr_with_ctes(key_expr, &scope, visible_meta)?;
+            let bound_payload = bind_expr_with_ctes(payload_expr, &scope, visible_meta)?;
+            let mut output_cols = vec![
+                OutputCol {
+                    name: "seq".into(),
+                    col_type: zenon_core::ColType::Int64,
+                },
+                OutputCol {
+                    name: "key".into(),
+                    col_type: zenon_core::ColType::Bytes,
+                },
+            ];
+            apply_col_aliases(&cte.name, &cte.col_aliases, &mut output_cols)?;
+            Ok(WriteCteStep {
+                cte_idx,
+                cte_name: cte.name.clone(),
+                guard: CteGuard::Always,
+                micro_hash,
+                kind: WriteCteStepKind::BoxPushFromCte {
+                    box_name: box_name.clone(),
+                    src_cte_idx: src_idx as u16,
+                    key_expr: bound_key,
+                    payload_expr: bound_payload,
                 },
                 output_cols,
             })

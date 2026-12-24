@@ -13,7 +13,7 @@ use zenon_core::{
 use zenon_storage::{
     CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES, HotBTree, Snapshot, TableStore, UndoLog,
 };
-use zenon_wal::{CoreWal, WalConfig};
+use zenon_wal::{CoreWal, WalConfig, WalRecord};
 
 use crate::hlc::HlcClock;
 use crate::rollup::{RollupDef, RollupStore};
@@ -176,6 +176,7 @@ pub struct TxManager<E: StorageEnv> {
     pub(super) default_max_pages: usize,
     pub(super) single_tablet_commits: u64,
     pub(super) parallel_2pc_commits: u64,
+    pub(super) recovered_box_records: Vec<WalRecord>,
 }
 
 impl<E: StorageEnv> TxManager<E> {
@@ -207,6 +208,7 @@ impl<E: StorageEnv> TxManager<E> {
             default_max_pages: DEFAULT_MAX_TABLET_PAGES,
             single_tablet_commits: 0,
             parallel_2pc_commits: 0,
+            recovered_box_records: Vec::new(),
         }
     }
 
@@ -238,6 +240,18 @@ impl<E: StorageEnv> TxManager<E> {
     #[inline(always)]
     pub fn table_mut(&mut self, table_id: TableId) -> Option<&mut TableStore> {
         self.tables.get_mut(&table_id)
+    }
+
+    #[inline(always)]
+    pub fn take_recovered_box_records(&mut self) -> Vec<WalRecord> {
+        std::mem::take(&mut self.recovered_box_records)
+    }
+
+    pub fn reclaim_box_wal_before(&mut self, checkpoints: &[(TabletId, Lsn)]) -> Result<usize> {
+        if checkpoints.is_empty() {
+            return Ok(0);
+        }
+        self.wal.gc_before(checkpoints)
     }
 
     #[inline(always)]

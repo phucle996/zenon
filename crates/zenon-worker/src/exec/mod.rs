@@ -154,6 +154,29 @@ pub trait QueryBackend: CatalogProvider {
     ) -> Result<RowLockStep> {
         Ok(RowLockStep::Acquired)
     }
+
+    fn box_pop(&mut self, _box_name: &str, _limit: usize) -> Result<Vec<Vec<Value>>> {
+        Err(ZenonError::InvalidSql(
+            "BOX POP unsupported on read-only backend".into(),
+        ))
+    }
+
+    fn box_claim(
+        &mut self,
+        _box_name: &str,
+        _limit: usize,
+        _lease_ms: u64,
+    ) -> Result<Vec<Vec<Value>>> {
+        Err(ZenonError::InvalidSql(
+            "BOX CLAIM unsupported on read-only backend".into(),
+        ))
+    }
+
+    fn box_push(&mut self, _box_name: &str, _key: &[u8], _payload: &[u8]) -> Result<Option<u64>> {
+        Err(ZenonError::InvalidSql(
+            "BOX PUSH unsupported on read-only backend".into(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

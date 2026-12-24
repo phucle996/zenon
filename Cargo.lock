@@ -549,6 +549,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenon-box"
+version = "0.1.0"
+dependencies = [
+ "hashbrown",
+ "serde",
+ "zenon-core",
+]
+
+[[package]]
 name = "zenon-client"
 version = "0.1.0"
 dependencies = [
@@ -602,6 +611,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-backup",
+ "zenon-box",
  "zenon-core",
  "zenon-lock",
  "zenon-observability",
@@ -676,6 +686,8 @@ dependencies = [
  "serde",
  "serde_json",
  "zenon-backup",
+ "zenon-box",
+ "zenon-client",
  "zenon-config",
  "zenon-core",
  "zenon-engine",

@@ -94,6 +94,13 @@ pub(super) fn handle_prepare(
                         | Statement::ShowUsers
                         | Statement::ShowNamespaces
                         | Statement::ShowTables
+                        | Statement::ShowBoxes
+                        | Statement::ShowBoxRules
+                        | Statement::CreateBox(_)
+                        | Statement::DropBox { .. }
+                        | Statement::CreateBoxRule(_)
+                        | Statement::DropBoxRule { .. }
+                        | Statement::BoxOp(_)
                         | Statement::DescribeTable { .. }
                         | Statement::CreateNamespace(_)
                         | Statement::AlterNamespace { .. }

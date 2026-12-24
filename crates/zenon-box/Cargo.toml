@@ -1,0 +1,11 @@
+[package]
+name = "zenon-box"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+hashbrown = { workspace = true }
+serde = { workspace = true }

@@ -89,6 +89,9 @@ impl<E: StorageEnv> TxManager<E> {
                 WalRecordKind::TxAbort => {
                     aborted_txs.insert(rec.tx_id);
                 }
+                WalRecordKind::BoxPush | WalRecordKind::BoxAck => {
+                    mgr.recovered_box_records.push(rec.clone());
+                }
                 _ => {}
             }
         }

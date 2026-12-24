@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 zenon-core = { workspace = true }
 zenon-lock = { workspace = true }
+zenon-box = { workspace = true }
 zenon-config = { workspace = true }
 zenon-observability = { workspace = true }
 zenon-identity = { workspace = true }
@@ -39,5 +40,6 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
+zenon-client = { path = "../../sdk/rust" }
 ring = { workspace = true }
 base64 = { workspace = true }

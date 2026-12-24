@@ -1,4 +1,5 @@
 mod apply;
+mod boxes;
 mod cluster;
 mod locks;
 mod loop_core;
@@ -21,7 +22,9 @@ use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_stream::ProducerId;
 use zenon_topology::NodeId;
-use zenon_transport::{LockAcquireReq, LockReleaseReq};
+use zenon_transport::{
+    BoxAckReq, BoxPushReq, BoxWatchCloseReq, BoxWatchOpenReq, LockAcquireReq, LockReleaseReq,
+};
 use zenon_wal::TxDurabilityBits;
 use zenon_worker::ExecResult;
 
@@ -211,6 +214,38 @@ pub(crate) enum WriteReq {
         producer: ProducerId,
         stream_id: u32,
         waiter_id: WaiterId,
+    },
+    BoxPush {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        stream_id: u32,
+        req: BoxPushReq,
+    },
+    BoxWatchOpen {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        stream_id: u32,
+        req: BoxWatchOpenReq,
+    },
+    BoxAck {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        stream_id: u32,
+        req: BoxAckReq,
+    },
+    BoxWatchClose {
+        worker_id: usize,
+        handle: ConnHandle,
+        ns_id: NamespaceId,
+        producer: ProducerId,
+        stream_id: u32,
+        req: BoxWatchCloseReq,
     },
 }
 

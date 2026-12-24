@@ -41,6 +41,11 @@ pub enum NativeOp {
     LockRelease = 28,
     LockEvent = 29,
     LockCancel = 30,
+    BoxPush = 31,
+    BoxWatchOpen = 32,
+    BoxEvent = 33,
+    BoxAck = 34,
+    BoxWatchClose = 35,
 }
 
 impl NativeOp {
@@ -77,6 +82,11 @@ impl NativeOp {
             28 => Some(Self::LockRelease),
             29 => Some(Self::LockEvent),
             30 => Some(Self::LockCancel),
+            31 => Some(Self::BoxPush),
+            32 => Some(Self::BoxWatchOpen),
+            33 => Some(Self::BoxEvent),
+            34 => Some(Self::BoxAck),
+            35 => Some(Self::BoxWatchClose),
             _ => None,
         }
     }

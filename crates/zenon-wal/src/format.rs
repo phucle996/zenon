@@ -21,6 +21,8 @@ pub enum WalRecordKind {
     TabletSplit = 7,
     TabletSeal = 8,
     Checkpoint = 9,
+    BoxPush = 10,
+    BoxAck = 11,
 }
 
 impl WalRecordKind {
@@ -36,6 +38,8 @@ impl WalRecordKind {
             7 => Some(Self::TabletSplit),
             8 => Some(Self::TabletSeal),
             9 => Some(Self::Checkpoint),
+            10 => Some(Self::BoxPush),
+            11 => Some(Self::BoxAck),
             _ => None,
         }
     }

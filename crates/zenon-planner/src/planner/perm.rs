@@ -1,8 +1,8 @@
 use zenon_identity::PermMask;
 
 use crate::ast::{
-    AlterNamespaceAction, CteBody, Expr, InsertSource, InsertStmt, OnConflictAction, QueryStmt,
-    SelectItem, Statement,
+    AlterNamespaceAction, BoxOpStmt, CteBody, Expr, InsertSource, InsertStmt, OnConflictAction,
+    QueryStmt, SelectItem, Statement,
 };
 
 fn insert_perm_mask(ins: &InsertStmt) -> PermMask {
@@ -133,6 +133,11 @@ fn collect_query_perms<'a>(
                         collect_expr_perms(f, &owned_visible, out);
                     }
                 }
+                CteBody::BoxPop { .. }
+                | CteBody::BoxClaim { .. }
+                | CteBody::BoxPushFromCte { .. } => {
+                    push_perm(out, PermMask::INSERT | PermMask::SELECT, None);
+                }
             }
             owned_visible.push(cte.name.as_str());
         }
@@ -258,8 +263,16 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         Statement::CreateBackupProfile { .. } | Statement::DropBackupProfile { .. } => {
             (PermMask::BACKUP_ADMIN, None)
         }
+        Statement::CreateBox(_)
+        | Statement::DropBox { .. }
+        | Statement::CreateBoxRule(_)
+        | Statement::DropBoxRule { .. } => (PermMask::CREATE_TABLE, None),
+        Statement::BoxOp(BoxOpStmt::Peek { .. }) => (PermMask::SELECT, None),
+        Statement::BoxOp(_) => (PermMask::INSERT, None),
         Statement::ShowNamespaces
         | Statement::ShowTables
+        | Statement::ShowBoxes
+        | Statement::ShowBoxRules
         | Statement::DescribeTable { .. }
         | Statement::ShowSnapshots { .. }
         | Statement::ShowRoles

@@ -6,6 +6,7 @@ members = [
     "crates/zenon-observability",
     "crates/zenon-identity",
     "crates/zenon-lock",
+    "crates/zenon-box",
     "crates/zenon-tls",
     "crates/zenon-wal",
     "crates/zenon-topology",
@@ -34,6 +35,7 @@ zenon-config = { path = "crates/zenon-config" }
 zenon-observability = { path = "crates/zenon-observability" }
 zenon-identity = { path = "crates/zenon-identity" }
 zenon-lock = { path = "crates/zenon-lock" }
+zenon-box = { path = "crates/zenon-box" }
 zenon-tls = { path = "crates/zenon-tls" }
 zenon-wal = { path = "crates/zenon-wal" }
 zenon-topology = { path = "crates/zenon-topology" }

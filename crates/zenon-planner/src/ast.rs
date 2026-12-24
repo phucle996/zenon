@@ -1,4 +1,4 @@
-use zenon_core::{AutoIdKind, ColType, RowLockClause};
+use zenon_core::{AutoIdKind, BoxMode, ColType, RowLockClause};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -91,6 +91,90 @@ pub enum Statement {
     },
     DropBackupProfile {
         name: String,
+    },
+    CreateBox(CreateBoxStmt),
+    DropBox {
+        name: String,
+        if_exists: bool,
+    },
+    ShowBoxes,
+    CreateBoxRule(CreateBoxRuleStmt),
+    DropBoxRule {
+        name: String,
+        if_exists: bool,
+    },
+    ShowBoxRules,
+    BoxOp(BoxOpStmt),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateBoxStmt {
+    pub name: String,
+    pub if_not_exists: bool,
+    pub mode: BoxMode,
+    pub ttl_ms: u64,
+    pub max_bytes: u64,
+    pub dedup: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxRuleTriggerAst {
+    TableWrite {
+        table: String,
+        on_insert: bool,
+        on_update: bool,
+        on_delete: bool,
+    },
+    BoxPush {
+        box_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxRuleActionAst {
+    PushIntoBox {
+        box_name: String,
+        key_col: Option<String>,
+        payload_col: Option<String>,
+    },
+    ApplyIntoTable {
+        table: String,
+        on_conflict_nothing: bool,
+        consume: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateBoxRuleStmt {
+    pub name: String,
+    pub trigger: BoxRuleTriggerAst,
+    pub action: BoxRuleActionAst,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BoxOpStmt {
+    Push {
+        box_name: String,
+        key: Expr,
+        payload: Expr,
+    },
+    Claim {
+        box_name: String,
+        limit: usize,
+        lease_ms: u64,
+    },
+    Ack {
+        box_name: String,
+        seqs: Vec<u64>,
+    },
+    Pop {
+        box_name: String,
+        limit: usize,
+    },
+    Peek {
+        box_name: String,
+        limit: usize,
+        as_json: bool,
     },
 }
 
@@ -287,6 +371,21 @@ pub enum CteBody {
     Insert(InsertStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
+    BoxPop {
+        box_name: String,
+        limit: usize,
+    },
+    BoxClaim {
+        box_name: String,
+        limit: usize,
+        lease_ms: u64,
+    },
+    BoxPushFromCte {
+        box_name: String,
+        from_cte: String,
+        key_expr: Expr,
+        payload_expr: Expr,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

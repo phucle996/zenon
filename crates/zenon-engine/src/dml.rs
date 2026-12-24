@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use hashbrown::HashSet;
 use zenon_core::{
-    AutoIdKind, BucketId, ColType, CoreClock, IndexId, LockOwner, NamespaceId, PreAggregates,
-    Result, RowLockMode, RowLockPolicy, StorageEnv, TableId, TableSchema, TxId, VECTOR_BATCH_SIZE,
-    Value, ZenonError, decode_tuple, encode_key_into, encode_tuple_into, hash_partition_bucket,
+    AutoIdKind, BoxOpKind, BucketId, ColType, CoreClock, IndexId, LockOwner, NamespaceId,
+    PreAggregates, Result, RowLockMode, RowLockPolicy, StorageEnv, TableId, TableSchema, TxId,
+    VECTOR_BATCH_SIZE, Value, ZenonError, decode_tuple, encode_key_into, encode_tuple_into,
+    hash_partition_bucket,
 };
 use zenon_lock::{LockAcquireOutcome, LockKey, LockRequest};
 use zenon_planner::{
@@ -19,6 +20,7 @@ use zenon_worker::{
     execute_compiled_plan, execute_plan, parallel_encode_write_shards, partition_indices_by_key,
 };
 
+use super::box_ops::{box_records_to_rows, looks_like_box_statement};
 use super::catalog::NsCatalogView;
 use super::local_read::{is_read_only_plan, looks_like_write_sql};
 use super::lock_ops::sql_mentions_lock_builtin;
@@ -52,7 +54,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         {
             return SqlClusterKind::ReadOnly;
         }
-        if sql_mentions_lock_builtin(trimmed) {
+        if sql_mentions_lock_builtin(trimmed) || looks_like_box_statement(trimmed) {
             return SqlClusterKind::Mutating;
         }
         let view = NsCatalogView {
@@ -287,6 +289,13 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             });
         }
 
+        if let Some(box_res) = self.try_exec_box_sql(ns_id, conn_tx, trimmed, params, sync_wal) {
+            return box_res.map(|mut outcome| {
+                outcome.full_snapshot_rebuild |= reactivated;
+                outcome
+            });
+        }
+
         if let Some(rollup_res) = self.try_select_rollup(ns_id, trimmed) {
             return Ok(DeferredExecOutcome::clean(rollup_res?, reactivated));
         }
@@ -364,6 +373,8 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             self.tx_mgr.commit_tx_deferred(tx_id)?;
                             wal_dirty = !dirty_keys.is_empty();
                         }
+                        let (_, box_dirty) = self.commit_tx_box_ops(tx_id, sync_wal)?;
+                        wal_dirty |= box_dirty;
                         self.release_tx_locks(tx_id, &dirty_keys);
                     }
                     Ok(DeferredExecOutcome {
@@ -388,6 +399,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         self.tx_dirty_keys.remove(&tx_id);
                         self.tx_row_changes.remove(&tx_id);
                         self.tx_use_partitioned_wal.remove(&tx_id);
+                        self.abort_tx_box_ops(tx_id);
                         self.release_tx_locks(tx_id, &[]);
                         let _ = self.tx_mgr.abort_tx(tx_id);
                     }
@@ -500,6 +512,8 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                                     self.tx_mgr.commit_tx_deferred(tx_id)?;
                                     !dirty_keys.is_empty()
                                 };
+                            let (_, box_dirty) = self.commit_tx_box_ops(tx_id, sync_wal)?;
+                            let wal_dirty = wal_dirty || box_dirty;
                             self.release_tx_locks(tx_id, &dirty_keys);
                             Ok(DeferredExecOutcome {
                                 result: res,
@@ -512,6 +526,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             })
                         }
                         Err(e) => {
+                            self.abort_tx_box_ops(tx_id);
                             self.release_tx_locks(tx_id, &[]);
                             let _ = self.tx_mgr.abort_tx(tx_id);
                             Err(e)
@@ -533,6 +548,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                                 self.tx_dirty_keys.remove(&tx_id);
                                 self.tx_row_changes.remove(&tx_id);
                                 self.tx_use_partitioned_wal.remove(&tx_id);
+                                self.abort_tx_box_ops(tx_id);
                                 self.release_tx_locks(tx_id, &[]);
                                 let _ = self.tx_mgr.abort_tx(tx_id);
                                 *conn_tx = None;
@@ -1056,6 +1072,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                         );
                     }
                 }
+                self.fire_table_box_rules(tx_id, &schema, BoxOpKind::Insert, &pk_bytes, &row)?;
                 self.mark_tx_dirty(tx_id, table_id, pk_bytes);
                 Ok(InsertOutcome::Inserted(row))
             }
@@ -1211,6 +1228,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 );
             }
         }
+        self.fire_table_box_rules(tx_id, &schema, BoxOpKind::Update, &new_pk_bytes, &new_row)?;
         self.mark_tx_dirty(tx_id, table_id, new_pk_bytes);
         Ok(new_row)
     }
@@ -1225,18 +1243,20 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             .map(|s| s.tenant_id)
             .unwrap_or(self.active_ns);
         let capture_changes = self.should_capture_wal_changes();
+        let has_box_rules = !self.catalog.box_rules.is_empty();
+        let before_row = if capture_changes || has_box_rules {
+            self.tx_mgr.tx_get(tx_id, table_id, pk).ok().flatten()
+        } else {
+            None
+        };
         let before_bytes = if capture_changes {
             schema_opt.as_ref().and_then(|schema| {
-                self.tx_mgr
-                    .tx_get(tx_id, table_id, pk)
-                    .ok()
-                    .flatten()
-                    .and_then(|old_row| {
-                        let mut buf = Vec::with_capacity(64);
-                        encode_tuple_into(schema, &old_row, &mut buf)
-                            .ok()
-                            .map(|()| buf)
-                    })
+                before_row.as_ref().and_then(|old_row| {
+                    let mut buf = Vec::with_capacity(64);
+                    encode_tuple_into(schema, old_row, &mut buf)
+                        .ok()
+                        .map(|()| buf)
+                })
             })
         } else {
             None
@@ -1246,6 +1266,9 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             self.sub_ns_ram_usage(ns_id, 64);
             let mut pk_bytes = Vec::with_capacity(32);
             encode_key_into(pk, &mut pk_bytes);
+            if let (Some(schema), Some(old_row)) = (schema_opt.as_ref(), before_row.as_ref()) {
+                self.fire_table_box_rules(tx_id, schema, BoxOpKind::Delete, &pk_bytes, old_row)?;
+            }
             if capture_changes {
                 let bucket_id = if pk_bytes.is_empty() {
                     BucketId(0)
@@ -1367,5 +1390,33 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 Ok(RowLockStep::Queued(waiter_id.0))
             }
         }
+    }
+
+    fn box_pop(&mut self, box_name: &str, limit: usize) -> Result<Vec<Vec<Value>>> {
+        let tx_id = self
+            .active_tx
+            .ok_or_else(|| ZenonError::InvalidArg("no active tx for box_pop".into()))?;
+        let recs = self.stage_box_pop(tx_id, self.active_ns, box_name, limit)?;
+        Ok(box_records_to_rows(&recs))
+    }
+
+    fn box_claim(
+        &mut self,
+        box_name: &str,
+        limit: usize,
+        lease_ms: u64,
+    ) -> Result<Vec<Vec<Value>>> {
+        let recs = self.exec_box_claim_rows(self.active_ns, box_name, limit, lease_ms)?;
+        Ok(box_records_to_rows(&recs))
+    }
+
+    fn box_push(&mut self, box_name: &str, key: &[u8], payload: &[u8]) -> Result<Option<u64>> {
+        let tx_id = self
+            .active_tx
+            .ok_or_else(|| ZenonError::InvalidArg("no active tx for box_push".into()))?;
+        let box_id = self
+            .box_id_by_name(self.active_ns, box_name)
+            .ok_or_else(|| ZenonError::NotFound(format!("box '{box_name}' not found")))?;
+        self.stage_box_push_with_rules(tx_id, box_id, TableId(0), BoxOpKind::Manual, key, payload)
     }
 }

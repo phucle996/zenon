@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use hashbrown::{HashMap, HashSet};
+use zenon_box::BoxStore;
 use zenon_core::{
     AutoIdKind, CoreClock, IndexDef, MAX_BATCH_WORKERS, NamespaceId, Result, StorageEnv, TableId,
     TableSchema, Value, ZenonError, crc32c, decode_tuple,
@@ -166,9 +167,14 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let mut pax_table_id_maps: HashMap<u32, HashMap<u32, u32>> = HashMap::new();
         let mut catalog_known_ns: HashSet<u32> = HashSet::new();
 
+        let mut persisted_boxes = Vec::new();
         if let Some(p) = persisted {
             catalog.next_table_id = p.next_table_id.max(1);
             catalog.next_index_id = p.next_index_id.max(1);
+            catalog.next_box_id = p.next_box_id.max(1);
+            catalog.next_box_rule_id = p.next_box_rule_id.max(1);
+            catalog.box_rules = p.box_rules;
+            persisted_boxes = p.boxes;
             deferred_rollups = p.rollups;
             for ns_id in p.hibernated_ns {
                 hibernated_ns.insert(ns_id);
@@ -296,6 +302,13 @@ impl<E: StorageEnv> ZenonEngine<E> {
             }
         }
 
+        let mut box_store = BoxStore::new();
+        for b in &persisted_boxes {
+            catalog.insert_box(b.clone());
+        }
+        box_store.load_from_disk(&data_dir, &persisted_boxes)?;
+        let recovered_box_wal = tx_mgr.take_recovered_box_records();
+
         let session_vars = default_session_vars_map();
         let boot_recovery_ms = CoreClock::now_ns().saturating_sub(boot_start_ns) / 1_000_000;
 
@@ -318,6 +331,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
             active_tx: None,
             active_producer: None,
             lock_mgr: LockManager::new(),
+            box_store,
+            tx_box_ops: HashMap::new(),
+            pending_box_ready: Vec::new(),
             pending_lock_waiter: None,
             pending_lock_wakeups: Vec::new(),
             tx_dirty_tables: HashMap::new(),
@@ -335,6 +351,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             pages_pruned: Cell::new(0),
             batches_yielded: Cell::new(0),
         };
+        engine.replay_recovered_box_wal(&recovered_box_wal)?;
         let active_tids: Vec<TableId> = engine.catalog.by_id.keys().copied().collect();
         for tid in active_tids {
             engine.seed_table_bigserial_counters(tid);

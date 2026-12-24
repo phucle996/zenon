@@ -311,6 +311,9 @@ impl Parser {
                     TokenKind::Keyword(Keyword::Insert) => CteBody::Insert(self.parse_insert()?),
                     TokenKind::Keyword(Keyword::Update) => CteBody::Update(self.parse_update()?),
                     TokenKind::Keyword(Keyword::Delete) => CteBody::Delete(self.parse_delete()?),
+                    TokenKind::Ident(s) if s.eq_ignore_ascii_case("box") => {
+                        self.parse_box_cte_body()?
+                    }
                     _ => CteBody::Query(Box::new(self.parse_query()?)),
                 };
                 self.expect_kind(TokenKind::RParen)?;

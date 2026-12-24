@@ -124,5 +124,14 @@ fn plan_statement_inner<C: CatalogProvider>(
                 "backup profile DDL statements must be executed by the backup coordinator".into(),
             ))
         }
+        Statement::CreateBox(_)
+        | Statement::DropBox { .. }
+        | Statement::ShowBoxes
+        | Statement::CreateBoxRule(_)
+        | Statement::DropBoxRule { .. }
+        | Statement::ShowBoxRules
+        | Statement::BoxOp(_) => Err(ZenonError::InvalidSql(
+            "BOX statements must be executed by the engine coordinator".into(),
+        )),
     }
 }
