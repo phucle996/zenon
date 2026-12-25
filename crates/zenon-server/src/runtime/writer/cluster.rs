@@ -439,6 +439,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                                     ),
                                     params: Vec::new(),
                                 }],
+                                bigserials: Vec::new(),
                             };
                             let _ = cl.propose_sql(&repl, now_ns);
                         }
@@ -684,10 +685,12 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             } else {
                                 let commit_ts =
                                     engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
+                                let bigserials = engine.take_tx_bigserials(active_tx);
                                 let op = ReplicatedSqlOp {
                                     commit_ts,
                                     ns_id: ns_id.0,
                                     stmts,
+                                    bigserials,
                                 };
                                 match cl.propose_sql(&op, now_ns) {
                                     Ok((term, lsn)) => {
@@ -999,6 +1002,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                                 commit_ts,
                                 ns_id: ns_id.0,
                                 stmts: vec![ReplicatedStmt { sql, params }],
+                                bigserials: Vec::new(),
                             };
                             match cl.propose_sql(&op, now_ns) {
                                 Ok((term, lsn)) => {

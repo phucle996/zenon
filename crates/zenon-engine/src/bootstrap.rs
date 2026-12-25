@@ -327,6 +327,8 @@ impl<E: StorageEnv> ZenonEngine<E> {
             data_dir,
             catalog,
             bigserial_counters: HashMap::new(),
+            tx_bigserials: HashMap::new(),
+            replay_bigserials: None,
             plan_cache: PlanCache::new(DEFAULT_PLAN_CACHE_CAP),
             active_tx: None,
             active_producer: None,

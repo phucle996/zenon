@@ -495,12 +495,16 @@ impl Znw1Client {
     }
 
     pub fn query(&mut self, sql: &str) -> Znw1Reply {
+        self.query_tx(0, sql)
+    }
+
+    pub fn query_tx(&mut self, tx_id: u64, sql: &str) -> Znw1Reply {
         let sid = self.alloc_stream_id();
         if self
             .send_frame(
                 sid,
                 self.ns_id,
-                0,
+                tx_id,
                 NativeOp::Query,
                 NativeFlags::EOS,
                 sql.as_bytes(),

@@ -862,13 +862,16 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                             _ => {}
                         }
                     } else if op.stmts.len() == 1 {
+                        engine.set_replay_bigserials(op.bigserials);
                         let mut local_tx = None;
-                        if let Ok(outcome) = engine.execute_sql_statement_deferred(
+                        let exec_res = engine.execute_sql_statement_deferred(
                             NamespaceId(op.ns_id),
                             &mut local_tx,
                             &op.stmts[0].sql,
                             &op.stmts[0].params,
-                        ) {
+                        );
+                        engine.clear_replay_bigserials();
+                        if let Ok(outcome) = exec_res {
                             wal_dirty |= outcome.wal_dirty;
                             full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
                             if !outcome.committed_changes.is_empty() {
@@ -881,6 +884,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                             batch_dirty_keys.extend(outcome.dirty_keys);
                         }
                     } else if op.stmts.len() > 1 {
+                        engine.set_replay_bigserials(op.bigserials);
                         let mut local_tx = None;
                         let _ = engine.execute_sql_statement_deferred(
                             NamespaceId(op.ns_id),
@@ -903,6 +907,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                                 break;
                             }
                         }
+                        engine.clear_replay_bigserials();
                         if ok {
                             if let Ok(outcome) = engine.execute_sql_statement_deferred(
                                 NamespaceId(op.ns_id),

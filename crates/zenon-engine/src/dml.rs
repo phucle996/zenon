@@ -354,6 +354,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     let mut committed_changes = Vec::new();
                     if let Some(tx_id) = conn_tx.take() {
                         self.tx_dirty_tables.remove(&tx_id);
+                        self.tx_bigserials.remove(&tx_id);
                         dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
                         committed_changes = self.tx_row_changes.remove(&tx_id).unwrap_or_default();
                         let use_part = self.tx_use_partitioned_wal.remove(&tx_id);
@@ -399,6 +400,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         self.tx_dirty_keys.remove(&tx_id);
                         self.tx_row_changes.remove(&tx_id);
                         self.tx_use_partitioned_wal.remove(&tx_id);
+                        self.tx_bigserials.remove(&tx_id);
                         self.abort_tx_box_ops(tx_id);
                         self.release_tx_locks(tx_id, &[]);
                         let _ = self.tx_mgr.abort_tx(tx_id);
@@ -441,6 +443,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     Some(tx) => (tx, false),
                     None => (self.tx_mgr.begin_tx(), true),
                 };
+                let saved_bs_len = self.tx_bigserials.get(&tx_id).map_or(0, Vec::len);
                 self.active_tx = Some(tx_id);
                 self.pending_lock_waiter = None;
                 let exec_res = match &compiled.plan {
@@ -464,6 +467,11 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     _ => execute_compiled_plan(self, compiled, params),
                 };
                 self.active_tx = None;
+                if exec_res.is_err()
+                    && let Some(entries) = self.tx_bigserials.get_mut(&tx_id)
+                {
+                    entries.truncate(saved_bs_len);
+                }
                 let blocked_waiter = self.pending_lock_waiter.take();
 
                 if let Some(waiter_id) = blocked_waiter
@@ -488,6 +496,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
 
                 if auto_commit {
                     self.tx_dirty_tables.remove(&tx_id);
+                    self.tx_bigserials.remove(&tx_id);
                     let dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
                     let committed_changes = self.tx_row_changes.remove(&tx_id).unwrap_or_default();
                     let use_part = self.tx_use_partitioned_wal.remove(&tx_id)
@@ -551,6 +560,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                                 self.tx_dirty_keys.remove(&tx_id);
                                 self.tx_row_changes.remove(&tx_id);
                                 self.tx_use_partitioned_wal.remove(&tx_id);
+                                self.tx_bigserials.remove(&tx_id);
                                 self.abort_tx_box_ops(tx_id);
                                 self.release_tx_locks(tx_id, &[]);
                                 let _ = self.tx_mgr.abort_tx(tx_id);
@@ -1008,11 +1018,27 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
     }
 
     fn next_bigserial(&mut self, table_id: TableId, col_idx: u16) -> Result<i64> {
+        if let Some(queue) = self.replay_bigserials.as_mut()
+            && let Some(pos) = queue
+                .iter()
+                .position(|&(tid, cidx, _)| tid == table_id.0 && cidx == col_idx)
+            && let Some((_, _, val)) = queue.remove(pos)
+        {
+            self.sync_bigserial_max(table_id, col_idx, val);
+            return Ok(val);
+        }
         let counter = self
             .bigserial_counters
             .entry((table_id, col_idx))
             .or_insert_with(|| Arc::new(AtomicI64::new(0)));
-        Ok(counter.fetch_add(1, Ordering::Relaxed) + 1)
+        let val = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(tx_id) = self.active_tx {
+            self.tx_bigserials
+                .entry(tx_id)
+                .or_default()
+                .push((table_id.0, col_idx, val));
+        }
+        Ok(val)
     }
 
     fn insert_row(&mut self, table_id: TableId, row: Vec<Value>) -> Result<InsertOutcome> {

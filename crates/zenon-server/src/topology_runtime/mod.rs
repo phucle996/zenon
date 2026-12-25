@@ -356,6 +356,8 @@ pub(crate) struct ReplicatedSqlOp {
     #[serde(default = "default_replicated_ns_id")]
     pub(crate) ns_id: u32,
     pub(crate) stmts: Vec<ReplicatedStmt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) bigserials: Vec<(u32, u16, i64)>,
 }
 
 #[cfg(test)]

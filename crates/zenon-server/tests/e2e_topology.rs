@@ -7,6 +7,7 @@ use std::time::Duration;
 use zenon_server::{
     AuthMode, FailureDomain, NodeId, PeerSpec, ReplicaRole, ServerConfig, TopologyMode, ZenonServer,
 };
+use zenon_transport::native::WireValue;
 
 use common::{
     Znw1Client, fetch_metrics_json, fetch_topology, http_request, reserve_ports, test_wal_config,
@@ -411,5 +412,167 @@ fn local_async_learner() {
 
     learner.shutdown();
     primary.shutdown();
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn quorum_bigserial_consistent_after_rollback_and_failover() {
+    let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test_zenond_e2e/quorum_bigserial");
+    let _ = std::fs::remove_dir_all(&base_dir);
+
+    let ports = reserve_ports(9);
+    let client_addrs: [SocketAddr; 3] = [
+        format!("127.0.0.1:{}", ports[0]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[1]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[2]).parse().unwrap(),
+    ];
+    let peer_addrs: [SocketAddr; 3] = [
+        format!("127.0.0.1:{}", ports[3]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[4]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[5]).parse().unwrap(),
+    ];
+    let admin_addrs: [SocketAddr; 3] = [
+        format!("127.0.0.1:{}", ports[6]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[7]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[8]).parse().unwrap(),
+    ];
+
+    let roles = [
+        ReplicaRole::Voter,
+        ReplicaRole::HotStandby,
+        ReplicaRole::Voter,
+    ];
+    let peers: Vec<PeerSpec> = (0..3)
+        .map(|i| PeerSpec {
+            node_id: NodeId((i + 1) as u32),
+            peer_addr: peer_addrs[i],
+            client_addr: client_addrs[i],
+            role: roles[i],
+            domain: FailureDomain::default(),
+        })
+        .collect();
+
+    let psk = b"zenon-cluster-bigserial-test".to_vec();
+    let mut servers: Vec<Option<ZenonServer>> = (0..3)
+        .map(|i| {
+            Some(
+                ZenonServer::start(ServerConfig {
+                    listen_addr: client_addrs[i],
+                    data_dir: base_dir.join(format!("node_{}", i + 1)),
+                    cores: 1,
+                    auth: AuthMode::Trust,
+                    admin_addr: Some(admin_addrs[i]),
+                    wal_config: test_wal_config(),
+                    max_slab_conns: 64,
+                    seal_threshold: 100_000,
+                    shadow_interval: Duration::from_secs(30),
+                    topology_mode: TopologyMode::Quorum,
+                    node_id: NodeId((i + 1) as u32),
+                    peer_listen_addr: Some(peer_addrs[i]),
+                    peers: peers.clone(),
+                    peer_psk: Some(psk.clone()),
+                    max_staleness_ms: 5000,
+                    ..ServerConfig::default()
+                })
+                .unwrap(),
+            )
+        })
+        .collect();
+
+    let mut leader_idx = 0usize;
+    assert!(wait_until(Duration::from_secs(5), || {
+        for (i, addr) in admin_addrs.iter().enumerate() {
+            if fetch_topology(*addr)["raft_role"] == "Leader" {
+                leader_idx = i;
+                return true;
+            }
+        }
+        false
+    }));
+
+    let mut c = Znw1Client::connect_trust(client_addrs[leader_idx]);
+    assert!(
+        c.query("CREATE TABLE k8s_events (rev BIGSERIAL PRIMARY KEY, k TEXT NOT NULL)")
+            .is_ok()
+    );
+    assert!(
+        c.query("CREATE TABLE k8s_kv (k TEXT PRIMARY KEY, mod_rev BIGINT NOT NULL)")
+            .is_ok()
+    );
+
+    // Commit rev=1
+    let tx1 = c.begin_tx().unwrap();
+    let r1 = c.query_tx(tx1, "INSERT INTO k8s_events (k) VALUES ('a') RETURNING rev");
+    assert_eq!(r1.rows[0][0], WireValue::Int64(1));
+    assert!(
+        c.query_tx(tx1, "INSERT INTO k8s_kv (k, mod_rev) VALUES ('a', 1)")
+            .is_ok()
+    );
+    c.commit_tx(tx1).unwrap();
+
+    // Roll back a tx that consumes rev=2 on the leader only.
+    let tx_rb = c.begin_tx().unwrap();
+    let r_rb = c.query_tx(
+        tx_rb,
+        "INSERT INTO k8s_events (k) VALUES ('aborted') RETURNING rev",
+    );
+    assert_eq!(r_rb.rows[0][0], WireValue::Int64(2));
+    c.rollback_tx(tx_rb).unwrap();
+
+    // Commit rev=3: followers MUST also persist rev=3 (not 2!).
+    let tx2 = c.begin_tx().unwrap();
+    let r2 = c.query_tx(tx2, "INSERT INTO k8s_events (k) VALUES ('b') RETURNING rev");
+    assert_eq!(r2.rows[0][0], WireValue::Int64(3));
+    assert!(
+        c.query_tx(tx2, "UPDATE k8s_kv SET mod_rev = 3 WHERE k = 'a'")
+            .is_ok()
+    );
+    c.commit_tx(tx2).unwrap();
+    c.close();
+
+    let expected_events = vec![
+        vec![Some("1".into()), Some("a".into())],
+        vec![Some("3".into()), Some("b".into())],
+    ];
+    for &addr in &client_addrs {
+        wait_for_rows(
+            addr,
+            "SELECT rev, k FROM k8s_events ORDER BY rev ASC",
+            &expected_events,
+            Duration::from_secs(3),
+        );
+    }
+
+    // Stop leader; surviving new leader MUST allocate rev >= 4 (never regress to 2 or 3!).
+    servers[leader_idx].take().unwrap().shutdown();
+    let mut new_leader_idx = 0usize;
+    assert!(wait_until(Duration::from_secs(5), || {
+        for (i, addr) in admin_addrs.iter().enumerate() {
+            if i != leader_idx && fetch_topology(*addr)["raft_role"] == "Leader" {
+                new_leader_idx = i;
+                return true;
+            }
+        }
+        false
+    }));
+
+    let mut nc = Znw1Client::connect_trust(client_addrs[new_leader_idx]);
+    let tx3 = nc.begin_tx().unwrap();
+    let r3 = nc.query_tx(tx3, "INSERT INTO k8s_events (k) VALUES ('c') RETURNING rev");
+    assert!(r3.is_ok(), "{:?}", r3.error_msg);
+    let WireValue::Int64(rev3) = r3.rows[0][0] else {
+        panic!("expected Int64 rev, got {:?}", r3.rows[0][0]);
+    };
+    assert!(
+        rev3 >= 4,
+        "expected monotonic BIGSERIAL rev >= 4 after rollback & failover, got {rev3}"
+    );
+    nc.commit_tx(tx3).unwrap();
+    nc.close();
+
+    for srv in servers.into_iter().flatten() {
+        srv.shutdown();
+    }
     let _ = std::fs::remove_dir_all(&base_dir);
 }
