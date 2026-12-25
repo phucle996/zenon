@@ -247,6 +247,7 @@ impl MultiRaftCore {
             .config
             .lease_duration_ns
             .saturating_add(self.config.max_clock_skew_ns);
+        let lease_valid = self.is_lease_valid(tablet_id, now_ns);
         let Some(g) = self.tablets.get(&tablet_id) else {
             return;
         };
@@ -255,9 +256,18 @@ impl MultiRaftCore {
             .is_some_and(|t| now_ns.saturating_sub(t) < lease_guard);
         let is_fresh_uninitialized =
             g.current_term.0 == 0 && g.last_log_index().0 == 0 && g.voted_for.is_none();
-        let leader_alive = g.leader_id != Some(candidate_id)
-            && (g.leader_id.is_some() || !is_fresh_uninitialized)
-            && now_ns.saturating_sub(g.last_leader_contact_ns) < min_timeout;
+        // `start_pre_vote()` and `start_real_election()` reuse `last_leader_contact_ns`
+        // as an election retry timer, so only treat a leader as alive when we are a
+        // Follower with recent leader contact or a Leader holding a valid lease.
+        let leader_alive = match g.role {
+            RaftRole::Leader => lease_valid,
+            RaftRole::Follower => {
+                g.leader_id != Some(candidate_id)
+                    && (g.leader_id.is_some() || !is_fresh_uninitialized)
+                    && now_ns.saturating_sub(g.last_leader_contact_ns) < min_timeout
+            }
+            RaftRole::PreCandidate | RaftRole::Candidate => false,
+        };
         let log_ok = (last_log_term, last_log_index) >= (g.last_log_term(), g.last_log_index());
         let granted = !recovery_protected && !leader_alive && next_term > g.current_term && log_ok;
         self.outbox.push(OutboundMsg {
@@ -312,6 +322,7 @@ impl MultiRaftCore {
             .config
             .lease_duration_ns
             .saturating_add(self.config.max_clock_skew_ns);
+        let lease_valid = self.is_lease_valid(tablet_id, now_ns);
         let Some(g) = self.tablets.get_mut(&tablet_id) else {
             return;
         };
@@ -320,9 +331,15 @@ impl MultiRaftCore {
             .is_some_and(|t| now_ns.saturating_sub(t) < lease_guard);
         let is_fresh_uninitialized =
             g.current_term.0 == 0 && g.last_log_index().0 == 0 && g.voted_for.is_none();
-        let leader_lease_active = g.leader_id != Some(candidate_id)
-            && (g.leader_id.is_some() || !is_fresh_uninitialized)
-            && now_ns.saturating_sub(g.last_leader_contact_ns) < min_timeout;
+        let leader_lease_active = match g.role {
+            RaftRole::Leader => lease_valid,
+            RaftRole::Follower => {
+                g.leader_id != Some(candidate_id)
+                    && (g.leader_id.is_some() || !is_fresh_uninitialized)
+                    && now_ns.saturating_sub(g.last_leader_contact_ns) < min_timeout
+            }
+            RaftRole::PreCandidate | RaftRole::Candidate => false,
+        };
         if !from_transfer && (recovery_protected || leader_lease_active) {
             self.outbox.push(OutboundMsg {
                 to: candidate_id,

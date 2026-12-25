@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use hashbrown::HashMap;
 use zenon_core::{Result, ZenonError};
@@ -20,9 +21,15 @@ use auth::{
     drive_outbound_tls, init_outbound_tls,
 };
 use io::{
-    PeerIoRing, PeerListener, connect_nonblocking, read_plain_nonblocking,
-    read_tls_stream_nonblocking, tune_accepted_socket,
+    PeerIoRing, PeerListener, check_connect_ready, check_socket_error, poll_writable,
+    read_plain_nonblocking, read_tls_stream_nonblocking, start_connect_nonblocking,
+    tune_accepted_socket,
 };
+
+const PEER_FAST_CONNECT_WAIT_MS: i32 = 5;
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(1000);
+const PEER_CONNECT_BACKOFF: Duration = Duration::from_millis(400);
+const PEER_WRITE_BACKOFF: Duration = Duration::from_millis(200);
 
 struct InboundConn {
     transport: InboundTransport,
@@ -39,6 +46,8 @@ pub struct LinuxPeerMesh<A: PeerAuthenticator> {
     ring: PeerIoRing,
     peer_addrs: HashMap<NodeId, SocketAddr>,
     outbound: HashMap<NodeId, OutboundTransport>,
+    connecting: HashMap<NodeId, (OwnedFd, Instant)>,
+    reconnect_backoff: HashMap<NodeId, Instant>,
     inbound: Vec<InboundConn>,
     scratch_frame: Vec<u8>,
     recv_chunk: Vec<u8>,
@@ -67,6 +76,8 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
             ring,
             peer_addrs: HashMap::new(),
             outbound: HashMap::new(),
+            connecting: HashMap::new(),
+            reconnect_backoff: HashMap::new(),
             inbound: Vec::new(),
             scratch_frame: Vec::with_capacity(256),
             recv_chunk: vec![0u8; 64 * 1024],
@@ -82,17 +93,11 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
     pub fn register_peer(&mut self, node_id: NodeId, addr: SocketAddr) {
         self.peer_addrs.insert(node_id, addr);
         self.outbound.remove(&node_id);
+        self.connecting.remove(&node_id);
+        self.reconnect_backoff.remove(&node_id);
     }
 
-    fn ensure_outbound_plain(&mut self, to: NodeId) -> Result<RawFd> {
-        if let Some(OutboundTransport::Plain(fd)) = self.outbound.get(&to) {
-            return Ok(fd.as_raw_fd());
-        }
-        let &addr = self
-            .peer_addrs
-            .get(&to)
-            .ok_or_else(|| ZenonError::NotFound(format!("unknown peer {:?}", to)))?;
-        let fd = connect_nonblocking(addr)?;
+    fn finish_outbound_plain(&mut self, to: NodeId, fd: OwnedFd) -> Result<RawFd> {
         let raw_fd = fd.as_raw_fd();
         encode_peer_frame(
             PeerMsgType::AuthHello,
@@ -103,9 +108,73 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
         let hello = std::mem::take(&mut self.scratch_frame);
         let send_res = self.ring.write_all_fd(raw_fd, &hello);
         self.scratch_frame = hello;
-        send_res?;
+        if let Err(e) = send_res {
+            self.reconnect_backoff
+                .insert(to, Instant::now() + PEER_CONNECT_BACKOFF);
+            return Err(e);
+        }
         self.outbound.insert(to, OutboundTransport::Plain(fd));
         Ok(raw_fd)
+    }
+
+    fn ensure_outbound_plain(&mut self, to: NodeId) -> Result<RawFd> {
+        if let Some(OutboundTransport::Plain(fd)) = self.outbound.get(&to) {
+            return Ok(fd.as_raw_fd());
+        }
+        let now = Instant::now();
+        if let Some((fd, started)) = self.connecting.remove(&to) {
+            match check_connect_ready(fd.as_raw_fd()) {
+                Some(Ok(())) => return self.finish_outbound_plain(to, fd),
+                Some(Err(e)) => {
+                    self.reconnect_backoff
+                        .insert(to, now + PEER_CONNECT_BACKOFF);
+                    return Err(e);
+                }
+                None => {
+                    if now.duration_since(started) >= PEER_CONNECT_TIMEOUT {
+                        self.reconnect_backoff
+                            .insert(to, now + PEER_CONNECT_BACKOFF);
+                        return Err(ZenonError::Timeout("peer async connect timeout".into()));
+                    }
+                    self.connecting.insert(to, (fd, started));
+                    return Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)));
+                }
+            }
+        }
+        if let Some(&until) = self.reconnect_backoff.get(&to) {
+            if now < until {
+                return Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)));
+            }
+            self.reconnect_backoff.remove(&to);
+        }
+        let &addr = self
+            .peer_addrs
+            .get(&to)
+            .ok_or_else(|| ZenonError::NotFound(format!("unknown peer {:?}", to)))?;
+        match start_connect_nonblocking(addr) {
+            Ok((fd, true)) => self.finish_outbound_plain(to, fd),
+            Ok((fd, false)) => {
+                // Fast-path: healthy LAN/loopback peers complete SYN/ACK within ~0.2ms,
+                // avoiding dropping the first frame while capping dead-peer stalls at 5ms.
+                if poll_writable(fd.as_raw_fd(), PEER_FAST_CONNECT_WAIT_MS).is_ok() {
+                    match check_socket_error(fd.as_raw_fd()) {
+                        Ok(()) => return self.finish_outbound_plain(to, fd),
+                        Err(e) => {
+                            self.reconnect_backoff
+                                .insert(to, now + PEER_CONNECT_BACKOFF);
+                            return Err(e);
+                        }
+                    }
+                }
+                self.connecting.insert(to, (fd, now));
+                Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)))
+            }
+            Err(e) => {
+                self.reconnect_backoff
+                    .insert(to, now + PEER_CONNECT_BACKOFF);
+                Err(e)
+            }
+        }
     }
 
     fn drive_all_outbound_tls(&mut self) {
@@ -174,6 +243,8 @@ impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
             let fd = self.ensure_outbound_plain(to)?;
             if let Err(e) = self.ring.write_all_fd(fd, frame) {
                 self.outbound.remove(&to);
+                self.reconnect_backoff
+                    .insert(to, Instant::now() + PEER_WRITE_BACKOFF);
                 return Err(e);
             }
             return Ok(());

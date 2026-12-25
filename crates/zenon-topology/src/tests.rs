@@ -1057,3 +1057,109 @@ fn meta_raft_identity_op() {
         assert!(meta.drain_identity_ops().is_empty());
     }
 }
+
+#[test]
+fn prevote_livelock_prevented_when_surviving_peers_start_together() {
+    let cfg = RaftConfig::default();
+    let reps = vec![
+        mk_replica(1, ReplicaRole::Voter),
+        mk_replica(2, ReplicaRole::Voter),
+        mk_replica(3, ReplicaRole::Voter),
+    ];
+    let mut nodes: Vec<MultiRaftCore> = (1..=3)
+        .map(|id| {
+            let mut c = MultiRaftCore::new(NodeId(id), cfg).unwrap();
+            c.register_tablet(
+                TabletId(20),
+                TopologyMode::Quorum,
+                reps.clone(),
+                Some(NodeId(1)),
+                1_000,
+            )
+            .unwrap();
+            c
+        })
+        .collect();
+
+    // Node 1 leads briefly and sends a heartbeat so followers record leader contact.
+    nodes[0].tick(1_000 + cfg.heartbeat_interval_ns);
+    pump_cluster(&mut nodes, 1_000 + cfg.heartbeat_interval_ns + 100, &[]);
+
+    // Isolate node 1 (simulating SIGKILL / power loss) and trigger election timeout on
+    // both surviving followers within `< standby_election_timeout_ns` of each other.
+    let t_dead = 1_000
+        + cfg.heartbeat_interval_ns
+        + cfg.election_timeout_ns
+        + cfg.heartbeat_interval_ns
+        + 10_000;
+    nodes[1].tick(t_dead);
+    nodes[2].tick(t_dead + 1_000_000);
+    assert_eq!(
+        nodes[1].tablet(TabletId(20)).unwrap().role,
+        RaftRole::PreCandidate
+    );
+    assert_eq!(
+        nodes[2].tablet(TabletId(20)).unwrap().role,
+        RaftRole::PreCandidate
+    );
+
+    // Survivors must grant each other's PreVote and advance out of PreCandidate
+    // (before the fix, both rejected each other forever as PreCandidates).
+    pump_cluster(&mut nodes, t_dead + 2_000_000, &[NodeId(1)]);
+    assert!(
+        nodes[1..]
+            .iter()
+            .all(|n| n.tablet(TabletId(20)).unwrap().role != RaftRole::PreCandidate),
+        "survivors remained stuck in PreCandidate livelock"
+    );
+
+    // If round 1 split-voted, the next jittered election tick elects a single leader.
+    let mut leaders: Vec<NodeId> = nodes[1..]
+        .iter()
+        .filter(|n| n.tablet(TabletId(20)).unwrap().role == RaftRole::Leader)
+        .map(|n| n.local_node)
+        .collect();
+    let mut now = t_dead + 2_000_000;
+    for _ in 0..4 {
+        if leaders.len() == 1 {
+            break;
+        }
+        now += cfg.election_timeout_ns;
+        nodes[1].tick(now);
+        pump_cluster(&mut nodes, now + 100_000, &[NodeId(1)]);
+        leaders = nodes[1..]
+            .iter()
+            .filter(|n| n.tablet(TabletId(20)).unwrap().role == RaftRole::Leader)
+            .map(|n| n.local_node)
+            .collect();
+    }
+    assert_eq!(
+        leaders.len(),
+        1,
+        "expected exactly 1 surviving leader, got {leaders:?}"
+    );
+}
+
+#[test]
+fn peer_mesh_async_connect_does_not_block() {
+    // Bind and immediately drop a listener to guarantee an unreachable/closed port.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut mesh =
+        LinuxPeerMesh::new(NodeId(1), "127.0.0.1:0".parse().unwrap(), AllowAllAuth, 42).unwrap();
+    mesh.register_peer(NodeId(2), dead_addr);
+
+    let mut frame = Vec::new();
+    encode_peer_frame(PeerMsgType::RaftMsg, NodeId(1), b"ping", &mut frame).unwrap();
+
+    let start = Instant::now();
+    let _ = mesh.send_to(NodeId(2), &frame);
+    let _ = mesh.send_to(NodeId(2), &frame);
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "send_to blocked for {:?} on unreachable peer",
+        start.elapsed()
+    );
+}

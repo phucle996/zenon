@@ -9,8 +9,9 @@ use zenon_tls::TlsStream;
 
 const SEND_ZC_THRESHOLD: usize = 4096;
 const PEER_RING_ENTRIES: u32 = 128;
-const CONNECT_TIMEOUT_MS: i32 = 2000;
-const WRITE_POLL_TIMEOUT_MS: i32 = 2000;
+const CONNECT_TIMEOUT_MS: i32 = 50;
+const WRITE_POLL_TIMEOUT_MS: i32 = 50;
+const PEER_TCP_USER_TIMEOUT_MS: u32 = 1500;
 
 pub(super) struct PeerIoRing {
     ring: Option<IoUring>,
@@ -19,6 +20,20 @@ pub(super) struct PeerIoRing {
 
 impl PeerIoRing {
     pub(super) fn new() -> Self {
+        // Initialize lazily on the first send so `setup_single_issuer()` binds to the
+        // writer thread driving `LinuxPeerMesh` rather than the thread calling `open()`.
+        Self {
+            ring: None,
+            send_fn: Self::send_lazy_init,
+        }
+    }
+
+    #[inline(always)]
+    fn send_zc(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
+        (self.send_fn)(self, fd, data)
+    }
+
+    fn send_lazy_init(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
         let probed = bootstrap_probe()
             .map(|p| p.sock_io_path)
             .unwrap_or(SelectedSockIoPath::PosixSend);
@@ -29,20 +44,12 @@ impl PeerIoRing {
                 .setup_coop_taskrun()
                 .build(PEER_RING_ENTRIES)
         {
-            return Self {
-                ring: Some(ring),
-                send_fn: Self::send_io_uring_zc,
-            };
+            self.ring = Some(ring);
+            self.send_fn = Self::send_io_uring_zc;
+            return Self::send_io_uring_zc(self, fd, data);
         }
-        Self {
-            ring: None,
-            send_fn: Self::send_posix,
-        }
-    }
-
-    #[inline(always)]
-    fn send_zc(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
-        (self.send_fn)(self, fd, data)
+        self.send_fn = Self::send_posix;
+        Self::send_posix(self, fd, data)
     }
 
     fn send_io_uring_zc(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
@@ -58,7 +65,10 @@ impl PeerIoRing {
                 .map_err(|_| ZenonError::Full("sq full".into()))?;
         }
         if let Err(err) = ring.submit_and_wait(1) {
-            if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EPERM | libc::EEXIST)
+            ) {
                 self.ring = None;
                 self.send_fn = Self::send_posix;
                 return Self::send_posix(self, fd, data);
@@ -95,7 +105,7 @@ impl PeerIoRing {
         if let Some(errno) = err_no {
             if matches!(
                 errno,
-                libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP | libc::EINVAL
+                libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP | libc::EINVAL | libc::EEXIST
             ) {
                 self.ring = None;
                 self.send_fn = Self::send_posix;
@@ -307,7 +317,8 @@ impl PeerListener {
 
 pub(super) fn tune_accepted_socket(fd: RawFd) {
     let one: i32 = 1;
-    // SAFETY: one is a valid i32 pointer with size_of::<i32>().
+    let user_timeout_ms: u32 = PEER_TCP_USER_TIMEOUT_MS;
+    // SAFETY: `one` and `user_timeout_ms` are valid pointers matching their option sizes.
     unsafe {
         libc::setsockopt(
             fd,
@@ -322,6 +333,20 @@ pub(super) fn tune_accepted_socket(fd: RawFd) {
             libc::TCP_QUICKACK,
             (&raw const one).cast::<libc::c_void>(),
             std::mem::size_of::<i32>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&raw const one).cast::<libc::c_void>(),
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&raw const user_timeout_ms).cast::<libc::c_void>(),
+            std::mem::size_of::<u32>() as libc::socklen_t,
         );
     }
 }
@@ -592,7 +617,7 @@ pub(super) fn check_tls_outbound_alert(stream: &mut TlsStream) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn connect_nonblocking(addr: SocketAddr) -> Result<OwnedFd> {
+pub(super) fn start_connect_nonblocking(addr: SocketAddr) -> Result<(OwnedFd, bool)> {
     let domain = match addr {
         SocketAddr::V4(_) => libc::AF_INET,
         SocketAddr::V6(_) => libc::AF_INET6,
@@ -652,35 +677,65 @@ pub(super) fn connect_nonblocking(addr: SocketAddr) -> Result<OwnedFd> {
         }
     };
 
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EINPROGRESS) {
-            return Err(ZenonError::Io(err));
-        }
+    if rc == 0 {
+        return Ok((fd, true));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINPROGRESS) {
+        return Ok((fd, false));
+    }
+    Err(ZenonError::Io(err))
+}
+
+pub(super) fn check_connect_ready(fd: RawFd) -> Option<Result<()>> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: pfd is a valid pollfd entry with nfds = 1 and non-blocking timeout = 0.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc < 0 {
+        return Some(Err(ZenonError::Io(std::io::Error::last_os_error())));
+    }
+    if rc == 0 {
+        return None;
+    }
+    Some(check_socket_error(fd))
+}
+
+pub(super) fn check_socket_error(fd: RawFd) -> Result<()> {
+    let mut so_err: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: so_err points to writable c_int storage for getsockopt(SO_ERROR).
+    let g = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut so_err).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if g != 0 {
+        return Err(ZenonError::Io(std::io::Error::last_os_error()));
+    }
+    if so_err != 0 {
+        return Err(ZenonError::Io(std::io::Error::from_raw_os_error(so_err)));
+    }
+    Ok(())
+}
+
+pub(super) fn connect_nonblocking(addr: SocketAddr) -> Result<OwnedFd> {
+    let (fd, connected) = start_connect_nonblocking(addr)?;
+    if !connected {
         poll_writable(fd.as_raw_fd(), CONNECT_TIMEOUT_MS)?;
-        let mut so_err: libc::c_int = 0;
-        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: so_err points to writable c_int storage for getsockopt(SO_ERROR).
-        let g = unsafe {
-            libc::getsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_ERROR,
-                (&raw mut so_err).cast::<libc::c_void>(),
-                &mut len,
-            )
-        };
-        if g != 0 {
-            return Err(ZenonError::Io(std::io::Error::last_os_error()));
-        }
-        if so_err != 0 {
-            return Err(ZenonError::Io(std::io::Error::from_raw_os_error(so_err)));
-        }
+        check_socket_error(fd.as_raw_fd())?;
     }
     Ok(fd)
 }
 
-fn poll_writable(fd: RawFd, timeout_ms: i32) -> Result<()> {
+pub(super) fn poll_writable(fd: RawFd, timeout_ms: i32) -> Result<()> {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLOUT,
