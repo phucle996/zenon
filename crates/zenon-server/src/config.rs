@@ -7,7 +7,9 @@ use zenon_config::{ObservabilityConfig, StreamConfig, ZenonConfig};
 use zenon_core::{BootstrapHardwareProfile, Result, ZenonError};
 use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 use zenon_tls::{ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths};
-use zenon_topology::{FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode};
+use zenon_topology::{
+    DEFAULT_DEAD_NODE_TIMEOUT_MS, FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode,
+};
 use zenon_wal::WalConfig;
 
 use crate::topology_runtime::PeerSpec;
@@ -42,6 +44,9 @@ pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     pub data_dir: PathBuf,
     pub cores: usize,
+    pub writer_cores: usize,
+    pub default_ns_shards: u16,
+    pub default_ns_replicas: u16,
     pub auth: AuthMode,
     pub client_tls: Option<Arc<TlsEngine>>,
     pub peer_tls: Option<Arc<TlsEngine>>,
@@ -60,6 +65,7 @@ pub struct ServerConfig {
     pub peers: Vec<PeerSpec>,
     pub peer_psk: Option<Vec<u8>>,
     pub max_staleness_ms: u64,
+    pub dead_node_timeout_ms: u64,
     pub raft_config: RaftConfig,
     pub observability: ObservabilityConfig,
     pub stream: StreamConfig,
@@ -71,6 +77,9 @@ impl Default for ServerConfig {
             listen_addr: "127.0.0.1:5432".parse().unwrap(),
             data_dir: PathBuf::from("./zenon_data"),
             cores: 1,
+            writer_cores: 1,
+            default_ns_shards: 0,
+            default_ns_replicas: 0,
             auth: AuthMode::Trust,
             client_tls: None,
             peer_tls: None,
@@ -89,6 +98,7 @@ impl Default for ServerConfig {
             peers: Vec::new(),
             peer_psk: None,
             max_staleness_ms: DEFAULT_MAX_STALENESS_MS,
+            dead_node_timeout_ms: DEFAULT_DEAD_NODE_TIMEOUT_MS,
             raft_config: RaftConfig::default(),
             observability: ObservabilityConfig::default(),
             stream: StreamConfig::default(),
@@ -148,6 +158,7 @@ impl ServerConfig {
                 "voter" => ReplicaRole::Voter,
                 "hot_standby" => ReplicaRole::HotStandby,
                 "learner" => ReplicaRole::Learner,
+                "spare" => ReplicaRole::Spare,
                 other => {
                     return Err(ZenonError::InvalidArg(format!(
                         "invalid peer role '{other}'"
@@ -257,10 +268,19 @@ impl ServerConfig {
             gc_live_ratio_threshold: 0.5,
         };
 
+        let total_phys = hw.cpu.frontline_cores.len().max(1);
+        let default_writers = if topology_mode == TopologyMode::Standalone {
+            1
+        } else {
+            (total_phys / 2).max(1)
+        };
         Ok(Self {
             listen_addr,
             data_dir: cfg.node.data_dir.clone(),
-            cores: hw.cpu.frontline_cores.len().max(1),
+            cores: total_phys,
+            writer_cores: default_writers,
+            default_ns_shards: 0,
+            default_ns_replicas: 0,
             auth,
             client_tls,
             peer_tls,
@@ -283,6 +303,7 @@ impl ServerConfig {
                 .as_ref()
                 .map(|s| s.as_bytes().to_vec()),
             max_staleness_ms: cfg.topology.max_staleness_ms,
+            dead_node_timeout_ms: DEFAULT_DEAD_NODE_TIMEOUT_MS,
             raft_config: RaftConfig::default(),
             observability: cfg.observability.clone(),
             stream: cfg.stream.clone(),

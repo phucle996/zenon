@@ -46,6 +46,7 @@ struct Config {
     std::string ns_name = "default";
     std::string user = "zenon";
     std::string password;
+    std::string producer_id;
     std::string tls_ca_pem;
     std::string tls_cert_pem;
     std::string tls_key_pem;
@@ -348,6 +349,7 @@ public:
         c.ns_name = cfg.ns_name.c_str();
         c.user = cfg.user.c_str();
         c.password = cfg.password.empty() ? nullptr : cfg.password.c_str();
+        c.producer_id = cfg.producer_id.empty() ? nullptr : cfg.producer_id.c_str();
         c.tls_ca_pem = cfg.tls_ca_pem.empty() ? nullptr : cfg.tls_ca_pem.c_str();
         c.tls_cert_pem = cfg.tls_cert_pem.empty() ? nullptr : cfg.tls_cert_pem.c_str();
         c.tls_key_pem = cfg.tls_key_pem.empty() ? nullptr : cfg.tls_key_pem.c_str();

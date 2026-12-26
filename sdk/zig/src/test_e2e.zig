@@ -157,6 +157,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .ns_name = envOpt("ZENON_NS") orelse "default",
         .user = envOpt("ZENON_USER") orelse "zenon",
         .password = envOpt("ZENON_PASSWORD"),
+        .producer_id = envOpt("ZENON_PRODUCER") orelse "sdk-zig-live",
         .tls_ca_pem = envOpt("ZENON_CA_PEM"),
         .tls_cert_pem = envOpt("ZENON_CERT_PEM"),
         .tls_key_pem = envOpt("ZENON_KEY_PEM"),

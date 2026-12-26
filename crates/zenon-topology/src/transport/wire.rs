@@ -14,6 +14,9 @@ pub enum PeerMsgType {
     RaftMsg = 2,
     ColdPaxSnapshot = 3,
     TopologyPush = 4,
+    SyncChunk = 5,
+    SyncCredit = 6,
+    RdmaExchange = 7,
 }
 
 impl PeerMsgType {
@@ -24,6 +27,9 @@ impl PeerMsgType {
             2 => Some(Self::RaftMsg),
             3 => Some(Self::ColdPaxSnapshot),
             4 => Some(Self::TopologyPush),
+            5 => Some(Self::SyncChunk),
+            6 => Some(Self::SyncCredit),
+            7 => Some(Self::RdmaExchange),
             _ => None,
         }
     }

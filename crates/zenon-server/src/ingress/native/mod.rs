@@ -1,6 +1,7 @@
 mod auth;
 mod dispatch;
 mod session;
+mod session_ops;
 mod wire;
 
 use std::collections::VecDeque;
@@ -27,7 +28,6 @@ use zenon_worker::CHUNK_SLOT_BYTES;
 use crate::ingress::epoll::{EPOLL_BASE_EVENTS, EPOLL_RW_EVENTS, WorkerEpoll, encode_conn_tag};
 use crate::ingress::{ConnHandle, WorkerCtx, write_fd_nonblocking};
 use crate::runtime::server::DEFAULT_TENANT_ID;
-use crate::runtime::stream_hub::fallback_producer_id;
 use crate::topology_runtime::DATA_TABLET_ID;
 
 pub(in crate::ingress) use session::{
@@ -515,7 +515,7 @@ impl NativeConnSlab {
             cold: Box::new(NativeConnCold {
                 tls_meta: TlsSessionMeta::default(),
                 tls_cert_user: None,
-                producer_id: fallback_producer_id(session_id),
+                producer_id: ProducerId::UNASSIGNED,
                 peer_ip,
                 hello_user: String::new(),
                 requested_ns: None,
@@ -609,7 +609,7 @@ pub(in crate::ingress) fn accept_pending_native(
     listener: &SockListener,
     native_slab: &mut NativeConnSlab,
     native_active_handles: &mut Vec<ConnHandle>,
-    ctx: &WorkerCtx<'_>,
+    ctx: &mut WorkerCtx<'_>,
 ) -> Vec<ConnHandle> {
     let init_topo_epoch = ctx.topology_watch.current().epoch.0;
     let init_id_epoch = ctx.identity.epoch();
@@ -621,8 +621,6 @@ pub(in crate::ingress) fn accept_pending_native(
         let io = if let Some(client_tls) = &ctx.cfg.client_tls {
             let rate_ok = ctx
                 .tls_limiter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .check_and_record_attempt(peer.ip(), CoreClock::wall_ms());
             if rate_ok.is_err() {
                 continue;
@@ -664,7 +662,7 @@ enum TlsHandshakeStep {
 fn advance_tls_handshake(
     handle: ConnHandle,
     native_slab: &mut NativeConnSlab,
-    ctx: &WorkerCtx<'_>,
+    ctx: &mut WorkerCtx<'_>,
 ) -> TlsHandshakeStep {
     let mut hs_done = false;
     let mut hs_failed = false;
@@ -729,10 +727,7 @@ fn advance_tls_handshake(
         }
     }
     if hs_failed {
-        ctx.tls_limiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_failure(peer_ip, CoreClock::wall_ms());
+        ctx.tls_limiter.record_failure(peer_ip, CoreClock::wall_ms());
         return TlsHandshakeStep::Close;
     }
     if !hs_done {
@@ -758,10 +753,7 @@ fn advance_tls_handshake(
         Some(leaf) => match parse_peer_cert_der(leaf.as_ref()) {
             Ok(parsed) => Some(parsed),
             Err(_) => {
-                ctx.tls_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_failure(peer_ip, CoreClock::wall_ms());
+                ctx.tls_limiter.record_failure(peer_ip, CoreClock::wall_ms());
                 native_slab.finish_release_taken(handle);
                 return TlsHandshakeStep::Close;
             }
@@ -771,10 +763,7 @@ fn advance_tls_handshake(
     if let Some(ref pc) = peer_cert
         && client_tls.is_serial_revoked(&pc.serial)
     {
-        ctx.tls_limiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_failure(peer_ip, CoreClock::wall_ms());
+        ctx.tls_limiter.record_failure(peer_ip, CoreClock::wall_ms());
         native_slab.finish_release_taken(handle);
         return TlsHandshakeStep::Close;
     }
@@ -782,10 +771,7 @@ fn advance_tls_handshake(
     match client_tls.client_auth_mode() {
         ClientAuthMode::MtlsCertIdentity | ClientAuthMode::MtlsWithScram => {
             if peer_cert.is_none() {
-                ctx.tls_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .record_failure(peer_ip, CoreClock::wall_ms());
+                ctx.tls_limiter.record_failure(peer_ip, CoreClock::wall_ms());
                 native_slab.finish_release_taken(handle);
                 return TlsHandshakeStep::Close;
             }
@@ -807,18 +793,12 @@ fn advance_tls_handshake(
         )))
     };
     let Ok(tls_stream) = upgraded else {
-        ctx.tls_limiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_failure(peer_ip, CoreClock::wall_ms());
+        ctx.tls_limiter.record_failure(peer_ip, CoreClock::wall_ms());
         native_slab.finish_release_taken(handle);
         return TlsHandshakeStep::Close;
     };
 
-    ctx.tls_limiter
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .record_success(peer_ip);
+    ctx.tls_limiter.record_success(peer_ip);
     owned.cold.tls_cert_user = peer_cert
         .as_ref()
         .and_then(|c| c.extract_identity_username())

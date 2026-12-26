@@ -39,6 +39,7 @@ typedef struct ZenonConfig {
     const char *ns_name;
     const char *user;
     const char *password;
+    const char *producer_id;
     const char *tls_ca_pem;
     const char *tls_cert_pem;
     const char *tls_key_pem;

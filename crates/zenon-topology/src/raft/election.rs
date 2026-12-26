@@ -88,6 +88,8 @@ impl MultiRaftCore {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn start_pre_vote(&mut self, tablet_id: TabletId, now_ns: u64) {
         let local_node = self.local_node;
         let Some(g) = self.tablets.get_mut(&tablet_id) else {

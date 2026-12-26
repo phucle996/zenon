@@ -237,4 +237,56 @@ impl MultiRaftCore {
         }
         Ok((term, idx))
     }
+
+    pub fn propose_add_learner_synced(
+        &mut self,
+        tablet_id: TabletId,
+        desc: crate::mode::ReplicaDesc,
+        synced_lsn: Lsn,
+        now_ns: u64,
+    ) -> Result<(RaftTerm, Lsn)> {
+        let local_node = self.local_node;
+        let op = ConfChangeOp::AddLearner(desc);
+        let (term, idx, should_replicate) = {
+            let g = self
+                .tablets
+                .get_mut(&tablet_id)
+                .ok_or_else(|| ZenonError::NotFound("tablet not found".into()))?;
+            if g.role != RaftRole::Leader {
+                return Err(ZenonError::TxConflict("not raft leader".into()));
+            }
+            if g.lead_transferee.is_some() {
+                return Err(ZenonError::TxConflict("leader transfer in progress".into()));
+            }
+            g.wake(now_ns);
+            let term = g.current_term;
+            let idx = Lsn(g.last_log_index().0 + 1);
+            g.log.push(LogEntry {
+                term,
+                index: idx,
+                payload: EntryPayload::ConfChange(op.clone()),
+            });
+            g.apply_conf_change_membership(&op, idx, local_node);
+            let min_next = Lsn(g.snapshot_index.0.saturating_add(1));
+            let max_next = Lsn(g.last_log_index().0.saturating_add(1));
+            let target_next = Lsn(synced_lsn.0.saturating_add(1)).clamp(min_next, max_next);
+            if let Some(p) = g.peers.iter_mut().find(|p| p.node_id == desc.node_id) {
+                p.next_index = target_next;
+                p.match_index = synced_lsn;
+            }
+            let instant_commit = match g.mode {
+                TopologyMode::Standalone | TopologyMode::LocalAsync => true,
+                TopologyMode::Quorum => g.voters.len() <= 1 && g.joint_old_voters.is_none(),
+            };
+            if instant_commit {
+                g.commit_index = idx;
+            }
+            let should_replicate = g.mode != TopologyMode::Standalone && !g.peers.is_empty();
+            (term, idx, should_replicate)
+        };
+        if should_replicate {
+            self.replicate_all_peers(tablet_id, now_ns);
+        }
+        Ok((term, idx))
+    }
 }

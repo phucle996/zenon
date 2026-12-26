@@ -37,6 +37,7 @@ struct CliOverrides {
     peers: Option<Vec<PeerSpec>>,
     peer_psk: Option<Vec<u8>>,
     max_staleness_ms: Option<u64>,
+    dead_node_timeout_ms: Option<u64>,
     auth_kind: Option<String>,
     user: Option<String>,
     password: Option<String>,
@@ -77,6 +78,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --peers <specs>          Peers: id=peer_addr:client_addr:role,...\n\
                      \x20 --peer-psk <secret>      Optional pre-shared key for peer authentication\n\
                      \x20 --max-staleness-ms <ms>  Bounded staleness for follower/learner reads (default 5000)\n\
+                     \x20 --dead-node-timeout-ms <ms> Dead peer timeout before autonomous live migration (default 3000)\n\
                      \x20 --tls-cert <path>        Server TLS 1.3 certificate PEM path (ZNW1)\n\
                      \x20 --tls-key <path>         Server TLS 1.3 private key PEM path\n\
                      \x20 --tls-client-ca <path>   Client CA PEM path for mTLS\n\
@@ -178,6 +180,15 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                 cli.max_staleness_ms = Some(
                     val.parse::<u64>()
                         .map_err(|e| format!("invalid --max-staleness-ms '{val}': {e}"))?,
+                );
+            }
+            "--dead-node-timeout-ms" => {
+                let val = args
+                    .next()
+                    .ok_or("--dead-node-timeout-ms requires a number")?;
+                cli.dead_node_timeout_ms = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("invalid --dead-node-timeout-ms '{val}': {e}"))?,
                 );
             }
             "--tls-cert" => {
@@ -308,6 +319,13 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
     }
     if let Some(ms) = cli.max_staleness_ms {
         cfg.max_staleness_ms = ms;
+    }
+    if let Some(ms) = cli.dead_node_timeout_ms {
+        cfg.dead_node_timeout_ms = ms;
+    } else if let Ok(raw) = env::var("ZENON_DEAD_NODE_TIMEOUT_MS")
+        && let Ok(ms) = raw.parse::<u64>()
+    {
+        cfg.dead_node_timeout_ms = ms;
     }
 
     let enable_ktls = cli.enable_ktls.unwrap_or(hw.kernel.ktls_available);

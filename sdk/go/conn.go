@@ -17,6 +17,7 @@ const alpnZenonNative = "zenon-l4/1"
 
 type wireConn struct {
 	raw            net.Conn
+	remoteAddr     string
 	br             *bufio.Reader
 	sessionID      uint64
 	nsID           uint32
@@ -48,9 +49,23 @@ func dialWireConn(ctx context.Context, cfg *Config, producerID string) (*wireCon
 	if cfg.User == "" {
 		return nil, &Error{Status: StatusInvalidArg, Message: "user must not be empty"}
 	}
+	producerID = strings.TrimSpace(producerID)
+	if producerID == "" || len(producerID) > 32 {
+		return nil, &Error{Status: StatusInvalidArg, Message: "producer_id is required (1..=32 bytes)"}
+	}
 
 	var dialer net.Dialer
-	tcpConn, err := dialer.DialContext(ctx, "tcp", cfg.Addr)
+	seeds := splitSeedAddrs(cfg.Addr)
+	var tcpConn net.Conn
+	var dialedAddr string
+	var err error
+	for _, s := range seeds {
+		tcpConn, err = dialer.DialContext(ctx, "tcp", s)
+		if err == nil {
+			dialedAddr = s
+			break
+		}
+	}
 	if err != nil {
 		return nil, &Error{Status: StatusIO, Message: err.Error()}
 	}
@@ -73,11 +88,11 @@ func dialWireConn(ctx context.Context, cfg *Config, producerID string) (*wireCon
 		}
 		serverName := cfg.ServerName
 		if serverName == "" {
-			host, _, splitErr := net.SplitHostPort(cfg.Addr)
+			host, _, splitErr := net.SplitHostPort(dialedAddr)
 			if splitErr == nil {
 				serverName = host
 			} else {
-				serverName = cfg.Addr
+				serverName = dialedAddr
 			}
 		}
 		tlsCfg := &tls.Config{
@@ -110,6 +125,7 @@ func dialWireConn(ctx context.Context, cfg *Config, producerID string) (*wireCon
 	now := time.Now()
 	c := &wireConn{
 		raw:            raw,
+		remoteAddr:     dialedAddr,
 		br:             bufio.NewReaderSize(raw, znw1MaxFrameBytes),
 		maxStreams:     1,
 		nextStreamID:   1,
@@ -433,6 +449,35 @@ func (c *wireConn) query(ctx context.Context, txID uint64, sql string) (*Result,
 		return nil, err
 	}
 	return c.readQueryResult()
+}
+
+func (c *wireConn) fetchMetadata(ctx context.Context, knownEpoch uint64, producerID string) (*NamespaceMetadata, error) {
+	unbind := c.bindContext(ctx)
+	defer unbind()
+	payload := encodeFetchMetadataReq(c.nsID, knownEpoch, producerID)
+	sid := c.allocStreamID()
+	if err := c.sendFrame(sid, c.nsID, opFetchMetadata, flagEOS, 0, payload); err != nil {
+		return nil, err
+	}
+	h, body, err := c.recvFrame()
+	if err != nil {
+		return nil, err
+	}
+	if h.op == opErrorResp {
+		return nil, decodeServerError(body)
+	}
+	if h.op != opMetadataResp {
+		return nil, &Error{Status: StatusCorruption, Message: fmt.Sprintf("expected MetadataResp, got op %d", h.op)}
+	}
+	meta, err := decodeMetadataResp(body)
+	if err != nil {
+		return nil, err
+	}
+	if meta.TopologyEpoch > c.topologyEpoch {
+		c.topologyEpoch = meta.TopologyEpoch
+	}
+	c.lastUsedAt = time.Now()
+	return meta, nil
 }
 
 func (c *wireConn) prepare(ctx context.Context, sql string) (preparedInfo, error) {

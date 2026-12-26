@@ -4,7 +4,8 @@ use zenon_core::{NamespaceId, Result, Value, ZenonError};
 use zenon_identity::{PermMask, SessionIdentityCache, check_base_perm_fast, check_perm_fast};
 use zenon_planner::{Statement, parse_sql, required_permissions};
 use zenon_transport::{
-    NativeFlags, NativeFrameHeader, NativeOp, PrepareAck, PrepareReq, WireColDesc, ZNW1_MAGIC,
+    NativeFlags, NativeFrameHeader, NativeOp, PrepareAck, PrepareReq, WireColDesc,
+    ZNW1_IDEMPOTENT_SEQ_BIT, ZNW1_MAGIC,
 };
 use zenon_worker::ExecResult;
 
@@ -67,9 +68,14 @@ pub(super) fn handle_prepare(
         return send_error_resp(conn, target, *b"42501", 403, "permission denied", bufs);
     }
 
-    let rsnap = ctx.read_snapshot.load();
-    let info = match prepare_statement_on_snapshot(&rsnap, target_ns, ctx.plan_cache, &req.sql, &[])
-    {
+    ctx.sync_snapshot();
+    let info = match prepare_statement_on_snapshot(
+        ctx.snap_cache.current(),
+        target_ns,
+        ctx.plan_cache,
+        &req.sql,
+        &[],
+    ) {
         Ok(i) => i,
         Err(e) => {
             return send_zenon_error(conn, target, &e, bufs);
@@ -224,11 +230,11 @@ pub(super) fn handle_exec_prepared(
         || (stmt.checked_ns == req_ctx.target_ns
             && stmt.checked_id_epoch == req_ctx.identity.cached_epoch);
     if stmt.kind == PreparedStmtKind::FastLocal && hdr.tx_id == 0 && perm_valid {
-        let snap = ctx.read_snapshot.load();
+        ctx.sync_snapshot();
         let gate = ctx.read_gate();
         let mut local_ctx = LocalReadCtx {
             worker_id: ctx.worker_id,
-            snap: &snap,
+            snap: ctx.snap_cache.current(),
             ns_id: req_ctx.target_ns,
             plan_cache: ctx.plan_cache,
             session_vars: &mut conn.cold.session_vars,
@@ -503,7 +509,8 @@ fn dispatch_native_sql_with(
         }
     }
 
-    let conn_tx = if hdr.tx_id != 0 {
+    let is_idempotent_autocommit = (hdr.tx_id & ZNW1_IDEMPOTENT_SEQ_BIT) != 0;
+    let conn_tx = if hdr.tx_id != 0 && !is_idempotent_autocommit {
         let Some(active) = conn.cold.active_txs.get(&hdr.tx_id) else {
             let close = send_error_resp(
                 conn,
@@ -532,11 +539,11 @@ fn dispatch_native_sql_with(
     };
 
     if conn_tx.is_none() {
-        let snap = ctx.read_snapshot.load();
+        ctx.sync_snapshot();
         let gate = ctx.read_gate();
         let mut local_ctx = LocalReadCtx {
             worker_id: ctx.worker_id,
-            snap: &snap,
+            snap: ctx.snap_cache.current(),
             ns_id: target_ns,
             plan_cache: ctx.plan_cache,
             session_vars: &mut conn.cold.session_vars,
@@ -583,7 +590,7 @@ fn dispatch_native_sql_with(
 }
 
 fn exec_show_tables_in_ns(target_ns: NamespaceId, ctx: &WorkerCtx<'_>) -> ExecResult {
-    let rsnap = ctx.read_snapshot.load();
+    let rsnap = ctx.snapshot();
     let mut entries: Vec<(u32, String, usize, usize)> = rsnap
         .by_name
         .iter()
@@ -602,7 +609,7 @@ fn exec_describe_table_in_ns(
     table_name: &str,
     ctx: &WorkerCtx<'_>,
 ) -> Result<ExecResult> {
-    let rsnap = ctx.read_snapshot.load();
+    let rsnap = ctx.snapshot();
     let Some(schema) = rsnap.table_by_name_in_ns(target_ns, table_name) else {
         return Err(ZenonError::NotFound(format!(
             "table not found: {table_name}"
@@ -657,13 +664,12 @@ fn check_native_stmt_perm(
         return check_base_perm_fast(identity, id_snap.epoch, PermMask::CREATE_TABLE)
             || check_base_perm_fast(identity, id_snap.epoch, PermMask::SYSTEM_ADMIN);
     }
-    let mut rsnap_opt = None;
+    let rsnap = ctx.snapshot();
     for (req_mask, table_name) in perms {
         if req_mask == PermMask::NONE || check_base_perm_fast(identity, id_snap.epoch, req_mask) {
             continue;
         }
         let table_id = table_name.and_then(|t| {
-            let rsnap = rsnap_opt.get_or_insert_with(|| ctx.read_snapshot.load());
             rsnap.table_id_by_name_in_ns(target_ns, t).map(|id| id.0)
         });
         if check_perm_fast(identity, &id_snap, req_mask, table_id).is_err() {

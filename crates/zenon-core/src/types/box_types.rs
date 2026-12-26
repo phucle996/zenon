@@ -75,6 +75,13 @@ pub struct BoxSchema {
     pub dedup: bool,
 }
 
+impl BoxSchema {
+    #[inline(always)]
+    pub const fn home_shard(&self, ns_shards: u16) -> u16 {
+        crate::shard_for_u64(((self.ns_id.0 as u64) << 32) | (self.id.0 as u64), ns_shards)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BoxRuleTrigger {
     TableWrite {

@@ -80,6 +80,7 @@ export interface ConfigOptions {
   nsName?: string;
   user?: string;
   password?: string | null;
+  producerId: string;
   tlsCaPem?: string | null;
   tlsCertPem?: string | null;
   tlsKeyPem?: string | null;
@@ -101,6 +102,7 @@ export declare class Config implements ConfigOptions {
   nsName: string;
   user: string;
   password: string | null;
+  producerId: string;
   tlsCaPem: string | null;
   tlsCertPem: string | null;
   tlsKeyPem: string | null;

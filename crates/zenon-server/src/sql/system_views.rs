@@ -136,7 +136,7 @@ pub(crate) fn exec_system_view_for_user(
 
     let (cols, rows) = match view_name {
         "namespaces" => {
-            let rsnap = ctx.read_snapshot.load();
+            let rsnap = ctx.snapshot();
             let cols = vec![
                 OutputCol {
                     name: "ns_id".into(),
@@ -302,7 +302,7 @@ pub(crate) fn exec_system_view_for_user(
             (cols, rows)
         }
         "wal" => {
-            let rsnap = ctx.read_snapshot.load();
+            let rsnap = ctx.snapshot();
             let preconverted = ctx.wal_preconverted_slots.load(Ordering::Acquire);
             let pitr_archived = ctx.pitr_archived_segments.load(Ordering::Acquire);
             let pitr_gaps = ctx.pitr_archive_gaps.load(Ordering::Acquire);

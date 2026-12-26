@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use zenon_config::StreamSinkConfig;
 use zenon_core::{CoreClock, NamespaceId, Result, ZenonError};
 use zenon_stream::{CdcRecordMeta, CdcSinkConfigSpec, CdcSinkTransport, SinkKind};
@@ -13,6 +12,7 @@ use zenon_wal::{
     WalReaderPolicy, WalReaderSpec, WalRingBroker,
 };
 
+use crate::runtime::snapshot_bus::SnapshotPublisher;
 use zenon_engine::ReadSnapshot;
 
 const CKPT_FILENAME: &str = "wal_readers.ckpt";
@@ -129,7 +129,7 @@ pub(crate) fn spawn_cdc_egress_thread(
     sinks: &[StreamSinkConfig],
     data_dir: PathBuf,
     wal_broker: Arc<WalRingBroker>,
-    read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    read_snapshot: Arc<SnapshotPublisher>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<Option<JoinHandle<()>>> {
     if sinks.is_empty() {

@@ -109,6 +109,82 @@ pub fn create_lane_pair(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreTopologyPlan {
+    pub frontline_bindings: Vec<LaneBinding>,
+    pub writer_cores: Vec<CoreId>,
+    pub writer_logistics_cores: Vec<CoreId>,
+    pub shard_lane_lut: crate::ShardLaneLut,
+}
+
+pub fn build_core_topology(
+    requested_frontline: usize,
+    requested_writers: usize,
+    plan: &CorePlan,
+) -> CoreTopologyPlan {
+    let mut phys = Vec::with_capacity(plan.frontline_cores.len() + plan.logistics_cores.len());
+    for &c in &plan.frontline_cores {
+        if !phys.contains(&c) {
+            phys.push(c);
+        }
+    }
+    if phys.is_empty() {
+        let total = plan.logical_cpus.max(1);
+        for i in 0..total {
+            phys.push(CoreId(i));
+        }
+    }
+    let logistics = &plan.logistics_cores;
+    let req_f = requested_frontline.max(1);
+    let req_w = requested_writers.max(1);
+
+    let (f_pool, w_pool): (&[CoreId], &[CoreId]) = if phys.len() >= 2 {
+        let w_cap = req_w.min(phys.len() - 1);
+        let split = phys.len() - w_cap;
+        (&phys[..split], &phys[split..])
+    } else if !logistics.is_empty() {
+        (&phys[..], &logistics[..])
+    } else {
+        (&phys[..], &phys[..])
+    };
+
+    let mut frontline_bindings = Vec::with_capacity(req_f);
+    for i in 0..req_f {
+        let fc = f_pool[i % f_pool.len()];
+        let lc = if logistics.is_empty() {
+            fc
+        } else {
+            logistics[i % logistics.len()]
+        };
+        frontline_bindings.push(LaneBinding {
+            lane_id: i as u16,
+            frontline_core: fc,
+            logistics_core: lc,
+        });
+    }
+
+    let writer_count = req_w.min(crate::MAX_NAMESPACE_SHARDS as usize);
+    let mut writer_cores = Vec::with_capacity(writer_count);
+    let mut writer_logistics_cores = Vec::with_capacity(writer_count);
+    for i in 0..writer_count {
+        let wc = w_pool[i % w_pool.len()];
+        let wlc = if logistics.is_empty() {
+            wc
+        } else {
+            logistics[(req_f + i) % logistics.len()]
+        };
+        writer_cores.push(wc);
+        writer_logistics_cores.push(wlc);
+    }
+
+    CoreTopologyPlan {
+        frontline_bindings,
+        writer_cores,
+        writer_logistics_cores,
+        shard_lane_lut: crate::ShardLaneLut::new(writer_count),
+    }
+}
+
 pub fn build_lane_bindings(requested_cores: usize, plan: &CorePlan) -> Vec<LaneBinding> {
     let mut bindings = Vec::with_capacity(requested_cores);
     if requested_cores == 0 {

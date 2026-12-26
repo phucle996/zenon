@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::hash::fnv1a_64;
 use super::{NamespaceId, Result, TxId, ZenonError};
 
 pub const MAX_PRODUCER_ID_LEN: usize = 32;
@@ -12,6 +13,12 @@ pub struct ProducerId {
 }
 
 impl ProducerId {
+    pub const UNASSIGNED: Self = Self {
+        len: 0,
+        bytes: [0u8; MAX_PRODUCER_ID_LEN],
+        hash: 0,
+    };
+
     pub fn new(raw: &str) -> Result<Self> {
         let b = raw.as_bytes();
         if b.is_empty() || b.len() > MAX_PRODUCER_ID_LEN {
@@ -24,7 +31,7 @@ impl ProducerId {
         Ok(Self {
             len: b.len() as u8,
             bytes,
-            hash: fnv1a_64_const(b),
+            hash: fnv1a_64(b),
         })
     }
 
@@ -43,18 +50,6 @@ impl ProducerId {
     pub const fn hash_u64(&self) -> u64 {
         self.hash
     }
-}
-
-#[inline(always)]
-const fn fnv1a_64_const(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    h
 }
 
 pub const ROW_FLAG_LIVE: u8 = 1 << 0;

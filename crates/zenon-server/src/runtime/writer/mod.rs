@@ -1,6 +1,7 @@
 mod apply;
 mod boxes;
 mod cluster;
+pub(crate) mod lanes;
 mod locks;
 mod loop_core;
 
@@ -21,7 +22,7 @@ use zenon_planner::Statement;
 use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_stream::ProducerId;
-use zenon_topology::NodeId;
+use zenon_topology::{CompletedLiveSync, NodeId};
 use zenon_transport::{
     BoxAckReq, BoxPushReq, BoxWatchCloseReq, BoxWatchOpenReq, LockAcquireReq, LockReleaseReq,
 };
@@ -31,20 +32,25 @@ use zenon_worker::ExecResult;
 use crate::config::ServerConfig;
 use crate::ingress::ConnHandle;
 use crate::runtime::server::{AdminStats, EventFd};
+use crate::runtime::snapshot_bus::SnapshotPublisher;
 use crate::topology_runtime::NativeForwardConn;
 use zenon_engine::{NamespaceSnapshotEntry, PreparedBackupView, ReadSnapshot, WorkerReadMetrics};
 
 pub(crate) use loop_core::{WriterCoreArgs, run_writer_core};
 
+#[repr(align(64))]
+struct AlignedWakeFlag(AtomicBool);
+
+#[repr(align(64))]
 pub(crate) struct WriterWake {
-    sleeping: AtomicBool,
+    sleeping: AlignedWakeFlag,
     efd: EventFd,
 }
 
 impl WriterWake {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
-            sleeping: AtomicBool::new(false),
+            sleeping: AlignedWakeFlag(AtomicBool::new(false)),
             efd: EventFd::new()?,
         })
     }
@@ -52,7 +58,7 @@ impl WriterWake {
     #[inline]
     pub(crate) fn notify(&self) {
         fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::Relaxed) {
+        if self.sleeping.0.load(Ordering::Relaxed) {
             self.efd.signal();
         }
     }
@@ -60,6 +66,19 @@ impl WriterWake {
     #[inline]
     pub(crate) fn notify_always(&self) {
         self.efd.signal();
+    }
+
+    pub(crate) fn sleep_poll(&self, timeout_ms: i32) {
+        self.sleeping.0.store(true, Ordering::SeqCst);
+        let mut pfd = libc::pollfd {
+            fd: self.efd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd points to a single valid pollfd struct for self.efd.
+        let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        self.efd.drain();
+        self.sleeping.0.store(false, Ordering::Release);
     }
 }
 
@@ -139,6 +158,16 @@ pub(crate) enum EngineCmd {
         staged_ns_dir: PathBuf,
         reply: mpsc::SyncSender<Result<NamespaceId>>,
     },
+    StartLiveSync {
+        ns_id: NamespaceId,
+        tablet_id: TabletId,
+        target: NodeId,
+        base_lsn: Lsn,
+        pax_bytes: Vec<u8>,
+        hot_bytes: Vec<u8>,
+        reply: mpsc::SyncSender<Result<u64>>,
+    },
+    DrainLiveSyncs(mpsc::SyncSender<Vec<CompletedLiveSync>>),
     Shutdown,
 }
 
@@ -325,7 +354,7 @@ struct WorkerReplyBus<'a> {
 
 struct SnapshotSlot<'a> {
     current: &'a mut Arc<ReadSnapshot>,
-    published: &'a Arc<ArcSwap<ReadSnapshot>>,
+    published: &'a Arc<SnapshotPublisher>,
 }
 
 struct LogisticsHandle<'a> {

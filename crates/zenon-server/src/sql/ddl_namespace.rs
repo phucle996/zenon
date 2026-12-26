@@ -136,6 +136,14 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
                     engine.set_namespace_quota(NamespaceId(ns_id), quota)?;
                     Ok((rbac_ok_result("ALTER NAMESPACE"), true))
                 }
+                AlterNamespaceAction::SetReplicas(rf) => {
+                    if *rf != 1 {
+                        return Err(ZenonError::InvalidArg(
+                            "standalone mode only supports REPLICAS 1".into(),
+                        ));
+                    }
+                    Ok((rbac_ok_result("ALTER NAMESPACE"), false))
+                }
                 AlterNamespaceAction::GrantOwner(perms) => {
                     if !ctx.auth_is_identity {
                         return Err(ZenonError::InvalidSql(
@@ -228,7 +236,7 @@ pub(crate) fn exec_show_namespaces_for_user(
     session_ns: NamespaceId,
     ctx: &WorkerCtx<'_>,
 ) -> Result<ExecResult> {
-    let rsnap = ctx.read_snapshot.load();
+    let rsnap = ctx.snapshot();
     let visible: Vec<&NamespaceSnapshotEntry> = if session_ns.is_system() {
         rsnap.namespaces.iter().collect()
     } else {

@@ -45,7 +45,12 @@ fn pool_connect_inner(
             Ok(v) => v,
             Err(st) => return st,
         };
-        let producer_id = match read_opt_cstr(producer_override, "producer_id") {
+        let producer_ptr = if !producer_override.is_null() {
+            producer_override
+        } else {
+            raw.producer_id
+        };
+        let producer_id = match read_req_cstr(producer_ptr, "producer_id") {
             Ok(v) => v,
             Err(st) => return st,
         };

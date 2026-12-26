@@ -66,6 +66,7 @@ export class Config {
     nsName = 'default',
     user = 'zenon',
     password = null,
+    producerId,
     tlsCaPem = null,
     tlsCertPem = null,
     tlsKeyPem = null,
@@ -76,6 +77,7 @@ export class Config {
     this.nsName = nsName;
     this.user = user;
     this.password = password;
+    this.producerId = producerId;
     this.tlsCaPem = tlsCaPem;
     this.tlsCertPem = tlsCertPem;
     this.tlsKeyPem = tlsKeyPem;

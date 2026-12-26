@@ -1163,3 +1163,269 @@ fn peer_mesh_async_connect_does_not_block() {
         start.elapsed()
     );
 }
+
+#[test]
+fn rdma_imm_and_handshake_codec() {
+    for slot in [0u8, 1, 7, 15] {
+        for msg in [2u8, 5, 6, 7] {
+            for flags in [0u8, RDMA_IMM_FLAG_CREDIT_RETURN] {
+                for len in [0u32, 64, 4096, 262_144] {
+                    let packed = pack_rdma_imm_asm(slot, msg, flags, len);
+                    assert_eq!(unpack_rdma_imm_asm(packed), (slot, msg, flags, len));
+                }
+            }
+        }
+    }
+    let hs = RdmaHandshake {
+        rx_ring_addr: 0x0000_7f12_3456_0000,
+        rx_rkey: 0xDEAD_BEEF,
+        qpn: 0x0001_0203,
+        psn: 0x00AB_CDEF,
+        slot_bytes: RDMA_SLOT_BYTES as u32,
+        gid: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 192, 168, 122, 10],
+        lid: 7,
+        slot_count: RDMA_RING_SLOTS as u16,
+        mtu: 4,
+        gid_index: 1,
+        flags: 0,
+    };
+    let mut raw = [0u8; RDMA_HANDSHAKE_SIZE];
+    hs.encode(&mut raw);
+    assert_eq!(RdmaHandshake::decode(&raw).unwrap(), hs);
+}
+
+#[test]
+fn live_sync_three_phase_pipelined_mesh() {
+    let mut m1 =
+        LinuxPeerMesh::new(NodeId(1), "127.0.0.1:0".parse().unwrap(), AllowAllAuth, 1).unwrap();
+    let mut m2 =
+        LinuxPeerMesh::new(NodeId(2), "127.0.0.1:0".parse().unwrap(), AllowAllAuth, 2).unwrap();
+    let a1 = m1.local_addr();
+    let a2 = m2.local_addr();
+    m1.register_peer(NodeId(2), a2);
+    m2.register_peer(NodeId(1), a1);
+
+    let pax_data: Vec<u8> = (0..(600 * 1024)).map(|i| (i * 31 % 251) as u8).collect();
+    let hot_data: Vec<u8> = (0..(120 * 1024)).map(|i| (i * 17 % 239) as u8).collect();
+    let cfg = LiveSyncConfig {
+        chunk_payload_bytes: 32 * 1024,
+        window_slots: 8,
+        cutover_max_lag_records: 4,
+        skip_sw_crc_on_hw: false,
+    };
+    let mut sender = LiveSyncSender::new(
+        LiveSyncDesc {
+            sync_id: 77,
+            ns_id: zenon_core::NamespaceId(3),
+            tablet_id: TabletId(42),
+            target_node: NodeId(2),
+            base_lsn: Lsn(100),
+        },
+        pax_data.clone(),
+        hot_data.clone(),
+        cfg,
+    )
+    .unwrap();
+
+    let recv_thread = std::thread::spawn(move || {
+        let mut receiver =
+            LiveSyncReceiver::new(77, zenon_core::NamespaceId(3), TabletId(42), NodeId(1), 8);
+        let mut in2 = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            in2.clear();
+            let _ = m2.poll_incoming(&mut in2);
+            for (_, raw) in in2.drain(..) {
+                if let Ok((hdr, payload, _)) = decode_peer_frame(&raw)
+                    && hdr.msg_type == PeerMsgType::SyncChunk
+                {
+                    let _ = receiver.on_chunk(NodeId(2), payload, |to, f| m2.send_to(to, f));
+                }
+            }
+            let _ = receiver.flush_pending_credit(NodeId(2), |to, f| m2.send_to(to, f));
+            if receiver.is_complete_and_flushed() {
+                break;
+            }
+            if let Some(done) = receiver.take_completed() {
+                let flush_until = Instant::now() + Duration::from_millis(200);
+                while !receiver.is_complete_and_flushed() && Instant::now() < flush_until {
+                    let _ = receiver.flush_pending_credit(NodeId(2), |to, f| m2.send_to(to, f));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Some(done);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        receiver.take_completed()
+    });
+
+    let mut fed_deltas = false;
+    let mut in1 = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sender.is_done() && Instant::now() < deadline {
+        let _ = sender.step_send(NodeId(1), |to, frame| m1.send_to(to, frame));
+        if !fed_deltas && sender.stats().chunks_sent >= 4 {
+            fed_deltas = true;
+            for idx in 101u64..=110 {
+                sender.feed_wal_delta(Lsn(idx), format!("delta-{idx}").into_bytes());
+            }
+        }
+        in1.clear();
+        let _ = m1.poll_incoming(&mut in1);
+        for (_, raw) in in1.drain(..) {
+            if let Ok((hdr, payload, _)) = decode_peer_frame(&raw)
+                && hdr.msg_type == PeerMsgType::SyncCredit
+                && let Ok(c) = decode_sync_credit(payload)
+            {
+                sender.on_credit(c).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert!(sender.is_done(), "live sync did not complete before deadline");
+    let done = recv_thread
+        .join()
+        .unwrap()
+        .expect("completed sync from receiver thread");
+    assert_eq!(done.sync_id, 77);
+    assert_eq!(done.ns_id, zenon_core::NamespaceId(3));
+    assert_eq!(done.tablet_id, TabletId(42));
+    assert_eq!(done.base_lsn, Lsn(100));
+    assert_eq!(done.final_lsn, Lsn(110));
+    assert_eq!(done.pax_bytes, pax_data);
+    assert_eq!(done.hot_bytes, hot_data);
+    assert_eq!(done.wal_deltas.len(), 10);
+    assert_eq!(done.wal_deltas[0].lsn, Lsn(101));
+    assert_eq!(done.wal_deltas[9].payload, b"delta-110");
+}
+
+#[test]
+fn auto_heal_health_and_state_machine() {
+    let cfg = RaftConfig::default();
+    let tid = TabletId(50);
+    let reps = vec![
+        mk_replica(1, ReplicaRole::Voter),
+        mk_replica(2, ReplicaRole::Voter),
+        mk_replica(3, ReplicaRole::Voter),
+    ];
+    let mut nodes: Vec<MultiRaftCore> = (1..=3)
+        .map(|id| {
+            let mut c = MultiRaftCore::new(NodeId(id), cfg).unwrap();
+            c.register_tablet(tid, TopologyMode::Quorum, reps.clone(), Some(NodeId(1)), 1_000)
+                .unwrap();
+            c
+        })
+        .collect();
+    let mut spare = MultiRaftCore::new(NodeId(4), cfg).unwrap();
+
+    nodes[0].propose(tid, b"row1".to_vec(), 2_000).unwrap();
+    pump_cluster(&mut nodes, 3_000, &[]);
+    assert_eq!(nodes[0].tablet(tid).unwrap().commit_index, Lsn(1));
+
+    let mut health = PeerHealthTable::new();
+    for id in 2..=4 {
+        health.register_peer(NodeId(id), 1_000);
+        health.record_contact(NodeId(id), 2_000);
+    }
+    health.record_contact(NodeId(2), 5_000);
+    health.record_contact(NodeId(4), 5_000);
+    assert_eq!(health.scan_dead(6_000, 3_000), 1);
+    assert!(!health.is_alive(NodeId(3)));
+    assert!(health.is_seen_alive(NodeId(4)));
+
+    let cluster_nodes: Vec<NodeInfo> = (1..=4)
+        .map(|id| NodeInfo {
+            id: NodeId(id),
+            client_addr: format!("127.0.0.1:{}", 5430 + id),
+            peer_addr: format!("127.0.0.1:{}", 7430 + id),
+            domain: FailureDomain {
+                region: "r1".into(),
+                zone: format!("z{id}"),
+                rack: String::new(),
+            },
+            alive: id != 3,
+        })
+        .collect();
+
+    let mut driver = AutoHealDriver::new();
+    let action = driver
+        .plan_repair(NodeId(1), nodes[0].tablet(tid).unwrap(), 3, &health, &cluster_nodes)
+        .expect("should plan repair");
+    assert_eq!(
+        action,
+        AutoHealAction::StartLiveSync {
+            tablet_id: tid,
+            dead_node: NodeId(3),
+            target_node: NodeId(4),
+        }
+    );
+
+    driver.register_sync_job(1, tid, NodeId(3), NodeId(4), 6_000);
+    let snap_lsn = nodes[0].tablet(tid).unwrap().commit_index;
+    let snap_term = nodes[0].tablet(tid).unwrap().current_term;
+    spare.register_synced_replica(
+        SyncedReplicaSpec {
+            tablet_id: tid,
+            mode: TopologyMode::Quorum,
+            replicas: reps.clone(),
+            snapshot_index: snap_lsn,
+            snapshot_term: snap_term,
+            leader_id: NodeId(1),
+        },
+        6_500,
+    );
+    nodes.push(spare);
+
+    let add_action = driver.on_sync_completed(1, snap_lsn).expect("add learner");
+    let AutoHealAction::ProposeConfChange { op, synced_lsn, .. } = add_action else {
+        panic!("expected ProposeConfChange");
+    };
+    let (_, idx) = nodes[0].propose_conf_change(tid, op, 7_000).unwrap();
+    if let Some(lsn) = synced_lsn {
+        nodes[0].set_peer_sync_progress(tid, NodeId(4), lsn);
+    }
+    driver.record_stage_index(tid, idx);
+    pump_cluster(&mut nodes, 7_500, &[NodeId(3)]);
+
+    let promote = driver
+        .advance_job(nodes[0].tablet(tid).unwrap(), &health, 8_000)
+        .expect("promote voter");
+    let AutoHealAction::ProposeConfChange { op, .. } = promote else {
+        panic!("expected PromoteVoter");
+    };
+    let (_, idx) = nodes[0].propose_conf_change(tid, op, 8_000).unwrap();
+    driver.record_stage_index(tid, idx);
+    pump_cluster(&mut nodes, 8_500, &[NodeId(3)]);
+
+    let remove = driver
+        .advance_job(nodes[0].tablet(tid).unwrap(), &health, 9_000)
+        .expect("remove dead");
+    let AutoHealAction::ProposeConfChange { op, .. } = remove else {
+        panic!("expected RemoveReplica");
+    };
+    let (_, idx) = nodes[0].propose_conf_change(tid, op, 9_000).unwrap();
+    driver.record_stage_index(tid, idx);
+    pump_cluster(&mut nodes, 9_500, &[NodeId(3)]);
+
+    let done = driver
+        .advance_job(nodes[0].tablet(tid).unwrap(), &health, 10_000)
+        .expect("completed");
+    assert_eq!(
+        done,
+        AutoHealAction::Completed {
+            tablet_id: tid,
+            dead_node: NodeId(3),
+            target_node: NodeId(4),
+        }
+    );
+    assert_eq!(driver.completed_migrations(), 1);
+    let voter_ids: Vec<u32> = nodes[0]
+        .tablet(tid)
+        .unwrap()
+        .voters
+        .iter()
+        .map(|v| v.node_id.0)
+        .collect();
+    assert_eq!(voter_ids, vec![1, 2, 4]);
+}

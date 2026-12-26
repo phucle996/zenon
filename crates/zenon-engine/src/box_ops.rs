@@ -641,10 +641,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
         };
         self.box_store.create_box(schema.clone());
         self.catalog.insert_box(schema);
+        self.catalog.epoch = self.catalog.epoch.saturating_add(1);
         self.persist_catalog()?;
         Ok(DeferredExecOutcome::clean(
             empty_tag_result("CREATE BOX"),
-            false,
+            true,
         ))
     }
 
@@ -665,10 +666,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
         };
         self.box_store.drop_box(box_id, Some(&self.data_dir));
         self.catalog.remove_box(box_id);
+        self.catalog.epoch = self.catalog.epoch.saturating_add(1);
         self.persist_catalog()?;
         Ok(DeferredExecOutcome::clean(
             empty_tag_result("DROP BOX"),
-            false,
+            true,
         ))
     }
 

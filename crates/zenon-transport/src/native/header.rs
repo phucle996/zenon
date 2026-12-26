@@ -5,6 +5,7 @@ pub const ZNW1_MAGIC: u32 = 0x5A4E_5731;
 pub const ZNW1_HEADER_SIZE: usize = 32;
 pub const ZNW1_MAX_FRAME_BYTES: usize = 32 * 1024;
 pub const ZNW1_MAX_PAYLOAD: usize = ZNW1_MAX_FRAME_BYTES - ZNW1_HEADER_SIZE;
+pub const ZNW1_IDEMPOTENT_SEQ_BIT: u64 = 1u64 << 63;
 
 const _: () = assert!(std::mem::size_of::<NativeFrameHeader>() == ZNW1_HEADER_SIZE);
 
@@ -46,6 +47,8 @@ pub enum NativeOp {
     BoxEvent = 33,
     BoxAck = 34,
     BoxWatchClose = 35,
+    FetchMetadata = 36,
+    MetadataResp = 37,
 }
 
 impl NativeOp {
@@ -87,6 +90,8 @@ impl NativeOp {
             33 => Some(Self::BoxEvent),
             34 => Some(Self::BoxAck),
             35 => Some(Self::BoxWatchClose),
+            36 => Some(Self::FetchMetadata),
+            37 => Some(Self::MetadataResp),
             _ => None,
         }
     }

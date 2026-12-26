@@ -3,8 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use hashbrown::HashSet;
-use zenon_core::{CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError};
+use zenon_core::{
+    CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError, wyhash_bytes,
+};
 use zenon_topology::{EntryPayload, LogEntry};
+use zenon_transport::ZNW1_IDEMPOTENT_SEQ_BIT;
 use zenon_wal::{TX_FLAG_DURABLE, WalChangeRecord};
 
 use crate::runtime::server::{AdminStats, PoolStatsSnapshot};
@@ -65,6 +68,16 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 es.parallel_batch_scans += wm.parallel_batch_scans.load(Ordering::Relaxed);
                 all_guard_pages &= wm.guard_pages_active.load(Ordering::Acquire);
             }
+            let rdma = cluster
+                .as_ref()
+                .map(|cl| cl.rdma_stats())
+                .unwrap_or_default();
+            let auto_heal_migrations = cluster
+                .as_ref()
+                .map_or(0, |cl| cl.auto_heal_migrations());
+            let live_voters = cluster
+                .as_ref()
+                .map_or(1, |cl| cl.data_voter_count());
             let st = AdminStats {
                 active_connections: active_conns,
                 engine: es,
@@ -81,6 +94,14 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 wal_preconverted_slots: wal_preconverted_slots.load(Ordering::Acquire),
                 pitr_archived_segments: pitr_archived_segments.load(Ordering::Acquire),
                 pitr_archive_gaps: pitr_archive_gaps.load(Ordering::Acquire),
+                rdma_enabled: rdma.enabled,
+                rdma_active_peers: rdma.active_peers,
+                rdma_tx_frames: rdma.tx_frames,
+                rdma_rx_frames: rdma.rx_frames,
+                rdma_tx_bytes: rdma.tx_bytes,
+                rdma_rx_bytes: rdma.rx_bytes,
+                auto_heal_migrations,
+                live_voters,
             };
             let _ = reply.send(st);
         }
@@ -93,7 +114,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                     shadow_stats.wal_reclaimed_segments += reclaimed as u64;
                 }
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
                 outcome.sealed_count
             });
             let _ = reply.send(res);
@@ -151,7 +172,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             }
             if changed {
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
             }
         }
         EngineCmd::SealTabletToColdPax {
@@ -164,7 +185,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 if sealed {
                     shadow_stats.sealed_tablets += 1;
                     *current_snap = Arc::new(engine.build_read_snapshot());
-                    read_snapshot.store(Arc::clone(current_snap));
+                    read_snapshot.publish(Arc::clone(current_snap));
                 }
                 if let Some(checkpoint_lsn) = ckpt
                     && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
@@ -183,7 +204,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 if repacked {
                     shadow_stats.repacked_tablets += 1;
                     *current_snap = Arc::new(engine.build_read_snapshot());
-                    read_snapshot.store(Arc::clone(current_snap));
+                    read_snapshot.publish(Arc::clone(current_snap));
                 }
                 if let Some(checkpoint_lsn) = ckpt
                     && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
@@ -201,7 +222,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             let res = engine.hibernate_namespace(ns_id);
             if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
             }
             if let Some(tx) = reply {
                 let _ = tx.send(res);
@@ -221,7 +242,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             let res = engine.snapshot_namespace(ns_id, &name);
             if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
             }
             let _ = reply.send(res);
         }
@@ -232,7 +253,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             let res = engine.rollback_namespace_snapshot(ns_id, &name);
             if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
             }
             let _ = reply.send(res);
         }
@@ -245,7 +266,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             let res = engine.clone_namespace_snapshot(src_ns_id, &snap_name, &dst_ns_name);
             if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
             }
             let _ = reply.send(res);
         }
@@ -260,7 +281,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             let res = engine.prepare_backup_snapshot_view(backup_id, namespace_filter);
             if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
             }
             let _ = reply.send(res);
         }
@@ -278,9 +299,35 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 engine.mount_restored_namespace(&ns_name, archived_ns_id, quota, &staged_ns_dir);
             if res.is_ok() {
                 *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.store(Arc::clone(current_snap));
+                read_snapshot.publish(Arc::clone(current_snap));
             }
             let _ = reply.send(res);
+        }
+        EngineCmd::StartLiveSync {
+            ns_id,
+            tablet_id,
+            target,
+            base_lsn,
+            pax_bytes,
+            hot_bytes,
+            reply,
+        } => {
+            let res = match cluster {
+                Some(cl) => {
+                    cl.start_live_sync(ns_id, tablet_id, target, base_lsn, pax_bytes, hot_bytes)
+                }
+                None => Err(ZenonError::InvalidArg(
+                    "live sync requires cluster mode".into(),
+                )),
+            };
+            let _ = reply.send(res);
+        }
+        EngineCmd::DrainLiveSyncs(reply) => {
+            let done = match cluster {
+                Some(cl) => cl.drain_completed_live_syncs(),
+                None => Vec::new(),
+            };
+            let _ = reply.send(done);
         }
         EngineCmd::Shutdown => return true,
     }
@@ -576,12 +623,51 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                 params,
                 meta,
             } => {
+                let idemp_key = if conn_tx.is_none()
+                    && (meta.req_tx_id & ZNW1_IDEMPOTENT_SEQ_BIT) != 0
+                {
+                    let seq = meta.req_tx_id & !ZNW1_IDEMPOTENT_SEQ_BIT;
+                    if seq != 0 {
+                        Some((wyhash_bytes(producer.as_bytes()), seq))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((ph, seq)) = idemp_key
+                    && let Some(cached_rows) = engine.lookup_idempotent(ph, seq)
+                {
+                    pending_replies.push(PendingReply {
+                        worker_id,
+                        durability: TX_FLAG_DURABLE,
+                        reply: WriteReply {
+                            handle,
+                            meta,
+                            conn_tx: None,
+                            tx_still_pending: false,
+                            result: Ok(zenon_worker::ExecResult {
+                                columns: Vec::new(),
+                                rows: Vec::new(),
+                                rows_affected: cached_rows,
+                                command_tag: format!("IDEMPOTENT OK {cached_rows}"),
+                                batches_yielded: 0,
+                            }),
+                        },
+                    });
+                    continue;
+                }
                 engine.set_active_producer(Some((ns_id, producer)));
                 let exec_res =
                     engine.execute_sql_statement_deferred(ns_id, &mut conn_tx, &sql, &params);
                 engine.set_active_producer(None);
                 match exec_res {
                     Ok(outcome) => {
+                        if let Some((ph, seq)) = idemp_key
+                            && outcome.blocked_waiter.is_none()
+                        {
+                            engine.record_idempotent(ph, seq, outcome.result.rows_affected);
+                        }
                         if let Some(waiter_id) = outcome.blocked_waiter {
                             lock_waiters.sql_waiters.insert(
                                 waiter_id,
@@ -788,6 +874,13 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                     ..
                 }) => match engine.commit_staged_tx_deferred(tx_id) {
                     Ok(outcome) => {
+                        if let ReplicatedEntry::RowBatch {
+                            idempotency: Some((ph, seq, rows)),
+                            ..
+                        } = repl
+                        {
+                            engine.record_idempotent(ph, seq, rows);
+                        }
                         let durability = if outcome.wal_dirty {
                             0
                         } else {
@@ -893,11 +986,15 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                         ns_id,
                         row_ops,
                         box_ops,
+                        idempotency,
                         ..
                     } => {
                         if let Ok(outcome) =
                             engine.apply_replicated_batch(NamespaceId(ns_id), &row_ops, &box_ops)
                         {
+                            if let Some((ph, seq, rows)) = idempotency {
+                                engine.record_idempotent(ph, seq, rows);
+                            }
                             wal_dirty |= outcome.wal_dirty;
                             full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
                             if !outcome.committed_changes.is_empty() {

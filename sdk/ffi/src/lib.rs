@@ -56,6 +56,7 @@ pub struct ZenonConfig {
     pub ns_name: *const c_char,
     pub user: *const c_char,
     pub password: *const c_char,
+    pub producer_id: *const c_char,
     pub tls_ca_pem: *const c_char,
     pub tls_cert_pem: *const c_char,
     pub tls_key_pem: *const c_char,
@@ -161,6 +162,8 @@ pub(crate) fn map_error(err: &ZenonError) -> ZenonStatus {
         | ZenonError::TxConflict(_)
         | ZenonError::TxAborted(_)
         | ZenonError::DuplicateKey(_)
+        | ZenonError::LockNotAvailable(_)
+        | ZenonError::DeadlockDetected(_)
         | ZenonError::QuotaExceeded(_)
         | ZenonError::Full(_) => ZenonStatus::Internal,
     }

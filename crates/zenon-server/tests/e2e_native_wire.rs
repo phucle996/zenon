@@ -158,7 +158,7 @@ impl NativeClient {
             capabilities: 0x07,
             user: user.to_owned(),
             ns_name: ns_name.to_owned(),
-            producer_id: String::new(),
+            producer_id: "test-native-wire".to_owned(),
         };
         let mut payload = Vec::new();
         req.encode(&mut payload).unwrap();

@@ -25,6 +25,7 @@ final class ZenonNative {
             byte[] nsName,
             byte[] user,
             byte[] password,
+            byte[] producerId,
             byte[] tlsCaPem,
             byte[] tlsCertPem,
             byte[] tlsKeyPem,

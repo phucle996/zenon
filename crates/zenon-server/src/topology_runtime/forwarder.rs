@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use zenon_core::{ColType, CoreClock, Result, Value, ZenonError};
+use zenon_core::{ColType, CoreClock, ProducerId, Result, Value, ZenonError};
 use zenon_identity::ScramClient;
 use zenon_planner::OutputCol;
 use zenon_pool::{
@@ -14,9 +14,9 @@ use zenon_topology::{NodeId, TopologyMode, TopologyWatch};
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
     ErrorRespPayload, HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload,
-    PrepareAck, PrepareReq, WireColDesc, WireColType, WireValue, ZNW1_HEADER_SIZE, ZNW1_MAGIC,
-    ZNW1_MAX_FRAME_BYTES, decode_columnar_chunk, decode_row_chunk, decode_znw1_frame,
-    decode_znw1_header_asm, encode_params, encode_znw1_frame,
+    PrepareAck, PrepareReq, WireColDesc, WireColType, WireValue, ZNW1_HEADER_SIZE,
+    ZNW1_IDEMPOTENT_SEQ_BIT, ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES, decode_columnar_chunk,
+    decode_row_chunk, decode_znw1_frame, decode_znw1_header_asm, encode_params, encode_znw1_frame,
 };
 use zenon_worker::ExecResult;
 
@@ -36,6 +36,7 @@ const FORWARD_POOL_TENANT_ID: u32 = 1;
 pub(crate) struct ForwardReq {
     pub(crate) worker_id: usize,
     pub(crate) handle: ConnHandle,
+    pub(crate) producer: ProducerId,
     pub(crate) sql: String,
     pub(crate) params: Vec<Value>,
     pub(crate) meta: ReplyMeta,
@@ -180,7 +181,14 @@ pub(crate) fn run_forwarder_thread(args: ForwarderArgs) {
             pool: &pool,
             key_tracker: &mut key_tracker,
         };
-        let res = forward_with_retries(&mut fwd_ctx, req.preferred_leader, &req.sql, &req.params);
+        let res = forward_with_retries(
+            &mut fwd_ctx,
+            req.preferred_leader,
+            req.producer,
+            req.meta.req_tx_id,
+            &req.sql,
+            &req.params,
+        );
 
         if res.is_ok() && mode == TopologyMode::Quorum {
             let deadline_ns =
@@ -219,6 +227,8 @@ struct ForwarderCtx<'a> {
 fn forward_with_retries(
     ctx: &mut ForwarderCtx<'_>,
     preferred_leader: Option<(NodeId, SocketAddr)>,
+    producer: ProducerId,
+    req_tx_id: u64,
     sql: &str,
     params: &[Value],
 ) -> Result<ExecResult> {
@@ -235,6 +245,7 @@ fn forward_with_retries(
     let watch = *watch;
     let view = *view;
     let pool = *pool;
+    let is_idempotent = (req_tx_id & ZNW1_IDEMPOTENT_SEQ_BIT) != 0;
     let deadline_ns = CoreClock::coarse_ns().saturating_add(FORWARD_LEADER_WAIT_MS * 1_000_000);
     let mut last_err = ZenonError::TxConflict("no raft leader available for forwarding".into());
 
@@ -256,6 +267,37 @@ fn forward_with_retries(
             continue;
         };
 
+        if is_idempotent {
+            let pid_str = if producer.as_str().is_empty() {
+                "zenon-fwd"
+            } else {
+                producer.as_str()
+            };
+            let mut stream = match connect_native_leader(addr, auth, pid_str) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = e;
+                    if CoreClock::coarse_ns() >= deadline_ns {
+                        return Err(last_err);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+            };
+            match execute_forwarded_native(&mut stream, 1, req_tx_id, sql, params) {
+                Ok(exec) => return Ok(exec),
+                Err(e @ (ZenonError::Io(_) | ZenonError::WireProtocol(_))) => {
+                    last_err = e;
+                    if CoreClock::coarse_ns() >= deadline_ns {
+                        return Err(last_err);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         let snap_epoch = watch.current().epoch.0;
         let key = key_tracker.key_for(pool, leader_id, snap_epoch);
         let now_ms = CoreClock::wall_ms();
@@ -273,7 +315,7 @@ fn forward_with_retries(
 
         let mut lease = match acquired {
             Some(l) => l,
-            None => match connect_native_leader(addr, auth) {
+            None => match connect_native_leader(addr, auth, "zenon-fwd") {
                 Ok(stream) => {
                     let conn = NativeForwardConn {
                         addr,
@@ -300,7 +342,7 @@ fn forward_with_retries(
         lease.mark_in_tx();
         let sid = lease.next_stream_id;
         lease.next_stream_id = if sid == u32::MAX { 1 } else { sid + 1 };
-        match execute_forwarded_native(&mut lease.stream, sid, sql, params) {
+        match execute_forwarded_native(&mut lease.stream, sid, req_tx_id, sql, params) {
             Ok(exec) => {
                 lease.mark_tx_clean();
                 lease.set_release_time_ms(CoreClock::wall_ms());
@@ -345,10 +387,11 @@ fn resolve_leader_target(
     Some((leader, addr))
 }
 
-fn write_znw1_fwd(
+fn write_znw1_fwd_tx(
     stream: &mut TcpStream,
     stream_id: u32,
     op: NativeOp,
+    tx_id: u64,
     payload: &[u8],
 ) -> Result<()> {
     let hdr = NativeFrameHeader {
@@ -358,7 +401,7 @@ fn write_znw1_fwd(
         op: op as u8,
         flags: NativeFlags::EOS | NativeFlags::CRC32C,
         bucket_id: 0,
-        tx_id: 0,
+        tx_id,
         payload_len: payload.len() as u32,
         crc32c: 0,
     };
@@ -367,6 +410,15 @@ fn write_znw1_fwd(
     stream.write_all(&frame[..n])?;
     stream.flush()?;
     Ok(())
+}
+
+fn write_znw1_fwd(
+    stream: &mut TcpStream,
+    stream_id: u32,
+    op: NativeOp,
+    payload: &[u8],
+) -> Result<()> {
+    write_znw1_fwd_tx(stream, stream_id, op, 0, payload)
 }
 
 fn read_znw1_fwd(stream: &mut TcpStream) -> Result<(NativeFrameHeader, Vec<u8>)> {
@@ -404,7 +456,11 @@ fn map_fwd_error(payload: &[u8]) -> ZenonError {
     }
 }
 
-fn connect_native_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream> {
+fn connect_native_leader(
+    addr: SocketAddr,
+    auth: &AuthMode,
+    producer_id: &str,
+) -> Result<TcpStream> {
     let mut stream = TcpStream::connect_timeout(&addr, FORWARD_CONNECT_TIMEOUT)?;
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(FORWARD_IO_TIMEOUT))?;
@@ -422,7 +478,7 @@ fn connect_native_leader(addr: SocketAddr, auth: &AuthMode) -> Result<TcpStream>
         capabilities: 0x0000_0007,
         user: user.to_owned(),
         ns_name: String::new(),
-        producer_id: String::new(),
+        producer_id: producer_id.to_owned(),
     };
     let mut hello_buf = Vec::with_capacity(64);
     hello.encode(&mut hello_buf)?;
@@ -528,11 +584,12 @@ fn wire_col_type_to_core(t: WireColType) -> ColType {
 fn execute_forwarded_native(
     stream: &mut TcpStream,
     stream_id: u32,
+    req_tx_id: u64,
     sql: &str,
     params: &[Value],
 ) -> Result<ExecResult> {
     if params.is_empty() {
-        write_znw1_fwd(stream, stream_id, NativeOp::Query, sql.as_bytes())?;
+        write_znw1_fwd_tx(stream, stream_id, NativeOp::Query, req_tx_id, sql.as_bytes())?;
     } else {
         let req = PrepareReq {
             sql: sql.to_owned(),
@@ -550,7 +607,7 @@ fn execute_forwarded_native(
         let mut ebuf = Vec::with_capacity(64);
         ebuf.extend_from_slice(&prep_ack.stmt_id.to_le_bytes());
         encode_params(&wire_params, &mut ebuf)?;
-        write_znw1_fwd(stream, stream_id, NativeOp::ExecPrepared, &ebuf)?;
+        write_znw1_fwd_tx(stream, stream_id, NativeOp::ExecPrepared, req_tx_id, &ebuf)?;
     }
 
     let mut wire_cols: Vec<WireColDesc> = Vec::new();

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zenon_core::{BucketId, CoreId, TableId, TabletId};
+use zenon_core::{BucketId, CoreId, NamespaceId, TableId, TabletId};
 
 pub const META_TABLET_ID: TabletId = TabletId(0);
 
@@ -26,12 +26,18 @@ pub enum ReplicaRole {
     Voter,
     HotStandby,
     Learner,
+    Spare,
 }
 
 impl ReplicaRole {
     #[inline(always)]
     pub const fn is_voter(self) -> bool {
         matches!(self, Self::Voter | Self::HotStandby)
+    }
+
+    #[inline(always)]
+    pub const fn is_spare(self) -> bool {
+        matches!(self, Self::Spare)
     }
 }
 
@@ -83,4 +89,13 @@ impl TabletTopology {
     pub fn replica(&self, node_id: NodeId) -> Option<ReplicaDesc> {
         self.replicas.iter().copied().find(|r| r.node_id == node_id)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceTopology {
+    pub ns_id: NamespaceId,
+    pub name: String,
+    pub shards: u16,
+    pub replicas: u16,
+    pub shard_tablets: Vec<TabletId>,
 }

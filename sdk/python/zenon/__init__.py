@@ -49,6 +49,7 @@ class _CZenonConfig(ctypes.Structure):
         ("ns_name", ctypes.c_char_p),
         ("user", ctypes.c_char_p),
         ("password", ctypes.c_char_p),
+        ("producer_id", ctypes.c_char_p),
         ("tls_ca_pem", ctypes.c_char_p),
         ("tls_cert_pem", ctypes.c_char_p),
         ("tls_key_pem", ctypes.c_char_p),
@@ -290,6 +291,7 @@ class Config:
     ns_name: str = "default"
     user: str = "zenon"
     password: Optional[str] = None
+    producer_id: str = ""
     tls_ca_pem: Optional[str] = None
     tls_cert_pem: Optional[str] = None
     tls_key_pem: Optional[str] = None
@@ -519,6 +521,7 @@ class Pool:
             ns_name=cfg.ns_name.encode("utf-8"),
             user=cfg.user.encode("utf-8"),
             password=_opt_bytes(cfg.password),
+            producer_id=_opt_bytes(cfg.producer_id),
             tls_ca_pem=_opt_bytes(cfg.tls_ca_pem),
             tls_cert_pem=_opt_bytes(cfg.tls_cert_pem),
             tls_key_pem=_opt_bytes(cfg.tls_key_pem),

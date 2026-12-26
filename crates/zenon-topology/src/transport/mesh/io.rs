@@ -10,7 +10,7 @@ use zenon_tls::TlsStream;
 const SEND_ZC_THRESHOLD: usize = 4096;
 const PEER_RING_ENTRIES: u32 = 128;
 const CONNECT_TIMEOUT_MS: i32 = 50;
-const WRITE_POLL_TIMEOUT_MS: i32 = 50;
+const WRITE_POLL_TIMEOUT_MS: i32 = 2;
 const PEER_TCP_USER_TIMEOUT_MS: u32 = 1500;
 
 pub(super) struct PeerIoRing {
@@ -153,6 +153,11 @@ impl PeerIoRing {
                         if e.kind() == ErrorKind::WouldBlock
                             || e.kind() == ErrorKind::Interrupted =>
                     {
+                        if sent == 0 {
+                            return Err(ZenonError::Io(std::io::Error::from(
+                                ErrorKind::WouldBlock,
+                            )));
+                        }
                         poll_writable(fd, WRITE_POLL_TIMEOUT_MS)?;
                         continue;
                     }
@@ -180,6 +185,9 @@ impl PeerIoRing {
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::Interrupted {
+                if sent == 0 {
+                    return Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)));
+                }
                 poll_writable(fd, WRITE_POLL_TIMEOUT_MS)?;
                 continue;
             }

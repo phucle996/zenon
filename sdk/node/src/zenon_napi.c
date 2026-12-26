@@ -520,7 +520,7 @@ static napi_value fn_pool_connect(napi_env env, napi_callback_info info) {
     }
 
     int ok = 1;
-    char *addr = NULL, *ns_name = NULL, *user = NULL, *password = NULL;
+    char *addr = NULL, *ns_name = NULL, *user = NULL, *password = NULL, *producer_id = NULL;
     char *tls_ca_pem = NULL, *tls_cert_pem = NULL, *tls_key_pem = NULL, *server_name = NULL;
     uint32_t max_conns = 0;
     bool has_mc = false;
@@ -535,6 +535,10 @@ static napi_value fn_pool_connect(napi_env env, napi_callback_info info) {
     }
     user = dup_utf8_prop(env, argv[0], "user", &ok); if (!ok) goto cleanup;
     password = dup_utf8_prop(env, argv[0], "password", &ok); if (!ok) goto cleanup;
+    producer_id = dup_utf8_prop(env, argv[0], "producerId", &ok); if (!ok) goto cleanup;
+    if (producer_id == NULL) {
+        producer_id = dup_utf8_prop(env, argv[0], "producer_id", &ok); if (!ok) goto cleanup;
+    }
     tls_ca_pem = dup_utf8_prop(env, argv[0], "tlsCaPem", &ok); if (!ok) goto cleanup;
     if (tls_ca_pem == NULL) {
         tls_ca_pem = dup_utf8_prop(env, argv[0], "tls_ca_pem", &ok); if (!ok) goto cleanup;
@@ -575,6 +579,7 @@ static napi_value fn_pool_connect(napi_env env, napi_callback_info info) {
     cfg.ns_name = ns_name;
     cfg.user = user;
     cfg.password = password;
+    cfg.producer_id = producer_id;
     cfg.tls_ca_pem = tls_ca_pem;
     cfg.tls_cert_pem = tls_cert_pem;
     cfg.tls_key_pem = tls_key_pem;
@@ -588,6 +593,7 @@ cleanup:
     free(ns_name);
     free(user);
     free(password);
+    free(producer_id);
     free(tls_ca_pem);
     free(tls_cert_pem);
     free(tls_key_pem);

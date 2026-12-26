@@ -4,7 +4,7 @@ use zenon_planner::{
     Statement, TxControlPlan, WriteCteStepKind, parse_sql, plan_sql_cached,
 };
 
-use super::read_snapshot::{NsSnapshotView, ReadSnapshot};
+use super::state::read_snapshot::{NsSnapshotView, ReadSnapshot};
 use super::{PreparedPlanInfo, strip_trailing_semis, try_probe_query_common};
 
 pub fn prepare_statement_on_snapshot(

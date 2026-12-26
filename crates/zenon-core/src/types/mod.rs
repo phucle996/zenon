@@ -1,6 +1,7 @@
 pub mod auto_id;
 pub mod box_types;
 pub mod error;
+pub mod hash;
 pub mod ids;
 pub mod lock;
 pub mod schema;
@@ -16,6 +17,12 @@ pub use box_types::{
     DEFAULT_BOX_LEASE_MS, DEFAULT_BOX_MAX_BYTES, wal_box_tablet_id,
 };
 pub use error::{Result, ZenonError};
+pub use hash::{
+    MAX_NAMESPACE_SHARDS, SHARD_TABLET_FLAG, ShardLaneLut, decode_shard_tablet_id,
+    encode_shard_tablet_id, fast_range_u16, fast_range_u16_asm, fnv1a_64, shard_for_bytes,
+    shard_for_u64, shard_to_lane_asm, wyhash_bytes, wyhash_bytes_asm, wyhash_u64, wyhash_u64_asm,
+    wymix,
+};
 pub use ids::*;
 pub use lock::{
     FenceToken, LockOwner, MAX_PRODUCER_ID_LEN, ProducerId, ROW_FLAG_HAS_WAITERS, ROW_FLAG_LIVE,

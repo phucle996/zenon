@@ -25,6 +25,7 @@ fn live_e2e() {
         ns_name: ns_name.clone(),
         user,
         password,
+        producer_id: "sdk-rust-live".into(),
         max_conns: 8,
         ..ClientConfig::default()
     };
@@ -217,6 +218,7 @@ fn live_e2e() {
             ns_name,
             user: ro_user,
             password: Some(ro_pass),
+            producer_id: "sdk-rust-live-ro".into(),
             max_conns: 2,
             ..ClientConfig::default()
         })

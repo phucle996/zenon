@@ -169,7 +169,7 @@ impl Znw1Conn {
             capabilities: CLIENT_CAPABILITIES,
             user: user.to_owned(),
             ns_name: ns_name.to_owned(),
-            producer_id: String::new(),
+            producer_id: "zenon-bench".to_owned(),
         };
         let mut payload = Vec::with_capacity(64);
         hello

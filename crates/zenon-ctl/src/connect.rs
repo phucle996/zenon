@@ -71,6 +71,7 @@ fn shell_help() -> &'static str {
      \x20 /db                                                 List boxes and live stats (SHOW BOXES)\n\
      \x20 /dr                                                 List table<->box rules (SHOW BOX RULES)\n\
      \x20 /dl                                                 List active row & advisory locks (zenon_locks)\n\
+     \x20 /map                                                Fetch namespace shard/node/table/box routing map\n\
      \x20 /watch <table> [--group <g>] [--coalesced] [--resume <lsn>]\n\
      \x20                                                     Stream live commits (Ctrl+C returns to prompt)\n\
      \x20 /watch-box <box> [--lease <ms>] [--max-inflight <n>] [--auto-ack]\n\
@@ -138,7 +139,7 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ConnectArgs>, String> {
         ns_name: env::var("ZENON_NS").unwrap_or_else(|_| "default".into()),
         user: env::var("ZENON_USER").unwrap_or_else(|_| "root".into()),
         password: env::var("ZENON_PASSWORD").ok().filter(|s| !s.is_empty()),
-        producer_id: env::var("ZENON_PRODUCER").ok().filter(|s| !s.is_empty()),
+        producer_id: env::var("ZENON_PRODUCER").unwrap_or_default(),
         max_conns: 4,
         ..ClientConfig::default()
     };
@@ -161,7 +162,7 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ConnectArgs>, String> {
             "-n" | "--ns" | "--namespace" => cfg.ns_name = next_val(&mut i, a)?,
             "-p" | "--password" => cfg.password = Some(next_val(&mut i, a)?),
             "-W" | "--prompt-password" => prompt_password = true,
-            "--producer" => cfg.producer_id = Some(next_val(&mut i, a)?),
+            "--producer" => cfg.producer_id = next_val(&mut i, a)?,
             "--tls-ca" => cfg.tls_ca_pem = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--tls-cert" => cfg.tls_cert_pem = Some(PathBuf::from(next_val(&mut i, a)?)),
             "--tls-key" => cfg.tls_key_pem = Some(PathBuf::from(next_val(&mut i, a)?)),
@@ -173,11 +174,11 @@ fn parse_connect_args(args: &[String]) -> Result<Option<ConnectArgs>, String> {
         i += 1;
     }
 
-    if cfg.producer_id.is_none() {
+    if cfg.producer_id.trim().is_empty() {
         let short_user: String = cfg.user.chars().take(12).collect();
         let pid = std::process::id();
         let prod = format!("zctl-{short_user}-{pid}");
-        cfg.producer_id = Some(prod.chars().take(32).collect());
+        cfg.producer_id = prod.chars().take(32).collect();
     }
 
     Ok(Some(ConnectArgs {
@@ -348,6 +349,7 @@ impl Session {
             "/db" => self.exec_sql("SHOW BOXES")?,
             "/dr" => self.exec_sql("SHOW BOX RULES")?,
             "/dl" => self.exec_sql("SELECT * FROM zenon_locks")?,
+            "/map" => self.run_map()?,
             "/d" => {
                 let Some(&table) = parts.get(1) else {
                     return Err("usage: /d <table>".into());
@@ -361,6 +363,50 @@ impl Session {
             _ => return Err(format!("unknown command: {cmd} (try /help)")),
         }
         Ok(SlashOutcome::Continue)
+    }
+
+    fn run_map(&mut self) -> Result<(), String> {
+        let meta = self
+            .conn
+            .fetch_metadata(0)
+            .map_err(|e| format!("fetch metadata failed: {e}"))?;
+        println!(
+            "Namespace {} | epoch={} | shards={} | replicas={}",
+            meta.ns_id, meta.topology_epoch, meta.shards_count, meta.replicas
+        );
+        println!("Nodes:");
+        for n in &meta.nodes {
+            println!(
+                "  node={} addr={} alive={}",
+                n.node_id, n.client_addr, n.alive
+            );
+        }
+        println!("Shards:");
+        for s in &meta.shards {
+            println!(
+                "  shard={} leader=node:{} writer_lane={} replicas={:?}",
+                s.shard_idx, s.leader_node, s.writer_lane, s.replicas
+            );
+        }
+        if !meta.tables.is_empty() {
+            println!("Tables:");
+            for t in &meta.tables {
+                println!(
+                    "  table={} (id={}) part_cols={:?} single_i64={} seq_shard={}",
+                    t.name, t.table_id, t.part_cols, t.part_key_is_single_i64, t.seq_owner_shard
+                );
+            }
+        }
+        if !meta.boxes.is_empty() {
+            println!("Boxes:");
+            for b in &meta.boxes {
+                println!(
+                    "  box={} (id={}) home_shard={}",
+                    b.name, b.box_id, b.home_shard
+                );
+            }
+        }
+        Ok(())
     }
 
     fn run_watch_box(&mut self, args: &[&str]) -> Result<(), String> {
@@ -765,7 +811,7 @@ fn print_result(res: &QueryResult, t0_ns: u64, timing: bool) {
     print_footer(&label, t0_ns, timing);
 }
 
-pub fn run_connect(args: &[String]) -> i32 {
+pub(crate) fn run_connect(args: &[String]) -> i32 {
     let parsed = match parse_connect_args(args) {
         Ok(Some(v)) => v,
         Ok(None) => {

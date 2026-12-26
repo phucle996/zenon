@@ -5,6 +5,7 @@ const SLASH_CMDS: &[&str] = &[
     "/d",
     "/db",
     "/dl",
+    "/map",
     "/dn",
     "/dr",
     "/dt",
@@ -132,7 +133,7 @@ const SQL_KEYWORDS: &[&str] = &[
     "ZENON_LOCKS",
 ];
 
-pub enum ReadOutcome {
+pub(crate) enum ReadOutcome {
     Line(String),
     Interrupted,
     Eof,
@@ -177,14 +178,14 @@ impl Drop for RawTermGuard {
     }
 }
 
-pub struct LineEditor {
+pub(crate) struct LineEditor {
     history: Vec<String>,
     tables: Vec<String>,
     boxes: Vec<String>,
 }
 
 impl LineEditor {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             history: Vec::with_capacity(64),
             tables: Vec::new(),
@@ -192,19 +193,19 @@ impl LineEditor {
         }
     }
 
-    pub fn set_tables(&mut self, tables: Vec<String>) {
+    pub(crate) fn set_tables(&mut self, tables: Vec<String>) {
         self.tables = tables;
         self.tables.sort();
         self.tables.dedup();
     }
 
-    pub fn set_boxes(&mut self, boxes: Vec<String>) {
+    pub(crate) fn set_boxes(&mut self, boxes: Vec<String>) {
         self.boxes = boxes;
         self.boxes.sort();
         self.boxes.dedup();
     }
 
-    pub fn push_history(&mut self, line: &str) {
+    pub(crate) fn push_history(&mut self, line: &str) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
@@ -218,7 +219,7 @@ impl LineEditor {
         self.history.push(trimmed.to_owned());
     }
 
-    pub fn read_line(&mut self, prompt: &str) -> io::Result<ReadOutcome> {
+    pub(crate) fn read_line(&mut self, prompt: &str) -> io::Result<ReadOutcome> {
         let _raw = RawTermGuard::enter();
         let mut stdin = io::stdin().lock();
         let mut stdout = io::stdout().lock();

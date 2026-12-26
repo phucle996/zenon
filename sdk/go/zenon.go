@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,15 +16,6 @@ const (
 	maxConnLifetime  = 3600 * time.Second
 	defaultPoolConns = 8
 )
-
-var poolProducerSeq atomic.Uint64
-
-func generateProducerID(prefix string) string {
-	pid := os.Getpid()
-	seq := poolProducerSeq.Add(1)
-	mix := uint64(time.Now().UnixNano()) ^ (uint64(pid) << 32) ^ (seq * 0x9E3779B97F4A7C15)
-	return fmt.Sprintf("%s-%x-%x-%08x", prefix, pid, seq, uint32(mix))
-}
 
 type Status int32
 
@@ -168,10 +158,13 @@ type Pool struct {
 	closed        atomic.Bool
 	topologyEpoch atomic.Uint64
 	identityEpoch atomic.Uint64
+	nextIdempSeq  atomic.Uint64
 
+	refreshMu  sync.Mutex
 	mu         sync.RWMutex
 	activeAddr string
 	nsID       uint32
+	router     *ClusterRouter
 }
 
 type Stmt struct {
@@ -196,19 +189,25 @@ func OpenContext(ctx context.Context, cfg Config) (*Pool, error) {
 	if maxConns <= 0 {
 		maxConns = defaultPoolConns
 	}
-	producerID := cfg.ProducerID
-	if producerID == "" {
-		producerID = generateProducerID("zpool")
+	producerID := strings.TrimSpace(cfg.ProducerID)
+	if producerID == "" || len(producerID) > 32 {
+		return nil, &Error{Status: StatusInvalidArg, Message: "producer_id is required (1..=32 bytes)"}
 	}
-	if len(producerID) > 32 {
-		return nil, &Error{Status: StatusInvalidArg, Message: "producer_id exceeds 32 bytes"}
-	}
+	cfg.ProducerID = producerID
 
 	initial, err := dialWireConn(ctx, &cfg, producerID)
 	if err != nil {
 		return nil, err
 	}
-	activeAddr := cfg.Addr
+	router := newClusterRouter(splitSeedAddrs(cfg.Addr))
+	topoEp := initial.topologyEpoch
+	if meta, merr := initial.fetchMetadata(ctx, 0, producerID); merr == nil {
+		router.applyMetadata(meta, time.Now().UnixMilli())
+		if meta.TopologyEpoch > topoEp {
+			topoEp = meta.TopologyEpoch
+		}
+	}
+	activeAddr := initial.remoteAddr
 	if initial.leaderHint != "" {
 		activeAddr = initial.leaderHint
 	}
@@ -221,15 +220,101 @@ func OpenContext(ctx context.Context, cfg Config) (*Pool, error) {
 		idle:       make(chan *wireConn, maxConns),
 		activeAddr: activeAddr,
 		nsID:       initial.nsID,
+		router:     router,
 	}
-	p.topologyEpoch.Store(initial.topologyEpoch)
+	p.topologyEpoch.Store(topoEp)
 	p.identityEpoch.Store(initial.identityEpoch)
-	if activeAddr == cfg.Addr {
+	if activeAddr == initial.remoteAddr {
 		p.idle <- initial
 	} else {
 		initial.close()
 	}
 	return p, nil
+}
+
+func (p *Pool) FetchMetadata(ctx context.Context) (*NamespaceMetadata, error) {
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	p.mu.RLock()
+	known := p.router.TopologyEpoch
+	nowMs := time.Now().UnixMilli()
+	candidates := make([]string, 0, len(p.router.nodes)+len(p.router.seeds))
+	for _, n := range p.router.nodes {
+		if n.alive && nowMs >= n.backoffUntilMs {
+			candidates = append(candidates, n.addr)
+		}
+	}
+	for _, s := range p.router.seeds {
+		found := false
+		for _, c := range candidates {
+			if c == s {
+				found = true
+				break
+			}
+		}
+		if !found {
+			candidates = append(candidates, s)
+		}
+	}
+	p.mu.RUnlock()
+
+	var lastErr error
+	for _, addr := range candidates {
+		cfg := p.baseCfg
+		cfg.Addr = addr
+		c, err := dialWireConn(ctx, &cfg, p.producerID)
+		if err != nil {
+			p.mu.Lock()
+			p.router.markNodeFailed(addr, time.Now().UnixMilli())
+			p.mu.Unlock()
+			lastErr = err
+			continue
+		}
+		meta, err := c.fetchMetadata(ctx, known, p.producerID)
+		c.close()
+		if err != nil {
+			p.mu.Lock()
+			p.router.markNodeFailed(addr, time.Now().UnixMilli())
+			p.mu.Unlock()
+			lastErr = err
+			continue
+		}
+		p.mu.Lock()
+		p.router.markNodeHealthy(addr)
+		p.router.applyMetadata(meta, time.Now().UnixMilli())
+		if len(p.router.shards) > 0 && p.router.shards[0].leaderNodeIdx >= 0 && p.router.shards[0].leaderNodeIdx < len(p.router.nodes) {
+			p.activeAddr = p.router.nodes[p.router.shards[0].leaderNodeIdx].addr
+		}
+		if meta.TopologyEpoch > p.topologyEpoch.Load() {
+			p.topologyEpoch.Store(meta.TopologyEpoch)
+		}
+		p.mu.Unlock()
+		return meta, nil
+	}
+	if lastErr == nil {
+		lastErr = &Error{Status: StatusTimeout, Message: "metadata refresh failed"}
+	}
+	return nil, lastErr
+}
+
+func isRetriableFailoverErr(err error) bool {
+	var ze *Error
+	if errors.As(err, &ze) {
+		return ze.Status == StatusIO || ze.Status == StatusTimeout || ze.Status == StatusTxConflict
+	}
+	return false
+}
+
+func (p *Pool) failoverAfterNodeError(ctx context.Context, failedAddr string) {
+	nowMs := time.Now().UnixMilli()
+	p.mu.Lock()
+	p.router.markNodeFailed(failedAddr, nowMs)
+	if next := p.router.pickHealthyNode(failedAddr, nowMs); next != "" {
+		p.activeAddr = next
+		p.topologyEpoch.Add(1)
+	}
+	p.mu.Unlock()
+	_, _ = p.FetchMetadata(ctx)
 }
 
 func (p *Pool) ProducerID() string {
@@ -391,11 +476,69 @@ func (p *Pool) QueryContext(ctx context.Context, sql string, args ...any) (*Resu
 	}
 	c, err := p.acquire(ctx)
 	if err != nil {
-		return nil, err
+		if isRetriableFailoverErr(err) {
+			p.mu.RLock()
+			failed := p.activeAddr
+			p.mu.RUnlock()
+			p.failoverAfterNodeError(ctx, failed)
+			c, err = p.acquire(ctx)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
+	usedAddr := c.remoteAddr
 	res, err := c.query(ctx, 0, sql)
+	if err != nil && isRetriableFailoverErr(err) {
+		c.healthy = false
+		p.release(c)
+		p.failoverAfterNodeError(ctx, usedAddr)
+		rc, rerr := p.acquire(ctx)
+		if rerr != nil {
+			return nil, rerr
+		}
+		res, err = rc.query(ctx, 0, sql)
+		p.release(rc)
+		return res, err
+	}
 	p.release(c)
 	return res, err
+}
+
+func (p *Pool) QueryIdempotentContext(ctx context.Context, sql string) (*Result, error) {
+	seq := p.nextIdempSeq.Add(1)
+	txField := idempotentSeqBit | (seq & ^idempotentSeqBit)
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		c, err := p.acquire(ctx)
+		if err != nil {
+			p.mu.RLock()
+			failed := p.activeAddr
+			p.mu.RUnlock()
+			p.failoverAfterNodeError(ctx, failed)
+			lastErr = err
+			continue
+		}
+		usedAddr := c.remoteAddr
+		res, err := c.query(ctx, txField, sql)
+		if err == nil {
+			p.mu.Lock()
+			p.router.markNodeHealthy(usedAddr)
+			p.mu.Unlock()
+			p.release(c)
+			return res, nil
+		}
+		if isRetriableFailoverErr(err) && attempt < 2 {
+			c.healthy = false
+			p.release(c)
+			p.failoverAfterNodeError(ctx, usedAddr)
+			lastErr = err
+			continue
+		}
+		p.release(c)
+		return nil, err
+	}
+	return nil, lastErr
 }
 
 func (p *Pool) QueryRow(ctx context.Context, sql string, args ...any) Row {

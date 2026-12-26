@@ -55,6 +55,15 @@ func TestABI(t *testing.T) {
 		t.Fatal("expected error for unsupported param type")
 	}
 
+	if _, err := Open(Config{Addr: "127.0.0.1:5434", NsName: "default", User: "zenon"}); err == nil {
+		t.Fatal("expected error when ProducerID is omitted")
+	} else {
+		var zerr *Error
+		if !errors.As(err, &zerr) || zerr.Status != StatusInvalidArg {
+			t.Fatalf("expected StatusInvalidArg for missing ProducerID, got %v", err)
+		}
+	}
+
 	var nilPool *Pool
 	nilPool.Close()
 	if err := nilPool.Ping(); err == nil {
@@ -161,11 +170,12 @@ func TestLiveE2E(t *testing.T) {
 		user = "zenon"
 	}
 	pool, err := Open(Config{
-		Addr:     addr,
-		NsName:   ns,
-		User:     user,
-		Password: os.Getenv("ZENON_PASSWORD"),
-		MaxConns: 8,
+		Addr:       addr,
+		NsName:     ns,
+		User:       user,
+		Password:   os.Getenv("ZENON_PASSWORD"),
+		ProducerID: "sdk-go-live",
+		MaxConns:   8,
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -414,11 +424,12 @@ func TestLiveE2E(t *testing.T) {
 	roPass := os.Getenv("ZENON_RO_PASSWORD")
 	if roUser != "" && roPass != "" {
 		roPool, err := Open(Config{
-			Addr:     addr,
-			NsName:   ns,
-			User:     roUser,
-			Password: roPass,
-			MaxConns: 2,
+			Addr:       addr,
+			NsName:     ns,
+			User:       roUser,
+			Password:   roPass,
+			ProducerID: "sdk-go-live-ro",
+			MaxConns:   2,
 		})
 		if err != nil {
 			t.Fatalf("Open RO: %v", err)
@@ -523,11 +534,12 @@ func TestLiveE2E(t *testing.T) {
 	}
 
 	capPool, err := Open(Config{
-		Addr:     addr,
-		NsName:   ns,
-		User:     user,
-		Password: os.Getenv("ZENON_PASSWORD"),
-		MaxConns: 1,
+		Addr:       addr,
+		NsName:     ns,
+		User:       user,
+		Password:   os.Getenv("ZENON_PASSWORD"),
+		ProducerID: "sdk-go-live-cap",
+		MaxConns:   1,
 	})
 	if err != nil {
 		t.Fatalf("Open capPool: %v", err)

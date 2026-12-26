@@ -299,6 +299,7 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         Statement::AlterNamespace { action, .. } => match action {
             AlterNamespaceAction::Suspend
             | AlterNamespaceAction::Resume
+            | AlterNamespaceAction::SetReplicas(_)
             | AlterNamespaceAction::TransferOwner(_) => (PermMask::SYSTEM_ADMIN, None),
             AlterNamespaceAction::SetQuota { .. } => (PermMask::MANAGE_QUOTA, None),
             AlterNamespaceAction::GrantOwner(_) => (PermMask::GRANT_PERM, None),

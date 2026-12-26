@@ -59,24 +59,22 @@ pub(super) fn handle_hello(
     } else {
         Some(req.ns_name.trim().to_owned())
     };
-    if !req.producer_id.trim().is_empty() {
-        match ProducerId::new(req.producer_id.trim()) {
-            Ok(pid) => conn.cold.producer_id = pid,
-            Err(e) => {
-                conn.set_closing(true);
-                return send_error_resp(
-                    conn,
-                    req_target,
-                    *b"08P01",
-                    400,
-                    &e.to_string(),
-                    &mut bufs,
-                );
-            }
+    match ProducerId::new(req.producer_id.trim()) {
+        Ok(pid) => conn.cold.producer_id = pid,
+        Err(e) => {
+            conn.set_closing(true);
+            return send_error_resp(
+                conn,
+                req_target,
+                *b"08P01",
+                400,
+                &e.to_string(),
+                &mut bufs,
+            );
         }
     }
 
-    let rsnap = ctx.read_snapshot.load();
+    let rsnap = ctx.snapshot();
     let topo_epoch = ctx.topology_watch.current().epoch.0;
     let id_epoch = ctx.identity.epoch();
 
@@ -145,7 +143,7 @@ pub(super) fn handle_hello(
             let id_snap = ctx.identity.snapshot_guard();
             let resolved = resolve_identity_user_login(
                 &id_snap,
-                &rsnap,
+                rsnap,
                 &cert_user,
                 conn.cold.requested_ns.as_deref(),
                 0,
@@ -178,7 +176,7 @@ pub(super) fn handle_hello(
             }
         } else {
             let resolved_ns = match conn.cold.requested_ns.as_deref() {
-                Some(ns_name) => match resolve_ns_id_from_str(&rsnap, ns_name) {
+                Some(ns_name) => match resolve_ns_id_from_str(rsnap, ns_name) {
                     Some(id) => NamespaceId(id),
                     None => {
                         conn.set_closing(true);
@@ -220,7 +218,7 @@ pub(super) fn handle_hello(
     }
 
     let resolved_ns = match conn.cold.requested_ns.as_deref() {
-        Some(ns_name) => match resolve_ns_id_from_str(&rsnap, ns_name) {
+        Some(ns_name) => match resolve_ns_id_from_str(rsnap, ns_name) {
             Some(id) => NamespaceId(id),
             None => {
                 if !ctx.cfg.auth.is_identity() {
@@ -290,7 +288,7 @@ pub(super) fn handle_auth_password(
     payload: &[u8],
     frame_slot: &mut [u8],
     payload_scratch: &mut Vec<u8>,
-    ctx: &WorkerCtx<'_>,
+    ctx: &mut WorkerCtx<'_>,
 ) -> bool {
     let crc_flag = conn.crc_flag();
     let mut bufs = FrameBufs {
@@ -370,8 +368,6 @@ pub(super) fn handle_auth_password(
             let now_ms = CoreClock::wall_ms();
             if let Err(e) = ctx
                 .rate_limiter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .check_allowed(&username, conn.cold.peer_ip, now_ms)
             {
                 conn.set_closing(true);
@@ -385,10 +381,9 @@ pub(super) fn handle_auth_password(
                 );
             }
             let id_snap = ctx.identity.snapshot_guard();
-            let rsnap = ctx.read_snapshot.load();
             let (uid, target_ns, scram) = match resolve_identity_user_login(
                 &id_snap,
-                &rsnap,
+                ctx.snapshot(),
                 &username,
                 conn.cold.requested_ns.as_deref(),
                 hdr.ns_id,
@@ -400,8 +395,6 @@ pub(super) fn handle_auth_password(
                 }
                 Err(_) => {
                     ctx.rate_limiter
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .record_failure(&username, conn.cold.peer_ip, now_ms);
                     conn.set_closing(true);
                     return send_error_resp(
@@ -416,8 +409,6 @@ pub(super) fn handle_auth_password(
             };
             if !verify_password_direct(&password, scram) {
                 ctx.rate_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .record_failure(&username, conn.cold.peer_ip, now_ms);
                 conn.set_closing(true);
                 return send_error_resp(
@@ -432,8 +423,6 @@ pub(super) fn handle_auth_password(
             match id_snap.resolve_session_for_namespace(uid, target_ns) {
                 Ok(cache) => {
                     ctx.rate_limiter
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .record_success(&username, conn.cold.peer_ip);
                     conn.ns_id = NamespaceId(target_ns);
                     conn.identity = cache;
@@ -464,7 +453,7 @@ pub(super) fn handle_auth_scram_start(
     payload: &[u8],
     frame_slot: &mut [u8],
     payload_scratch: &mut Vec<u8>,
-    ctx: &WorkerCtx<'_>,
+    ctx: &mut WorkerCtx<'_>,
 ) -> bool {
     let crc_flag = conn.crc_flag();
     let mut bufs = FrameBufs {
@@ -513,8 +502,6 @@ pub(super) fn handle_auth_scram_start(
             let now_ms = CoreClock::wall_ms();
             if let Err(e) = ctx
                 .rate_limiter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .check_allowed(&username, conn.cold.peer_ip, now_ms)
             {
                 conn.set_closing(true);
@@ -528,10 +515,9 @@ pub(super) fn handle_auth_scram_start(
                 );
             }
             let id_snap = ctx.identity.snapshot_guard();
-            let rsnap = ctx.read_snapshot.load();
             let (uid, target_ns, scram) = match resolve_identity_user_login(
                 &id_snap,
-                &rsnap,
+                ctx.snapshot(),
                 &username,
                 conn.cold.requested_ns.as_deref(),
                 hdr.ns_id,
@@ -543,8 +529,6 @@ pub(super) fn handle_auth_scram_start(
                 }
                 Err(_) => {
                     ctx.rate_limiter
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .record_failure(&username, conn.cold.peer_ip, now_ms);
                     conn.set_closing(true);
                     return send_error_resp(
@@ -580,8 +564,6 @@ pub(super) fn handle_auth_scram_start(
         Err(e) => {
             if let Some((_, _, uname)) = pending_user {
                 ctx.rate_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .record_failure(&uname, conn.cold.peer_ip, CoreClock::wall_ms());
             }
             conn.set_closing(true);
@@ -611,7 +593,7 @@ pub(super) fn handle_auth_scram_continue(
     payload: &[u8],
     frame_slot: &mut [u8],
     payload_scratch: &mut Vec<u8>,
-    ctx: &WorkerCtx<'_>,
+    ctx: &mut WorkerCtx<'_>,
 ) -> bool {
     let crc_flag = conn.crc_flag();
     let mut bufs = FrameBufs {
@@ -641,8 +623,6 @@ pub(super) fn handle_auth_scram_continue(
         Err(_) => {
             if let Some((_, _, uname)) = conn.cold.pending_scram_user.take() {
                 ctx.rate_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .record_failure(&uname, conn.cold.peer_ip, CoreClock::wall_ms());
             }
             conn.set_closing(true);
@@ -658,10 +638,7 @@ pub(super) fn handle_auth_scram_continue(
     };
 
     if let Some((uid, target_ns, uname)) = conn.cold.pending_scram_user.take() {
-        ctx.rate_limiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_success(&uname, conn.cold.peer_ip);
+        ctx.rate_limiter.record_success(&uname, conn.cold.peer_ip);
         let id_snap = ctx.identity.snapshot_guard();
         match id_snap.resolve_session_for_namespace(uid, target_ns) {
             Ok(cache) => {

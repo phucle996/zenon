@@ -244,6 +244,7 @@ int main(int argc, char **argv) {
     cfg.ns_name = ns_name;
     cfg.user = user;
     cfg.password = getenv("ZENON_PASSWORD");
+    cfg.producer_id = "sdk-c-live";
     cfg.tls_ca_pem = getenv("ZENON_CA_PEM");
     cfg.tls_cert_pem = getenv("ZENON_CERT_PEM");
     cfg.tls_key_pem = getenv("ZENON_KEY_PEM");

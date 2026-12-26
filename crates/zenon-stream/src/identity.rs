@@ -1,5 +1,5 @@
 use zenon_core::NamespaceId;
-pub use zenon_core::{MAX_PRODUCER_ID_LEN, ProducerId};
+pub use zenon_core::{MAX_PRODUCER_ID_LEN, ProducerId, fnv1a_64};
 use zenon_identity::UserId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,16 +29,4 @@ impl AttachState {
             Self::Detached { .. } => None,
         }
     }
-}
-
-#[inline(always)]
-pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    h
 }

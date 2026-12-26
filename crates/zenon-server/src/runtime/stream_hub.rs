@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use hashbrown::HashMap;
 use zenon_config::StreamConfig;
-use zenon_core::{Lsn, NamespaceId, Result, TableId, TxId};
+use zenon_core::{Lsn, NamespaceId, Result, SpscRing, TableId, TxId};
 use zenon_identity::{IdentitySnapshot, UserId};
 use zenon_stream::{
     ClientSessionKey, CommitTapEvent, ConnStreamTarget, ListenOpenReq, NotifyEngine,
@@ -31,9 +31,13 @@ pub(crate) struct StreamPushMsg {
     pub(crate) payload: Vec<u8>,
 }
 
+const STREAM_PUSH_RING_CAP: usize = 512;
+
+#[repr(align(64))]
 struct WorkerPushSlot {
-    has_pending: AtomicBool,
-    queue: Mutex<VecDeque<StreamPushMsg>>,
+    has_overflow: AtomicBool,
+    writer_ring: SpscRing<StreamPushMsg>,
+    overflow_queue: Mutex<VecDeque<StreamPushMsg>>,
     efd: Arc<EventFd>,
 }
 
@@ -102,8 +106,9 @@ impl StreamHub {
         let worker_slots = worker_efds
             .into_iter()
             .map(|efd| WorkerPushSlot {
-                has_pending: AtomicBool::new(false),
-                queue: Mutex::new(VecDeque::with_capacity(32)),
+                has_overflow: AtomicBool::new(false),
+                writer_ring: SpscRing::with_capacity(STREAM_PUSH_RING_CAP),
+                overflow_queue: Mutex::new(VecDeque::with_capacity(16)),
                 efd,
             })
             .collect();
@@ -132,23 +137,25 @@ impl StreamHub {
 
     #[inline(always)]
     pub(crate) fn has_pending_for_worker(&self, worker_id: usize) -> bool {
-        self.worker_slots
-            .get(worker_id)
-            .is_some_and(|s| s.has_pending.load(Ordering::Acquire))
+        self.worker_slots.get(worker_id).is_some_and(|s| {
+            !s.writer_ring.is_empty() || s.has_overflow.load(Ordering::Acquire)
+        })
     }
 
     pub(crate) fn drain_worker_pushes(&self, worker_id: usize, out: &mut Vec<StreamPushMsg>) {
         let Some(slot) = self.worker_slots.get(worker_id) else {
             return;
         };
-        if !slot.has_pending.load(Ordering::Acquire) {
-            return;
-        }
-        let mut q = slot.queue.lock().unwrap();
-        while let Some(msg) = q.pop_front() {
+        while let Some(msg) = slot.writer_ring.try_pop() {
             out.push(msg);
         }
-        slot.has_pending.store(false, Ordering::Release);
+        if slot.has_overflow.load(Ordering::Acquire) {
+            let mut q = slot.overflow_queue.lock().unwrap();
+            while let Some(msg) = q.pop_front() {
+                out.push(msg);
+            }
+            slot.has_overflow.store(false, Ordering::Release);
+        }
     }
 
     pub(crate) fn watch_open(
@@ -277,7 +284,7 @@ impl StreamHub {
                 return false;
             }
         };
-        self.push_to_worker(
+        self.push_from_writer(
             target.0,
             StreamPushMsg {
                 handle: target.1,
@@ -528,7 +535,19 @@ impl StreamHub {
     }
 
     pub(crate) fn push_to_conn(&self, worker_id: usize, msg: StreamPushMsg) {
-        self.push_to_worker(worker_id, msg);
+        self.push_from_writer(worker_id, msg);
+    }
+
+    fn push_from_writer(&self, worker_id: usize, msg: StreamPushMsg) {
+        let Some(slot) = self.worker_slots.get(worker_id) else {
+            return;
+        };
+        if let Err(returned) = slot.writer_ring.try_push(msg) {
+            let mut q = slot.overflow_queue.lock().unwrap();
+            q.push_back(returned);
+            slot.has_overflow.store(true, Ordering::Release);
+        }
+        slot.efd.signal();
     }
 
     fn push_to_worker(&self, worker_id: usize, msg: StreamPushMsg) {
@@ -536,18 +555,12 @@ impl StreamHub {
             return;
         };
         {
-            let mut q = slot.queue.lock().unwrap();
+            let mut q = slot.overflow_queue.lock().unwrap();
             q.push_back(msg);
-            slot.has_pending.store(true, Ordering::Release);
+            slot.has_overflow.store(true, Ordering::Release);
         }
         slot.efd.signal();
     }
-}
-
-#[inline]
-pub(crate) fn fallback_producer_id(session_id: u64) -> ProducerId {
-    ProducerId::new(&format!("conn-{session_id}"))
-        .unwrap_or_else(|_| ProducerId::new("conn-0").unwrap())
 }
 
 #[inline]

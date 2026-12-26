@@ -297,7 +297,7 @@ impl MultiRaftCore {
             }
         }
 
-        let last_new_index = Lsn(prev_log_index.0 + entries.len() as u64);
+        let last_new_index = Lsn(prev_log_index.0 + entries.len() as u64).max(g.snapshot_index);
         for entry in entries {
             if entry.index <= g.snapshot_index {
                 continue;
@@ -472,6 +472,9 @@ impl MultiRaftCore {
                 read_seq: entry.read_seq,
                 success: true,
             });
+            if entry.quiescent {
+                self.tablets.mark_quiescent(entry.tablet_id);
+            }
         }
         if !acks.is_empty() {
             self.outbox.push(OutboundMsg {
@@ -512,6 +515,12 @@ impl MultiRaftCore {
                     }
                 }
                 if p.match_index < last_idx || entry.match_index < last_idx {
+                    let expected_next = Lsn(entry.match_index.0.saturating_add(1))
+                        .max(Lsn(g.snapshot_index.0.saturating_add(1)));
+                    if p.next_index > expected_next {
+                        p.next_index = expected_next;
+                    }
+                    p.inflight_msgs = 0;
                     needs_catchup = true;
                 }
             }

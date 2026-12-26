@@ -183,6 +183,7 @@ Java_com_zenon_ZenonNative_poolConnect(
     jbyteArray j_ns,
     jbyteArray j_user,
     jbyteArray j_password,
+    jbyteArray j_producer_id,
     jbyteArray j_ca,
     jbyteArray j_cert,
     jbyteArray j_key,
@@ -191,7 +192,7 @@ Java_com_zenon_ZenonNative_poolConnect(
 ) {
     (void)cls;
     int ok = 1;
-    char *addr = NULL, *ns_name = NULL, *user = NULL, *password = NULL;
+    char *addr = NULL, *ns_name = NULL, *user = NULL, *password = NULL, *producer_id = NULL;
     char *ca = NULL, *cert = NULL, *key = NULL, *server_name = NULL;
     ZenonConfig cfg;
     ZenonPool *pool = NULL;
@@ -207,6 +208,7 @@ Java_com_zenon_ZenonNative_poolConnect(
     ns_name = dup_jbytes_cstr(env, j_ns, &ok); if (!ok) goto cleanup;
     user = dup_jbytes_cstr(env, j_user, &ok); if (!ok) goto cleanup;
     password = dup_jbytes_cstr(env, j_password, &ok); if (!ok) goto cleanup;
+    producer_id = dup_jbytes_cstr(env, j_producer_id, &ok); if (!ok) goto cleanup;
     ca = dup_jbytes_cstr(env, j_ca, &ok); if (!ok) goto cleanup;
     cert = dup_jbytes_cstr(env, j_cert, &ok); if (!ok) goto cleanup;
     key = dup_jbytes_cstr(env, j_key, &ok); if (!ok) goto cleanup;
@@ -217,6 +219,7 @@ Java_com_zenon_ZenonNative_poolConnect(
     cfg.ns_name = ns_name;
     cfg.user = user;
     cfg.password = password;
+    cfg.producer_id = producer_id;
     cfg.tls_ca_pem = ca;
     cfg.tls_cert_pem = cert;
     cfg.tls_key_pem = key;
@@ -230,6 +233,7 @@ cleanup:
     free(ns_name);
     free(user);
     free(password);
+    free(producer_id);
     free(ca);
     free(cert);
     free(key);

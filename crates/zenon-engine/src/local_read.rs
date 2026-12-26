@@ -8,9 +8,9 @@ use zenon_worker::{ExecResult, execute_compiled_plan};
 
 use super::box_ops::looks_like_box_ddl;
 use super::lock_ops::{sql_mentions_lock_builtin, sql_sets_lock_timeout};
-use super::pax_agg::try_exec_pax_hash_aggregate;
-use super::pax_scan::try_select_rollup_snapshot;
-use super::read_snapshot::{NsSnapshotView, ReadSnapshot, SnapshotBackend};
+use super::pax::agg::try_exec_pax_hash_aggregate;
+use super::pax::scan::try_select_rollup_snapshot;
+use super::state::read_snapshot::{NsSnapshotView, ReadSnapshot, SnapshotBackend};
 use super::{
     LocalTryResult, ReadGate, WorkerReadMetrics, default_session_var, strip_trailing_semis,
     try_lenient_set_map, try_probe_query_common,

@@ -180,7 +180,7 @@ mod serde_pre_agg_vec {
         max_f64: Option<f64>,
     }
 
-    pub fn serialize<S>(items: &[PreAggregates], s: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(items: &[PreAggregates], s: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -204,7 +204,7 @@ mod serde_pre_agg_vec {
         encoded.serialize(s)
     }
 
-    pub fn deserialize<'de, D>(d: D) -> Result<Vec<PreAggregates>, D::Error>
+    pub(super) fn deserialize<'de, D>(d: D) -> Result<Vec<PreAggregates>, D::Error>
     where
         D: Deserializer<'de>,
     {

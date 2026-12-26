@@ -1,19 +1,6 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use zenon_core::{CoreClock, Result, ZenonError};
-
-static POOL_PRODUCER_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub fn generate_producer_id(prefix: &str) -> String {
-    let pid = std::process::id();
-    let seq = POOL_PRODUCER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mix = CoreClock::now_ns() ^ ((pid as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    format!(
-        "{prefix}-{pid:x}-{seq:x}-{:08x}",
-        (mix & 0xFFFF_FFFF) as u32
-    )
-}
+use zenon_core::{Result, ZenonError};
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -21,7 +8,7 @@ pub struct ClientConfig {
     pub ns_name: String,
     pub user: String,
     pub password: Option<String>,
-    pub producer_id: Option<String>,
+    pub producer_id: String,
     pub tls_ca_pem: Option<PathBuf>,
     pub tls_cert_pem: Option<PathBuf>,
     pub tls_key_pem: Option<PathBuf>,
@@ -37,7 +24,7 @@ impl Default for ClientConfig {
             ns_name: "default".into(),
             user: "zenon".into(),
             password: None,
-            producer_id: None,
+            producer_id: String::new(),
             tls_ca_pem: None,
             tls_cert_pem: None,
             tls_key_pem: None,
@@ -59,11 +46,10 @@ impl ClientConfig {
         if self.user.is_empty() {
             return Err(ZenonError::InvalidArg("user must be non-empty".into()));
         }
-        if let Some(ref pid) = self.producer_id
-            && (pid.is_empty() || pid.len() > 32)
-        {
+        let pid = self.producer_id.trim();
+        if pid.is_empty() || pid.len() > 32 {
             return Err(ZenonError::InvalidArg(
-                "producer_id length must be 1..=32 bytes".into(),
+                "producer_id is required (1..=32 bytes)".into(),
             ));
         }
         if self.tls_cert_pem.is_some() != self.tls_key_pem.is_some() {
@@ -77,6 +63,20 @@ impl ClientConfig {
             ));
         }
         Ok(())
+    }
+
+    pub fn seed_addrs(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .addr
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if out.is_empty() {
+            out.push(self.addr.clone());
+        }
+        out
     }
 
     pub fn effective_max_conns(&self) -> usize {

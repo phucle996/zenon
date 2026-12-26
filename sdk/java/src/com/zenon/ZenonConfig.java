@@ -5,6 +5,7 @@ public final class ZenonConfig {
     public final String nsName;
     public final String user;
     public final String password;
+    public final String producerId;
     public final String tlsCaPem;
     public final String tlsCertPem;
     public final String tlsKeyPem;
@@ -16,6 +17,7 @@ public final class ZenonConfig {
             String nsName,
             String user,
             String password,
+            String producerId,
             String tlsCaPem,
             String tlsCertPem,
             String tlsKeyPem,
@@ -25,6 +27,7 @@ public final class ZenonConfig {
         this.nsName = nsName;
         this.user = user;
         this.password = password;
+        this.producerId = producerId;
         this.tlsCaPem = tlsCaPem;
         this.tlsCertPem = tlsCertPem;
         this.tlsKeyPem = tlsKeyPem;
@@ -32,8 +35,8 @@ public final class ZenonConfig {
         this.maxConns = maxConns;
     }
 
-    public ZenonConfig(String addr, String nsName, String user, String password) {
-        this(addr, nsName, user, password, null, null, null, null, 8);
+    public ZenonConfig(String addr, String nsName, String user, String password, String producerId) {
+        this(addr, nsName, user, password, producerId, null, null, null, null, 8);
     }
 
     public static Builder builder(String addr) {
@@ -45,6 +48,7 @@ public final class ZenonConfig {
         private String nsName = "default";
         private String user = "zenon";
         private String password;
+        private String producerId;
         private String tlsCaPem;
         private String tlsCertPem;
         private String tlsKeyPem;
@@ -58,6 +62,7 @@ public final class ZenonConfig {
         public Builder nsName(String v) { this.nsName = v; return this; }
         public Builder user(String v) { this.user = v; return this; }
         public Builder password(String v) { this.password = v; return this; }
+        public Builder producerId(String v) { this.producerId = v; return this; }
         public Builder tlsCaPem(String v) { this.tlsCaPem = v; return this; }
         public Builder tlsCertPem(String v) { this.tlsCertPem = v; return this; }
         public Builder tlsKeyPem(String v) { this.tlsKeyPem = v; return this; }
@@ -65,7 +70,7 @@ public final class ZenonConfig {
         public Builder maxConns(int v) { this.maxConns = v; return this; }
 
         public ZenonConfig build() {
-            return new ZenonConfig(addr, nsName, user, password, tlsCaPem, tlsCertPem, tlsKeyPem, serverName, maxConns);
+            return new ZenonConfig(addr, nsName, user, password, producerId, tlsCaPem, tlsCertPem, tlsKeyPem, serverName, maxConns);
         }
     }
 }

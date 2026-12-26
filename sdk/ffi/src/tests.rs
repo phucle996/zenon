@@ -19,6 +19,25 @@ fn ffi_null_safety_and_last_error() {
         let err = CStr::from_ptr(zenon_last_error()).to_str().unwrap();
         assert!(err.contains("cfg"));
 
+        let missing_prod_cfg = ZenonConfig {
+            addr: c"127.0.0.1:5434".as_ptr(),
+            ns_name: c"default".as_ptr(),
+            user: c"zenon".as_ptr(),
+            password: ptr::null(),
+            producer_id: ptr::null(),
+            tls_ca_pem: ptr::null(),
+            tls_cert_pem: ptr::null(),
+            tls_key_pem: ptr::null(),
+            server_name: ptr::null(),
+            max_conns: 1,
+        };
+        assert_eq!(
+            zenon_pool_connect(&missing_prod_cfg, &mut pool),
+            ZenonStatus::InvalidArg
+        );
+        let prod_err = CStr::from_ptr(zenon_last_error()).to_str().unwrap();
+        assert!(prod_err.contains("producer_id"));
+
         assert_eq!(zenon_pool_ping(ptr::null_mut()), ZenonStatus::InvalidArg);
         assert_eq!(
             CStr::from_ptr(zenon_sdk_version()).to_str().unwrap(),

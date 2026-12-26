@@ -391,14 +391,19 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
 
         let has_tablets = !snap.tablets.is_empty();
         let mut active_leaders: Vec<u32> = Vec::new();
+        let mut primary_leaders: Vec<u32> = Vec::new();
         let mut active_voters: Vec<u32> = Vec::new();
         let mut active_learners: Vec<u32> = Vec::new();
 
         for topo in snap.tablets.values() {
+            let is_ns_shard = zenon_core::decode_shard_tablet_id(topo.tablet_id).is_some();
             if let Some(lid) = topo.leader
                 && alive_nodes.binary_search(&lid.0).is_ok()
             {
                 active_leaders.push(lid.0);
+                if !is_ns_shard {
+                    primary_leaders.push(lid.0);
+                }
             }
             for rep in &topo.replicas {
                 if alive_nodes.binary_search(&rep.node_id.0).is_err() {
@@ -408,16 +413,25 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
                     ReplicaRole::Voter | ReplicaRole::HotStandby => {
                         active_voters.push(rep.node_id.0);
                     }
-                    ReplicaRole::Learner => active_learners.push(rep.node_id.0),
+                    ReplicaRole::Learner | ReplicaRole::Spare => {
+                        active_learners.push(rep.node_id.0);
+                    }
                 }
             }
         }
         active_leaders.sort_unstable();
         active_leaders.dedup();
+        primary_leaders.sort_unstable();
+        primary_leaders.dedup();
         active_voters.sort_unstable();
         active_voters.dedup();
         active_learners.sort_unstable();
         active_learners.dedup();
+        let effective_leaders = if !primary_leaders.is_empty() {
+            &primary_leaders
+        } else {
+            &active_leaders
+        };
 
         let is_stale_key = |k: &ZenonPoolKey| -> bool {
             if alive_nodes.binary_search(&k.node_id).is_err() {
@@ -427,7 +441,7 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
                 return false;
             }
             match TargetRole::from_u8(k.role) {
-                Some(TargetRole::Leader) => active_leaders.binary_search(&k.node_id).is_err(),
+                Some(TargetRole::Leader) => effective_leaders.binary_search(&k.node_id).is_err(),
                 Some(TargetRole::Voter) => active_voters.binary_search(&k.node_id).is_err(),
                 Some(TargetRole::Learner) => active_learners.binary_search(&k.node_id).is_err(),
                 None => true,

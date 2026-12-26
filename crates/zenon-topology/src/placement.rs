@@ -2,14 +2,24 @@ use std::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
-use zenon_core::{BucketId, CoreId, Lsn, RaftTerm, Result, TableId, TabletId, ZenonError};
+use zenon_core::{
+    BucketId, CoreId, Lsn, MAX_NAMESPACE_SHARDS, NamespaceId, RaftTerm, Result, ShardLaneLut,
+    TableId, TabletId, ZenonError, encode_shard_tablet_id,
+};
 
 use crate::mode::{
-    META_TABLET_ID, NodeId, NodeInfo, ReplicaDesc, ReplicaRole, TabletTopology, TopologyEpoch,
-    TopologyMode,
+    META_TABLET_ID, NamespaceTopology, NodeId, NodeInfo, ReplicaDesc, ReplicaRole, TabletTopology,
+    TopologyEpoch, TopologyMode,
 };
 use crate::raft::{EntryPayload, MultiRaftCore};
 use crate::snapshot::{TopologySnapshot, TopologyWatch};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardReplicaUpdate {
+    pub tablet_id: TabletId,
+    pub replicas: Vec<ReplicaDesc>,
+    pub hot_standby: Option<NodeId>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetaCommand {
@@ -50,6 +60,36 @@ pub enum MetaCommand {
         lease_deadline_ns: u64,
     },
     IdentityOp(Vec<u8>),
+    CreateNamespaceTopology {
+        ns_id: NamespaceId,
+        name: String,
+        shards: u16,
+        replicas: u16,
+        shard_tablets: Vec<TabletTopology>,
+    },
+    AlterNamespaceReplicas {
+        ns_id: NamespaceId,
+        replicas: u16,
+        updated_tablets: Vec<ShardReplicaUpdate>,
+    },
+    DropNamespaceTopology {
+        ns_id: NamespaceId,
+    },
+    LeaseSequenceBlock {
+        table_id: TableId,
+        col_idx: u16,
+        shard_idx: u16,
+        block_len: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantedSequenceLease {
+    pub table_id: TableId,
+    pub col_idx: u16,
+    pub shard_idx: u16,
+    pub start_inclusive: i64,
+    pub block_len: u32,
 }
 
 pub struct MetaState {
@@ -58,8 +98,11 @@ pub struct MetaState {
     pub local_node: NodeId,
     pub nodes: Vec<NodeInfo>,
     pub tablets: HashMap<TabletId, TabletTopology>,
+    pub namespaces: HashMap<NamespaceId, NamespaceTopology>,
+    pub seq_high_water: HashMap<(TableId, u16), i64>,
     pub last_applied: Lsn,
     pub pending_identity_ops: Vec<Vec<u8>>,
+    pub pending_sequence_leases: Vec<GrantedSequenceLease>,
 }
 
 impl MetaState {
@@ -70,8 +113,11 @@ impl MetaState {
             local_node,
             nodes: Vec::new(),
             tablets: HashMap::new(),
+            namespaces: HashMap::new(),
+            seq_high_water: HashMap::new(),
             last_applied: Lsn(0),
             pending_identity_ops: Vec::new(),
+            pending_sequence_leases: Vec::new(),
         }
     }
 
@@ -79,14 +125,20 @@ impl MetaState {
         std::mem::take(&mut self.pending_identity_ops)
     }
 
+    pub fn drain_sequence_leases(&mut self) -> Vec<GrantedSequenceLease> {
+        std::mem::take(&mut self.pending_sequence_leases)
+    }
+
     pub fn compile_snapshot(&self) -> Arc<TopologySnapshot> {
         let tablet_list: Vec<TabletTopology> = self.tablets.values().cloned().collect();
-        Arc::new(TopologySnapshot::build(
+        let ns_list: Vec<NamespaceTopology> = self.namespaces.values().cloned().collect();
+        Arc::new(TopologySnapshot::build_with_namespaces(
             self.epoch,
             self.mode,
             self.local_node,
             self.nodes.clone(),
             tablet_list,
+            ns_list,
         ))
     }
 
@@ -247,6 +299,93 @@ impl MetaState {
             }
             MetaCommand::IdentityOp(bytes) => {
                 self.pending_identity_ops.push(bytes);
+            }
+            MetaCommand::CreateNamespaceTopology {
+                ns_id,
+                name,
+                shards,
+                replicas,
+                shard_tablets,
+            } => {
+                if shards == 0 || shards > MAX_NAMESPACE_SHARDS {
+                    return Err(ZenonError::InvalidArg("invalid namespace shard count".into()));
+                }
+                if replicas == 0 || (replicas & 1) == 0 {
+                    return Err(ZenonError::InvalidArg(
+                        "namespace replicas must be an odd integer >= 1".into(),
+                    ));
+                }
+                let mut tids = Vec::with_capacity(shard_tablets.len());
+                for mut topo in shard_tablets {
+                    topo.epoch = next_epoch;
+                    tids.push(topo.tablet_id);
+                    self.tablets.insert(topo.tablet_id, topo);
+                }
+                self.namespaces.insert(
+                    ns_id,
+                    NamespaceTopology {
+                        ns_id,
+                        name,
+                        shards,
+                        replicas,
+                        shard_tablets: tids,
+                    },
+                );
+            }
+            MetaCommand::AlterNamespaceReplicas {
+                ns_id,
+                replicas,
+                updated_tablets,
+            } => {
+                if replicas == 0 || (replicas & 1) == 0 {
+                    return Err(ZenonError::InvalidArg(
+                        "namespace replicas must be an odd integer >= 1".into(),
+                    ));
+                }
+                let Some(ns) = self.namespaces.get_mut(&ns_id) else {
+                    return Err(ZenonError::NotFound(format!(
+                        "namespace {:?} topology not found",
+                        ns_id
+                    )));
+                };
+                ns.replicas = replicas;
+                for upd in updated_tablets {
+                    if let Some(t) = self.tablets.get_mut(&upd.tablet_id) {
+                        t.replicas = upd.replicas;
+                        t.hot_standby = upd.hot_standby;
+                        t.epoch = next_epoch;
+                    }
+                }
+            }
+            MetaCommand::DropNamespaceTopology { ns_id } => {
+                if let Some(ns) = self.namespaces.remove(&ns_id) {
+                    for tid in ns.shard_tablets {
+                        self.tablets.remove(&tid);
+                    }
+                }
+            }
+            MetaCommand::LeaseSequenceBlock {
+                table_id,
+                col_idx,
+                shard_idx,
+                block_len,
+            } => {
+                let len = i64::from(block_len.max(1));
+                let entry = self.seq_high_water.entry((table_id, col_idx)).or_insert(0);
+                let start = entry
+                    .checked_add(1)
+                    .ok_or_else(|| ZenonError::InvalidArg("sequence high-water overflow".into()))?;
+                let next_hw = entry
+                    .checked_add(len)
+                    .ok_or_else(|| ZenonError::InvalidArg("sequence block overflow".into()))?;
+                *entry = next_hw;
+                self.pending_sequence_leases.push(GrantedSequenceLease {
+                    table_id,
+                    col_idx,
+                    shard_idx,
+                    start_inclusive: start,
+                    block_len: block_len.max(1),
+                });
             }
         }
         self.epoch = next_epoch;
@@ -557,5 +696,130 @@ impl PlacementDriver {
             }
         }
         plans
+    }
+
+    pub fn plan_namespace_shards(
+        ns_id: NamespaceId,
+        shards: u16,
+        replicas: u16,
+        mode: TopologyMode,
+        nodes: &[NodeInfo],
+        shard_lane_lut: &ShardLaneLut,
+    ) -> Result<Vec<TabletTopology>> {
+        if shards == 0 || shards > MAX_NAMESPACE_SHARDS {
+            return Err(ZenonError::InvalidArg(format!(
+                "SHARDS must be in 1..={MAX_NAMESPACE_SHARDS}"
+            )));
+        }
+        if replicas == 0 || (replicas & 1) == 0 {
+            return Err(ZenonError::InvalidArg(
+                "REPLICAS must be an odd integer >= 1".into(),
+            ));
+        }
+        let mut alive: Vec<&NodeInfo> = nodes.iter().filter(|n| n.alive).collect();
+        alive.sort_unstable_by_key(|n| n.id);
+        if alive.is_empty() {
+            return Err(ZenonError::Full("no alive voter nodes available".into()));
+        }
+        let rf = replicas as usize;
+        if rf > alive.len() {
+            return Err(ZenonError::InvalidArg(format!(
+                "REPLICAS ({rf}) exceeds available voter nodes ({})",
+                alive.len()
+            )));
+        }
+
+        let mut out = Vec::with_capacity(shards as usize);
+        let voter_count = alive.len();
+        for s in 0..shards {
+            let leader_idx = ((ns_id.0 as usize).wrapping_add(s as usize)) % voter_count;
+            let leader_node = alive[leader_idx].id;
+            let core_id = CoreId(shard_lane_lut.lane_for_shard(s) as u16);
+
+            let mut selected_ids = Vec::with_capacity(rf);
+            selected_ids.push(leader_node);
+            let mut used_zones: HashSet<(&str, &str)> = HashSet::with_capacity(rf);
+            used_zones.insert((
+                alive[leader_idx].domain.region.as_str(),
+                alive[leader_idx].domain.zone.as_str(),
+            ));
+
+            while selected_ids.len() < rf {
+                let mut best_cand: Option<(usize, usize, NodeId)> = None;
+                for offset in 1..voter_count {
+                    let cand_idx = (leader_idx + offset) % voter_count;
+                    let cand = alive[cand_idx];
+                    if selected_ids.contains(&cand.id) {
+                        continue;
+                    }
+                    let dup_zone = usize::from(
+                        used_zones.contains(&(cand.domain.region.as_str(), cand.domain.zone.as_str())),
+                    );
+                    let score = (dup_zone, offset, cand.id);
+                    if best_cand.is_none_or(|cur| score < cur) {
+                        best_cand = Some(score);
+                    }
+                }
+                let (_, chosen_offset, chosen_id) = best_cand
+                    .ok_or_else(|| ZenonError::Full("insufficient nodes for replicas".into()))?;
+                let cand = alive[(leader_idx + chosen_offset) % voter_count];
+                used_zones.insert((cand.domain.region.as_str(), cand.domain.zone.as_str()));
+                selected_ids.push(chosen_id);
+            }
+
+            let hot_standby = selected_ids.get(1).copied();
+            let rep_descs: Vec<ReplicaDesc> = selected_ids
+                .iter()
+                .enumerate()
+                .map(|(idx, &node_id)| ReplicaDesc {
+                    node_id,
+                    core_id,
+                    role: if idx == 1 {
+                        ReplicaRole::HotStandby
+                    } else {
+                        ReplicaRole::Voter
+                    },
+                })
+                .collect();
+
+            out.push(TabletTopology {
+                tablet_id: encode_shard_tablet_id(ns_id, s),
+                table_id: TableId(ns_id.0),
+                bucket_id: BucketId(s),
+                min_key: Vec::new(),
+                max_key: Vec::new(),
+                mode,
+                leader: Some(leader_node),
+                hot_standby,
+                replicas: rep_descs,
+                lease_deadline_ns: 0,
+                epoch: TopologyEpoch(0),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn plan_alter_namespace_replicas(
+        ns: &NamespaceTopology,
+        new_replicas: u16,
+        nodes: &[NodeInfo],
+        shard_lane_lut: &ShardLaneLut,
+    ) -> Result<Vec<ShardReplicaUpdate>> {
+        let planned = Self::plan_namespace_shards(
+            ns.ns_id,
+            ns.shards,
+            new_replicas,
+            TopologyMode::Quorum,
+            nodes,
+            shard_lane_lut,
+        )?;
+        Ok(planned
+            .into_iter()
+            .map(|t| ShardReplicaUpdate {
+                tablet_id: t.tablet_id,
+                replicas: t.replicas,
+                hot_standby: t.hot_standby,
+            })
+            .collect())
     }
 }

@@ -10,18 +10,18 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use zenon_backup::BackupProfileRegistry;
 use zenon_core::{
-    BootstrapHardwareProfile, CoreClock, CoreId, DEFAULT_LOGISTICS_RING_CAP, KernelCapabilities,
-    NamespaceId, Result, SpscRing, ZenonError, build_lane_bindings, create_lane_pair,
-    probe::bootstrap_probe,
+    BootstrapHardwareProfile, CoreClock, DEFAULT_LOGISTICS_RING_CAP, KernelCapabilities, Lsn,
+    NamespaceId, Result, ShardLaneLut, SpscRing, TabletId, ZenonError, build_core_topology,
+    create_lane_pair, probe::bootstrap_probe,
 };
-use zenon_identity::{AuthRateLimiter, IdentityEngine};
+use zenon_identity::IdentityEngine;
 use zenon_observability::{
     LogFormat, LogLevel, ObservabilityRuntime, create_core_log_channel, spawn_metrics_http_server,
 };
 use zenon_pool::{PoolConfig, PoolStats, ZenonPoolManager};
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
-use zenon_tls::{TlsEngine, TlsHandshakeLimiter, install_sighup_flag};
-use zenon_topology::{NodeId, TopologyMode, TopologySnapshot, TopologyWatch};
+use zenon_tls::{TlsEngine, install_sighup_flag};
+use zenon_topology::{CompletedLiveSync, NodeId, TopologyMode, TopologySnapshot, TopologyWatch};
 use zenon_transport::{SockListener, UdsListener};
 use zenon_wal::WalRingBroker;
 use zenon_worker::IsolatedWorkerArena;
@@ -31,7 +31,9 @@ use crate::control::{AdminHttpCtx, UdsCtlServer, run_admin_http};
 use crate::ingress::{FrontlineWorkerArgs, run_frontline_worker};
 use crate::runtime::cdc_egress::spawn_cdc_egress_thread;
 use crate::runtime::logistics::{LogisticsLaneArgs, run_logistics_lane};
+use crate::runtime::snapshot_bus::SnapshotPublisher;
 use crate::runtime::stream_hub::StreamHub;
+use crate::runtime::writer::lanes::{IntraLaneMesh, spawn_secondary_writer_lanes};
 use crate::runtime::writer::{EngineCmd, WriterCoreArgs, WriterWake, run_writer_core};
 use crate::topology_runtime::{
     ForwardReq, ForwardedReply, ForwarderArgs, LocalRaftView, NativeForwardConn,
@@ -92,6 +94,14 @@ pub struct AdminStats {
     pub wal_preconverted_slots: u64,
     pub pitr_archived_segments: u64,
     pub pitr_archive_gaps: u64,
+    pub rdma_enabled: bool,
+    pub rdma_active_peers: usize,
+    pub rdma_tx_frames: u64,
+    pub rdma_rx_frames: u64,
+    pub rdma_tx_bytes: u64,
+    pub rdma_rx_bytes: u64,
+    pub auto_heal_migrations: u64,
+    pub live_voters: usize,
 }
 
 pub(crate) struct EventFd {
@@ -159,11 +169,13 @@ pub struct ZenonServer {
     joined: bool,
     cmd_tx: mpsc::Sender<EngineCmd>,
     writer_wake: Arc<WriterWake>,
+    intra_lane_mesh: Arc<IntraLaneMesh>,
     worker_reply_efds: Vec<Arc<EventFd>>,
     logistics_wakes: Vec<Arc<EventFd>>,
     worker_handles: Vec<JoinHandle<()>>,
     logistics_handles: Vec<JoinHandle<()>>,
     writer_handle: Option<JoinHandle<()>>,
+    secondary_writer_handles: Vec<JoinHandle<()>>,
     forwarder_handle: Option<JoinHandle<()>>,
     cdc_egress_handle: Option<JoinHandle<()>>,
     admin_handle: Option<JoinHandle<()>>,
@@ -207,9 +219,10 @@ impl ZenonServer {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Option<SocketAddr>>>(1);
 
-        let avail_cpus = thread::available_parallelism().map_or(1, |n| n.get());
-        let lane_bindings = build_lane_bindings(worker_count, &hardware.cpu);
-        let writer_core = CoreId((worker_count % avail_cpus) as u16);
+        let core_topo = build_core_topology(worker_count, cfg.writer_cores.max(1), &hardware.cpu);
+        let lane_bindings = core_topo.frontline_bindings;
+        let writer_cores = core_topo.writer_cores;
+        let writer_core = writer_cores[0];
 
         let ring_cap = (cfg.max_slab_conns.max(16) * 2)
             .max(256)
@@ -278,7 +291,18 @@ impl ZenonServer {
         let backup_profiles = Arc::new(Mutex::new(backup_reg));
 
         let writer_wake = Arc::new(WriterWake::new()?);
-        let read_snapshot = Arc::new(ArcSwap::from_pointee(ReadSnapshot::empty()));
+        let intra_lane_mesh = Arc::new(IntraLaneMesh::new(
+            writer_cores.len(),
+            Arc::clone(&writer_wake),
+        )?);
+        let secondary_writer_handles = spawn_secondary_writer_lanes(
+            &writer_cores,
+            cfg.node_id,
+            cfg.raft_config,
+            &intra_lane_mesh,
+            &shutdown_flag,
+        )?;
+        let read_snapshot = Arc::new(SnapshotPublisher::new(ReadSnapshot::empty()));
         let forward_pool = Arc::new(ZenonPoolManager::<NativeForwardConn>::new(
             worker_count.max(1),
             PoolConfig::default(),
@@ -295,8 +319,6 @@ impl ZenonServer {
                 Arc::new(IdentityEngine::new_with_root("zenon", None)?)
             }
         };
-        let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
-        let tls_limiter = Arc::new(Mutex::new(TlsHandshakeLimiter::new()));
         let client_tls_ref = cfg.client_tls.clone();
         let peer_tls_ref = cfg.peer_tls.clone();
         let mut shadow_tls_engines: Vec<Arc<TlsEngine>> = Vec::with_capacity(2);
@@ -381,6 +403,7 @@ impl ZenonServer {
 
         let wr_cfg = cfg.clone();
         let wr_wake = Arc::clone(&writer_wake);
+        let wr_mesh = Arc::clone(&intra_lane_mesh);
         let wr_snap = Arc::clone(&read_snapshot);
         let wr_watch = topology_watch.clone();
         let wr_view = Arc::clone(&local_raft_view);
@@ -409,6 +432,7 @@ impl ZenonServer {
                         bound_client_addr: listen_addr,
                         cmd_rx,
                         writer_wake: wr_wake,
+                        intra_lane_mesh: wr_mesh,
                         read_snapshot: wr_snap,
                         topology_watch: wr_watch,
                         local_raft_view: wr_view,
@@ -470,8 +494,6 @@ impl ZenonServer {
             let w_snap = Arc::clone(&read_snapshot);
             let w_view = Arc::clone(&local_raft_view);
             let w_identity = Arc::clone(&identity);
-            let w_rate_limiter = Arc::clone(&rate_limiter);
-            let w_tls_limiter = Arc::clone(&tls_limiter);
             let w_pool = Arc::clone(&forward_pool);
             let w_to_writer = Arc::clone(&to_writer_rings[worker_id]);
             let w_reply_ring = Arc::clone(&reply_rings[worker_id]);
@@ -509,8 +531,6 @@ impl ZenonServer {
                         read_snapshot: w_snap,
                         raft_view: w_view,
                         identity: w_identity,
-                        rate_limiter: w_rate_limiter,
-                        tls_limiter: w_tls_limiter,
                         forward_pool: w_pool,
                         to_writer: w_to_writer,
                         reply_ring: w_reply_ring,
@@ -689,11 +709,13 @@ impl ZenonServer {
             joined: false,
             cmd_tx,
             writer_wake,
+            intra_lane_mesh,
             worker_reply_efds,
             logistics_wakes,
             worker_handles,
             logistics_handles,
             writer_handle: Some(writer_handle),
+            secondary_writer_handles,
             forwarder_handle,
             cdc_egress_handle,
             admin_handle,
@@ -759,6 +781,27 @@ impl ZenonServer {
     #[inline]
     pub fn topology_snapshot(&self) -> Arc<TopologySnapshot> {
         self.topology_watch.current()
+    }
+
+    #[inline(always)]
+    pub fn writer_core_count(&self) -> usize {
+        self.intra_lane_mesh.lane_count()
+    }
+
+    #[inline(always)]
+    pub fn shard_lane_lut(&self) -> ShardLaneLut {
+        self.intra_lane_mesh.lut()
+    }
+
+    pub fn coordinate_intra_node_2pc(
+        &self,
+        tx_id: u64,
+        ns_id: NamespaceId,
+        table_id: zenon_core::TableId,
+        participants: &[zenon_core::TabletId],
+    ) -> bool {
+        self.intra_lane_mesh
+            .run_local_2pc(tx_id, ns_id, table_id, participants)
     }
 
     #[inline]
@@ -931,6 +974,42 @@ impl ZenonServer {
             .map_err(|_| ZenonError::Io(std::io::Error::other("drop snapshot channel closed")))?
     }
 
+    pub fn start_live_sync(
+        &self,
+        ns_id: NamespaceId,
+        tablet_id: TabletId,
+        target: NodeId,
+        base_lsn: Lsn,
+        pax_bytes: Vec<u8>,
+        hot_bytes: Vec<u8>,
+    ) -> Result<u64> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::StartLiveSync {
+                ns_id,
+                tablet_id,
+                target,
+                base_lsn,
+                pax_bytes,
+                hot_bytes,
+                reply: tx,
+            })
+            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
+        rx.recv()
+            .map_err(|_| ZenonError::Io(std::io::Error::other("live sync channel closed")))?
+    }
+
+    pub fn drain_completed_live_syncs(&self) -> Result<Vec<CompletedLiveSync>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCmd::DrainLiveSyncs(tx))
+            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
+        self.writer_wake.notify_always();
+        rx.recv()
+            .map_err(|_| ZenonError::Io(std::io::Error::other("live sync drain closed")))
+    }
+
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
@@ -968,7 +1047,11 @@ impl ZenonServer {
         }
         let _ = self.cmd_tx.send(EngineCmd::Shutdown);
         self.writer_wake.notify_always();
+        self.intra_lane_mesh.shutdown_secondary_lanes();
         if let Some(h) = self.writer_handle.take() {
+            let _ = h.join();
+        }
+        for h in self.secondary_writer_handles.drain(..) {
             let _ = h.join();
         }
         if let Some(h) = self.cdc_egress_handle.take() {

@@ -1023,6 +1023,105 @@ pub fn sql_fingerprint_hash(sql: &str) -> u64 {
     fast_hash_bytes_asm(fp.as_bytes())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardRoutingHint {
+    FixedHash(u64),
+    ParamSingleI64(u16),
+    ParamSingleBytes(u16),
+    MultiShard,
+}
+
+impl PhysicalPlan {
+    pub fn shard_routing_hint(&self) -> ShardRoutingHint {
+        match self {
+            Self::PkPointLookup { key_exprs, .. } if key_exprs.len() == 1 => {
+                extract_single_expr_hint(&key_exprs[0])
+            }
+            Self::IndexLookup {
+                bucket_prune: Some(exprs),
+                ..
+            }
+            | Self::ParallelTableScan {
+                bucket_prune: Some(exprs),
+                ..
+            } if exprs.len() == 1 => extract_single_expr_hint(&exprs[0]),
+            Self::DmlInsert { rows, .. } if rows.len() == 1 && !rows[0].is_empty() => {
+                extract_single_expr_hint(&rows[0][0])
+            }
+            Self::Project { input, .. }
+            | Self::Filter { input, .. }
+            | Self::Limit { input, .. }
+            | Self::Sort { input, .. }
+            | Self::RowLock { input, .. } => input.shard_routing_hint(),
+            _ => ShardRoutingHint::MultiShard,
+        }
+    }
+}
+
+fn extract_single_expr_hint(expr: &BoundExpr) -> ShardRoutingHint {
+    match expr {
+        BoundExpr::Literal(Value::Int64(v)) | BoundExpr::Literal(Value::Timestamp(v)) => {
+            ShardRoutingHint::FixedHash(zenon_core::wyhash_u64(*v as u64))
+        }
+        BoundExpr::Literal(Value::Int32(v)) => {
+            ShardRoutingHint::FixedHash(zenon_core::wyhash_u64(*v as i64 as u64))
+        }
+        BoundExpr::Literal(Value::Text(s)) => {
+            ShardRoutingHint::FixedHash(zenon_core::wyhash_bytes(s.as_bytes()))
+        }
+        BoundExpr::Literal(Value::Bytes(b)) => {
+            ShardRoutingHint::FixedHash(zenon_core::wyhash_bytes(b))
+        }
+        BoundExpr::Literal(Value::Uuid(u)) | BoundExpr::Literal(Value::Ulid(u)) => {
+            ShardRoutingHint::FixedHash(zenon_core::wyhash_bytes(u))
+        }
+        BoundExpr::Param {
+            idx,
+            expected_type: Some(ColType::Int64 | ColType::Int32 | ColType::Timestamp),
+        } => ShardRoutingHint::ParamSingleI64(idx.0),
+        BoundExpr::Param { idx, .. } => ShardRoutingHint::ParamSingleBytes(idx.0),
+        _ => ShardRoutingHint::MultiShard,
+    }
+}
+
+#[inline]
+pub fn resolve_shard_hint(
+    hint: ShardRoutingHint,
+    params: &[Value],
+    ns_shards: u16,
+) -> Option<u16> {
+    if ns_shards <= 1 {
+        return Some(0);
+    }
+    match hint {
+        ShardRoutingHint::FixedHash(h) => Some(zenon_core::fast_range_u16(h, ns_shards)),
+        ShardRoutingHint::ParamSingleI64(idx) => {
+            let v = params.get(idx as usize)?.as_i64()?;
+            Some(zenon_core::shard_for_u64(v as u64, ns_shards))
+        }
+        ShardRoutingHint::ParamSingleBytes(idx) => match params.get(idx as usize)? {
+            Value::Int64(v) | Value::Timestamp(v) => {
+                Some(zenon_core::shard_for_u64(*v as u64, ns_shards))
+            }
+            Value::Int32(v) => Some(zenon_core::shard_for_u64(*v as i64 as u64, ns_shards)),
+            Value::Text(s) => Some(zenon_core::shard_for_bytes(s.as_bytes(), ns_shards)),
+            Value::Bytes(b) => Some(zenon_core::shard_for_bytes(b, ns_shards)),
+            Value::Uuid(u) | Value::Ulid(u) => Some(zenon_core::shard_for_bytes(u, ns_shards)),
+            _ => None,
+        },
+        ShardRoutingHint::MultiShard => None,
+    }
+}
+
+#[inline(never)]
+pub fn resolve_shard_hint_asm(
+    hint: ShardRoutingHint,
+    params: &[Value],
+    ns_shards: u16,
+) -> Option<u16> {
+    resolve_shard_hint(hint, params, ns_shards)
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledPlan {
     pub fingerprint: String,

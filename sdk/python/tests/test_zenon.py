@@ -74,7 +74,14 @@ class ZenonSDKTest(unittest.TestCase):
         password = os.environ.get("ZENON_PASSWORD") or None
 
         with zenon.Pool(
-            zenon.Config(addr=addr, ns_name=ns, user=user, password=password, max_conns=8)
+            zenon.Config(
+                addr=addr,
+                ns_name=ns,
+                user=user,
+                password=password,
+                producer_id="sdk-py-live",
+                max_conns=8,
+            )
         ) as pool:
             pool.ping()
 
@@ -219,7 +226,14 @@ class ZenonSDKTest(unittest.TestCase):
             ro_pass = os.environ.get("ZENON_RO_PASSWORD")
             if ro_user and ro_pass:
                 with zenon.Pool(
-                    zenon.Config(addr=addr, ns_name=ns, user=ro_user, password=ro_pass, max_conns=2)
+                    zenon.Config(
+                        addr=addr,
+                        ns_name=ns,
+                        user=ro_user,
+                        password=ro_pass,
+                        producer_id="sdk-py-live-ro",
+                        max_conns=2,
+                    )
                 ) as ro_pool:
                     with self.assertRaises(zenon.ZenonError) as ctx:
                         ro_pool.query("INSERT INTO sdk_py_audit (item_id, kind) VALUES (1, 'deny')")

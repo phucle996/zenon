@@ -3,8 +3,8 @@ pub(crate) mod native;
 pub(crate) mod uring;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use arc_swap::ArcSwap;
@@ -24,6 +24,7 @@ use zenon_worker::{CHUNK_SLOT_BYTES, IsolatedWorkerArena};
 
 use crate::config::ServerConfig;
 use crate::runtime::server::{EventFd, POLL_TIMEOUT_MS, WORKER_PLAN_CACHE_CAP};
+use crate::runtime::snapshot_bus::{SnapshotPublisher, WorkerSnapshotCache};
 use crate::runtime::stream_hub::{StreamHub, StreamPushMsg};
 use crate::runtime::writer::{WriteReply, WriteReq, WriterWake};
 use crate::topology_runtime::{LocalRaftView, NativeForwardConn};
@@ -56,11 +57,12 @@ pub(crate) struct WorkerCtx<'a> {
     pub(crate) pitr_archived_segments: &'a AtomicU64,
     pub(crate) pitr_archive_gaps: &'a AtomicU64,
     pub(crate) backup_profiles_redacted: &'a ArcSwap<Vec<RedactedBackupProfile>>,
-    pub(crate) read_snapshot: &'a ArcSwap<ReadSnapshot>,
+    pub(crate) read_snapshot: &'a SnapshotPublisher,
+    pub(crate) snap_cache: &'a mut WorkerSnapshotCache,
     pub(crate) raft_view: &'a LocalRaftView,
     pub(crate) identity: &'a IdentityEngine,
-    pub(crate) rate_limiter: &'a Mutex<AuthRateLimiter>,
-    pub(crate) tls_limiter: &'a Mutex<TlsHandshakeLimiter>,
+    pub(crate) rate_limiter: &'a mut AuthRateLimiter,
+    pub(crate) tls_limiter: &'a mut TlsHandshakeLimiter,
     pub(crate) forward_pool: &'a ZenonPoolManager<NativeForwardConn>,
     pub(crate) metrics: &'a WorkerReadMetrics,
     pub(crate) observability: &'a ObservabilityRuntime,
@@ -74,6 +76,16 @@ pub(crate) struct WorkerCtx<'a> {
 }
 
 impl WorkerCtx<'_> {
+    #[inline(always)]
+    pub(crate) fn sync_snapshot(&mut self) {
+        self.snap_cache.sync(self.read_snapshot);
+    }
+
+    #[inline(always)]
+    pub(crate) fn snapshot(&self) -> &ReadSnapshot {
+        self.snap_cache.current()
+    }
+
     #[inline(always)]
     pub(crate) fn read_gate(&self) -> ReadGate {
         if self.cfg.topology_mode == TopologyMode::Standalone {
@@ -104,11 +116,9 @@ pub(crate) struct FrontlineWorkerArgs {
     pub(crate) pitr_archive_gaps: Arc<AtomicU64>,
     pub(crate) backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
     pub(crate) shutdown: Arc<AtomicBool>,
-    pub(crate) read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    pub(crate) read_snapshot: Arc<SnapshotPublisher>,
     pub(crate) raft_view: Arc<LocalRaftView>,
     pub(crate) identity: Arc<IdentityEngine>,
-    pub(crate) rate_limiter: Arc<Mutex<AuthRateLimiter>>,
-    pub(crate) tls_limiter: Arc<Mutex<TlsHandshakeLimiter>>,
     pub(crate) forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
     pub(crate) to_writer: Arc<SpscRing<WriteReq>>,
     pub(crate) reply_ring: Arc<SpscRing<WriteReply>>,
@@ -141,8 +151,6 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
         read_snapshot,
         raft_view,
         identity,
-        rate_limiter,
-        tls_limiter,
         forward_pool,
         to_writer,
         reply_ring,
@@ -170,6 +178,9 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     let mut stream_push_scratch: Vec<StreamPushMsg> = Vec::with_capacity(32);
     let mut epoll_events = [libc::epoll_event { events: 0, u64: 0 }; 256];
     let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
+    let mut snap_cache = WorkerSnapshotCache::new(&read_snapshot);
+    let mut rate_limiter = AuthRateLimiter::new();
+    let mut tls_limiter = TlsHandshakeLimiter::new();
     let mut last_hint_topo_epoch = topology_watch.current().epoch.0;
     let mut last_hint_id_epoch = identity.epoch();
 
@@ -214,6 +225,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
 
             let cqe_count = ring.drain_cqes(&mut cqes);
             ready_to_destroy.clear();
+            snap_cache.sync(&read_snapshot);
             let mut ctx = WorkerCtx {
                 worker_id,
                 cfg: &cfg,
@@ -225,10 +237,11 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                 pitr_archive_gaps: &pitr_archive_gaps,
                 backup_profiles_redacted: &backup_profiles_redacted,
                 read_snapshot: &read_snapshot,
+                snap_cache: &mut snap_cache,
                 raft_view: &raft_view,
                 identity: &identity,
-                rate_limiter: &rate_limiter,
-                tls_limiter: &tls_limiter,
+                rate_limiter: &mut rate_limiter,
+                tls_limiter: &mut tls_limiter,
                 forward_pool: &forward_pool,
                 metrics: &metrics,
                 observability: &observability,
@@ -461,7 +474,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                     &listener,
                     &mut native_slab,
                     &mut native_active_handles,
-                    &ctx,
+                    &mut ctx,
                 );
                 for h in accepted {
                     if let Some(conn) = native_slab.get_mut(h)
@@ -612,6 +625,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
         }
 
         native_to_close.clear();
+        snap_cache.sync(&read_snapshot);
         let mut ctx = WorkerCtx {
             worker_id,
             cfg: &cfg,
@@ -623,10 +637,11 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
             pitr_archive_gaps: &pitr_archive_gaps,
             backup_profiles_redacted: &backup_profiles_redacted,
             read_snapshot: &read_snapshot,
+            snap_cache: &mut snap_cache,
             raft_view: &raft_view,
             identity: &identity,
-            rate_limiter: &rate_limiter,
-            tls_limiter: &tls_limiter,
+            rate_limiter: &mut rate_limiter,
+            tls_limiter: &mut tls_limiter,
             forward_pool: &forward_pool,
             metrics: &metrics,
             observability: &observability,
@@ -716,7 +731,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                 &listener,
                 &mut native_slab,
                 &mut native_active_handles,
-                &ctx,
+                &mut ctx,
             );
             metrics
                 .active_connections

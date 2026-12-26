@@ -32,7 +32,7 @@ fn connect_sdk(addr: SocketAddr, ns_name: &str, producer_id: &str) -> ZenonConn 
             ns_name.to_owned()
         },
         user: "zenon".into(),
-        producer_id: Some(producer_id.to_owned()),
+        producer_id: producer_id.to_owned(),
         ..ClientConfig::default()
     };
     ZenonConn::connect(&cfg).expect("sdk connect")

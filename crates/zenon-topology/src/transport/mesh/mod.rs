@@ -13,6 +13,7 @@ use zenon_tls::{TlsEngine, TlsHandshakeLimiter};
 
 use crate::mode::NodeId;
 
+use super::rdma::{RDMA_HANDSHAKE_SIZE, RdmaEngine, RdmaHandshake, RdmaMeshStats};
 use super::wire::{MAX_PEER_FRAME_PAYLOAD, PeerMsgType, encode_peer_frame, try_decode_peer_frame};
 use super::{PeerAuthenticator, TopologyNet};
 
@@ -21,15 +22,13 @@ use auth::{
     drive_outbound_tls, init_outbound_tls,
 };
 use io::{
-    PeerIoRing, PeerListener, check_connect_ready, check_socket_error, poll_writable,
-    read_plain_nonblocking, read_tls_stream_nonblocking, start_connect_nonblocking,
-    tune_accepted_socket,
+    PeerIoRing, PeerListener, check_connect_ready, read_plain_nonblocking,
+    read_tls_stream_nonblocking, start_connect_nonblocking, tune_accepted_socket,
 };
 
-const PEER_FAST_CONNECT_WAIT_MS: i32 = 5;
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(1000);
-const PEER_CONNECT_BACKOFF: Duration = Duration::from_millis(400);
-const PEER_WRITE_BACKOFF: Duration = Duration::from_millis(200);
+const PEER_CONNECT_BACKOFF: Duration = Duration::from_millis(80);
+const PEER_WRITE_BACKOFF: Duration = Duration::from_millis(80);
 
 struct InboundConn {
     transport: InboundTransport,
@@ -49,7 +48,10 @@ pub struct LinuxPeerMesh<A: PeerAuthenticator> {
     connecting: HashMap<NodeId, (OwnedFd, Instant)>,
     reconnect_backoff: HashMap<NodeId, Instant>,
     inbound: Vec<InboundConn>,
+    rdma: Option<RdmaEngine>,
+    pending_rdma_hs: HashMap<NodeId, RdmaHandshake>,
     scratch_frame: Vec<u8>,
+    rdma_hs_frame: Vec<u8>,
     recv_chunk: Vec<u8>,
 }
 
@@ -79,7 +81,10 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
             connecting: HashMap::new(),
             reconnect_backoff: HashMap::new(),
             inbound: Vec::new(),
+            rdma: RdmaEngine::try_open(),
+            pending_rdma_hs: HashMap::new(),
             scratch_frame: Vec::with_capacity(256),
+            rdma_hs_frame: Vec::with_capacity(RDMA_HANDSHAKE_SIZE + 32),
             recv_chunk: vec![0u8; 64 * 1024],
         })
     }
@@ -90,11 +95,28 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
     }
 
     #[inline]
+    pub fn rdma_stats(&self) -> RdmaMeshStats {
+        match &self.rdma {
+            Some(r) => r.stats(),
+            None => RdmaMeshStats::default(),
+        }
+    }
+
+    #[inline]
+    pub fn is_peer_rdma_active(&self, peer: NodeId) -> bool {
+        self.rdma.as_ref().is_some_and(|r| r.is_peer_rts(peer))
+    }
+
+    #[inline]
     pub fn register_peer(&mut self, node_id: NodeId, addr: SocketAddr) {
         self.peer_addrs.insert(node_id, addr);
         self.outbound.remove(&node_id);
         self.connecting.remove(&node_id);
         self.reconnect_backoff.remove(&node_id);
+        self.pending_rdma_hs.remove(&node_id);
+        if let Some(r) = &mut self.rdma {
+            r.reset_peer(node_id);
+        }
     }
 
     fn finish_outbound_plain(&mut self, to: NodeId, fd: OwnedFd) -> Result<RawFd> {
@@ -154,17 +176,14 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
         match start_connect_nonblocking(addr) {
             Ok((fd, true)) => self.finish_outbound_plain(to, fd),
             Ok((fd, false)) => {
-                // Fast-path: healthy LAN/loopback peers complete SYN/ACK within ~0.2ms,
-                // avoiding dropping the first frame while capping dead-peer stalls at 5ms.
-                if poll_writable(fd.as_raw_fd(), PEER_FAST_CONNECT_WAIT_MS).is_ok() {
-                    match check_socket_error(fd.as_raw_fd()) {
-                        Ok(()) => return self.finish_outbound_plain(to, fd),
-                        Err(e) => {
-                            self.reconnect_backoff
-                                .insert(to, now + PEER_CONNECT_BACKOFF);
-                            return Err(e);
-                        }
+                match check_connect_ready(fd.as_raw_fd()) {
+                    Some(Ok(())) => return self.finish_outbound_plain(to, fd),
+                    Some(Err(e)) => {
+                        self.reconnect_backoff
+                            .insert(to, now + PEER_CONNECT_BACKOFF);
+                        return Err(e);
                     }
+                    None => {}
                 }
                 self.connecting.insert(to, (fd, now));
                 Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)))
@@ -235,16 +254,15 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
         }
         Ok(())
     }
-}
-
-impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
-    fn send_to(&mut self, to: NodeId, frame: &[u8]) -> Result<()> {
+    fn send_tcp_frame(&mut self, to: NodeId, frame: &[u8]) -> Result<()> {
         let Some(engine) = self.peer_tls.clone() else {
             let fd = self.ensure_outbound_plain(to)?;
             if let Err(e) = self.ring.write_all_fd(fd, frame) {
-                self.outbound.remove(&to);
-                self.reconnect_backoff
-                    .insert(to, Instant::now() + PEER_WRITE_BACKOFF);
+                if !matches!(&e, ZenonError::Io(ioe) if ioe.kind() == ErrorKind::WouldBlock) {
+                    self.outbound.remove(&to);
+                    self.reconnect_backoff
+                        .insert(to, Instant::now() + PEER_WRITE_BACKOFF);
+                }
                 return Err(e);
             }
             return Ok(());
@@ -291,11 +309,88 @@ impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn try_send_rdma_handshake_frame(&mut self, to: NodeId, hs: &RdmaHandshake) -> bool {
+        let mut raw = [0u8; RDMA_HANDSHAKE_SIZE];
+        hs.encode(&mut raw);
+        if encode_peer_frame(
+            PeerMsgType::RdmaExchange,
+            self.local_node,
+            &raw,
+            &mut self.rdma_hs_frame,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let frame = std::mem::take(&mut self.rdma_hs_frame);
+        let ok = self.send_tcp_frame(to, &frame).is_ok();
+        self.rdma_hs_frame = frame;
+        if ok && let Some(ref mut rdma) = self.rdma {
+            rdma.mark_handshake_sent(to);
+        }
+        ok
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_pending_rdma_handshakes(&mut self) {
+        if self.pending_rdma_hs.is_empty() {
+            return;
+        }
+        let entries: Vec<(NodeId, RdmaHandshake)> =
+            self.pending_rdma_hs.iter().map(|(&k, &v)| (k, v)).collect();
+        for (peer, hs) in entries {
+            if self.try_send_rdma_handshake_frame(peer, &hs) {
+                self.pending_rdma_hs.remove(&peer);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn maybe_initiate_rdma(&mut self, to: NodeId) {
+        let Some(ref mut rdma) = self.rdma else {
+            return;
+        };
+        if let Ok((hs, true)) = rdma.ensure_peer_handshake(to)
+            && !self.try_send_rdma_handshake_frame(to, &hs)
+        {
+            self.pending_rdma_hs.insert(to, hs);
+        }
+    }
+}
+
+impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
+    fn send_to(&mut self, to: NodeId, frame: &[u8]) -> Result<()> {
+        let msg_type = if frame.len() >= 6 { frame[5] } else { 0 };
+        if msg_type != PeerMsgType::AuthHello as u8
+            && msg_type != PeerMsgType::RdmaExchange as u8
+            && let Some(ref mut rdma) = self.rdma
+            && rdma.try_send(to, msg_type, frame)
+        {
+            return Ok(());
+        }
+        self.send_tcp_frame(to, frame)?;
+        if self.rdma.is_some()
+            && msg_type != PeerMsgType::AuthHello as u8
+            && msg_type != PeerMsgType::RdmaExchange as u8
+        {
+            self.maybe_initiate_rdma(to);
+        }
+        Ok(())
+    }
+
     fn poll_incoming(&mut self, out: &mut Vec<(NodeId, Vec<u8>)>) -> Result<usize> {
+        let mut delivered = 0usize;
+        if let Some(ref mut rdma) = self.rdma {
+            delivered += rdma.poll_incoming(out);
+        }
         self.accept_pending()?;
         self.drive_all_outbound_tls();
         let peer_tls = self.peer_tls.clone();
-        let mut delivered = 0usize;
+        let mut rdma_replies: Vec<(NodeId, RdmaHandshake, bool)> = Vec::new();
         let mut idx = 0usize;
         while idx < self.inbound.len() {
             if matches!(
@@ -374,6 +469,14 @@ impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
                                         drop_conn = true;
                                         break;
                                     }
+                                } else if hdr.msg_type == PeerMsgType::RdmaExchange {
+                                    if let (Some(rdma), Ok(remote_hs)) =
+                                        (&mut self.rdma, RdmaHandshake::decode(payload))
+                                        && let Ok((Some(reply_hs), restarted)) =
+                                            rdma.on_remote_handshake(auth_node, &remote_hs)
+                                    {
+                                        rdma_replies.push((auth_node, reply_hs, restarted));
+                                    }
                                 } else {
                                     out.push((auth_node, slice[..frame_len].to_vec()));
                                     delivered += 1;
@@ -404,6 +507,17 @@ impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
                 idx += 1;
             }
         }
+        for (peer, reply_hs, restarted) in rdma_replies {
+            if restarted {
+                self.outbound.remove(&peer);
+                self.connecting.remove(&peer);
+                self.reconnect_backoff.remove(&peer);
+            }
+            if !self.try_send_rdma_handshake_frame(peer, &reply_hs) {
+                self.pending_rdma_hs.insert(peer, reply_hs);
+            }
+        }
+        self.flush_pending_rdma_handshakes();
         Ok(delivered)
     }
 }

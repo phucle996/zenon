@@ -123,6 +123,7 @@ int main(int argc, char **argv) {
     cfg.ns_name = env_or("ZENON_NS", "default");
     cfg.user = env_or("ZENON_USER", "zenon");
     cfg.password = env_or("ZENON_PASSWORD", "");
+    cfg.producer_id = env_or("ZENON_PRODUCER", "sdk-cpp-live");
     cfg.tls_ca_pem = env_or("ZENON_CA_PEM", "");
     cfg.tls_cert_pem = env_or("ZENON_CERT_PEM", "");
     cfg.tls_key_pem = env_or("ZENON_KEY_PEM", "");

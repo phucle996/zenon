@@ -1,4 +1,5 @@
 mod mesh;
+pub mod rdma;
 mod wire;
 
 use zenon_core::{Result, ZenonError};
@@ -6,6 +7,11 @@ use zenon_core::{Result, ZenonError};
 use crate::mode::NodeId;
 
 pub use mesh::LinuxPeerMesh;
+pub use rdma::{
+    RDMA_HANDSHAKE_SIZE, RDMA_IMM_FLAG_CREDIT_RETURN, RDMA_RING_SLOTS, RDMA_SLOT_BYTES,
+    RdmaEngine, RdmaHandshake, RdmaMeshStats, pack_rdma_imm, pack_rdma_imm_asm, unpack_rdma_imm,
+    unpack_rdma_imm_asm,
+};
 pub use wire::{
     MAX_PEER_FRAME_PAYLOAD, PEER_FRAME_HEADER_SIZE, PEER_FRAME_MAGIC, PEER_FRAME_VERSION,
     PeerFrameHeader, PeerMsgType, decode_peer_frame, encode_peer_frame, try_decode_peer_frame,

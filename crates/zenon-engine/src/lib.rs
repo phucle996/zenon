@@ -1,31 +1,25 @@
-mod bootstrap;
 mod box_ops;
-mod catalog;
 pub mod dml;
 mod local_read;
 mod lock_ops;
 mod namespace_ops;
-mod pax_agg;
-mod pax_lifecycle;
-mod pax_scan;
+mod pax;
 mod prepare;
-mod read_snapshot;
-mod replication;
-mod snapshot_backup;
+pub mod state;
 
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use zenon_box::BoxStore;
 use zenon_core::{
     BoxId, BucketId, ColType, Lsn, NamespaceId, PreAggregates, ProducerId, Result, StorageEnv,
-    TableId, TxId, Value,
+    TableId, TxId, Value, ZenonError,
 };
 use zenon_lock::{LockManager, LockWakeup, WaiterId};
 use zenon_planner::{CatalogProvider, OutputCol, PlanCache};
@@ -33,20 +27,25 @@ use zenon_storage::{NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, Tab
 use zenon_wal::{PartitionedWalCluster, WalChangeOp, WalRingBroker};
 use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
-pub use bootstrap::EngineOpenOptions;
 pub use box_ops::BoxPushOutcome;
 pub use local_read::{LocalReadCtx, try_execute_local};
 pub use lock_ops::ProducerLockAcquire;
 pub use prepare::prepare_statement_on_snapshot;
-pub use read_snapshot::{ReadSnapshot, TableSnapshot};
-pub use replication::{
+pub use state::bootstrap::EngineOpenOptions;
+pub use state::idempotency::{
+    self, IDEMPOTENCY_BUCKETS, IdempotencyCache, idempotency_lookup_asm,
+};
+pub use state::read_snapshot::{ReadSnapshot, TableSnapshot};
+pub use state::replication::{
     ExportedTxBatch, ReplicatedBoxOp, ReplicatedEntry, ReplicatedRowOp, decode_replicated_entry,
     encode_replicated_entry,
 };
 
-use catalog::{Catalog, NS_CATALOG_FILE_NAME, PersistedNamespaceCatalog, lookup_catalog_table_id};
-use pax_scan::format_rollup_result;
+use pax::scan::format_rollup_result;
 use prepare::prepare_statement_with_catalog;
+pub(crate) use state::catalog::{
+    Catalog, NS_CATALOG_FILE_NAME, PersistedNamespaceCatalog, lookup_catalog_table_id,
+};
 
 const SERVER_VERSION_STRING: &str = "16.0 (Zenon 0.1.0)";
 const DEFAULT_PLAN_CACHE_CAP: usize = 512;
@@ -195,7 +194,7 @@ pub enum ReadGate {
 
 pub enum ZenonScanCursor {
     Eager(std::vec::IntoIter<VectorBatch>),
-    Lazy(Box<read_snapshot::LazyScanCursor>),
+    Lazy(Box<state::read_snapshot::LazyScanCursor>),
 }
 
 impl BatchCursor for ZenonScanCursor {
@@ -212,6 +211,65 @@ pub struct SealCheckpointOutcome {
     pub checkpoint_lsn: Option<Lsn>,
 }
 
+pub const DEFAULT_SEQUENCE_LEASE_BLOCK: i64 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SequenceLease {
+    pub next_val: i64,
+    pub lease_end: i64,
+}
+
+impl SequenceLease {
+    #[inline(always)]
+    pub fn from_high_water(max_val: i64) -> Self {
+        Self {
+            next_val: max_val,
+            lease_end: i64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    pub fn with_lease_block(start_inclusive: i64, block_len: i64) -> Self {
+        let lease_end = start_inclusive
+            .saturating_add(block_len.max(1))
+            .saturating_sub(1);
+        Self {
+            next_val: start_inclusive.saturating_sub(1),
+            lease_end,
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_local_budget(&self) -> bool {
+        self.next_val < self.lease_end
+    }
+
+    #[inline(always)]
+    pub fn next_checked(&mut self) -> Result<i64> {
+        let next = self
+            .next_val
+            .checked_add(1)
+            .ok_or_else(|| ZenonError::InvalidArg("BIGSERIAL sequence overflow".into()))?;
+        if next > self.lease_end {
+            return Err(ZenonError::InvalidArg(
+                "BIGSERIAL local sequence lease exhausted".into(),
+            ));
+        }
+        self.next_val = next;
+        Ok(next)
+    }
+
+    #[inline(always)]
+    pub fn sync_max(&mut self, val: i64) {
+        if val > self.next_val {
+            self.next_val = val;
+        }
+        if val > self.lease_end {
+            self.lease_end = val;
+        }
+    }
+}
+
 pub struct ZenonEngine<E: StorageEnv> {
     tx_mgr: TxManager<E>,
     wal_cluster: Option<PartitionedWalCluster<E>>,
@@ -226,10 +284,11 @@ pub struct ZenonEngine<E: StorageEnv> {
     boot_recovery_ms: u64,
     data_dir: PathBuf,
     catalog: Catalog,
-    bigserial_counters: HashMap<(TableId, u16), Arc<AtomicI64>>,
+    bigserial_counters: HashMap<(TableId, u16), SequenceLease>,
     plan_cache: PlanCache,
     active_tx: Option<TxId>,
     active_producer: Option<(NamespaceId, ProducerId)>,
+    idempotency: IdempotencyCache,
     lock_mgr: LockManager,
     box_store: BoxStore,
     tx_box_ops: HashMap<TxId, Vec<box_ops::PendingBoxOp>>,
@@ -253,6 +312,16 @@ pub struct ZenonEngine<E: StorageEnv> {
 }
 
 impl<E: StorageEnv> ZenonEngine<E> {
+    #[inline(always)]
+    pub fn lookup_idempotent(&self, producer_hash: u64, req_seq: u64) -> Option<u64> {
+        self.idempotency.lookup(producer_hash, req_seq)
+    }
+
+    #[inline(always)]
+    pub fn record_idempotent(&mut self, producer_hash: u64, req_seq: u64, rows_affected: u64) {
+        self.idempotency.record(producer_hash, req_seq, rows_affected);
+    }
+
     #[inline(always)]
     pub fn boot_recovery_ms(&self) -> u64 {
         self.boot_recovery_ms

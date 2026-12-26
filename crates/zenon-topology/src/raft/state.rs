@@ -355,10 +355,10 @@ impl TabletRaftGroup {
         match self.local_replica_role(local_node) {
             Some(ReplicaRole::HotStandby) => cfg.standby_election_timeout_ns,
             _ => {
-                let hash = (local_node.0 as u64)
-                    .wrapping_mul(2_654_435_761)
-                    .wrapping_add(self.tablet_id.0.wrapping_mul(2_246_822_519));
-                let jitter = hash % cfg.heartbeat_interval_ns.max(1);
+                let mix = zenon_core::wyhash_u64(
+                    ((local_node.0 as u64) << 32) ^ self.tablet_id.0,
+                );
+                let jitter = (((mix as u128) * (cfg.heartbeat_interval_ns as u128)) >> 64) as u64;
                 cfg.election_timeout_ns.saturating_add(jitter)
             }
         }

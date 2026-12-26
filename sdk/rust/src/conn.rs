@@ -17,10 +17,10 @@ use zenon_tls::{
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
     BoxAckReq, BoxEventPayload, BoxPushReq, BoxWatchCloseReq, BoxWatchOpenReq, ErrorRespPayload,
-    HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload, PrepareAck,
-    PrepareReq, TopologyHintPayload, WireColDesc, WireValue, ZNW1_HEADER_SIZE, ZNW1_MAGIC,
-    ZNW1_MAX_FRAME_BYTES, decode_znw1_frame, decode_znw1_header_asm, encode_params,
-    encode_znw1_frame,
+    FetchMetadataReq, HelloAck, HelloReq, MetadataRespPayload, NativeFlags, NativeFrameHeader,
+    NativeOp, OkAckPayload, PrepareAck, PrepareReq, TopologyHintPayload, WireColDesc, WireValue,
+    ZNW1_HEADER_SIZE, ZNW1_IDEMPOTENT_SEQ_BIT, ZNW1_MAGIC, ZNW1_MAX_FRAME_BYTES, decode_znw1_frame,
+    decode_znw1_header_asm, encode_params, encode_znw1_frame,
 };
 
 use crate::config::ClientConfig;
@@ -169,6 +169,8 @@ pub struct PreparedStmtInfo {
 
 pub struct ZenonConn {
     stream: NativeStream,
+    pub remote_addr: String,
+    pub producer_id: String,
     pub session_id: u64,
     pub ns_id: u32,
     pub max_streams: u16,
@@ -284,12 +286,28 @@ fn extract_scram_text(payload: &[u8]) -> Result<&str> {
 impl ZenonConn {
     pub fn connect(cfg: &ClientConfig) -> Result<Self> {
         cfg.validate()?;
+        let seeds = cfg.seed_addrs();
+        let mut last_err: Option<ZenonError> = None;
+        for seed in seeds {
+            let mut one_cfg = cfg.clone();
+            one_cfg.addr = seed.clone();
+            match Self::connect_single(&one_cfg) {
+                Ok(conn) => return Ok(conn),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ZenonError::InvalidArg("no seed endpoints".into())))
+    }
+
+    fn connect_single(cfg: &ClientConfig) -> Result<Self> {
         let stream = connect_stream(cfg)?;
         let use_crc = !stream.is_tls() || cfg.use_crc_over_tls;
         let now = now_ms();
 
         let mut conn = Self {
             stream,
+            remote_addr: cfg.addr.clone(),
+            producer_id: cfg.producer_id.trim().to_owned(),
             session_id: 0,
             ns_id: 0,
             max_streams: 1,
@@ -549,16 +567,12 @@ impl ZenonConn {
     }
 
     fn handshake(&mut self, cfg: &ClientConfig) -> Result<()> {
-        let producer_id = cfg
-            .producer_id
-            .clone()
-            .unwrap_or_else(|| crate::config::generate_producer_id("zconn"));
         let hello = HelloReq {
             client_version: CLIENT_VERSION,
             capabilities: CLIENT_CAPABILITIES,
             user: cfg.user.clone(),
             ns_name: cfg.ns_name.clone(),
-            producer_id,
+            producer_id: self.producer_id.clone(),
         };
         self.payload_scratch.clear();
         hello.encode(&mut self.payload_scratch)?;
@@ -772,6 +786,59 @@ impl ZenonConn {
             sql.as_bytes(),
         )?;
         self.read_query_result()
+    }
+
+    pub fn query_idempotent(&mut self, sql: &str, req_seq: u64) -> Result<QueryResult> {
+        let tx_field = if req_seq == 0 {
+            0
+        } else {
+            ZNW1_IDEMPOTENT_SEQ_BIT | (req_seq & !ZNW1_IDEMPOTENT_SEQ_BIT)
+        };
+        let stream_id = self.alloc_stream_id();
+        self.send_frame(
+            stream_id,
+            self.ns_id,
+            NativeOp::Query,
+            NativeFlags::EOS,
+            tx_field,
+            sql.as_bytes(),
+        )?;
+        self.read_query_result()
+    }
+
+    pub fn fetch_metadata(&mut self, known_epoch: u64) -> Result<MetadataRespPayload> {
+        let req = FetchMetadataReq {
+            ns_id: self.ns_id,
+            known_epoch,
+            producer_id: self.producer_id.clone(),
+        };
+        self.payload_scratch.clear();
+        req.encode(&mut self.payload_scratch)?;
+        let stream_id = self.alloc_stream_id();
+        self.send_scratch(
+            stream_id,
+            self.ns_id,
+            NativeOp::FetchMetadata,
+            NativeFlags::EOS,
+            0,
+        )?;
+        let (hdr, frame_len) = self.recv_frame()?;
+        let payload = &self.rx_buf[ZNW1_HEADER_SIZE..frame_len];
+        if hdr.op == NativeOp::ErrorResp as u8 {
+            return Err(map_server_error(payload));
+        }
+        if hdr.op != NativeOp::MetadataResp as u8 {
+            return Err(ZenonError::WireProtocol(format!(
+                "expected MetadataResp, got op {}",
+                hdr.op
+            )));
+        }
+        let resp = MetadataRespPayload::decode(payload)?;
+        if resp.topology_epoch > self.topology_epoch {
+            self.topology_epoch = resp.topology_epoch;
+        }
+        self.last_used_ms = now_ms();
+        Ok(resp)
     }
 
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStmtInfo> {

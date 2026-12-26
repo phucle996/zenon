@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use zenon_backup::BackupProfileRegistry;
 use zenon_core::{BootstrapHardwareProfile, NamespaceId, Result, ZenonError};
 use zenon_identity::IdentityEngine;
@@ -18,6 +17,7 @@ use zenon_transport::{CtlOp, CtlStatus, UdsListener};
 
 use crate::runtime::logistics::max_tls_epoch;
 use crate::runtime::server::AdminStats;
+use crate::runtime::snapshot_bus::SnapshotPublisher;
 use crate::runtime::writer::{EngineCmd, WriterWake};
 use crate::topology_runtime::{LocalRaftView, NativeForwardConn, format_topology_json};
 use zenon_engine::ReadSnapshot;
@@ -40,7 +40,7 @@ pub(crate) struct UdsCtlServer {
     pub(crate) topology_watch: TopologyWatch,
     pub(crate) local_raft_view: Arc<LocalRaftView>,
     pub(crate) identity: Arc<IdentityEngine>,
-    pub(crate) read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    pub(crate) read_snapshot: Arc<SnapshotPublisher>,
     pub(crate) backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
     pub(crate) pitr_archived_segments: Arc<AtomicU64>,
     pub(crate) pitr_archive_gaps: Arc<AtomicU64>,

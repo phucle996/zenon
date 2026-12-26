@@ -2,18 +2,23 @@ pub mod config;
 pub mod conn;
 pub mod pool;
 pub mod result;
+pub mod router;
 pub mod stream;
 
 pub use config::ClientConfig;
 pub use conn::{BoxWatchHandle, NativeStream, PreparedStmtInfo, ZenonConn};
 pub use pool::{PreparedStmt, ZenonPool, ZenonTx};
 pub use result::{QueryResult, RawChunk, decode_raw_chunk, decode_raw_chunks};
+pub use router::{ClusterRouter, NodeRouteSlot, ShardRouteSlot, backoff_with_full_jitter_ms};
 pub use stream::{
     ListenStream, NotifyFrame, WatchFrame, WatchOpenOptions, WatchOpenOutcome, WatchStream,
 };
 pub use zenon_core::{Result, ZenonError};
 pub use zenon_stream::{CommitOpKind, WireNotifyPush, WireWatchEvent, WireWatchGap};
-pub use zenon_transport::{BoxEventPayload, WireColDesc, WireColType, WireValue};
+pub use zenon_transport::{
+    BoxEventPayload, MetaBoxRoute, MetaNodeInfo, MetaShardInfo, MetaTableRoute,
+    MetadataRespPayload, WireColDesc, WireColType, WireValue,
+};
 
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -344,20 +349,75 @@ mod tests {
                             &[],
                         );
                     }
+                    NativeOp::FetchMetadata => {
+                        let req = zenon_transport::FetchMetadataReq::decode(&req_body).unwrap();
+                        assert!(!req.producer_id.is_empty());
+                        let mut resp_bytes = Vec::new();
+                        MetadataRespPayload {
+                            topology_epoch: 1,
+                            ns_id: 7,
+                            shards_count: 4,
+                            replicas: 3,
+                            nodes: vec![MetaNodeInfo {
+                                node_id: 1,
+                                alive: true,
+                                client_addr: addr.to_string(),
+                            }],
+                            shards: (0..4)
+                                .map(|s| MetaShardInfo {
+                                    shard_idx: s,
+                                    leader_node: 1,
+                                    writer_lane: (s & 1) as u8,
+                                    replicas: vec![1],
+                                })
+                                .collect(),
+                            tables: Vec::new(),
+                            boxes: Vec::new(),
+                        }
+                        .encode(&mut resp_bytes)
+                        .unwrap();
+                        write_frame(
+                            &mut s,
+                            req_hdr.stream_id,
+                            7,
+                            NativeOp::MetadataResp,
+                            NativeFlags::EOS,
+                            0,
+                            &resp_bytes,
+                        );
+                    }
                     NativeOp::Close => break,
                     other => panic!("unexpected op {other:?}"),
                 }
             }
         });
 
-        let cfg = ClientConfig {
+        let missing_pid = ClientConfig {
             addr: addr.to_string(),
             ns_name: "billing".into(),
             user: "alice".into(),
             password: Some("pw123".into()),
             ..ClientConfig::default()
         };
+        assert!(matches!(
+            ZenonConn::connect(&missing_pid),
+            Err(ZenonError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            ZenonPool::connect(missing_pid),
+            Err(ZenonError::InvalidArg(_))
+        ));
+
+        let cfg = ClientConfig {
+            addr: addr.to_string(),
+            ns_name: "billing".into(),
+            user: "alice".into(),
+            password: Some("pw123".into()),
+            producer_id: "rust-sdk-test".into(),
+            ..ClientConfig::default()
+        };
         let pool = ZenonPool::connect(cfg).unwrap();
+        assert_eq!(pool.producer_id(), "rust-sdk-test");
         pool.ping().unwrap();
 
         let r1 = pool.query("SELECT ROW").unwrap();

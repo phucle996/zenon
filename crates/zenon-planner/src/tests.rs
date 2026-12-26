@@ -947,7 +947,7 @@ fn parse_namespace_ddl() {
     use zenon_identity::PermMask;
 
     let full = parse_sql(
-        "CREATE NAMESPACE acme OWNER owner_a ID 42 MAX_RAM_MB 512 MAX_DISK_MB 4096 MAX_CONNS 64",
+        "CREATE NAMESPACE acme OWNER owner_a ID 42 REPLICAS 3 SHARDS 8 MAX_RAM_MB 512 MAX_DISK_MB 4096 MAX_CONNS 64",
     )
     .unwrap();
     assert_eq!(
@@ -956,12 +956,25 @@ fn parse_namespace_ddl() {
             name: "acme".into(),
             owner: Some("owner_a".into()),
             ns_id: Some(42),
+            replicas: Some(3),
+            shards: Some(8),
             max_ram_mb: Some(512),
             max_disk_mb: Some(4096),
             max_conns: Some(64),
         })
     );
     assert_eq!(required_permission(&full), (PermMask::SYSTEM_ADMIN, None));
+    assert!(parse_sql("CREATE NAMESPACE bad REPLICAS 2").is_err());
+    assert!(parse_sql("CREATE NAMESPACE bad SHARDS 0").is_err());
+    assert!(parse_sql("CREATE NAMESPACE bad SHARDS 65").is_err());
+    assert_eq!(
+        parse_sql("ALTER NAMESPACE acme SET REPLICAS 5").unwrap(),
+        Statement::AlterNamespace {
+            name: "acme".into(),
+            action: AlterNamespaceAction::SetReplicas(5),
+        }
+    );
+    assert!(parse_sql("ALTER NAMESPACE acme SET REPLICAS 4").is_err());
 
     let minimal = parse_sql("create namespace tenant_a").unwrap();
     assert_eq!(
@@ -970,6 +983,8 @@ fn parse_namespace_ddl() {
             name: "tenant_a".into(),
             owner: None,
             ns_id: None,
+            replicas: None,
+            shards: None,
             max_ram_mb: None,
             max_disk_mb: None,
             max_conns: None,

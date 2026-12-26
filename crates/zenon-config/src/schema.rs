@@ -694,9 +694,12 @@ impl ZenonConfig {
                 &format!("topology.peers[{idx}].client_addr"),
                 &peer.client_addr,
             )?;
-            if !matches!(peer.role.as_str(), "voter" | "hot_standby" | "learner") {
+            if !matches!(
+                peer.role.as_str(),
+                "voter" | "hot_standby" | "learner" | "spare"
+            ) {
                 return Err(ZenonError::InvalidArg(format!(
-                    "invalid topology.peers[{idx}].role '{}' (expected voter|hot_standby|learner)",
+                    "invalid topology.peers[{idx}].role '{}' (expected voter|hot_standby|learner|spare)",
                     peer.role
                 )));
             }

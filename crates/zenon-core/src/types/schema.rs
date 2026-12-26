@@ -227,6 +227,23 @@ impl TableSchema {
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(name))
     }
+
+    #[inline(always)]
+    pub const fn seq_owner_shard(&self, ns_shards: u16) -> u16 {
+        crate::shard_for_u64(self.id.0 as u64, ns_shards)
+    }
+
+    #[inline]
+    pub fn part_key_is_single_i64(&self) -> bool {
+        if self.layout.partition_cols.len() != 1 {
+            return false;
+        }
+        let col_idx = self.layout.partition_cols[0] as usize;
+        matches!(
+            self.cols.get(col_idx).map(|c| c.col_type),
+            Some(ColType::Int64 | ColType::Timestamp)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,18 +484,7 @@ impl Value {
 
 #[inline]
 pub fn hash_partition_bucket(key_bytes: &[u8], bucket_count: u16) -> BucketId {
-    if bucket_count <= 1 {
-        return BucketId(0);
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in key_bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    BucketId((h as u16) & (bucket_count - 1))
+    BucketId(crate::shard_for_bytes(key_bytes, bucket_count))
 }
 
 pub fn encode_key_into(values: &[Value], out: &mut Vec<u8>) {

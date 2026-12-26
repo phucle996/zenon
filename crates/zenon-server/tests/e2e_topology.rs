@@ -612,3 +612,142 @@ fn quorum_bigserial_consistent_after_rollback_and_failover() {
     }
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn auto_heal_failover_migration() {
+    let base_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test_zenond_e2e/auto_heal_4node");
+    let _ = std::fs::remove_dir_all(&base_dir);
+
+    let ports = reserve_ports(12);
+    let client_addrs: [SocketAddr; 4] = [
+        format!("127.0.0.1:{}", ports[0]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[1]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[2]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[3]).parse().unwrap(),
+    ];
+    let peer_addrs: [SocketAddr; 4] = [
+        format!("127.0.0.1:{}", ports[4]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[5]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[6]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[7]).parse().unwrap(),
+    ];
+    let admin_addrs: [SocketAddr; 4] = [
+        format!("127.0.0.1:{}", ports[8]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[9]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[10]).parse().unwrap(),
+        format!("127.0.0.1:{}", ports[11]).parse().unwrap(),
+    ];
+
+    let roles = [
+        ReplicaRole::Voter,
+        ReplicaRole::Voter,
+        ReplicaRole::Voter,
+        ReplicaRole::Spare,
+    ];
+    let zones = ["az-a", "az-b", "az-c", "az-d"];
+    let peers: Vec<PeerSpec> = (0..4)
+        .map(|i| PeerSpec {
+            node_id: NodeId((i + 1) as u32),
+            peer_addr: peer_addrs[i],
+            client_addr: client_addrs[i],
+            role: roles[i],
+            domain: FailureDomain {
+                region: "us-east-1".into(),
+                zone: zones[i].into(),
+                rack: format!("r{}", i + 1),
+            },
+        })
+        .collect();
+
+    let mut servers: Vec<Option<ZenonServer>> = (0..4)
+        .map(|i| {
+            let cfg = ServerConfig {
+                listen_addr: client_addrs[i],
+                data_dir: base_dir.join(format!("node_{}", i + 1)),
+                cores: 1,
+                auth: AuthMode::Trust,
+                admin_addr: Some(admin_addrs[i]),
+                wal_config: test_wal_config(),
+                max_slab_conns: 64,
+                seal_threshold: 100_000,
+                shadow_interval: Duration::from_secs(30),
+                topology_mode: TopologyMode::Quorum,
+                node_id: NodeId((i + 1) as u32),
+                peer_listen_addr: Some(peer_addrs[i]),
+                peers: peers.clone(),
+                max_staleness_ms: 5000,
+                dead_node_timeout_ms: 800,
+                ..ServerConfig::default()
+            };
+            Some(ZenonServer::start(cfg).unwrap())
+        })
+        .collect();
+
+    let mut leader_idx = 0usize;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            for (i, addr) in admin_addrs.iter().enumerate().take(3) {
+                if fetch_topology(*addr)["raft_role"] == "Leader" {
+                    leader_idx = i;
+                    return true;
+                }
+            }
+            false
+        }),
+        "3-voter quorum did not elect a leader"
+    );
+
+    let mut lc = Znw1Client::connect_trust(client_addrs[leader_idx]);
+    assert!(
+        lc.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, tag TEXT NOT NULL)")
+            .is_ok()
+    );
+    for i in 1..=25 {
+        let r = lc.query(&format!("INSERT INTO orders VALUES ({i}, 'pre-{i}')"));
+        assert!(r.is_ok(), "pre-kill insert {i} failed: {:?}", r.error_msg);
+    }
+
+    let dead_idx = (0..3).find(|&i| i != leader_idx).unwrap();
+    servers[dead_idx].take().unwrap().shutdown();
+
+    for i in 26..=40 {
+        let r = lc.query(&format!("INSERT INTO orders VALUES ({i}, 'during-{i}')"));
+        assert!(
+            r.is_ok(),
+            "concurrent insert {i} during outage failed: {:?}",
+            r.error_msg
+        );
+    }
+
+    let healed = wait_until(Duration::from_secs(10), || {
+        let m = fetch_metrics_json(admin_addrs[leader_idx]);
+        m["auto_heal_migrations"].as_u64().unwrap_or(0) >= 1
+            && m["live_voters"].as_u64().unwrap_or(0) == 3
+    });
+    assert!(
+        healed,
+        "auto-heal did not complete migration to spare node 4; metrics={}",
+        fetch_metrics_json(admin_addrs[leader_idx])
+    );
+
+    for i in 41..=45 {
+        let r = lc.query(&format!("INSERT INTO orders VALUES ({i}, 'post-{i}')"));
+        assert!(r.is_ok(), "post-heal insert {i} failed: {:?}", r.error_msg);
+    }
+    lc.close();
+
+    wait_for_rows(
+        client_addrs[3],
+        "SELECT COUNT(*) FROM orders",
+        &[vec![Some("45".into())]],
+        Duration::from_secs(5),
+    );
+    let topo_n4 = fetch_topology(admin_addrs[3]);
+    assert_eq!(topo_n4["raft_role"], "Follower");
+
+    for srv in servers.into_iter().flatten() {
+        srv.shutdown();
+    }
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

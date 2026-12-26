@@ -106,7 +106,7 @@ func readFrame(r *bufio.Reader, rxBuf []byte) (frameHeader, []byte, error) {
 		return frameHeader{}, nil, &Error{Status: StatusCorruption, Message: fmt.Sprintf("invalid znw1 magic 0x%08X", magic)}
 	}
 	op := rxBuf[12]
-	if op < 1 || op > 26 {
+	if op < 1 || op > opMetadataResp {
 		return frameHeader{}, nil, &Error{Status: StatusCorruption, Message: fmt.Sprintf("invalid znw1 op %d", op)}
 	}
 	payLen := binary.LittleEndian.Uint32(rxBuf[24:28])

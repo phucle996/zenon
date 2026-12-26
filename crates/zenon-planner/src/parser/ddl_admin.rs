@@ -33,6 +33,8 @@ impl Parser {
         let name = self.expect_ident()?;
         let mut owner = None;
         let mut ns_id = None;
+        let mut replicas = None;
+        let mut shards = None;
         let mut max_ram_mb = None;
         let mut max_disk_mb = None;
         let mut max_conns = None;
@@ -44,6 +46,27 @@ impl Parser {
             {
                 self.advance();
                 ns_id = Some(self.expect_u32()?);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("replicas"))
+            {
+                self.advance();
+                let rf = self.expect_u16()?;
+                if rf == 0 || (rf & 1) == 0 {
+                    return Err(ZenonError::InvalidSql(
+                        "REPLICAS must be an odd integer >= 1 (e.g. 1, 3, 5)".into(),
+                    ));
+                }
+                replicas = Some(rf);
+            } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("shards"))
+            {
+                self.advance();
+                let p = self.expect_u16()?;
+                if p == 0 || p > zenon_core::MAX_NAMESPACE_SHARDS {
+                    return Err(ZenonError::InvalidSql(format!(
+                        "SHARDS must be between 1 and {}",
+                        zenon_core::MAX_NAMESPACE_SHARDS
+                    )));
+                }
+                shards = Some(p);
             } else if self.consume_kw(Keyword::MaxRamMb) {
                 max_ram_mb = Some(self.expect_u64()?);
             } else if self.consume_kw(Keyword::MaxDiskMb) {
@@ -58,6 +81,8 @@ impl Parser {
             name,
             owner,
             ns_id,
+            replicas,
+            shards,
             max_ram_mb,
             max_disk_mb,
             max_conns,
@@ -220,30 +245,42 @@ impl Parser {
             self.advance();
             AlterNamespaceAction::Resume
         } else if self.consume_kw(Keyword::Set) {
-            let mut max_ram_mb = None;
-            let mut max_disk_mb = None;
-            let mut max_conns = None;
-            loop {
-                if self.consume_kw(Keyword::MaxRamMb) {
-                    max_ram_mb = Some(self.expect_u64()?);
-                } else if self.consume_kw(Keyword::MaxDiskMb) {
-                    max_disk_mb = Some(self.expect_u64()?);
-                } else if self.consume_kw(Keyword::MaxConns) {
-                    max_conns = Some(self.expect_u32()?);
-                } else {
-                    break;
+            if matches!(self.peek_kind(), TokenKind::Ident(s) if s.eq_ignore_ascii_case("replicas"))
+            {
+                self.advance();
+                let rf = self.expect_u16()?;
+                if rf == 0 || (rf & 1) == 0 {
+                    return Err(ZenonError::InvalidSql(
+                        "REPLICAS must be an odd integer >= 1 (e.g. 1, 3, 5)".into(),
+                    ));
                 }
-                self.consume_kind(&TokenKind::Comma);
-            }
-            if max_ram_mb.is_none() && max_disk_mb.is_none() && max_conns.is_none() {
-                return Err(ZenonError::InvalidSql(
-                    "ALTER NAMESPACE SET requires MAX_RAM_MB, MAX_DISK_MB, or MAX_CONNS".into(),
-                ));
-            }
-            AlterNamespaceAction::SetQuota {
-                max_ram_mb,
-                max_disk_mb,
-                max_conns,
+                AlterNamespaceAction::SetReplicas(rf)
+            } else {
+                let mut max_ram_mb = None;
+                let mut max_disk_mb = None;
+                let mut max_conns = None;
+                loop {
+                    if self.consume_kw(Keyword::MaxRamMb) {
+                        max_ram_mb = Some(self.expect_u64()?);
+                    } else if self.consume_kw(Keyword::MaxDiskMb) {
+                        max_disk_mb = Some(self.expect_u64()?);
+                    } else if self.consume_kw(Keyword::MaxConns) {
+                        max_conns = Some(self.expect_u32()?);
+                    } else {
+                        break;
+                    }
+                    self.consume_kind(&TokenKind::Comma);
+                }
+                if max_ram_mb.is_none() && max_disk_mb.is_none() && max_conns.is_none() {
+                    return Err(ZenonError::InvalidSql(
+                        "ALTER NAMESPACE SET requires REPLICAS, MAX_RAM_MB, MAX_DISK_MB, or MAX_CONNS".into(),
+                    ));
+                }
+                AlterNamespaceAction::SetQuota {
+                    max_ram_mb,
+                    max_disk_mb,
+                    max_conns,
+                }
             }
         } else if self.consume_kw(Keyword::Grant) {
             AlterNamespaceAction::GrantOwner(self.parse_perm_list()?)

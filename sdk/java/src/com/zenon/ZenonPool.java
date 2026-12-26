@@ -15,7 +15,7 @@ public final class ZenonPool implements AutoCloseable {
 
     public static ZenonPool connect(ZenonConfig cfg) {
         if (cfg == null) {
-            long ignored = ZenonNative.poolConnect(null, null, null, null, null, null, null, null, 0);
+            long ignored = ZenonNative.poolConnect(null, null, null, null, null, null, null, null, null, 0);
             throw new ZenonException(ZenonStatus.INVALID_ARG, "cfg must not be null (" + ignored + ")");
         }
         long h = ZenonNative.poolConnect(
@@ -23,6 +23,7 @@ public final class ZenonPool implements AutoCloseable {
                 ZenonNative.utf8(cfg.nsName),
                 ZenonNative.utf8(cfg.user),
                 ZenonNative.utf8(cfg.password),
+                ZenonNative.utf8(cfg.producerId),
                 ZenonNative.utf8(cfg.tlsCaPem),
                 ZenonNative.utf8(cfg.tlsCertPem),
                 ZenonNative.utf8(cfg.tlsKeyPem),

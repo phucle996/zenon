@@ -17,16 +17,9 @@ pub(crate) use codec::{
 pub const PAX_PAGE_ROWS: usize = VECTOR_BATCH_SIZE;
 pub const LOCAL_REPACK_DEAD_THRESHOLD: f64 = 0.20;
 
-#[inline]
+#[inline(always)]
 pub fn hash_bytes_u64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^ (h >> 33)
+    zenon_core::wyhash_bytes(bytes)
 }
 
 #[derive(Debug, Clone, Copy)]

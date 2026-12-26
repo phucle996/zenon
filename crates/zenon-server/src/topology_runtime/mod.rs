@@ -70,9 +70,10 @@ fn parse_single_peer_spec(spec: &str) -> std::result::Result<PeerSpec, String> {
         "voter" => ReplicaRole::Voter,
         "hot_standby" | "hotstandby" | "standby" => ReplicaRole::HotStandby,
         "learner" => ReplicaRole::Learner,
+        "spare" => ReplicaRole::Spare,
         other => {
             return Err(format!(
-                "invalid replica role '{other}' in '{spec}' (expected voter|hot_standby|learner)"
+                "invalid replica role '{other}' in '{spec}' (expected voter|hot_standby|learner|spare)"
             ));
         }
     };
@@ -118,6 +119,12 @@ fn split_two_socket_addrs(s: &str) -> std::result::Result<(SocketAddr, SocketAdd
 }
 
 #[repr(align(64))]
+struct RaftLeaseLine {
+    lease_deadline_ns: AtomicU64,
+    last_leader_contact_ns: AtomicU64,
+}
+
+#[repr(align(64))]
 struct RaftApplyLine {
     commit_index: AtomicU64,
     applied_index: AtomicU64,
@@ -130,11 +137,10 @@ pub(crate) struct LocalRaftView {
     term: AtomicU64,
     leader_id: AtomicU32,
     hot_standby: AtomicU32,
-    lease_deadline_ns: AtomicU64,
-    last_leader_contact_ns: AtomicU64,
     lead_transferee: AtomicU32,
     voter_count: AtomicU32,
     is_local_voter: AtomicBool,
+    lease_line: RaftLeaseLine,
     apply_line: RaftApplyLine,
 }
 
@@ -146,11 +152,13 @@ impl LocalRaftView {
             term: AtomicU64::new(1),
             leader_id: AtomicU32::new(local_node.0),
             hot_standby: AtomicU32::new(0),
-            lease_deadline_ns: AtomicU64::new(u64::MAX),
-            last_leader_contact_ns: AtomicU64::new(CoreClock::now_ns()),
             lead_transferee: AtomicU32::new(0),
             voter_count: AtomicU32::new(1),
             is_local_voter: AtomicBool::new(true),
+            lease_line: RaftLeaseLine {
+                lease_deadline_ns: AtomicU64::new(u64::MAX),
+                last_leader_contact_ns: AtomicU64::new(CoreClock::now_ns()),
+            },
             apply_line: RaftApplyLine {
                 commit_index: AtomicU64::new(0),
                 applied_index: AtomicU64::new(0),
@@ -180,11 +188,13 @@ impl LocalRaftView {
             term: AtomicU64::new(u64::from(init_role == RaftRole::Leader)),
             leader_id: AtomicU32::new(0),
             hot_standby: AtomicU32::new(0),
-            lease_deadline_ns: AtomicU64::new(init_lease),
-            last_leader_contact_ns: AtomicU64::new(now_ns),
             lead_transferee: AtomicU32::new(0),
             voter_count: AtomicU32::new(voter_count),
             is_local_voter: AtomicBool::new(is_local_voter),
+            lease_line: RaftLeaseLine {
+                lease_deadline_ns: AtomicU64::new(init_lease),
+                last_leader_contact_ns: AtomicU64::new(now_ns),
+            },
             apply_line: RaftApplyLine {
                 commit_index: AtomicU64::new(0),
                 applied_index: AtomicU64::new(0),
@@ -193,27 +203,45 @@ impl LocalRaftView {
     }
 
     pub(crate) fn sync_from_group(&self, g: &TabletRaftGroup, local_node: NodeId) {
-        self.role.store(role_to_u8(g.role), Ordering::Release);
-        self.term.store(g.current_term.0, Ordering::Release);
-        self.leader_id
-            .store(g.leader_id.map_or(0, |n| n.0), Ordering::Release);
-        self.hot_standby
-            .store(g.hot_standby().map_or(0, |n| n.0), Ordering::Release);
-        self.apply_line
-            .commit_index
-            .store(g.commit_index.0, Ordering::Release);
-        self.lease_deadline_ns
-            .store(g.lease_deadline_ns, Ordering::Release);
-        self.last_leader_contact_ns
-            .store(g.last_leader_contact_ns, Ordering::Release);
-        self.lead_transferee
-            .store(g.lead_transferee.map_or(0, |n| n.0), Ordering::Release);
-        self.voter_count
-            .store(g.voters.len() as u32, Ordering::Release);
+        let new_role = role_to_u8(g.role);
+        if self.role.load(Ordering::Relaxed) != new_role {
+            self.role.store(new_role, Ordering::Release);
+        }
+        if self.term.load(Ordering::Relaxed) != g.current_term.0 {
+            self.term.store(g.current_term.0, Ordering::Release);
+        }
+        let new_leader = g.leader_id.map_or(0, |n| n.0);
+        if self.leader_id.load(Ordering::Relaxed) != new_leader {
+            self.leader_id.store(new_leader, Ordering::Release);
+        }
+        let new_standby = g.hot_standby().map_or(0, |n| n.0);
+        if self.hot_standby.load(Ordering::Relaxed) != new_standby {
+            self.hot_standby.store(new_standby, Ordering::Release);
+        }
+        let new_transferee = g.lead_transferee.map_or(0, |n| n.0);
+        if self.lead_transferee.load(Ordering::Relaxed) != new_transferee {
+            self.lead_transferee
+                .store(new_transferee, Ordering::Release);
+        }
+        let new_voters = g.voters.len() as u32;
+        if self.voter_count.load(Ordering::Relaxed) != new_voters {
+            self.voter_count.store(new_voters, Ordering::Release);
+        }
         let is_voter = g
             .local_replica_role(local_node)
             .is_some_and(ReplicaRole::is_voter);
-        self.is_local_voter.store(is_voter, Ordering::Release);
+        if self.is_local_voter.load(Ordering::Relaxed) != is_voter {
+            self.is_local_voter.store(is_voter, Ordering::Release);
+        }
+        self.lease_line
+            .lease_deadline_ns
+            .store(g.lease_deadline_ns, Ordering::Release);
+        self.lease_line
+            .last_leader_contact_ns
+            .store(g.last_leader_contact_ns, Ordering::Release);
+        self.apply_line
+            .commit_index
+            .store(g.commit_index.0, Ordering::Release);
     }
 
     #[inline]
@@ -263,7 +291,7 @@ impl LocalRaftView {
         if self.mode != TopologyMode::Quorum || self.voter_count.load(Ordering::Acquire) <= 1 {
             return true;
         }
-        now_ns <= self.lease_deadline_ns.load(Ordering::Acquire)
+        now_ns <= self.lease_line.lease_deadline_ns.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -271,7 +299,10 @@ impl LocalRaftView {
         if self.role() == RaftRole::Leader {
             return self.is_lease_valid(now_ns);
         }
-        let last = self.last_leader_contact_ns.load(Ordering::Acquire);
+        let last = self
+            .lease_line
+            .last_leader_contact_ns
+            .load(Ordering::Acquire);
         last > 0 && now_ns.saturating_sub(last) <= max_staleness_ns
     }
 }

@@ -23,17 +23,19 @@ use crate::config::ServerConfig;
 use crate::runtime::server::{
     CLUSTER_POLL_TIMEOUT_MS, EventFd, MAX_GROUP_COMMIT_BATCH, POLL_TIMEOUT_MS,
 };
+use crate::runtime::snapshot_bus::SnapshotPublisher;
 use crate::runtime::stream_hub::StreamHub;
 use crate::topology_runtime::{
     ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn,
 };
-use zenon_engine::{EngineOpenOptions, ReadSnapshot, WorkerReadMetrics, ZenonEngine};
+use zenon_engine::{EngineOpenOptions, WorkerReadMetrics, ZenonEngine};
 
 use super::apply::{
     ClusterApplyCtx, CmdCtx, StandaloneBatchBufs, apply_committed_cluster_entries,
     apply_standalone_batch, handle_engine_cmd,
 };
 use super::boxes::BoxWatchHub;
+use super::lanes::IntraLaneMesh;
 use super::cluster::{
     ClusterBatchState, complete_pending_reads, fail_lost_leadership_proposals,
     poll_cluster_and_meta, submit_cluster_batch,
@@ -51,7 +53,8 @@ pub(crate) struct WriterCoreArgs {
     pub(crate) bound_client_addr: SocketAddr,
     pub(crate) cmd_rx: mpsc::Receiver<EngineCmd>,
     pub(crate) writer_wake: Arc<WriterWake>,
-    pub(crate) read_snapshot: Arc<ArcSwap<ReadSnapshot>>,
+    pub(crate) intra_lane_mesh: Arc<IntraLaneMesh>,
+    pub(crate) read_snapshot: Arc<SnapshotPublisher>,
     pub(crate) topology_watch: TopologyWatch,
     pub(crate) local_raft_view: Arc<LocalRaftView>,
     pub(crate) forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
@@ -108,6 +111,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         bound_client_addr,
         cmd_rx,
         writer_wake,
+        intra_lane_mesh,
         read_snapshot,
         topology_watch,
         local_raft_view,
@@ -156,6 +160,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             bound_client_addr,
             topology_watch,
             Arc::clone(&local_raft_view),
+            Arc::clone(&intra_lane_mesh),
             open_raft_env,
         ) {
             Ok(c) => Some(c),
@@ -170,7 +175,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     };
 
     let mut current_snap = Arc::new(engine.build_read_snapshot());
-    read_snapshot.store(Arc::clone(&current_snap));
+    read_snapshot.publish(Arc::clone(&current_snap));
 
     let bound_peer = cluster.as_ref().map(ClusterRuntime::peer_local_addr);
     if ready_tx.send(Ok(bound_peer)).is_err() {
@@ -340,6 +345,15 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             let committed = cl.drain_committed_data();
             if !committed.is_empty() {
                 did_work = true;
+                for entry in &committed {
+                    if let zenon_topology::EntryPayload::Data(bytes) = &entry.payload {
+                        cl.feed_live_sync_delta(
+                            crate::topology_runtime::DATA_TABLET_ID,
+                            entry.index,
+                            bytes,
+                        );
+                    }
+                }
                 let mut apply_ctx = ClusterApplyCtx {
                     local_raft_view: &local_raft_view,
                     pending_proposals: &mut pending_proposals,
@@ -361,6 +375,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 };
                 let mut flush_ctx = FlushCtx {
                     wal_dirty,
+                    sync_engine_wal: false,
                     full_snapshot_rebuild,
                     dirty_keys: &batch_dirty_keys,
                     wal_changes: &mut batch_wal_changes,
@@ -376,6 +391,12 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                     reply_bus: &mut reply_bus,
                 };
                 flush_wal_and_publish(&mut engine, &mut flush_ctx);
+            }
+
+            if cl.drive_auto_heal(&mut engine, CoreClock::now_ns()) {
+                did_work = true;
+                current_snap = Arc::new(engine.build_read_snapshot());
+                read_snapshot.publish(Arc::clone(&current_snap));
             }
 
             if !pending_reads.is_empty()
@@ -436,6 +457,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             };
             let mut flush_ctx = FlushCtx {
                 wal_dirty,
+                sync_engine_wal: true,
                 full_snapshot_rebuild,
                 dirty_keys: &batch_dirty_keys,
                 wal_changes: &mut batch_wal_changes,
@@ -506,6 +528,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
 
 struct FlushCtx<'a> {
     wal_dirty: bool,
+    sync_engine_wal: bool,
     full_snapshot_rebuild: bool,
     dirty_keys: &'a [(TableId, Vec<u8>)],
     wal_changes: &'a mut Vec<WalChangeRecord>,
@@ -520,6 +543,7 @@ struct FlushCtx<'a> {
 
 fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut FlushCtx<'_>) {
     let wal_dirty = ctx.wal_dirty;
+    let sync_engine_wal = ctx.sync_engine_wal;
     let full_snapshot_rebuild = ctx.full_snapshot_rebuild;
     let batch_dirty_keys = ctx.dirty_keys;
     let wal_changes = &mut *ctx.wal_changes;
@@ -536,7 +560,7 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
     let notify_workers = &mut *ctx.reply_bus.notify_workers;
     let mut wal_committed_ok = !wal_dirty;
     if wal_dirty {
-        match engine.flush_wal_group_commit() {
+        match engine.flush_wal_group_commit_with_sync(sync_engine_wal) {
             Ok(_) => {
                 wal_committed_ok = true;
                 for item in pending_replies.iter_mut() {
@@ -567,11 +591,11 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
 
     if full_snapshot_rebuild {
         *current_snap = Arc::new(engine.build_read_snapshot());
-        read_snapshot.store(Arc::clone(current_snap));
+        read_snapshot.publish(Arc::clone(current_snap));
     } else if !batch_dirty_keys.is_empty() {
         *current_snap =
             Arc::new(engine.apply_dirty_keys_to_snapshot(current_snap, batch_dirty_keys));
-        read_snapshot.store(Arc::clone(current_snap));
+        read_snapshot.publish(Arc::clone(current_snap));
     }
 
     if wal_committed_ok && !wal_changes.is_empty() {
@@ -606,9 +630,9 @@ fn sleep_writer_until_event(
     in_rings: &[Arc<SpscRing<WriteReq>>],
     timeout_ms: i32,
 ) {
-    writer_wake.sleeping.store(true, Ordering::SeqCst);
+    writer_wake.sleeping.0.store(true, Ordering::SeqCst);
     if in_rings.iter().any(|r| !r.is_empty()) {
-        writer_wake.sleeping.store(false, Ordering::Release);
+        writer_wake.sleeping.0.store(false, Ordering::Release);
         return;
     }
     let mut pfd = libc::pollfd {
@@ -619,5 +643,5 @@ fn sleep_writer_until_event(
     // SAFETY: pfd points to a single valid pollfd struct for writer_wake.efd.
     let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     writer_wake.efd.drain();
-    writer_wake.sleeping.store(false, Ordering::Release);
+    writer_wake.sleeping.0.store(false, Ordering::Release);
 }

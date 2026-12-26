@@ -1,6 +1,3 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-
 use hashbrown::HashSet;
 use zenon_core::{
     AutoIdKind, BoxOpKind, BucketId, ColType, CoreClock, IndexId, LockOwner, NamespaceId,
@@ -21,10 +18,10 @@ use zenon_worker::{
 };
 
 use super::box_ops::{box_records_to_rows, looks_like_box_ddl};
-use super::catalog::NsCatalogView;
+use super::state::catalog::NsCatalogView;
 use super::local_read::{is_read_only_plan, looks_like_write_sql};
 use super::lock_ops::sql_mentions_lock_builtin;
-use super::pax_scan::{
+use super::pax::scan::{
     PageSelResult, extract_key_bytes, pax_page_live_sel, pax_page_to_batch_direct,
 };
 use super::{
@@ -35,8 +32,14 @@ use zenon_wal::WalChangeOp;
 
 impl<E: StorageEnv> ZenonEngine<E> {
     pub fn flush_wal_group_commit(&mut self) -> Result<()> {
-        self.tx_mgr.wal_mut().flush_group_commit(true)?;
-        self.wal_sync_barriers += 1;
+        self.flush_wal_group_commit_with_sync(true)
+    }
+
+    pub fn flush_wal_group_commit_with_sync(&mut self, sync: bool) -> Result<()> {
+        self.tx_mgr.wal_mut().flush_group_commit(sync)?;
+        if sync {
+            self.wal_sync_barriers += 1;
+        }
         Ok(())
     }
 
@@ -611,7 +614,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                 let prev = self
                     .bigserial_counters
                     .get(&(table_id, col_idx))
-                    .map_or(0, |c| c.load(Ordering::Relaxed));
+                    .map_or(0, |c| c.next_val);
                 (col_idx, prev)
             })
             .collect();
@@ -803,8 +806,8 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
 
     fn restore_bigserial_counters(&mut self, table_id: TableId, saved: &[(u16, i64)]) {
         for &(col_idx, prev) in saved {
-            if let Some(counter) = self.bigserial_counters.get(&(table_id, col_idx)) {
-                counter.store(prev, Ordering::Relaxed);
+            if let Some(counter) = self.bigserial_counters.get_mut(&(table_id, col_idx)) {
+                counter.next_val = prev;
             }
         }
     }
@@ -1026,11 +1029,11 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
     }
 
     fn next_bigserial(&mut self, table_id: TableId, col_idx: u16) -> Result<i64> {
-        let counter = self
+        let lease = self
             .bigserial_counters
             .entry((table_id, col_idx))
-            .or_insert_with(|| Arc::new(AtomicI64::new(0)));
-        Ok(counter.fetch_add(1, Ordering::Relaxed) + 1)
+            .or_insert_with(|| super::SequenceLease::from_high_water(0));
+        lease.next_checked()
     }
 
     fn insert_row(&mut self, table_id: TableId, row: Vec<Value>) -> Result<InsertOutcome> {
