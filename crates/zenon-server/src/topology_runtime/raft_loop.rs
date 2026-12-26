@@ -18,7 +18,9 @@ use zenon_wal::{CoreWal, WalConfig};
 use crate::config::ServerConfig;
 
 use super::meta_apply::IDENTITY_OP_FWD_TAG;
-use super::{DATA_TABLET_ID, LocalRaftView, PeerSpec, ReplicatedSqlOp};
+use zenon_engine::{ReplicatedEntry, encode_replicated_entry};
+
+use super::{DATA_TABLET_ID, LocalRaftView, PeerSpec};
 
 pub(super) enum PeerTransport {
     AllowAll(LinuxPeerMesh<AllowAllAuth>),
@@ -298,13 +300,12 @@ impl<E: StorageEnv> ClusterRuntime<E> {
         Some((leader, addr))
     }
 
-    pub(crate) fn propose_sql(
+    pub(crate) fn propose_replicated(
         &mut self,
-        op: &ReplicatedSqlOp,
+        entry: &ReplicatedEntry,
         now_ns: u64,
     ) -> Result<(RaftTerm, Lsn)> {
-        let payload = serde_json::to_vec(op)
-            .map_err(|e| ZenonError::InvalidArg(format!("replicated sql encode: {e}")))?;
+        let payload = encode_replicated_entry(entry);
         let (term, lsn) = self.raft.propose(DATA_TABLET_ID, payload, now_ns)?;
         self.persist_and_flush();
         self.sync_view();

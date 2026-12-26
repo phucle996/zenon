@@ -10,6 +10,7 @@ mod pax_lifecycle;
 mod pax_scan;
 mod prepare;
 mod read_snapshot;
+mod replication;
 mod snapshot_backup;
 
 use std::cell::Cell;
@@ -38,6 +39,10 @@ pub use local_read::{LocalReadCtx, try_execute_local};
 pub use lock_ops::ProducerLockAcquire;
 pub use prepare::prepare_statement_on_snapshot;
 pub use read_snapshot::{ReadSnapshot, TableSnapshot};
+pub use replication::{
+    ExportedTxBatch, ReplicatedBoxOp, ReplicatedEntry, ReplicatedRowOp, decode_replicated_entry,
+    encode_replicated_entry,
+};
 
 use catalog::{Catalog, NS_CATALOG_FILE_NAME, PersistedNamespaceCatalog, lookup_catalog_table_id};
 use pax_scan::format_rollup_result;
@@ -174,7 +179,8 @@ pub enum SqlClusterKind {
     TxBegin,
     TxCommit,
     TxRollback,
-    Mutating,
+    Ddl,
+    Dml,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,8 +227,6 @@ pub struct ZenonEngine<E: StorageEnv> {
     data_dir: PathBuf,
     catalog: Catalog,
     bigserial_counters: HashMap<(TableId, u16), Arc<AtomicI64>>,
-    tx_bigserials: HashMap<TxId, Vec<(u32, u16, i64)>>,
-    replay_bigserials: Option<std::collections::VecDeque<(u32, u16, i64)>>,
     plan_cache: PlanCache,
     active_tx: Option<TxId>,
     active_producer: Option<(NamespaceId, ProducerId)>,
@@ -310,26 +314,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.tx_dirty_keys.remove(&tx_id);
         self.tx_row_changes.remove(&tx_id);
         self.tx_use_partitioned_wal.remove(&tx_id);
-        self.tx_bigserials.remove(&tx_id);
         self.abort_tx_box_ops(tx_id);
         self.release_tx_locks(tx_id, &[]);
         let _ = self.tx_mgr.abort_tx(tx_id);
-    }
-
-    pub fn take_tx_bigserials(&mut self, tx_id: TxId) -> Vec<(u32, u16, i64)> {
-        self.tx_bigserials.remove(&tx_id).unwrap_or_default()
-    }
-
-    pub fn set_replay_bigserials(&mut self, items: Vec<(u32, u16, i64)>) {
-        if items.is_empty() {
-            self.replay_bigserials = None;
-        } else {
-            self.replay_bigserials = Some(items.into_iter().collect());
-        }
-    }
-
-    pub fn clear_replay_bigserials(&mut self) {
-        self.replay_bigserials = None;
     }
 
     pub fn is_tx_pending(&self, tx_id: TxId) -> bool {

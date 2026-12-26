@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use arc_swap::ArcSwap;
-use hashbrown::HashMap;
+use hashbrown::HashSet;
 use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
 use zenon_core::{
     CoreClock, CoreId, FrontlineLaneHandle, LogisticsTask, Lsn, Result, SelectedBlockIoPath,
-    SpscRing, StorageEnv, TableId, TxId, ZenonError, bootstrap_probe, pin_thread_to_core,
+    SpscRing, StorageEnv, TableId, ZenonError, bootstrap_probe, pin_thread_to_core,
 };
 use zenon_identity::IdentityEngine;
 use zenon_pool::ZenonPoolManager;
@@ -25,13 +25,13 @@ use crate::runtime::server::{
 };
 use crate::runtime::stream_hub::StreamHub;
 use crate::topology_runtime::{
-    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn, ReplicatedStmt,
+    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn,
 };
 use zenon_engine::{EngineOpenOptions, ReadSnapshot, WorkerReadMetrics, ZenonEngine};
 
 use super::apply::{
-    CmdCtx, StandaloneBatchBufs, apply_committed_cluster_entries, apply_standalone_batch,
-    handle_engine_cmd,
+    ClusterApplyCtx, CmdCtx, StandaloneBatchBufs, apply_committed_cluster_entries,
+    apply_standalone_batch, handle_engine_cmd,
 };
 use super::boxes::BoxWatchHub;
 use super::cluster::{
@@ -194,9 +194,9 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let mut wal_lsn_seq = engine.wal_checkpoint_lsn().0.max(saved_cdc_lsn);
     let mut notify_workers = vec![false; worker_count];
     let mut pending_proposals: VecDeque<PendingProposal> = VecDeque::new();
+    let mut in_flight_raft_keys: HashSet<(TableId, Vec<u8>)> = HashSet::new();
     let mut pending_meta_proposals: Vec<PendingMetaProposal> = Vec::new();
     let mut pending_reads: Vec<PendingRead> = Vec::new();
-    let mut tx_buffered_stmts: HashMap<TxId, Vec<ReplicatedStmt>> = HashMap::new();
     let mut lock_waiters = LockWaiterTable::default();
     let mut box_hub = BoxWatchHub::default();
     let mut shadow_stats = ShadowCounters {
@@ -324,7 +324,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 let mut state = ClusterBatchState {
                     forward_tx: forward_tx.as_ref(),
                     max_staleness_ns,
-                    tx_buffered_stmts: &mut tx_buffered_stmts,
+                    in_flight_raft_keys: &mut in_flight_raft_keys,
                     pending_proposals: &mut pending_proposals,
                     pending_meta_proposals: &mut pending_meta_proposals,
                     pending_reads: &mut pending_reads,
@@ -340,15 +340,16 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             let committed = cl.drain_committed_data();
             if !committed.is_empty() {
                 did_work = true;
-                let (wal_dirty, full_snapshot_rebuild) = apply_committed_cluster_entries(
-                    committed,
-                    &mut engine,
-                    &local_raft_view,
-                    &mut pending_proposals,
-                    &mut pending_replies,
-                    &mut batch_dirty_keys,
-                    &mut batch_wal_changes,
-                );
+                let mut apply_ctx = ClusterApplyCtx {
+                    local_raft_view: &local_raft_view,
+                    pending_proposals: &mut pending_proposals,
+                    in_flight_raft_keys: &mut in_flight_raft_keys,
+                    pending_replies: &mut pending_replies,
+                    batch_dirty_keys: &mut batch_dirty_keys,
+                    wal_changes: &mut batch_wal_changes,
+                };
+                let (wal_dirty, full_snapshot_rebuild) =
+                    apply_committed_cluster_entries(committed, &mut engine, &mut apply_ctx);
                 let mut snap = SnapshotSlot {
                     current: &mut current_snap,
                     published: &read_snapshot,
@@ -395,6 +396,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 fail_lost_leadership_proposals(
                     &mut engine,
                     &mut pending_proposals,
+                    &mut in_flight_raft_keys,
                     &out_rings,
                     &out_efds,
                     &mut notify_workers,

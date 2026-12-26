@@ -529,11 +529,38 @@ fn quorum_bigserial_consistent_after_rollback_and_failover() {
             .is_ok()
     );
     c.commit_tx(tx2).unwrap();
+
+    // Roll back rev=4, then verify AUTOCOMMIT INSERT gets rev=5 on leader AND all followers.
+    let tx_rb2 = c.begin_tx().unwrap();
+    let r_rb2 = c.query_tx(
+        tx_rb2,
+        "INSERT INTO k8s_events (k) VALUES ('aborted2') RETURNING rev",
+    );
+    assert_eq!(r_rb2.rows[0][0], WireValue::Int64(4));
+    c.rollback_tx(tx_rb2).unwrap();
+
+    let r_auto = c.query("INSERT INTO k8s_events (k) VALUES ('auto_b') RETURNING rev");
+    assert_eq!(r_auto.rows[0][0], WireValue::Int64(5));
+
+    // Non-deterministic auto-IDs (SNOWFLAKE, UUID7, ULID) MUST match bit-for-bit on all nodes.
+    assert!(
+        c.query(
+            "CREATE TABLE auto_ids (id BIGSERIAL PRIMARY KEY, sf SNOWFLAKE, u7 UUID7, ul ULID, tag TEXT NOT NULL)"
+        )
+        .is_ok()
+    );
+    assert!(
+        c.query("INSERT INTO auto_ids (tag) VALUES ('row1'), ('row2')")
+            .is_ok()
+    );
+    let leader_auto = c.query("SELECT id, sf, u7, ul, tag FROM auto_ids ORDER BY id ASC");
+    assert_eq!(leader_auto.rows.len(), 2);
     c.close();
 
     let expected_events = vec![
         vec![Some("1".into()), Some("a".into())],
         vec![Some("3".into()), Some("b".into())],
+        vec![Some("5".into()), Some("auto_b".into())],
     ];
     for &addr in &client_addrs {
         wait_for_rows(
@@ -542,9 +569,18 @@ fn quorum_bigserial_consistent_after_rollback_and_failover() {
             &expected_events,
             Duration::from_secs(3),
         );
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                let mut fc = Znw1Client::connect_trust(addr);
+                let f_auto = fc.query("SELECT id, sf, u7, ul, tag FROM auto_ids ORDER BY id ASC");
+                fc.close();
+                f_auto.is_ok() && f_auto.rows == leader_auto.rows
+            }),
+            "auto-IDs (SNOWFLAKE/UUID7/ULID) must match bit-for-bit on replica {addr}"
+        );
     }
 
-    // Stop leader; surviving new leader MUST allocate rev >= 4 (never regress to 2 or 3!).
+    // Stop leader; surviving new leader MUST allocate rev >= 6 (never regress!).
     servers[leader_idx].take().unwrap().shutdown();
     let mut new_leader_idx = 0usize;
     assert!(wait_until(Duration::from_secs(5), || {
@@ -565,8 +601,8 @@ fn quorum_bigserial_consistent_after_rollback_and_failover() {
         panic!("expected Int64 rev, got {:?}", r3.rows[0][0]);
     };
     assert!(
-        rev3 >= 4,
-        "expected monotonic BIGSERIAL rev >= 4 after rollback & failover, got {rev3}"
+        rev3 >= 6,
+        "expected monotonic BIGSERIAL rev >= 6 after rollback & failover, got {rev3}"
     );
     nc.commit_tx(tx3).unwrap();
     nc.close();

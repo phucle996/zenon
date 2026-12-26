@@ -272,14 +272,16 @@ struct ShadowCounters {
 }
 
 enum PendingProposalKind {
-    Autocommit,
+    Ddl,
     CommitTx(TxId),
+    AutocommitStaged { tx_id: TxId, result: ExecResult },
 }
 
 struct PendingProposal {
     lsn: Lsn,
     term: RaftTerm,
     kind: PendingProposalKind,
+    conflict_keys: Vec<(TableId, Vec<u8>)>,
     worker_id: usize,
     handle: ConnHandle,
     meta: ReplyMeta,

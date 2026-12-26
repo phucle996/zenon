@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use hashbrown::HashSet;
 use zenon_core::{CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError};
 use zenon_topology::{EntryPayload, LogEntry};
 use zenon_wal::{TX_FLAG_DURABLE, WalChangeRecord};
@@ -10,8 +11,8 @@ use crate::runtime::server::{AdminStats, PoolStatsSnapshot};
 use crate::runtime::stream_hub::StreamHub;
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::exec_rbac_ddl_standalone;
-use crate::topology_runtime::{ClusterRuntime, LocalRaftView, ReplicatedSqlOp};
-use zenon_engine::{PendingRowChange, ZenonEngine};
+use crate::topology_runtime::{ClusterRuntime, LocalRaftView};
+use zenon_engine::{PendingRowChange, ReplicatedEntry, ZenonEngine, decode_replicated_entry};
 
 use super::boxes::{BoxClientTarget, BoxWatchHub};
 use super::locks::{LockWaiterTable, ParkedSqlWaiter, StreamLockTarget};
@@ -647,15 +648,27 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
     (wal_dirty, full_snapshot_rebuild)
 }
 
+pub(super) struct ClusterApplyCtx<'a> {
+    pub(super) local_raft_view: &'a LocalRaftView,
+    pub(super) pending_proposals: &'a mut VecDeque<PendingProposal>,
+    pub(super) in_flight_raft_keys: &'a mut HashSet<(TableId, Vec<u8>)>,
+    pub(super) pending_replies: &'a mut Vec<PendingReply>,
+    pub(super) batch_dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
+    pub(super) wal_changes: &'a mut Vec<WalChangeRecord>,
+}
+
 pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
     committed: Vec<LogEntry>,
     engine: &mut ZenonEngine<E>,
-    local_raft_view: &LocalRaftView,
-    pending_proposals: &mut VecDeque<PendingProposal>,
-    pending_replies: &mut Vec<PendingReply>,
-    batch_dirty_keys: &mut Vec<(TableId, Vec<u8>)>,
-    wal_changes: &mut Vec<WalChangeRecord>,
+    ctx: &mut ClusterApplyCtx<'_>,
 ) -> (bool, bool) {
+    let local_raft_view = ctx.local_raft_view;
+    let pending_proposals = &mut *ctx.pending_proposals;
+    let in_flight_raft_keys = &mut *ctx.in_flight_raft_keys;
+    let pending_replies = &mut *ctx.pending_replies;
+    let batch_dirty_keys = &mut *ctx.batch_dirty_keys;
+    let wal_changes = &mut *ctx.wal_changes;
+
     pending_replies.clear();
     batch_dirty_keys.clear();
     wal_changes.clear();
@@ -666,8 +679,15 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
         while let Some(front) = pending_proposals.front() {
             if front.lsn < entry.index || (front.lsn == entry.index && front.term != entry.term) {
                 let stale = pending_proposals.pop_front().unwrap();
-                if let PendingProposalKind::CommitTx(tid) = stale.kind {
-                    engine.abort_tx(tid);
+                for k in &stale.conflict_keys {
+                    in_flight_raft_keys.remove(k);
+                }
+                match stale.kind {
+                    PendingProposalKind::CommitTx(tid)
+                    | PendingProposalKind::AutocommitStaged { tx_id: tid, .. } => {
+                        engine.abort_tx(tid);
+                    }
+                    PendingProposalKind::Ddl => {}
                 }
                 pending_replies.push(PendingReply {
                     worker_id: stale.worker_id,
@@ -691,18 +711,24 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
             .front()
             .is_some_and(|p| p.lsn == entry.index && p.term == entry.term)
         {
-            pending_proposals.pop_front()
+            let prop = pending_proposals.pop_front();
+            if let Some(ref p) = prop {
+                for k in &p.conflict_keys {
+                    in_flight_raft_keys.remove(k);
+                }
+            }
+            prop
         } else {
             None
         };
 
         if let EntryPayload::Data(bytes) = entry.payload
-            && let Ok(op) = serde_json::from_slice::<ReplicatedSqlOp>(&bytes)
+            && let Ok(repl) = decode_replicated_entry(&bytes)
         {
             engine
                 .tx_manager()
                 .hlc()
-                .observe_remote(op.commit_ts, CoreClock::wall_ms());
+                .observe_remote(repl.commit_ts(), CoreClock::wall_ms());
 
             match matched_prop {
                 Some(PendingProposal {
@@ -711,71 +737,112 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                     handle,
                     meta,
                     ..
-                }) => {
-                    let mut local_tx = Some(tid);
-                    match engine.execute_sql_statement_deferred(
-                        NamespaceId::DEFAULT,
-                        &mut local_tx,
-                        "COMMIT",
-                        &[],
-                    ) {
-                        Ok(outcome) => {
-                            let durability = if outcome.wal_dirty {
-                                0
-                            } else {
-                                TX_FLAG_DURABLE
-                            };
-                            wal_dirty |= outcome.wal_dirty;
-                            full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                            if !outcome.committed_changes.is_empty() {
-                                push_committed_changes(
-                                    outcome.committed_changes,
-                                    b"cluster",
-                                    wal_changes,
-                                );
-                            }
-                            batch_dirty_keys.extend(outcome.dirty_keys);
-                            pending_replies.push(PendingReply {
-                                worker_id,
-                                durability,
-                                reply: WriteReply {
-                                    handle,
-                                    meta,
-                                    conn_tx: local_tx,
-                                    tx_still_pending: false,
-                                    result: Ok(outcome.result),
-                                },
-                            });
+                }) => match engine.commit_staged_tx_deferred(tid) {
+                    Ok(outcome) => {
+                        let durability = if outcome.wal_dirty {
+                            0
+                        } else {
+                            TX_FLAG_DURABLE
+                        };
+                        wal_dirty |= outcome.wal_dirty;
+                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                        if !outcome.committed_changes.is_empty() {
+                            push_committed_changes(
+                                outcome.committed_changes,
+                                b"cluster",
+                                wal_changes,
+                            );
                         }
-                        Err(e) => {
-                            pending_replies.push(PendingReply {
-                                worker_id,
-                                durability: TX_FLAG_DURABLE,
-                                reply: WriteReply {
-                                    handle,
-                                    meta,
-                                    conn_tx: None,
-                                    tx_still_pending: false,
-                                    result: Err(e),
-                                },
-                            });
-                        }
+                        batch_dirty_keys.extend(outcome.dirty_keys);
+                        pending_replies.push(PendingReply {
+                            worker_id,
+                            durability,
+                            reply: WriteReply {
+                                handle,
+                                meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: Ok(outcome.result),
+                            },
+                        });
                     }
-                }
+                    Err(e) => {
+                        pending_replies.push(PendingReply {
+                            worker_id,
+                            durability: TX_FLAG_DURABLE,
+                            reply: WriteReply {
+                                handle,
+                                meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: Err(e),
+                            },
+                        });
+                    }
+                },
                 Some(PendingProposal {
-                    kind: PendingProposalKind::Autocommit,
+                    kind: PendingProposalKind::AutocommitStaged { tx_id, result },
+                    worker_id,
+                    handle,
+                    meta,
+                    ..
+                }) => match engine.commit_staged_tx_deferred(tx_id) {
+                    Ok(outcome) => {
+                        let durability = if outcome.wal_dirty {
+                            0
+                        } else {
+                            TX_FLAG_DURABLE
+                        };
+                        wal_dirty |= outcome.wal_dirty;
+                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+                        if !outcome.committed_changes.is_empty() {
+                            push_committed_changes(
+                                outcome.committed_changes,
+                                b"cluster",
+                                wal_changes,
+                            );
+                        }
+                        batch_dirty_keys.extend(outcome.dirty_keys);
+                        pending_replies.push(PendingReply {
+                            worker_id,
+                            durability,
+                            reply: WriteReply {
+                                handle,
+                                meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: Ok(result),
+                            },
+                        });
+                    }
+                    Err(e) => {
+                        pending_replies.push(PendingReply {
+                            worker_id,
+                            durability: TX_FLAG_DURABLE,
+                            reply: WriteReply {
+                                handle,
+                                meta,
+                                conn_tx: None,
+                                tx_still_pending: false,
+                                result: Err(e),
+                            },
+                        });
+                    }
+                },
+                Some(PendingProposal {
+                    kind: PendingProposalKind::Ddl,
                     worker_id,
                     handle,
                     meta,
                     ..
                 }) => {
-                    if let Some(stmt) = op.stmts.first() {
+                    if let ReplicatedEntry::Ddl { ns_id, sql, .. } = repl {
                         let mut local_tx = None;
                         match engine.execute_sql_statement_deferred(
-                            NamespaceId(op.ns_id),
+                            NamespaceId(ns_id),
                             &mut local_tx,
-                            &stmt.sql,
-                            &stmt.params,
+                            &sql,
+                            &[],
                         ) {
                             Ok(outcome) => {
                                 let durability = if outcome.wal_dirty {
@@ -821,57 +888,16 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                         }
                     }
                 }
-                None => {
-                    if op.ns_id == 0
-                        && op.stmts.len() == 1
-                        && let Ok(parsed) = zenon_planner::parse_sql(&op.stmts[0].sql)
-                    {
-                        match parsed {
-                            zenon_planner::Statement::CreateNamespace(s) => {
-                                let default_q = zenon_storage::NamespaceQuota::default();
-                                let quota = zenon_storage::NamespaceQuota {
-                                    max_ram_bytes: s
-                                        .max_ram_mb
-                                        .map_or(default_q.max_ram_bytes, |mb| {
-                                            mb.saturating_mul(1024 * 1024)
-                                        }),
-                                    max_disk_bytes: s
-                                        .max_disk_mb
-                                        .map_or(default_q.max_disk_bytes, |mb| {
-                                            mb.saturating_mul(1024 * 1024)
-                                        }),
-                                    max_conns: s.max_conns.unwrap_or(default_q.max_conns),
-                                    _pad: 0,
-                                    max_wal_bytes_per_sec: default_q.max_wal_bytes_per_sec,
-                                };
-                                if engine.namespace_id_by_name(&s.name).is_none()
-                                    && engine.create_namespace(&s.name, s.ns_id, quota).is_ok()
-                                {
-                                    full_snapshot_rebuild = true;
-                                }
-                            }
-                            zenon_planner::Statement::DropNamespace { name, if_exists }
-                                if engine
-                                    .drop_namespace(&name, if_exists)
-                                    .ok()
-                                    .flatten()
-                                    .is_some() =>
-                            {
-                                full_snapshot_rebuild = true;
-                            }
-                            _ => {}
-                        }
-                    } else if op.stmts.len() == 1 {
-                        engine.set_replay_bigserials(op.bigserials);
-                        let mut local_tx = None;
-                        let exec_res = engine.execute_sql_statement_deferred(
-                            NamespaceId(op.ns_id),
-                            &mut local_tx,
-                            &op.stmts[0].sql,
-                            &op.stmts[0].params,
-                        );
-                        engine.clear_replay_bigserials();
-                        if let Ok(outcome) = exec_res {
+                None => match repl {
+                    ReplicatedEntry::RowBatch {
+                        ns_id,
+                        row_ops,
+                        box_ops,
+                        ..
+                    } => {
+                        if let Ok(outcome) =
+                            engine.apply_replicated_batch(NamespaceId(ns_id), &row_ops, &box_ops)
+                        {
                             wal_dirty |= outcome.wal_dirty;
                             full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
                             if !outcome.committed_changes.is_empty() {
@@ -883,36 +909,52 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                             }
                             batch_dirty_keys.extend(outcome.dirty_keys);
                         }
-                    } else if op.stmts.len() > 1 {
-                        engine.set_replay_bigserials(op.bigserials);
-                        let mut local_tx = None;
-                        let _ = engine.execute_sql_statement_deferred(
-                            NamespaceId(op.ns_id),
-                            &mut local_tx,
-                            "BEGIN",
-                            &[],
-                        );
-                        let mut ok = true;
-                        for stmt in &op.stmts {
-                            if engine
-                                .execute_sql_statement_deferred(
-                                    NamespaceId(op.ns_id),
-                                    &mut local_tx,
-                                    &stmt.sql,
-                                    &stmt.params,
-                                )
-                                .is_err()
-                            {
-                                ok = false;
-                                break;
+                    }
+                    ReplicatedEntry::Ddl { ns_id, sql, .. } => {
+                        if ns_id == 0
+                            && let Ok(parsed) = zenon_planner::parse_sql(&sql)
+                        {
+                            match parsed {
+                                zenon_planner::Statement::CreateNamespace(s) => {
+                                    let default_q = zenon_storage::NamespaceQuota::default();
+                                    let quota = zenon_storage::NamespaceQuota {
+                                        max_ram_bytes: s
+                                            .max_ram_mb
+                                            .map_or(default_q.max_ram_bytes, |mb| {
+                                                mb.saturating_mul(1024 * 1024)
+                                            }),
+                                        max_disk_bytes: s
+                                            .max_disk_mb
+                                            .map_or(default_q.max_disk_bytes, |mb| {
+                                                mb.saturating_mul(1024 * 1024)
+                                            }),
+                                        max_conns: s.max_conns.unwrap_or(default_q.max_conns),
+                                        _pad: 0,
+                                        max_wal_bytes_per_sec: default_q.max_wal_bytes_per_sec,
+                                    };
+                                    if engine.namespace_id_by_name(&s.name).is_none()
+                                        && engine.create_namespace(&s.name, s.ns_id, quota).is_ok()
+                                    {
+                                        full_snapshot_rebuild = true;
+                                    }
+                                }
+                                zenon_planner::Statement::DropNamespace { name, if_exists }
+                                    if engine
+                                        .drop_namespace(&name, if_exists)
+                                        .ok()
+                                        .flatten()
+                                        .is_some() =>
+                                {
+                                    full_snapshot_rebuild = true;
+                                }
+                                _ => {}
                             }
-                        }
-                        engine.clear_replay_bigserials();
-                        if ok {
+                        } else {
+                            let mut local_tx = None;
                             if let Ok(outcome) = engine.execute_sql_statement_deferred(
-                                NamespaceId(op.ns_id),
+                                NamespaceId(ns_id),
                                 &mut local_tx,
-                                "COMMIT",
+                                &sql,
                                 &[],
                             ) {
                                 wal_dirty |= outcome.wal_dirty;
@@ -926,11 +968,9 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                                 }
                                 batch_dirty_keys.extend(outcome.dirty_keys);
                             }
-                        } else if let Some(tid) = local_tx {
-                            engine.abort_tx(tid);
                         }
                     }
-                }
+                },
             }
         }
 

@@ -5,8 +5,7 @@ mod raft_loop;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
-use zenon_core::{CoreClock, Lsn, RaftTerm, TabletId, TxId, Value};
+use zenon_core::{CoreClock, Lsn, RaftTerm, TabletId};
 use zenon_topology::{
     FailureDomain, NodeId, RaftRole, ReplicaRole, TabletRaftGroup, TopologyMode, TopologyWatch,
 };
@@ -338,26 +337,6 @@ pub(crate) fn format_topology_json(watch: &TopologyWatch, view: &LocalRaftView) 
         );
     }
     serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ReplicatedStmt {
-    pub(crate) sql: String,
-    pub(crate) params: Vec<Value>,
-}
-
-const fn default_replicated_ns_id() -> u32 {
-    1
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ReplicatedSqlOp {
-    pub(crate) commit_ts: TxId,
-    #[serde(default = "default_replicated_ns_id")]
-    pub(crate) ns_id: u32,
-    pub(crate) stmts: Vec<ReplicatedStmt>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) bigserials: Vec<(u32, u16, i64)>,
 }
 
 #[cfg(test)]

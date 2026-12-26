@@ -64,6 +64,21 @@ pub(super) struct TxWriteSet {
     pub(super) ops: BTreeMap<(TableId, Vec<u8>), WriteOp>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplicatedRowOp {
+    Put {
+        table_id: TableId,
+        part_bytes: Vec<u8>,
+        pk_bytes: Vec<u8>,
+        tuple_bytes: Vec<u8>,
+    },
+    Delete {
+        table_id: TableId,
+        part_bytes: Vec<u8>,
+        pk_bytes: Vec<u8>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct IntentMessage {
     pub(super) table_id: TableId,

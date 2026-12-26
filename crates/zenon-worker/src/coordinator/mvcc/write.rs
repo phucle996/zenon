@@ -130,6 +130,101 @@ impl<E: StorageEnv> TxManager<E> {
         Ok(())
     }
 
+    pub fn validate_tx_commit(&self, tx_id: TxId) -> Result<()> {
+        self.ensure_tx_pending(tx_id)?;
+        let Some(ws) = self.write_sets.get(&tx_id) else {
+            return Ok(());
+        };
+        if ws.ops.is_empty() {
+            return Ok(());
+        }
+        self.validate_and_plan_commit(tx_id, ws).map(|_| ())
+    }
+
+    pub fn export_tx_write_set(
+        &self,
+        tx_id: TxId,
+    ) -> (Vec<super::super::ReplicatedRowOp>, Vec<(TableId, Vec<u8>)>) {
+        let Some(ws) = self.write_sets.get(&tx_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut ops = Vec::with_capacity(ws.ops.len());
+        let mut conflict_keys = Vec::with_capacity(ws.ops.len());
+        for ((table_id, pk_bytes), op) in &ws.ops {
+            conflict_keys.push((*table_id, pk_bytes.clone()));
+            match op {
+                WriteOp::Put {
+                    part_bytes,
+                    row,
+                    tuple_bytes,
+                } => {
+                    if let Some(store) = self.tables.get(table_id) {
+                        for idx_def in &store.schema.indexes {
+                            if idx_def.unique {
+                                let (idx_prefix, has_null) = extract_key_bytes(&idx_def.cols, row);
+                                if !has_null {
+                                    conflict_keys
+                                        .push((TableId(u32::MAX - idx_def.id.0), idx_prefix));
+                                }
+                            }
+                        }
+                    }
+                    ops.push(super::super::ReplicatedRowOp::Put {
+                        table_id: *table_id,
+                        part_bytes: part_bytes.clone(),
+                        pk_bytes: pk_bytes.clone(),
+                        tuple_bytes: tuple_bytes.clone(),
+                    });
+                }
+                WriteOp::Delete { part_bytes } => {
+                    ops.push(super::super::ReplicatedRowOp::Delete {
+                        table_id: *table_id,
+                        part_bytes: part_bytes.clone(),
+                        pk_bytes: pk_bytes.clone(),
+                    });
+                }
+            }
+        }
+        (ops, conflict_keys)
+    }
+
+    pub fn tx_put_replicated(
+        &mut self,
+        tx_id: TxId,
+        table_id: TableId,
+        part_bytes: Vec<u8>,
+        pk_bytes: Vec<u8>,
+        row: Vec<Value>,
+        tuple_bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.ensure_tx_pending(tx_id)?;
+        self.write_sets.entry(tx_id).or_default().ops.insert(
+            (table_id, pk_bytes),
+            WriteOp::Put {
+                part_bytes,
+                row,
+                tuple_bytes,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn tx_delete_replicated(
+        &mut self,
+        tx_id: TxId,
+        table_id: TableId,
+        part_bytes: Vec<u8>,
+        pk_bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.ensure_tx_pending(tx_id)?;
+        self.write_sets
+            .entry(tx_id)
+            .or_default()
+            .ops
+            .insert((table_id, pk_bytes), WriteOp::Delete { part_bytes });
+        Ok(())
+    }
+
     pub fn tx_delete(
         &mut self,
         tx_id: TxId,

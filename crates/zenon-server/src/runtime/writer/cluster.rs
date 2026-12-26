@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 
-use hashbrown::HashMap;
-use zenon_core::{CoreClock, NamespaceId, SpscRing, StorageEnv, TxId, ZenonError};
+use hashbrown::HashSet;
+use zenon_core::{CoreClock, NamespaceId, SpscRing, StorageEnv, TableId, ZenonError};
 use zenon_identity::{IdentityEngine, IdentityOp, PermMask, decode_identity_op};
 use zenon_planner::AlterNamespaceAction;
 use zenon_pool::ZenonPoolManager;
@@ -11,13 +11,11 @@ use crate::runtime::server::EventFd;
 use crate::runtime::stream_hub::StreamHub;
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::{identity_op_affected_tenant, prepare_rbac_ddl_op, rbac_ok_result};
-use crate::topology_runtime::{
-    ClusterRuntime, ForwardReq, NativeForwardConn, ReplicatedSqlOp, ReplicatedStmt,
-};
-use zenon_engine::{SqlClusterKind, ZenonEngine};
+use crate::topology_runtime::{ClusterRuntime, ForwardReq, NativeForwardConn};
+use zenon_engine::{ExportedTxBatch, ReplicatedEntry, SqlClusterKind, ZenonEngine};
 
 use super::boxes::{BoxClientTarget, BoxWatchHub};
-use super::locks::{LockWaiterTable, StreamLockTarget};
+use super::locks::{LockWaiterTable, ParkedSqlWaiter, StreamLockTarget};
 use super::{
     PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, SnapshotSlot,
     WorkerReplyBus, WriteReply, WriteReq, WriterServices, flush_worker_signals,
@@ -138,7 +136,7 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
 pub(super) struct ClusterBatchState<'a> {
     pub(super) forward_tx: Option<&'a mpsc::Sender<ForwardReq>>,
     pub(super) max_staleness_ns: u64,
-    pub(super) tx_buffered_stmts: &'a mut HashMap<TxId, Vec<ReplicatedStmt>>,
+    pub(super) in_flight_raft_keys: &'a mut HashSet<(TableId, Vec<u8>)>,
     pub(super) pending_proposals: &'a mut VecDeque<PendingProposal>,
     pub(super) pending_meta_proposals: &'a mut Vec<PendingMetaProposal>,
     pub(super) pending_reads: &'a mut Vec<PendingRead>,
@@ -163,7 +161,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
     let backup_profiles_redacted = svc.backup_profiles_redacted;
     let forward_tx = state.forward_tx;
     let max_staleness_ns = state.max_staleness_ns;
-    let tx_buffered_stmts = &mut *state.tx_buffered_stmts;
+    let in_flight_raft_keys = &mut *state.in_flight_raft_keys;
     let pending_proposals = &mut *state.pending_proposals;
     let pending_meta_proposals = &mut *state.pending_meta_proposals;
     let pending_reads = &mut *state.pending_reads;
@@ -179,7 +177,6 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
     for req in batch.drain(..) {
         match req {
             WriteReq::AbortTx { tx_id } => {
-                tx_buffered_stmts.remove(&tx_id);
                 engine.abort_tx(tx_id);
             }
             WriteReq::ProducerConnect { ns_id, producer } => {
@@ -429,19 +426,12 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                         read_snapshot.store(Arc::clone(current_snap));
                         if cl.is_data_leader() {
                             let commit_ts = engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
-                            let repl = ReplicatedSqlOp {
+                            let repl = ReplicatedEntry::Ddl {
                                 commit_ts,
                                 ns_id: 0,
-                                stmts: vec![ReplicatedStmt {
-                                    sql: format!(
-                                        "CREATE NAMESPACE {} ID {}",
-                                        s.name, ns_meta.ns_id
-                                    ),
-                                    params: Vec::new(),
-                                }],
-                                bigserials: Vec::new(),
+                                sql: format!("CREATE NAMESPACE {} ID {}", s.name, ns_meta.ns_id),
                             };
-                            let _ = cl.propose_sql(&repl, now_ns);
+                            let _ = cl.propose_replicated(&repl, now_ns);
                         }
                         let id_op = match owner {
                             Some(name) => Some(identity.prepare_transfer_namespace_owner(
@@ -633,39 +623,17 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                 handle,
                 ns_id,
                 mut conn_tx,
-                producer: _,
+                producer,
                 sql,
                 params,
                 meta,
             } => {
+                engine.set_active_producer(Some((ns_id, producer)));
                 let kind = engine.classify_sql(ns_id, &sql);
                 if let Some(active_tx) = conn_tx {
                     match kind {
                         SqlClusterKind::TxCommit => {
-                            let stmts = tx_buffered_stmts.remove(&active_tx).unwrap_or_default();
-                            if stmts.is_empty() {
-                                let res = engine
-                                    .execute_sql_statement_deferred(
-                                        ns_id,
-                                        &mut conn_tx,
-                                        &sql,
-                                        &params,
-                                    )
-                                    .map(|o| o.result);
-                                push_reply_to_worker(
-                                    worker_id,
-                                    WriteReply {
-                                        handle,
-                                        meta,
-                                        conn_tx,
-                                        tx_still_pending: false,
-                                        result: res,
-                                    },
-                                    out_rings,
-                                    out_efds,
-                                    notify_workers,
-                                );
-                            } else if !cl.is_data_leader() {
+                            if !cl.is_data_leader() {
                                 engine.abort_tx(active_tx);
                                 push_reply_to_worker(
                                     worker_id,
@@ -682,22 +650,89 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                                     out_efds,
                                     notify_workers,
                                 );
+                                continue;
+                            }
+                            let exported = match engine.export_tx_for_raft(active_tx) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    engine.abort_tx(active_tx);
+                                    push_reply_to_worker(
+                                        worker_id,
+                                        WriteReply {
+                                            handle,
+                                            meta,
+                                            conn_tx: None,
+                                            tx_still_pending: false,
+                                            result: Err(e),
+                                        },
+                                        out_rings,
+                                        out_efds,
+                                        notify_workers,
+                                    );
+                                    continue;
+                                }
+                            };
+                            let ExportedTxBatch {
+                                row_ops,
+                                box_ops,
+                                conflict_keys,
+                            } = exported;
+                            if row_ops.is_empty() && box_ops.is_empty() {
+                                let res = engine
+                                    .commit_staged_tx_deferred(active_tx)
+                                    .map(|o| o.result);
+                                push_reply_to_worker(
+                                    worker_id,
+                                    WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: None,
+                                        tx_still_pending: false,
+                                        result: res,
+                                    },
+                                    out_rings,
+                                    out_efds,
+                                    notify_workers,
+                                );
+                            } else if conflict_keys
+                                .iter()
+                                .any(|k| in_flight_raft_keys.contains(k))
+                            {
+                                engine.abort_tx(active_tx);
+                                push_reply_to_worker(
+                                    worker_id,
+                                    WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: None,
+                                        tx_still_pending: false,
+                                        result: Err(ZenonError::TxConflict(
+                                            "concurrent in-flight write conflict".into(),
+                                        )),
+                                    },
+                                    out_rings,
+                                    out_efds,
+                                    notify_workers,
+                                );
                             } else {
                                 let commit_ts =
                                     engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
-                                let bigserials = engine.take_tx_bigserials(active_tx);
-                                let op = ReplicatedSqlOp {
+                                let entry = ReplicatedEntry::RowBatch {
                                     commit_ts,
                                     ns_id: ns_id.0,
-                                    stmts,
-                                    bigserials,
+                                    row_ops,
+                                    box_ops,
                                 };
-                                match cl.propose_sql(&op, now_ns) {
+                                match cl.propose_replicated(&entry, now_ns) {
                                     Ok((term, lsn)) => {
+                                        for k in &conflict_keys {
+                                            in_flight_raft_keys.insert(k.clone());
+                                        }
                                         pending_proposals.push_back(PendingProposal {
                                             lsn,
                                             term,
                                             kind: PendingProposalKind::CommitTx(active_tx),
+                                            conflict_keys,
                                             worker_id,
                                             handle,
                                             meta,
@@ -723,7 +758,6 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             }
                         }
                         SqlClusterKind::TxRollback => {
-                            tx_buffered_stmts.remove(&active_tx);
                             let res = engine
                                 .execute_sql_statement_deferred(ns_id, &mut conn_tx, &sql, &params)
                                 .map(|o| o.result);
@@ -741,6 +775,24 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                                 notify_workers,
                             );
                         }
+                        SqlClusterKind::Ddl => {
+                            push_reply_to_worker(
+                                worker_id,
+                                WriteReply {
+                                    handle,
+                                    meta,
+                                    conn_tx,
+                                    tx_still_pending: true,
+                                    result: Err(ZenonError::InvalidSql(
+                                        "DDL statements cannot run inside an explicit transaction in cluster mode"
+                                            .into(),
+                                    )),
+                                },
+                                out_rings,
+                                out_efds,
+                                notify_workers,
+                            );
+                        }
                         _ => match engine.execute_sql_statement_deferred(
                             ns_id,
                             &mut conn_tx,
@@ -748,11 +800,22 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             &params,
                         ) {
                             Ok(outcome) => {
-                                if kind == SqlClusterKind::Mutating {
-                                    tx_buffered_stmts
-                                        .entry(active_tx)
-                                        .or_default()
-                                        .push(ReplicatedStmt { sql, params });
+                                if let Some(waiter_id) = outcome.blocked_waiter {
+                                    lock_waiters.sql_waiters.insert(
+                                        waiter_id,
+                                        ParkedSqlWaiter {
+                                            worker_id,
+                                            handle,
+                                            ns_id,
+                                            conn_tx,
+                                            producer,
+                                            sql,
+                                            params,
+                                            meta,
+                                            autocommit_tx: outcome.blocked_autocommit_tx,
+                                        },
+                                    );
+                                    continue;
                                 }
                                 push_reply_to_worker(
                                     worker_id,
@@ -944,9 +1007,6 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             let res = engine
                                 .execute_sql_statement_deferred(ns_id, &mut conn_tx, &sql, &params)
                                 .map(|o| o.result);
-                            if let Some(tid) = conn_tx {
-                                tx_buffered_stmts.entry(tid).or_default();
-                            }
                             push_reply_to_worker(
                                 worker_id,
                                 WriteReply {
@@ -962,7 +1022,7 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             );
                         }
                     }
-                    SqlClusterKind::Mutating => {
+                    SqlClusterKind::Ddl => {
                         if !cl.is_data_leader() {
                             if let Some(ftx) = forward_tx {
                                 let preferred_leader = cl.leader_client_addr();
@@ -998,18 +1058,18 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                             }
                         } else {
                             let commit_ts = engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
-                            let op = ReplicatedSqlOp {
+                            let entry = ReplicatedEntry::Ddl {
                                 commit_ts,
                                 ns_id: ns_id.0,
-                                stmts: vec![ReplicatedStmt { sql, params }],
-                                bigserials: Vec::new(),
+                                sql,
                             };
-                            match cl.propose_sql(&op, now_ns) {
+                            match cl.propose_replicated(&entry, now_ns) {
                                 Ok((term, lsn)) => {
                                     pending_proposals.push_back(PendingProposal {
                                         lsn,
                                         term,
-                                        kind: PendingProposalKind::Autocommit,
+                                        kind: PendingProposalKind::Ddl,
+                                        conflict_keys: Vec::new(),
                                         worker_id,
                                         handle,
                                         meta,
@@ -1029,6 +1089,193 @@ pub(super) fn submit_cluster_batch<E: StorageEnv + Send>(
                                         out_efds,
                                         notify_workers,
                                     );
+                                }
+                            }
+                        }
+                    }
+                    SqlClusterKind::Dml => {
+                        if !cl.is_data_leader() {
+                            if let Some(ftx) = forward_tx {
+                                let preferred_leader = cl.leader_client_addr();
+                                if ftx
+                                    .send(ForwardReq {
+                                        worker_id,
+                                        handle,
+                                        sql,
+                                        params,
+                                        meta,
+                                        preferred_leader,
+                                    })
+                                    .is_err()
+                                {
+                                    continue;
+                                }
+                            } else {
+                                push_reply_to_worker(
+                                    worker_id,
+                                    WriteReply {
+                                        handle,
+                                        meta,
+                                        conn_tx: None,
+                                        tx_still_pending: false,
+                                        result: Err(ZenonError::TxConflict(
+                                            "not raft leader".into(),
+                                        )),
+                                    },
+                                    out_rings,
+                                    out_efds,
+                                    notify_workers,
+                                );
+                            }
+                        } else {
+                            let tx_id = engine.tx_manager_mut().begin_tx();
+                            let mut staged_tx = Some(tx_id);
+                            let exec_res = engine.execute_sql_statement_deferred(
+                                ns_id,
+                                &mut staged_tx,
+                                &sql,
+                                &params,
+                            );
+                            match exec_res {
+                                Err(e) => {
+                                    engine.abort_tx(tx_id);
+                                    push_reply_to_worker(
+                                        worker_id,
+                                        WriteReply {
+                                            handle,
+                                            meta,
+                                            conn_tx: None,
+                                            tx_still_pending: false,
+                                            result: Err(e),
+                                        },
+                                        out_rings,
+                                        out_efds,
+                                        notify_workers,
+                                    );
+                                }
+                                Ok(outcome) => {
+                                    if let Some(waiter_id) = outcome.blocked_waiter {
+                                        lock_waiters.sql_waiters.insert(
+                                            waiter_id,
+                                            ParkedSqlWaiter {
+                                                worker_id,
+                                                handle,
+                                                ns_id,
+                                                conn_tx: None,
+                                                producer,
+                                                sql,
+                                                params,
+                                                meta,
+                                                autocommit_tx: Some(tx_id),
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    let exported = match engine.export_tx_for_raft(tx_id) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            engine.abort_tx(tx_id);
+                                            push_reply_to_worker(
+                                                worker_id,
+                                                WriteReply {
+                                                    handle,
+                                                    meta,
+                                                    conn_tx: None,
+                                                    tx_still_pending: false,
+                                                    result: Err(e),
+                                                },
+                                                out_rings,
+                                                out_efds,
+                                                notify_workers,
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    let ExportedTxBatch {
+                                        row_ops,
+                                        box_ops,
+                                        conflict_keys,
+                                    } = exported;
+                                    if row_ops.is_empty() && box_ops.is_empty() {
+                                        let _ = engine.commit_staged_tx_deferred(tx_id);
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: None,
+                                                tx_still_pending: false,
+                                                result: Ok(outcome.result),
+                                            },
+                                            out_rings,
+                                            out_efds,
+                                            notify_workers,
+                                        );
+                                    } else if conflict_keys
+                                        .iter()
+                                        .any(|k| in_flight_raft_keys.contains(k))
+                                    {
+                                        engine.abort_tx(tx_id);
+                                        push_reply_to_worker(
+                                            worker_id,
+                                            WriteReply {
+                                                handle,
+                                                meta,
+                                                conn_tx: None,
+                                                tx_still_pending: false,
+                                                result: Err(ZenonError::TxConflict(
+                                                    "concurrent in-flight write conflict".into(),
+                                                )),
+                                            },
+                                            out_rings,
+                                            out_efds,
+                                            notify_workers,
+                                        );
+                                    } else {
+                                        let commit_ts =
+                                            engine.tx_manager().hlc().next_ts(CoreClock::wall_ms());
+                                        let entry = ReplicatedEntry::RowBatch {
+                                            commit_ts,
+                                            ns_id: ns_id.0,
+                                            row_ops,
+                                            box_ops,
+                                        };
+                                        match cl.propose_replicated(&entry, now_ns) {
+                                            Ok((term, lsn)) => {
+                                                for k in &conflict_keys {
+                                                    in_flight_raft_keys.insert(k.clone());
+                                                }
+                                                pending_proposals.push_back(PendingProposal {
+                                                    lsn,
+                                                    term,
+                                                    kind: PendingProposalKind::AutocommitStaged {
+                                                        tx_id,
+                                                        result: outcome.result,
+                                                    },
+                                                    conflict_keys,
+                                                    worker_id,
+                                                    handle,
+                                                    meta,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                engine.abort_tx(tx_id);
+                                                push_reply_to_worker(
+                                                    worker_id,
+                                                    WriteReply {
+                                                        handle,
+                                                        meta,
+                                                        conn_tx: None,
+                                                        tx_still_pending: false,
+                                                        result: Err(e),
+                                                    },
+                                                    out_rings,
+                                                    out_efds,
+                                                    notify_workers,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1104,13 +1351,21 @@ pub(super) fn complete_pending_reads<E: StorageEnv + Send>(
 pub(super) fn fail_lost_leadership_proposals<E: StorageEnv>(
     engine: &mut ZenonEngine<E>,
     pending_proposals: &mut VecDeque<PendingProposal>,
+    in_flight_raft_keys: &mut HashSet<(TableId, Vec<u8>)>,
     out_rings: &[Arc<SpscRing<WriteReply>>],
     out_efds: &[Arc<EventFd>],
     notify_workers: &mut [bool],
 ) {
     while let Some(prop) = pending_proposals.pop_front() {
-        if let PendingProposalKind::CommitTx(tid) = prop.kind {
-            engine.abort_tx(tid);
+        for k in &prop.conflict_keys {
+            in_flight_raft_keys.remove(k);
+        }
+        match prop.kind {
+            PendingProposalKind::CommitTx(tid)
+            | PendingProposalKind::AutocommitStaged { tx_id: tid, .. } => {
+                engine.abort_tx(tid);
+            }
+            PendingProposalKind::Ddl => {}
         }
         push_reply_to_worker(
             prop.worker_id,

@@ -21,7 +21,7 @@ pub use chunk::{
     ChunkSlotRef, CreditTracker, DEFAULT_INITIAL_CREDITS, DrrChunkScheduler, MAX_INITIAL_CREDITS,
     decode_chunk_frame, encode_chunk_frame,
 };
-pub use coordinator::{MaintenanceReport, PreEncodedPutRow, TxManager};
+pub use coordinator::{MaintenanceReport, PreEncodedPutRow, ReplicatedRowOp, TxManager};
 pub use exec::join::hash_table::{
     EMPTY_SLOT, FlatHashBuildI64, FlatHashProbeBytes, FlatHashProbeI64, FlatJoinBuildArena,
     PROBE_MODE_ANTI, PROBE_MODE_INNER, PROBE_MODE_LEFT, PROBE_MODE_SEMI, hash_join_keys_i64_asm,
