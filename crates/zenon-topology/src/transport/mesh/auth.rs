@@ -35,7 +35,11 @@ pub(super) enum InboundTransport {
 }
 
 pub(super) enum OutboundTransport {
-    Plain(OwnedFd),
+    Plain {
+        fd: OwnedFd,
+        pending_write: Vec<u8>,
+        write_pos: usize,
+    },
     TlsHandshaking {
         sock: TcpStream,
         conn: Box<ClientConnection>,
@@ -138,7 +142,7 @@ pub(super) fn drive_outbound_tls(
     };
     let mut completed_handshake = false;
     match entry {
-        OutboundTransport::Plain(_) => return Ok(()),
+        OutboundTransport::Plain { .. } => return Ok(()),
         OutboundTransport::TlsHandshaking { sock, conn, .. } => loop {
             while conn.wants_write() {
                 match conn.write_tls(sock) {

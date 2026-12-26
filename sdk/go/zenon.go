@@ -271,6 +271,7 @@ func (p *Pool) FetchMetadata(ctx context.Context) (*NamespaceMetadata, error) {
 			continue
 		}
 		meta, err := c.fetchMetadata(ctx, known, p.producerID)
+		leaderHint := c.leaderHint
 		c.close()
 		if err != nil {
 			p.mu.Lock()
@@ -280,10 +281,22 @@ func (p *Pool) FetchMetadata(ctx context.Context) (*NamespaceMetadata, error) {
 			continue
 		}
 		p.mu.Lock()
+		nowRefreshMs := time.Now().UnixMilli()
 		p.router.markNodeHealthy(addr)
-		p.router.applyMetadata(meta, time.Now().UnixMilli())
-		if len(p.router.shards) > 0 && p.router.shards[0].leaderNodeIdx >= 0 && p.router.shards[0].leaderNodeIdx < len(p.router.nodes) {
-			p.activeAddr = p.router.nodes[p.router.shards[0].leaderNodeIdx].addr
+		p.router.applyMetadata(meta, nowRefreshMs)
+		if leaderHint != "" {
+			p.activeAddr = leaderHint
+		} else if len(p.router.shards) > 0 && p.router.shards[0].leaderNodeIdx >= 0 && p.router.shards[0].leaderNodeIdx < len(p.router.nodes) {
+			activeHealthy := false
+			for _, n := range p.router.nodes {
+				if n.addr == p.activeAddr && n.alive && nowRefreshMs >= n.backoffUntilMs {
+					activeHealthy = true
+					break
+				}
+			}
+			if p.activeAddr == "" || !activeHealthy {
+				p.activeAddr = p.router.nodes[p.router.shards[0].leaderNodeIdx].addr
+			}
 		}
 		if meta.TopologyEpoch > p.topologyEpoch.Load() {
 			p.topologyEpoch.Store(meta.TopologyEpoch)

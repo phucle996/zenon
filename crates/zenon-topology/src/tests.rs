@@ -1429,3 +1429,58 @@ fn auto_heal_health_and_state_machine() {
         .collect();
     assert_eq!(voter_ids, vec![1, 2, 4]);
 }
+
+#[test]
+fn linux_peer_mesh_large_frame_delivery() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut a = LinuxPeerMesh::new(NodeId(1), bind, AllowAllAuth, 1).unwrap();
+    let mut b = LinuxPeerMesh::new(NodeId(2), bind, AllowAllAuth, 2).unwrap();
+    let addr_a = a.local_addr();
+    let addr_b = b.local_addr();
+    a.register_peer(NodeId(2), addr_b);
+    b.register_peer(NodeId(1), addr_a);
+
+    let mut frame = Vec::new();
+    for size in [64usize, 4096, 8192, 65536, 262144, 1_048_576] {
+        let payload = vec![0x5Au8; size];
+        encode_peer_frame(PeerMsgType::RaftMsg, NodeId(1), &payload, &mut frame).unwrap();
+        let mut sent = false;
+        for _ in 0..50 {
+            let mut dummy = Vec::new();
+            let _ = b.poll_incoming(&mut dummy);
+            match a.send_to(NodeId(2), &frame) {
+                Ok(()) => {
+                    sent = true;
+                    break;
+                }
+                Err(zenon_core::ZenonError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("send_to failed for payload size={size}: {e:?}"),
+            }
+        }
+        assert!(sent, "failed to send payload size={size}");
+
+        let mut received = Vec::new();
+        let mut dummy_a = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while received.is_empty() && std::time::Instant::now() < deadline {
+            let _ = a.poll_incoming(&mut dummy_a);
+            let _ = b.poll_incoming(&mut received);
+            if received.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert_eq!(received.len(), 1, "expected 1 frame for size={size}");
+        let (from, raw) = &received[0];
+        assert_eq!(*from, NodeId(1));
+        let (hdr, dec_payload, _) = decode_peer_frame(raw).unwrap();
+        assert_eq!(hdr.msg_type, PeerMsgType::RaftMsg);
+        assert_eq!(dec_payload.len(), size);
+        assert_eq!(dec_payload, payload.as_slice());
+    }
+}

@@ -3,7 +3,7 @@ mod io;
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,9 @@ use auth::{
     drive_outbound_tls, init_outbound_tls,
 };
 use io::{
-    PeerIoRing, PeerListener, check_connect_ready, read_plain_nonblocking,
-    read_tls_stream_nonblocking, start_connect_nonblocking, tune_accepted_socket,
+    PeerListener, check_connect_ready, flush_plain_outbound, read_plain_nonblocking,
+    read_tls_stream_nonblocking, send_plain_nonblocking, start_connect_nonblocking,
+    tune_accepted_socket,
 };
 
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -42,7 +43,6 @@ pub struct LinuxPeerMesh<A: PeerAuthenticator> {
     auth: A,
     peer_tls: Option<Arc<TlsEngine>>,
     tls_limiter: TlsHandshakeLimiter,
-    ring: PeerIoRing,
     peer_addrs: HashMap<NodeId, SocketAddr>,
     outbound: HashMap<NodeId, OutboundTransport>,
     connecting: HashMap<NodeId, (OwnedFd, Instant)>,
@@ -50,7 +50,6 @@ pub struct LinuxPeerMesh<A: PeerAuthenticator> {
     inbound: Vec<InboundConn>,
     rdma: Option<RdmaEngine>,
     pending_rdma_hs: HashMap<NodeId, RdmaHandshake>,
-    scratch_frame: Vec<u8>,
     rdma_hs_frame: Vec<u8>,
     recv_chunk: Vec<u8>,
 }
@@ -68,14 +67,12 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
         peer_tls: Option<Arc<TlsEngine>>,
     ) -> Result<Self> {
         let listener = PeerListener::bind(listen_addr, 128)?;
-        let ring = PeerIoRing::new();
         Ok(Self {
             local_node,
             listener,
             auth,
             peer_tls,
             tls_limiter: TlsHandshakeLimiter::new(),
-            ring,
             peer_addrs: HashMap::new(),
             outbound: HashMap::new(),
             connecting: HashMap::new(),
@@ -83,7 +80,6 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
             inbound: Vec::new(),
             rdma: RdmaEngine::try_open(),
             pending_rdma_hs: HashMap::new(),
-            scratch_frame: Vec::with_capacity(256),
             rdma_hs_frame: Vec::with_capacity(RDMA_HANDSHAKE_SIZE + 32),
             recv_chunk: vec![0u8; 64 * 1024],
         })
@@ -119,29 +115,34 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
         }
     }
 
-    fn finish_outbound_plain(&mut self, to: NodeId, fd: OwnedFd) -> Result<RawFd> {
-        let raw_fd = fd.as_raw_fd();
+    fn finish_outbound_plain(&mut self, to: NodeId, fd: OwnedFd) -> Result<()> {
+        let mut pending_write = Vec::with_capacity(256);
         encode_peer_frame(
             PeerMsgType::AuthHello,
             self.local_node,
             self.auth.local_token(),
-            &mut self.scratch_frame,
+            &mut pending_write,
         )?;
-        let hello = std::mem::take(&mut self.scratch_frame);
-        let send_res = self.ring.write_all_fd(raw_fd, &hello);
-        self.scratch_frame = hello;
-        if let Err(e) = send_res {
+        let mut write_pos = 0usize;
+        if let Err(e) = flush_plain_outbound(fd.as_raw_fd(), &mut pending_write, &mut write_pos) {
             self.reconnect_backoff
                 .insert(to, Instant::now() + PEER_CONNECT_BACKOFF);
             return Err(e);
         }
-        self.outbound.insert(to, OutboundTransport::Plain(fd));
-        Ok(raw_fd)
+        self.outbound.insert(
+            to,
+            OutboundTransport::Plain {
+                fd,
+                pending_write,
+                write_pos,
+            },
+        );
+        Ok(())
     }
 
-    fn ensure_outbound_plain(&mut self, to: NodeId) -> Result<RawFd> {
-        if let Some(OutboundTransport::Plain(fd)) = self.outbound.get(&to) {
-            return Ok(fd.as_raw_fd());
+    fn ensure_outbound_plain(&mut self, to: NodeId) -> Result<()> {
+        if matches!(self.outbound.get(&to), Some(OutboundTransport::Plain { .. })) {
+            return Ok(());
         }
         let now = Instant::now();
         if let Some((fd, started)) = self.connecting.remove(&to) {
@@ -193,6 +194,30 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
                     .insert(to, now + PEER_CONNECT_BACKOFF);
                 Err(e)
             }
+        }
+    }
+
+    fn drive_all_outbound_plain(&mut self) {
+        if self.peer_tls.is_some() || self.outbound.is_empty() {
+            return;
+        }
+        let mut failed = Vec::new();
+        for (&to, entry) in &mut self.outbound {
+            if let OutboundTransport::Plain {
+                fd,
+                pending_write,
+                write_pos,
+            } = entry
+                && *write_pos < pending_write.len()
+                && flush_plain_outbound(fd.as_raw_fd(), pending_write, write_pos).is_err()
+            {
+                failed.push(to);
+            }
+        }
+        for to in failed {
+            self.outbound.remove(&to);
+            self.reconnect_backoff
+                .insert(to, Instant::now() + PEER_WRITE_BACKOFF);
         }
     }
 
@@ -256,8 +281,50 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
     }
     fn send_tcp_frame(&mut self, to: NodeId, frame: &[u8]) -> Result<()> {
         let Some(engine) = self.peer_tls.clone() else {
-            let fd = self.ensure_outbound_plain(to)?;
-            if let Err(e) = self.ring.write_all_fd(fd, frame) {
+            self.ensure_outbound_plain(to)?;
+            let send_res = if let Some(OutboundTransport::Plain {
+                fd,
+                pending_write,
+                write_pos,
+            }) = self.outbound.get_mut(&to)
+            {
+                let raw_fd = fd.as_raw_fd();
+                if *write_pos < pending_write.len() {
+                    flush_plain_outbound(raw_fd, pending_write, write_pos)?;
+                }
+                if *write_pos < pending_write.len() {
+                    let queued = pending_write.len() - *write_pos;
+                    if queued.saturating_add(frame.len()) > MAX_PEER_FRAME_PAYLOAD * 2 {
+                        Err(ZenonError::Io(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "peer plain outbound buffer overflow",
+                        )))
+                    } else {
+                        pending_write.extend_from_slice(frame);
+                        flush_plain_outbound(raw_fd, pending_write, write_pos)
+                    }
+                } else {
+                    match send_plain_nonblocking(raw_fd, frame) {
+                        Ok(sent) if sent == frame.len() => Ok(()),
+                        Ok(sent) => {
+                            let rem = &frame[sent..];
+                            if rem.len() > MAX_PEER_FRAME_PAYLOAD * 2 {
+                                Err(ZenonError::Io(std::io::Error::new(
+                                    ErrorKind::WriteZero,
+                                    "peer plain outbound buffer overflow",
+                                )))
+                            } else {
+                                pending_write.extend_from_slice(rem);
+                                Ok(())
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            } else {
+                Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)))
+            };
+            if let Err(e) = send_res {
                 if !matches!(&e, ZenonError::Io(ioe) if ioe.kind() == ErrorKind::WouldBlock) {
                     self.outbound.remove(&to);
                     self.reconnect_backoff
@@ -286,7 +353,7 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
 
         if let Some(entry) = self.outbound.get_mut(&to) {
             match entry {
-                OutboundTransport::Plain(_) => {}
+                OutboundTransport::Plain { .. } => {}
                 OutboundTransport::TlsHandshaking { pending_write, .. }
                 | OutboundTransport::TlsActive { pending_write, .. } => {
                     if pending_write.len().saturating_add(frame.len()) > MAX_PEER_FRAME_PAYLOAD * 2
@@ -388,6 +455,7 @@ impl<A: PeerAuthenticator> TopologyNet for LinuxPeerMesh<A> {
             delivered += rdma.poll_incoming(out);
         }
         self.accept_pending()?;
+        self.drive_all_outbound_plain();
         self.drive_all_outbound_tls();
         let peer_tls = self.peer_tls.clone();
         let mut rdma_replies: Vec<(NodeId, RdmaHandshake, bool)> = Vec::new();

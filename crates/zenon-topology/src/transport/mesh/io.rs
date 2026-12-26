@@ -2,199 +2,69 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-use io_uring::{IoUring, opcode, types};
 use rustls::{ClientConnection, ServerConnection};
-use zenon_core::{Result, SelectedSockIoPath, ZenonError, bootstrap_probe};
+use zenon_core::{Result, ZenonError};
 use zenon_tls::TlsStream;
 
-const SEND_ZC_THRESHOLD: usize = 4096;
-const PEER_RING_ENTRIES: u32 = 128;
 const CONNECT_TIMEOUT_MS: i32 = 50;
-const WRITE_POLL_TIMEOUT_MS: i32 = 2;
 const PEER_TCP_USER_TIMEOUT_MS: u32 = 1500;
 
-pub(super) struct PeerIoRing {
-    ring: Option<IoUring>,
-    send_fn: fn(&mut Self, RawFd, &[u8]) -> Result<usize>,
-}
-
-impl PeerIoRing {
-    pub(super) fn new() -> Self {
-        // Initialize lazily on the first send so `setup_single_issuer()` binds to the
-        // writer thread driving `LinuxPeerMesh` rather than the thread calling `open()`.
-        Self {
-            ring: None,
-            send_fn: Self::send_lazy_init,
-        }
-    }
-
-    #[inline(always)]
-    fn send_zc(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
-        (self.send_fn)(self, fd, data)
-    }
-
-    fn send_lazy_init(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
-        let probed = bootstrap_probe()
-            .map(|p| p.sock_io_path)
-            .unwrap_or(SelectedSockIoPath::PosixSend);
-        if probed == SelectedSockIoPath::IoUringSendZc
-            && let Ok(ring) = IoUring::builder()
-                .setup_single_issuer()
-                .setup_defer_taskrun()
-                .setup_coop_taskrun()
-                .build(PEER_RING_ENTRIES)
-        {
-            self.ring = Some(ring);
-            self.send_fn = Self::send_io_uring_zc;
-            return Self::send_io_uring_zc(self, fd, data);
-        }
-        self.send_fn = Self::send_posix;
-        Self::send_posix(self, fd, data)
-    }
-
-    fn send_io_uring_zc(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
-        let entry = opcode::SendZc::new(types::Fd(fd), data.as_ptr(), data.len() as u32)
-            .build()
-            .user_data(0x5E4D);
-        // SAFETY: `send_io_uring_zc` is only bound when `self.ring` is `Some`.
-        let ring = unsafe { self.ring.as_mut().unwrap_unchecked() };
-        // SAFETY: `data` stays valid until both completion and notification CQEs are reaped below.
-        unsafe {
-            ring.submission()
-                .push(&entry)
-                .map_err(|_| ZenonError::Full("sq full".into()))?;
-        }
-        if let Err(err) = ring.submit_and_wait(1) {
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::EPERM | libc::EEXIST)
-            ) {
-                self.ring = None;
-                self.send_fn = Self::send_posix;
-                return Self::send_posix(self, fd, data);
-            }
-            return Err(ZenonError::Io(err));
-        }
-
-        let mut sent = 0usize;
-        let mut err_no: Option<i32> = None;
-        let mut need_notif = false;
-        loop {
-            let mut got_any = false;
-            for cqe in ring.completion() {
-                got_any = true;
-                if io_uring::cqueue::notif(cqe.flags()) {
-                    need_notif = false;
-                } else {
-                    let res = cqe.result();
-                    if res < 0 {
-                        err_no = Some(-res);
-                    } else {
-                        sent = res as usize;
-                    }
-                    need_notif = io_uring::cqueue::more(cqe.flags());
-                }
-            }
-            if !need_notif && got_any {
-                break;
-            }
-            if need_notif {
-                ring.submit_and_wait(1)?;
-            }
-        }
-        if let Some(errno) = err_no {
-            if matches!(
-                errno,
-                libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP | libc::EINVAL | libc::EEXIST
-            ) {
-                self.ring = None;
-                self.send_fn = Self::send_posix;
-                return Self::send_posix(self, fd, data);
-            }
-            return Err(ZenonError::Io(std::io::Error::from_raw_os_error(errno)));
-        }
-        Ok(sent)
-    }
-
-    fn send_posix(&mut self, fd: RawFd, data: &[u8]) -> Result<usize> {
-        // SAFETY: `data` points to valid initialized bytes and `fd` is an open TCP socket.
+/// Non-blocking plain-TCP send that returns how many bytes were accepted by the
+/// kernel socket buffer without blocking the Raft writer event loop or pinning
+/// `RLIMIT_MEMLOCK` pages.
+pub(super) fn send_plain_nonblocking(fd: RawFd, data: &[u8]) -> Result<usize> {
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let chunk = &data[sent..];
+        // SAFETY: `chunk` points to valid initialized bytes and `fd` is an open TCP socket.
         let rc = unsafe {
             libc::send(
                 fd,
-                data.as_ptr().cast::<libc::c_void>(),
-                data.len(),
+                chunk.as_ptr().cast::<libc::c_void>(),
+                chunk.len(),
                 libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
             )
         };
-        if rc >= 0 {
-            Ok(rc as usize)
-        } else {
-            Err(ZenonError::Io(std::io::Error::last_os_error()))
+        if rc > 0 {
+            sent += rc as usize;
+            continue;
         }
+        if rc == 0 {
+            return Err(ZenonError::Io(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "peer socket closed during send",
+            )));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == ErrorKind::WouldBlock {
+            break;
+        }
+        return Err(ZenonError::Io(err));
     }
+    Ok(sent)
+}
 
-    pub(super) fn write_all_fd(&mut self, fd: RawFd, data: &[u8]) -> Result<()> {
-        let mut sent = 0usize;
-        while sent < data.len() {
-            let chunk = &data[sent..];
-            if chunk.len() >= SEND_ZC_THRESHOLD {
-                match self.send_zc(fd, chunk) {
-                    Ok(0) => {
-                        return Err(ZenonError::Io(std::io::Error::new(
-                            ErrorKind::WriteZero,
-                            "peer socket closed during send_zc",
-                        )));
-                    }
-                    Ok(n) => {
-                        sent += n;
-                        continue;
-                    }
-                    Err(ZenonError::Io(e))
-                        if e.kind() == ErrorKind::WouldBlock
-                            || e.kind() == ErrorKind::Interrupted =>
-                    {
-                        if sent == 0 {
-                            return Err(ZenonError::Io(std::io::Error::from(
-                                ErrorKind::WouldBlock,
-                            )));
-                        }
-                        poll_writable(fd, WRITE_POLL_TIMEOUT_MS)?;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            // SAFETY: chunk points to valid initialized bytes and fd is an open TCP socket.
-            let rc = unsafe {
-                libc::send(
-                    fd,
-                    chunk.as_ptr().cast::<libc::c_void>(),
-                    chunk.len(),
-                    libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
-                )
-            };
-            if rc > 0 {
-                sent += rc as usize;
-                continue;
-            }
-            if rc == 0 {
-                return Err(ZenonError::Io(std::io::Error::new(
-                    ErrorKind::WriteZero,
-                    "peer socket closed during send",
-                )));
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::Interrupted {
-                if sent == 0 {
-                    return Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)));
-                }
-                poll_writable(fd, WRITE_POLL_TIMEOUT_MS)?;
-                continue;
-            }
-            return Err(ZenonError::Io(err));
-        }
-        Ok(())
+/// Flushes buffered outbound bytes on a non-blocking plain peer TCP socket.
+pub(super) fn flush_plain_outbound(
+    fd: RawFd,
+    pending: &mut Vec<u8>,
+    write_pos: &mut usize,
+) -> Result<()> {
+    if *write_pos < pending.len() {
+        let n = send_plain_nonblocking(fd, &pending[*write_pos..])?;
+        *write_pos += n;
     }
+    if *write_pos >= pending.len() {
+        pending.clear();
+        *write_pos = 0;
+    } else if *write_pos >= 65_536 {
+        pending.drain(..*write_pos);
+        *write_pos = 0;
+    }
+    Ok(())
 }
 
 pub(super) struct PeerListener {
