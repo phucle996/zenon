@@ -424,6 +424,29 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 );
             }
 
+            if !engine.lock_manager().is_empty()
+                || lock_waiters.has_waiters()
+                || engine.has_boxes()
+                || box_hub.has_watchers()
+            {
+                let now_ns = CoreClock::coarse_ns();
+                engine.sweep_expired_locks(now_ns);
+                engine.sweep_expired_boxes(now_ns, CoreClock::wall_ms());
+                box_hub.sweep_expired_claims(now_ns);
+                box_hub.dispatch_ready_boxes(&mut engine, &stream_hub);
+                let mut wakeup_bus = WorkerReplyBus {
+                    out_rings: &out_rings,
+                    out_efds: &out_efds,
+                    notify_workers: &mut notify_workers,
+                };
+                if lock_waiters.process_wakeups(&mut engine, &stream_hub, &mut wakeup_bus) {
+                    did_work = true;
+                }
+            }
+            if !lock_waiters.ready_sql_retries.is_empty() {
+                did_work = true;
+            }
+
             if stop {
                 break;
             }
