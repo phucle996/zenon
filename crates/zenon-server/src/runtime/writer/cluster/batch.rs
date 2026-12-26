@@ -46,6 +46,7 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
     let box_hub = &mut *state.box_hub;
     let stream_hub = state.stream_hub;
     let now_ns = CoreClock::now_ns();
+    let mut proposed_any = false;
     for req in batch.drain(..) {
         match req {
             WriteReq::AbortTx { tx_id } => {
@@ -313,7 +314,9 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
                                 ns_id: 0,
                                 sql: format!("CREATE NAMESPACE {} ID {}", s.name, ns_meta.ns_id),
                             };
-                            let _ = cl.propose_replicated(&repl, now_ns);
+                            if cl.propose_replicated_deferred(&repl, now_ns).is_ok() {
+                                proposed_any = true;
+                            }
                         }
                         let id_op = match owner {
                             Some(name) => Some(identity.prepare_transfer_namespace_owner(
@@ -719,8 +722,9 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
                                     box_ops,
                                     idempotency: None,
                                 };
-                                match cl.propose_replicated(&entry, now_ns) {
+                                match cl.propose_replicated_deferred(&entry, now_ns) {
                                     Ok((term, lsn)) => {
+                                        proposed_any = true;
                                         for k in &conflict_keys {
                                             in_flight_raft_keys.insert(k.clone());
                                         }
@@ -1060,8 +1064,9 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
                                 ns_id: ns_id.0,
                                 sql,
                             };
-                            match cl.propose_replicated(&entry, now_ns) {
+                            match cl.propose_replicated_deferred(&entry, now_ns) {
                                 Ok((term, lsn)) => {
+                                    proposed_any = true;
                                     pending_proposals.push_back(PendingProposal {
                                         lsn,
                                         term,
@@ -1275,8 +1280,9 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
                                                 (ph, seq, outcome.result.rows_affected)
                                             }),
                                         };
-                                        match cl.propose_replicated(&entry, now_ns) {
+                                        match cl.propose_replicated_deferred(&entry, now_ns) {
                                             Ok((term, lsn)) => {
+                                                proposed_any = true;
                                                 for k in &conflict_keys {
                                                     in_flight_raft_keys.insert(k.clone());
                                                 }
@@ -1318,6 +1324,9 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
                 }
             }
         }
+    }
+    if proposed_any {
+        cl.flush_replicated();
     }
     flush_worker_signals(out_efds, notify_workers);
 }

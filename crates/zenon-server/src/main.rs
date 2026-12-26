@@ -38,6 +38,9 @@ struct CliOverrides {
     peer_psk: Option<Vec<u8>>,
     max_staleness_ms: Option<u64>,
     dead_node_timeout_ms: Option<u64>,
+    raft_heartbeat_ms: Option<u64>,
+    raft_standby_timeout_ms: Option<u64>,
+    raft_election_timeout_ms: Option<u64>,
     auth_kind: Option<String>,
     user: Option<String>,
     password: Option<String>,
@@ -79,6 +82,9 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                      \x20 --peer-psk <secret>      Optional pre-shared key for peer authentication\n\
                      \x20 --max-staleness-ms <ms>  Bounded staleness for follower/learner reads (default 5000)\n\
                      \x20 --dead-node-timeout-ms <ms> Dead peer timeout before autonomous live migration (default 3000)\n\
+                     \x20 --raft-heartbeat-ms <ms> Raft leader heartbeat interval in ms (default 50)\n\
+                     \x20 --raft-standby-timeout-ms <ms> Raft hot-standby election timeout in ms (default 150)\n\
+                     \x20 --raft-election-timeout-ms <ms> Raft follower election timeout in ms (default 300)\n\
                      \x20 --tls-cert <path>        Server TLS 1.3 certificate PEM path (ZNW1)\n\
                      \x20 --tls-key <path>         Server TLS 1.3 private key PEM path\n\
                      \x20 --tls-client-ca <path>   Client CA PEM path for mTLS\n\
@@ -189,6 +195,31 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
                 cli.dead_node_timeout_ms = Some(
                     val.parse::<u64>()
                         .map_err(|e| format!("invalid --dead-node-timeout-ms '{val}': {e}"))?,
+                );
+            }
+            "--raft-heartbeat-ms" => {
+                let val = args.next().ok_or("--raft-heartbeat-ms requires a number")?;
+                cli.raft_heartbeat_ms = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("invalid --raft-heartbeat-ms '{val}': {e}"))?,
+                );
+            }
+            "--raft-standby-timeout-ms" => {
+                let val = args
+                    .next()
+                    .ok_or("--raft-standby-timeout-ms requires a number")?;
+                cli.raft_standby_timeout_ms = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("invalid --raft-standby-timeout-ms '{val}': {e}"))?,
+                );
+            }
+            "--raft-election-timeout-ms" => {
+                let val = args
+                    .next()
+                    .ok_or("--raft-election-timeout-ms requires a number")?;
+                cli.raft_election_timeout_ms = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("invalid --raft-election-timeout-ms '{val}': {e}"))?,
                 );
             }
             "--tls-cert" => {
@@ -327,6 +358,20 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
     {
         cfg.dead_node_timeout_ms = ms;
     }
+    if let Some(ms) = cli.raft_heartbeat_ms {
+        cfg.raft_config.heartbeat_interval_ns = ms.saturating_mul(1_000_000);
+    }
+    if let Some(ms) = cli.raft_standby_timeout_ms {
+        cfg.raft_config.standby_election_timeout_ns = ms.saturating_mul(1_000_000);
+        let lease_ms = ms.saturating_sub(20).max(20);
+        cfg.raft_config.lease_duration_ns = lease_ms.saturating_mul(1_000_000);
+    }
+    if let Some(ms) = cli.raft_election_timeout_ms {
+        cfg.raft_config.election_timeout_ns = ms.saturating_mul(1_000_000);
+    }
+    cfg.raft_config
+        .validate()
+        .map_err(|e| format!("invalid raft timing configuration: {e}"))?;
 
     let enable_ktls = cli.enable_ktls.unwrap_or(hw.kernel.ktls_available);
     let tls_client_auth = cli.tls_client_auth.unwrap_or(ClientAuthMode::None);
