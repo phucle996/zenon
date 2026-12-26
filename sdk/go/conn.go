@@ -179,7 +179,9 @@ func (c *wireConn) bindContext(ctx context.Context) func() {
 		}
 	}
 	stop := make(chan struct{})
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		select {
 		case <-done:
 			_ = c.raw.SetDeadline(time.Unix(1, 0))
@@ -188,6 +190,7 @@ func (c *wireConn) bindContext(ctx context.Context) func() {
 	}()
 	return func() {
 		close(stop)
+		<-finished
 		_ = c.raw.SetDeadline(time.Time{})
 	}
 }
