@@ -9,9 +9,6 @@ use zenon_tls::TlsStream;
 const CONNECT_TIMEOUT_MS: i32 = 50;
 const PEER_TCP_USER_TIMEOUT_MS: u32 = 1500;
 
-/// Non-blocking plain-TCP send that returns how many bytes were accepted by the
-/// kernel socket buffer without blocking the Raft writer event loop or pinning
-/// `RLIMIT_MEMLOCK` pages.
 pub(super) fn send_plain_nonblocking(fd: RawFd, data: &[u8]) -> Result<usize> {
     let mut sent = 0usize;
     while sent < data.len() {
@@ -47,7 +44,6 @@ pub(super) fn send_plain_nonblocking(fd: RawFd, data: &[u8]) -> Result<usize> {
     Ok(sent)
 }
 
-/// Flushes buffered outbound bytes on a non-blocking plain peer TCP socket.
 pub(super) fn flush_plain_outbound(
     fd: RawFd,
     pending: &mut Vec<u8>,

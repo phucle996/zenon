@@ -152,21 +152,32 @@ impl ZenonPool {
             cfg.addr = addr.clone();
             match ZenonConn::connect(&cfg).and_then(|mut c| {
                 let meta = c.fetch_metadata(known)?;
+                let hint = c.leader_hint.clone();
                 c.close();
-                Ok(meta)
+                Ok((meta, hint))
             }) {
-                Ok(meta) => {
+                Ok((meta, leader_hint)) => {
+                    let now_refresh = now_ms();
                     let mut r = self.router.lock().unwrap_or_else(|e| e.into_inner());
                     r.mark_node_healthy(&addr);
-                    r.apply_metadata(meta.clone(), now_ms());
-                    if let Some(s0) = r.shards.first()
+                    r.apply_metadata(meta.clone(), now_refresh);
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(hint) = leader_hint.filter(|h| !h.is_empty()) {
+                        st.active_addr = hint;
+                    } else if let Some(s0) = r.shards.first()
                         && let Some(lidx) = s0.leader_node_idx
                         && let Some(leader_node) = r.nodes.get(lidx)
                     {
-                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.active_addr = leader_node.addr.clone();
-                        st.topology_epoch = st.topology_epoch.max(meta.topology_epoch);
+                        let active_healthy = r.nodes.iter().any(|n| {
+                            n.addr == st.active_addr
+                                && n.alive
+                                && now_refresh >= n.backoff_until_ms
+                        });
+                        if st.active_addr.is_empty() || !active_healthy {
+                            st.active_addr = leader_node.addr.clone();
+                        }
                     }
+                    st.topology_epoch = st.topology_epoch.max(meta.topology_epoch);
                     return Ok(meta);
                 }
                 Err(e) => {

@@ -299,10 +299,7 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
                     Ok(()) if *write_pos < pending_write.len() => {
                         let queued = pending_write.len() - *write_pos;
                         if queued.saturating_add(frame.len()) > MAX_PEER_FRAME_PAYLOAD * 2 {
-                            Err(ZenonError::Io(std::io::Error::new(
-                                ErrorKind::WriteZero,
-                                "peer plain outbound buffer overflow",
-                            )))
+                            Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)))
                         } else {
                             pending_write.extend_from_slice(frame);
                             flush_plain_outbound(raw_fd, pending_write, write_pos)
@@ -360,13 +357,11 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
                 OutboundTransport::Plain { .. } => {}
                 OutboundTransport::TlsHandshaking { pending_write, .. }
                 | OutboundTransport::TlsActive { pending_write, .. } => {
-                    if pending_write.len().saturating_add(frame.len()) > MAX_PEER_FRAME_PAYLOAD * 2
+                    if !pending_write.is_empty()
+                        && pending_write.len().saturating_add(frame.len())
+                            > MAX_PEER_FRAME_PAYLOAD * 2
                     {
-                        self.outbound.remove(&to);
-                        return Err(ZenonError::Io(std::io::Error::new(
-                            ErrorKind::WriteZero,
-                            "peer TLS outbound buffer overflow",
-                        )));
+                        return Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)));
                     }
                     pending_write.extend_from_slice(frame);
                 }

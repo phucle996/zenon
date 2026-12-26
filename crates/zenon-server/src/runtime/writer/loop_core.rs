@@ -412,16 +412,32 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 did_work = true;
             }
 
-            if !pending_proposals.is_empty() && !cl.is_data_leader() {
-                did_work = true;
-                fail_lost_leadership_proposals(
-                    &mut engine,
-                    &mut pending_proposals,
-                    &mut in_flight_raft_keys,
-                    &out_rings,
-                    &out_efds,
-                    &mut notify_workers,
-                );
+            if !cl.is_data_leader() {
+                if !pending_proposals.is_empty() {
+                    did_work = true;
+                    fail_lost_leadership_proposals(
+                        &mut engine,
+                        &mut pending_proposals,
+                        &mut in_flight_raft_keys,
+                        &out_rings,
+                        &out_efds,
+                        &mut notify_workers,
+                    );
+                }
+                if !lock_waiters.sql_waiters.is_empty() {
+                    let mut wakeup_bus = WorkerReplyBus {
+                        out_rings: &out_rings,
+                        out_efds: &out_efds,
+                        notify_workers: &mut notify_workers,
+                    };
+                    if lock_waiters.fail_all_sql_waiters(
+                        &mut engine,
+                        "leadership lost",
+                        &mut wakeup_bus,
+                    ) {
+                        did_work = true;
+                    }
+                }
             }
 
             if !engine.lock_manager().is_empty()

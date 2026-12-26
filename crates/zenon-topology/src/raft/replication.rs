@@ -48,7 +48,26 @@ impl MultiRaftCore {
         payload: Vec<u8>,
         now_ns: u64,
     ) -> Result<(RaftTerm, Lsn)> {
-        self.propose_entry(tablet_id, EntryPayload::Data(payload), now_ns)
+        self.propose_entry_inner(tablet_id, EntryPayload::Data(payload), now_ns, true)
+    }
+
+    pub fn propose_deferred(
+        &mut self,
+        tablet_id: TabletId,
+        payload: Vec<u8>,
+        now_ns: u64,
+    ) -> Result<(RaftTerm, Lsn)> {
+        self.propose_entry_inner(tablet_id, EntryPayload::Data(payload), now_ns, false)
+    }
+
+    pub fn flush_replication(&mut self, tablet_id: TabletId, now_ns: u64) {
+        let should_replicate = self
+            .tablets
+            .get(&tablet_id)
+            .is_some_and(|g| g.mode != TopologyMode::Standalone && !g.peers.is_empty());
+        if should_replicate {
+            self.replicate_all_peers(tablet_id, now_ns);
+        }
     }
 
     pub fn request_read_index(
@@ -146,11 +165,12 @@ impl MultiRaftCore {
         Ok(())
     }
 
-    fn propose_entry(
+    fn propose_entry_inner(
         &mut self,
         tablet_id: TabletId,
         payload: EntryPayload,
         now_ns: u64,
+        replicate_now: bool,
     ) -> Result<(RaftTerm, Lsn)> {
         let g = self
             .tablets
@@ -178,7 +198,8 @@ impl MultiRaftCore {
         if instant_commit {
             g.commit_index = index;
         }
-        let should_replicate = g.mode != TopologyMode::Standalone && !g.peers.is_empty();
+        let should_replicate =
+            replicate_now && g.mode != TopologyMode::Standalone && !g.peers.is_empty();
         if should_replicate {
             self.replicate_all_peers(tablet_id, now_ns);
         }

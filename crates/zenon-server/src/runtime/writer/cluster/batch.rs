@@ -1326,7 +1326,7 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
         }
     }
     if proposed_any {
-        cl.flush_replicated();
+        cl.flush_replicated(now_ns);
     }
     flush_worker_signals(out_efds, notify_workers);
 }

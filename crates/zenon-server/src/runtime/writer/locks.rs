@@ -49,6 +49,42 @@ impl LockWaiterTable {
         !self.sql_waiters.is_empty() || !self.stream_waiters.is_empty()
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(super) fn fail_all_sql_waiters<E: StorageEnv>(
+        &mut self,
+        engine: &mut ZenonEngine<E>,
+        reason: &str,
+        reply_bus: &mut WorkerReplyBus<'_>,
+    ) -> bool {
+        if self.sql_waiters.is_empty() {
+            return false;
+        }
+        let drained: Vec<(WaiterId, ParkedSqlWaiter)> = self.sql_waiters.drain().collect();
+        for (wid, parked) in drained {
+            engine.cancel_lock_waiter(wid);
+            if let Some(atx) = parked.autocommit_tx {
+                engine.abort_tx(atx);
+            }
+            let tx_still_pending = parked.conn_tx.is_some_and(|t| engine.is_tx_pending(t));
+            push_reply_to_worker(
+                parked.worker_id,
+                WriteReply {
+                    handle: parked.handle,
+                    meta: parked.meta,
+                    conn_tx: parked.conn_tx,
+                    tx_still_pending,
+                    result: Err(ZenonError::TxConflict(reason.into())),
+                },
+                reply_bus.out_rings,
+                reply_bus.out_efds,
+                reply_bus.notify_workers,
+            );
+        }
+        flush_worker_signals(reply_bus.out_efds, reply_bus.notify_workers);
+        true
+    }
+
     pub(super) fn on_conn_closed<E: StorageEnv>(
         &mut self,
         engine: &mut ZenonEngine<E>,

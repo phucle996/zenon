@@ -1431,6 +1431,50 @@ fn auto_heal_health_and_state_machine() {
 }
 
 #[test]
+fn propose_deferred_coalesces_append_entries() {
+    let cfg = RaftConfig::default();
+    let tid = TabletId(51);
+    let reps = vec![
+        mk_replica(1, ReplicaRole::Voter),
+        mk_replica(2, ReplicaRole::Voter),
+        mk_replica(3, ReplicaRole::Voter),
+    ];
+    let mut nodes: Vec<MultiRaftCore> = (1..=3)
+        .map(|id| {
+            let mut c = MultiRaftCore::new(NodeId(id), cfg).unwrap();
+            c.register_tablet(tid, TopologyMode::Quorum, reps.clone(), Some(NodeId(1)), 1_000)
+                .unwrap();
+            c
+        })
+        .collect();
+
+    for i in 1..=8u8 {
+        nodes[0].propose_deferred(tid, vec![i], 2_000).unwrap();
+    }
+    assert!(nodes[0].drain_outbox().is_empty());
+
+    nodes[0].flush_replication(tid, 2_000);
+    let msgs = nodes[0].drain_outbox();
+    assert_eq!(msgs.len(), 2);
+    for m in &msgs {
+        match &m.msg {
+            RaftMessage::AppendEntries { entries, .. } => assert_eq!(entries.len(), 8),
+            other => panic!("expected AppendEntries, got {other:?}"),
+        }
+    }
+    for m in msgs {
+        let target = nodes.iter_mut().find(|n| n.local_node == m.to).unwrap();
+        target.step(2_100, NodeId(1), m.msg);
+    }
+    pump_cluster(&mut nodes, 2_200, &[]);
+    assert_eq!(nodes[0].tablet(tid).unwrap().commit_index, Lsn(8));
+    nodes[0].tick(2_200 + cfg.heartbeat_interval_ns);
+    pump_cluster(&mut nodes, 2_300 + cfg.heartbeat_interval_ns, &[]);
+    assert_eq!(nodes[1].tablet(tid).unwrap().commit_index, Lsn(8));
+    assert_eq!(nodes[2].tablet(tid).unwrap().commit_index, Lsn(8));
+}
+
+#[test]
 fn linux_peer_mesh_large_frame_delivery() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

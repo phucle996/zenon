@@ -534,10 +534,11 @@ impl<E: StorageEnv> ClusterRuntime<E> {
         now_ns: u64,
     ) -> Result<(RaftTerm, Lsn)> {
         let payload = encode_replicated_entry(entry);
-        self.raft.propose(DATA_TABLET_ID, payload, now_ns)
+        self.raft.propose_deferred(DATA_TABLET_ID, payload, now_ns)
     }
 
-    pub(crate) fn flush_replicated(&mut self) {
+    pub(crate) fn flush_replicated(&mut self, now_ns: u64) {
+        self.raft.flush_replication(DATA_TABLET_ID, now_ns);
         self.persist_and_flush();
         self.sync_view();
     }
