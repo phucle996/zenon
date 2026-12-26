@@ -289,22 +289,26 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
             }) = self.outbound.get_mut(&to)
             {
                 let raw_fd = fd.as_raw_fd();
-                if *write_pos < pending_write.len() {
-                    flush_plain_outbound(raw_fd, pending_write, write_pos)?;
-                }
-                if *write_pos < pending_write.len() {
-                    let queued = pending_write.len() - *write_pos;
-                    if queued.saturating_add(frame.len()) > MAX_PEER_FRAME_PAYLOAD * 2 {
-                        Err(ZenonError::Io(std::io::Error::new(
-                            ErrorKind::WriteZero,
-                            "peer plain outbound buffer overflow",
-                        )))
-                    } else {
-                        pending_write.extend_from_slice(frame);
-                        flush_plain_outbound(raw_fd, pending_write, write_pos)
-                    }
+                let flushed = if *write_pos < pending_write.len() {
+                    flush_plain_outbound(raw_fd, pending_write, write_pos)
                 } else {
-                    match send_plain_nonblocking(raw_fd, frame) {
+                    Ok(())
+                };
+                match flushed {
+                    Err(e) => Err(e),
+                    Ok(()) if *write_pos < pending_write.len() => {
+                        let queued = pending_write.len() - *write_pos;
+                        if queued.saturating_add(frame.len()) > MAX_PEER_FRAME_PAYLOAD * 2 {
+                            Err(ZenonError::Io(std::io::Error::new(
+                                ErrorKind::WriteZero,
+                                "peer plain outbound buffer overflow",
+                            )))
+                        } else {
+                            pending_write.extend_from_slice(frame);
+                            flush_plain_outbound(raw_fd, pending_write, write_pos)
+                        }
+                    }
+                    Ok(()) => match send_plain_nonblocking(raw_fd, frame) {
                         Ok(sent) if sent == frame.len() => Ok(()),
                         Ok(sent) => {
                             let rem = &frame[sent..];
@@ -319,7 +323,7 @@ impl<A: PeerAuthenticator> LinuxPeerMesh<A> {
                             }
                         }
                         Err(e) => Err(e),
-                    }
+                    },
                 }
             } else {
                 Err(ZenonError::Io(std::io::Error::from(ErrorKind::WouldBlock)))
