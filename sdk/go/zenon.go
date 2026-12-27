@@ -311,9 +311,44 @@ func (p *Pool) FetchMetadata(ctx context.Context) (*NamespaceMetadata, error) {
 }
 
 func isRetriableFailoverErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrShardUnavailable) {
+		return true
+	}
 	var ze *Error
-	if errors.As(err, &ze) {
-		return ze.Status == StatusIO || ze.Status == StatusTimeout || ze.Status == StatusTxConflict
+	if !errors.As(err, &ze) {
+		return false
+	}
+	switch ze.Status {
+	case StatusIO, StatusTimeout:
+		return true
+	case StatusTxConflict:
+		return isFailoverTxConflictMessage(ze.Message)
+	default:
+		return false
+	}
+}
+
+func isFailoverTxConflictMessage(msg string) bool {
+	low := strings.ToLower(msg)
+	for _, needle := range [...]string{
+		"not raft leader",
+		"not leader",
+		"leadership lost",
+		"leader read index",
+		"no raft leader",
+		"no meta-raft leader",
+		"no known raft leader",
+		"explicit transactions require raft leader",
+		"leader transfer",
+		"shard unavailable",
+		"quorum",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
 	}
 	return false
 }

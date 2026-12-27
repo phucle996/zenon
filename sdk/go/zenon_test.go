@@ -152,6 +152,49 @@ func TestABI(t *testing.T) {
 	}
 }
 
+func TestIsRetriableFailoverErr(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "status_io", err: &Error{Status: StatusIO, Message: "connection reset"}, want: true},
+		{name: "status_timeout", err: &Error{Status: StatusTimeout, Code: CodeQueryCanceled, Message: "timeout"}, want: true},
+		{name: "shard_unavailable", err: ErrShardUnavailable, want: true},
+		{name: "shard_unavailable_wrapped", err: fmt.Errorf("%w: shard 0 circuit open", ErrShardUnavailable), want: true},
+		{name: "status_duplicate_key", err: &Error{Status: StatusDuplicateKey, Code: CodeUniqueViolation, Message: "duplicate"}, want: false},
+		{name: "status_internal", err: &Error{Status: StatusInternal, Code: CodeInternalError, Message: "internal"}, want: false},
+		{name: "other_error", err: errors.New("plain error"), want: false},
+
+		{name: "40001_not_raft_leader", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: not raft leader"}, want: true},
+		{name: "40001_not_leader", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "NOT LEADER"}, want: true},
+		{name: "40001_leadership_lost", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: leadership lost before commit"}, want: true},
+		{name: "40001_leader_read_index", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: leader read index failed"}, want: true},
+		{name: "40001_no_raft_leader", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: no raft leader available for forwarding"}, want: true},
+		{name: "40001_no_meta_raft_leader", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: no meta-raft leader available"}, want: true},
+		{name: "40001_no_known_raft_leader", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: no known raft leader"}, want: true},
+		{name: "40001_explicit_tx_require_leader", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: explicit transactions require raft leader"}, want: true},
+		{name: "40001_leader_transfer", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: leader transfer in progress"}, want: true},
+		{name: "40001_shard_unavailable", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "shard unavailable"}, want: true},
+		{name: "40001_quorum_lost", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "quorum lost"}, want: true},
+
+		{name: "40001_first_committer_wins", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: first-committer-wins conflict against tx 42"}, want: false},
+		{name: "40001_in_flight_write_conflict", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: concurrent in-flight write conflict"}, want: false},
+		{name: "40001_2pc_prepare_aborted", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: cross-shard 2PC prepare aborted"}, want: false},
+		{name: "40001_serialize_concurrent_update", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: could not serialize access due to concurrent update"}, want: false},
+		{name: "40001_write_write_conflict", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: "tx conflict: write-write conflict with active intent tx 7"}, want: false},
+		{name: "40001_empty_msg", err: &Error{Status: StatusTxConflict, Code: CodeSerializationFailure, Message: ""}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetriableFailoverErr(tc.err); got != tc.want {
+				t.Fatalf("isRetriableFailoverErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLiveE2E(t *testing.T) {
 	addr := os.Getenv("ZENON_ADDR")
 	if addr == "" {
