@@ -5,7 +5,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zenon_core::{BucketId, CoreId, TableId, TabletId, ZenonError};
-use zenon_planner::ScatterTask;
 use zenon_pool::{
     PeerStreamLease, PoolConfig, PoolMode, PoolableResource, SessionLease, TargetRole, TxLease,
     ZenonPoolKey, ZenonPoolManager,
@@ -19,7 +18,7 @@ use zenon_worker::{
     CHUNK_FLAG_EOS_ABORT, CHUNK_FLAG_EOS_OK, CHUNK_FLAG_MORE, CHUNK_FLAG_PRIORITY_OLTP,
     CHUNK_HEADER_SIZE, CHUNK_MAGIC, CHUNK_MAX_PAYLOAD, CHUNK_SLOT_BYTES, ChunkSlotRef,
     CreditTracker, DrrChunkScheduler, GUARD_PAGE_BYTES, IsolatedWorkerArena, WorkerJob, WorkerPool,
-    WorkerPoolConfig, decode_chunk_frame, encode_chunk_frame,
+    WorkerPoolConfig, WorkerTask, decode_chunk_frame, encode_chunk_frame,
 };
 
 fn build_tagged_payload(req_id: u32, chunk_seq: u32, len: usize) -> Vec<u8> {
@@ -262,16 +261,13 @@ fn credit_slot_dst() {
                 };
                 chunks.push(build_tagged_payload(st.req_id, seq as u32, len));
             }
-            let task = ScatterTask {
+            let task = WorkerTask {
                 req_id: st.req_id,
                 target_core: CoreId(st.worker_idx as u16),
-                tablet_id: TabletId(st.req_id as u64),
-                program_id: st.req_id as u64,
-                bucket_id: BucketId(st.worker_idx as u16),
                 limit_hint: if st.priority_oltp { Some(1) } else { None },
                 initial_credits: st.initial_credits,
             };
-            pool.dispatch_scatter(
+            pool.dispatch_task(
                 task,
                 WorkerJob::ByteChunks {
                     chunks,
@@ -494,13 +490,10 @@ fn credit_slot_dst() {
         let chunks = (0..8u32)
             .map(|seq| build_tagged_payload(req_id, seq, CHUNK_MAX_PAYLOAD))
             .collect();
-        pool.dispatch_scatter(
-            ScatterTask {
+        pool.dispatch_task(
+            WorkerTask {
                 req_id,
                 target_core: CoreId(w as u16),
-                tablet_id: TabletId(req_id as u64),
-                program_id: req_id as u64,
-                bucket_id: BucketId(w as u16),
                 limit_hint: None,
                 initial_credits: 4,
             },
@@ -529,13 +522,10 @@ fn credit_slot_dst() {
     for i in 0..OLTP_BURST {
         let req_id = oltp_req_base + i;
         let w = (i as usize) % NUM_WORKERS;
-        pool.dispatch_scatter(
-            ScatterTask {
+        pool.dispatch_task(
+            WorkerTask {
                 req_id,
                 target_core: CoreId(w as u16),
-                tablet_id: TabletId(req_id as u64),
-                program_id: req_id as u64,
-                bucket_id: BucketId(w as u16),
                 limit_hint: Some(1),
                 initial_credits: 1,
             },
@@ -596,13 +586,10 @@ fn credit_slot_dst() {
         let chunks = (0..SLOTS_PER_WORKER as u32)
             .map(|seq| build_tagged_payload(req_id, seq, 64))
             .collect();
-        pool.dispatch_scatter(
-            ScatterTask {
+        pool.dispatch_task(
+            WorkerTask {
                 req_id,
                 target_core: CoreId(w as u16),
-                tablet_id: TabletId(req_id as u64),
-                program_id: req_id as u64,
-                bucket_id: BucketId(w as u16),
                 limit_hint: None,
                 initial_credits: SLOTS_PER_WORKER,
             },

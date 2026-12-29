@@ -1,11 +1,7 @@
 use hashbrown::HashMap;
 use zenon_core::{
-    BucketId, ColDef, ColType, CoreId, DbId, IndexDef, IndexId, IndexKind, PreAggregates, TableId,
-    TableSchema, TabletId, TenantId, Value,
-};
-use zenon_topology::{
-    FailureDomain, NodeId, NodeInfo, ReplicaDesc, ReplicaRole, TabletTopology, TopologyEpoch,
-    TopologyMode, TopologySnapshot,
+    ColDef, ColType, DbId, IndexDef, IndexId, IndexKind, SubTaskKind, TableId, TableSchema,
+    TenantId, Value,
 };
 
 use crate::*;
@@ -388,340 +384,46 @@ fn planner_cache_shortcuts() {
     assert_eq!(cache.hits(), 1);
 }
 
+/// Verifies unified `compile_sql` assigns 1-bit OLTP/background priority flags and `plan_backup` splits chunks deterministically.
 #[test]
-fn compile_op_tape_tx() {
+fn compile_subtask_priority() {
     let cat = make_catalog();
 
-    let ro = compile_sql(&cat, "SELECT id, balance FROM users WHERE balance > 500").unwrap();
-    assert_eq!(ro.tx_kind, TxPlanKind::ReadOnly);
-    assert!(ro.is_read_only);
-    assert!(ro.can_stream_chunks);
-    assert!(ro.ops.contains(&OpCode::ScanTable {
-        table_id: TableId(1),
-    }));
-    assert!(ro.ops.contains(&OpCode::ScanPaxFilterI64 {
-        col_idx: 4,
-        cmp_op: ZoneOp::Gt,
-        rhs: 500,
-    }));
-    assert_eq!(
-        ro.ops.last(),
-        Some(&OpCode::EmitChunk {
-            max_bytes: CHUNK_MAX_BYTES as u32,
-        })
-    );
+    let pt = compile_sql(&cat, "SELECT email FROM users WHERE id = $1").unwrap();
+    assert!(pt.sub_task.is_high_priority());
+    assert_eq!(pt.sub_task.kind, SubTaskKind::SqlPointLookup as u8);
 
-    let fast_ins = compile_sql(
+    let scan = compile_sql(&cat, "SELECT id, balance FROM users WHERE balance > 500").unwrap();
+    assert!(!scan.sub_task.is_high_priority());
+    assert_eq!(scan.sub_task.kind, SubTaskKind::SqlTableScan as u8);
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    assert!(scan.jit_filter.is_some());
+
+    let ins = compile_sql(
         &cat,
         "INSERT INTO orders (order_id, tenant_id, user_id, amount) VALUES (1, 10, 7, 250)",
     )
     .unwrap();
-    assert!(!fast_ins.is_read_only);
-    assert!(matches!(
-        fast_ins.tx_kind,
-        TxPlanKind::SingleTabletFastPath {
-            table_id: TableId(2),
-            bucket_hint: Some(_),
-        }
-    ));
-    assert_eq!(fast_ins.ops.first(), Some(&OpCode::BeginImplicitTx));
-    assert_eq!(
-        fast_ins.ops.last(),
-        Some(&OpCode::CommitFastPath {
-            table_id: TableId(2),
-        })
-    );
+    assert!(ins.sub_task.is_high_priority());
+    assert_eq!(ins.sub_task.kind, SubTaskKind::SqlDml as u8);
 
-    let fast_upd = compile_sql(&cat, "UPDATE orders SET amount = 999 WHERE order_id = 1").unwrap();
-    assert!(matches!(
-        fast_upd.tx_kind,
-        TxPlanKind::SingleTabletFastPath {
-            table_id: TableId(2),
-            ..
-        }
-    ));
-    assert!(fast_upd.ops.contains(&OpCode::PkPointLookup {
-        table_id: TableId(2),
-    }));
-    assert!(fast_upd.ops.contains(&OpCode::CommitFastPath {
-        table_id: TableId(2),
-    }));
-
-    let gidx_ins = compile_sql(
-        &cat,
-        "INSERT INTO users (id, tenant_id, email, tier, balance) VALUES (1, 10, 'a@b.c', 'pro', 100)",
-    )
+    let bp = plan_backup(BackupTaskInput {
+        task_id: 77,
+        backup_id: 77,
+        base_backup_id: 0,
+        chunk_size_bytes: 1024,
+        worker_lanes: 2,
+        sources: vec![BackupSourceDesc {
+            ns_id: 1,
+            kind_tag: BACKUP_KIND_PAX_SEGMENT,
+            rel_path: "namespaces/00/01/ns_00000001/pax/s1.pax".into(),
+            file_len: 2500,
+        }],
+        base_chunks: Vec::new(),
+    })
     .unwrap();
-    assert_eq!(
-        gidx_ins.tx_kind,
-        TxPlanKind::ParallelCommits2Pc {
-            tables: vec![TableId(1)],
-            global_indexes: vec![IndexId(10)],
-        }
-    );
-    assert_eq!(gidx_ins.ops.last(), Some(&OpCode::CommitParallel2Pc));
-
-    let multi_row_ins = compile_sql(
-        &cat,
-        "INSERT INTO orders (order_id, tenant_id, user_id, amount) VALUES (1, 10, 7, 100), (2, 20, 8, 200)",
-    )
-    .unwrap();
-    assert_eq!(
-        multi_row_ins.tx_kind,
-        TxPlanKind::ParallelCommits2Pc {
-            tables: vec![TableId(2)],
-            global_indexes: Vec::new(),
-        }
-    );
-    assert_eq!(multi_row_ins.ops.last(), Some(&OpCode::CommitParallel2Pc));
-
-    let scan_del = compile_sql(&cat, "DELETE FROM orders WHERE amount < 10").unwrap();
-    assert_eq!(
-        scan_del.tx_kind,
-        TxPlanKind::ParallelCommits2Pc {
-            tables: vec![TableId(2)],
-            global_indexes: Vec::new(),
-        }
-    );
-    assert!(scan_del.ops.contains(&OpCode::ScanTable {
-        table_id: TableId(2),
-    }));
-    assert_eq!(scan_del.ops.last(), Some(&OpCode::CommitParallel2Pc));
-
-    let ddl = compile_sql(&cat, "DROP TABLE IF EXISTS orders").unwrap();
-    assert_eq!(ddl.tx_kind, TxPlanKind::Ddl);
-    assert!(ddl.ops.is_empty());
-
-    let tx_ctrl = compile_sql(&cat, "BEGIN").unwrap();
-    assert_eq!(tx_ctrl.tx_kind, TxPlanKind::TxControl);
-    assert!(tx_ctrl.ops.is_empty());
-}
-
-#[test]
-fn scatter_gather_merge() {
-    let cat = make_catalog();
-
-    let standalone_empty =
-        TopologySnapshot::standalone(NodeId(1), "127.0.0.1:5432".into(), "127.0.0.1:9432".into());
-    let scan_prog = compile_sql(&cat, "SELECT order_id, amount FROM orders LIMIT 50").unwrap();
-    let st_tasks = plan_scatter_tasks(7, &scan_prog, &standalone_empty, TableId(2), None, 4);
-    assert_eq!(st_tasks.len(), 4);
-    assert_eq!(
-        st_tasks.iter().map(|t| t.target_core).collect::<Vec<_>>(),
-        vec![CoreId(0), CoreId(1), CoreId(2), CoreId(3)]
-    );
-    assert!(st_tasks.iter().all(|t| t.limit_hint == Some(50)));
-    assert!(
-        st_tasks
-            .iter()
-            .all(|t| t.initial_credits == DEFAULT_INITIAL_CREDITS)
-    );
-
-    let nodes: Vec<NodeInfo> = (1..=3u32)
-        .map(|i| NodeInfo {
-            id: NodeId(i),
-            client_addr: format!("10.0.0.{i}:5432"),
-            peer_addr: format!("10.0.0.{i}:9432"),
-            domain: FailureDomain::default(),
-            alive: true,
-        })
-        .collect();
-    let mk_tablet = |id, bucket, leader, standby, core| TabletTopology {
-        tablet_id: TabletId(id),
-        table_id: TableId(2),
-        bucket_id: BucketId(bucket),
-        min_key: Vec::new(),
-        max_key: Vec::new(),
-        mode: TopologyMode::Quorum,
-        leader: Some(NodeId(leader)),
-        hot_standby: Some(NodeId(standby)),
-        replicas: [
-            (leader, ReplicaRole::Voter),
-            (standby, ReplicaRole::HotStandby),
-            (6 - leader - standby, ReplicaRole::Voter),
-        ]
-        .into_iter()
-        .map(|(n, role)| ReplicaDesc {
-            node_id: NodeId(n),
-            core_id: CoreId(core),
-            role,
-        })
-        .collect(),
-        lease_deadline_ns: 0,
-        epoch: TopologyEpoch(5),
-    };
-    let tablets = vec![
-        mk_tablet(100, 0, 1, 2, 0),
-        mk_tablet(101, 1, 2, 3, 2),
-        mk_tablet(102, 2, 3, 1, 3),
-        mk_tablet(103, 3, 1, 2, 1),
-    ];
-    let cluster_snap = TopologySnapshot::build(
-        TopologyEpoch(5),
-        TopologyMode::Quorum,
-        NodeId(1),
-        nodes,
-        tablets,
-    );
-
-    let all_tasks = plan_scatter_tasks(9, &scan_prog, &cluster_snap, TableId(2), None, 4);
-    assert_eq!(all_tasks.len(), 4);
-    assert_eq!(
-        all_tasks.iter().map(|t| t.tablet_id).collect::<Vec<_>>(),
-        vec![TabletId(100), TabletId(101), TabletId(102), TabletId(103)]
-    );
-    assert_eq!(
-        all_tasks.iter().map(|t| t.target_core).collect::<Vec<_>>(),
-        vec![CoreId(0), CoreId(2), CoreId(3), CoreId(1)]
-    );
-
-    let pruned = plan_scatter_tasks(
-        10,
-        &scan_prog,
-        &cluster_snap,
-        TableId(2),
-        Some(BucketId(2)),
-        4,
-    );
-    assert_eq!(pruned.len(), 1);
-    assert_eq!(pruned[0].tablet_id, TabletId(102));
-    assert_eq!(pruned[0].target_core, CoreId(3));
-
-    let preagg_prog = compile_sql(
-        &cat,
-        "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM orders",
-    )
-    .unwrap();
-    let preagg_gather = plan_gather(&preagg_prog);
-    assert!(matches!(
-        preagg_gather,
-        GatherPlan::PartialAggMerge {
-            is_pre_agg: true,
-            ..
-        }
-    ));
-    let mut preagg_merger = GatherMerger::from_plan(&preagg_gather);
-    let worker_vals = [
-        vec![10i64, 20, 30],
-        vec![40, 50],
-        vec![5, 100, 15],
-        vec![60, 70],
-    ];
-    for vals in &worker_vals {
-        let mut pa = PreAggregates::default();
-        for &v in vals {
-            pa.add_i64(v);
-        }
-        preagg_merger.merge_pre_agg(&[pa, pa, pa, pa, pa]).unwrap();
-    }
-    let preagg_rows = preagg_merger.finalize_rows().unwrap();
-    assert_eq!(preagg_rows.len(), 1);
-    assert_eq!(
-        preagg_rows[0],
-        vec![
-            Value::Int64(10),
-            Value::Int64(400),
-            Value::Int64(5),
-            Value::Int64(100),
-            Value::Float64(40.0),
-        ]
-    );
-
-    let hash_prog = compile_sql(
-        &cat,
-        "SELECT tenant_id, COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM orders GROUP BY tenant_id",
-    )
-    .unwrap();
-    let hash_gather = plan_gather(&hash_prog);
-    assert!(matches!(
-        hash_gather,
-        GatherPlan::PartialAggMerge {
-            is_pre_agg: false,
-            group_count: 1,
-            ..
-        }
-    ));
-    let mk_partial = |key, cnt, sum, min, max| PartialGroupEntry {
-        group_keys: vec![Value::Int64(key)],
-        states: vec![
-            PartialAggState::Count(cnt),
-            PartialAggState::SumInt { sum, has_val: true },
-            PartialAggState::Min(Some(Value::Int64(min))),
-            PartialAggState::Max(Some(Value::Int64(max))),
-            PartialAggState::Avg {
-                sum: sum as f64,
-                count: cnt,
-            },
-        ],
-    };
-    let mut hash_merger = GatherMerger::from_plan(&hash_gather);
-    let worker_groups = [
-        vec![mk_partial(10, 2, 30, 10, 20)],
-        vec![
-            mk_partial(10, 1, 90, 90, 90),
-            mk_partial(20, 3, 150, 40, 60),
-        ],
-        vec![mk_partial(20, 1, 10, 10, 10)],
-        vec![mk_partial(10, 1, 40, 40, 40)],
-    ];
-    for wg in worker_groups {
-        hash_merger.merge_group_partials(wg).unwrap();
-    }
-    let mut merged = hash_merger.finalize_rows().unwrap();
-    merged.sort_by(|a, b| a[0].cmp_sql(&b[0]));
-    assert_eq!(merged.len(), 2);
-    assert_eq!(
-        merged[0],
-        vec![
-            Value::Int64(10),
-            Value::Int64(4),
-            Value::Int64(160),
-            Value::Int64(10),
-            Value::Int64(90),
-            Value::Float64(40.0),
-        ]
-    );
-    assert_eq!(
-        merged[1],
-        vec![
-            Value::Int64(20),
-            Value::Int64(4),
-            Value::Int64(160),
-            Value::Int64(10),
-            Value::Int64(60),
-            Value::Float64(40.0),
-        ]
-    );
-
-    let passthrough_gather = plan_gather(&scan_prog);
-    assert!(matches!(
-        passthrough_gather,
-        GatherPlan::StreamingPassthrough {
-            limit: Some(50),
-            offset: 0,
-        }
-    ));
-    let mut pt = GatherMerger::new_passthrough(Some(2), 1);
-    let (acc1, cancel1) = pt
-        .push_passthrough_rows(vec![vec![Value::Int64(1)], vec![Value::Int64(2)]])
-        .unwrap();
-    assert_eq!(acc1, vec![vec![Value::Int64(2)]]);
-    assert!(!cancel1);
-    let (acc2, cancel2) = pt
-        .push_passthrough_rows(vec![vec![Value::Int64(3)], vec![Value::Int64(4)]])
-        .unwrap();
-    assert_eq!(acc2, vec![vec![Value::Int64(3)]]);
-    assert!(cancel2);
-
-    let big_rows: Vec<Vec<Value>> = (0..100)
-        .map(|i| vec![Value::Int64(i), Value::Text("x".repeat(1024))])
-        .collect();
-    let chunks = chunk_rows(big_rows, CHUNK_MAX_BYTES);
-    assert!(chunks.len() >= 4);
-    for ch in &chunks {
-        let bytes: usize = ch.iter().map(|r| estimate_row_bytes(r)).sum();
-        assert!(bytes <= CHUNK_MAX_BYTES);
-    }
+    assert_eq!(bp.sub_tasks.len(), 3);
+    assert!(bp.sub_tasks.iter().all(|s| !s.is_high_priority()));
 }
 
 #[test]

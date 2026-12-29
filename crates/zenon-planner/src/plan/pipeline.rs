@@ -1,9 +1,9 @@
 use zenon_core::{ColType, TableId};
 
-use crate::ast::{AggFuncAst, BinOpAst, JoinType};
-use crate::ir::{AggSpec, BoundExpr, JoinBuildSide, OutputCol, PhysicalPlan, ZonePredicate};
-use crate::planner::cost::{choose_parallel_min_rows, estimate_row_width_bytes};
-use crate::planner::optimize::is_identity_proj;
+use crate::sql::ast::{AggFuncAst, BinOpAst, JoinType};
+use super::ir::{AggSpec, BoundExpr, JoinBuildSide, OutputCol, PhysicalPlan, ZonePredicate};
+use super::optimize::{choose_parallel_min_rows, estimate_row_width_bytes};
+use super::optimize::is_identity_proj;
 
 pub const PROBE_OP_MATCH_ONLY: u8 = 0;
 pub const PROBE_OP_PRESERVE_PROBE: u8 = 1;
@@ -590,7 +590,7 @@ fn compile_limit_pipeline(
 
 fn compile_topk_pipeline(
     join_candidate: &PhysicalPlan,
-    keys: &[crate::ir::SortKey],
+    keys: &[super::ir::SortKey],
     proj_cols: Option<Vec<u16>>,
     remap_key_through_proj: bool,
     limit: usize,

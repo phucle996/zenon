@@ -11,9 +11,7 @@ use zenon_core::{
     PreAggregates, RaftTerm, Result, Rng, SECTOR_SIZE, TableId, TableSchema, TabletId, TenantId,
     TxId, VECTOR_BATCH_SIZE, Value, ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
 };
-use zenon_planner::{
-    CatalogProvider, DdlPlan, PartitionSpec, ScatterTask, TxControlPlan, compile_sql, plan_sql,
-};
+use zenon_planner::{CatalogProvider, DdlPlan, PartitionSpec, TxControlPlan, compile_sql, plan_sql};
 use zenon_sim::SimulatedEnv;
 use zenon_wal::{WalConfig, WalRecord, WalRecordKind};
 
@@ -125,17 +123,14 @@ fn worker_spsc_drr_cancel() {
     assert!(pool.arena(CoreId(1)).unwrap().has_guard_pages());
 
     let heavy_chunks: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i + 1; 1024]).collect();
-    let heavy_task = ScatterTask {
+    let heavy_task = WorkerTask {
         req_id: 100,
         target_core: CoreId(0),
-        tablet_id: TabletId(1),
-        program_id: 11,
-        bucket_id: BucketId(0),
         limit_hint: None,
         initial_credits: 4,
     };
     let _heavy_cancel = pool
-        .dispatch_scatter(
+        .dispatch_task(
             heavy_task,
             WorkerJob::ByteChunks {
                 chunks: heavy_chunks,
@@ -160,16 +155,13 @@ fn worker_spsc_drr_cancel() {
     assert_eq!(pool.credit_tracker().available(100), 0);
     assert_eq!(pool.credit_tracker().in_flight(100), 4);
 
-    let oltp_task = ScatterTask {
+    let oltp_task = WorkerTask {
         req_id: 200,
         target_core: CoreId(0),
-        tablet_id: TabletId(2),
-        program_id: 22,
-        bucket_id: BucketId(0),
         limit_hint: Some(1),
         initial_credits: 1,
     };
-    pool.dispatch_scatter(
+    pool.dispatch_task(
         oltp_task,
         WorkerJob::ByteChunks {
             chunks: vec![b"oltp-fast-row".to_vec()],
@@ -202,13 +194,10 @@ fn worker_spsc_drr_cancel() {
     pool.finish_request(200);
 
     let heavy_b_chunks: Vec<Vec<u8>> = (0..4u8).map(|i| vec![0xB0 + i; 512]).collect();
-    pool.dispatch_scatter(
-        ScatterTask {
+    pool.dispatch_task(
+        WorkerTask {
             req_id: 300,
             target_core: CoreId(1),
-            tablet_id: TabletId(3),
-            program_id: 33,
-            bucket_id: BucketId(1),
             limit_hint: None,
             initial_credits: 4,
         },
@@ -815,7 +804,7 @@ fn exec_end_to_end() {
          (3, 20, 'carol@zenon.io', 'pro', 900) RETURNING id, email",
     )
     .unwrap();
-    let r = execute_program(&mut b, &ins_prog, &[]).unwrap();
+    let r = execute_compiled_plan(&mut b, &ins_prog, &[]).unwrap();
     assert_eq!(r.rows_affected, 3);
     assert_eq!(r.rows.len(), 3);
 
@@ -850,7 +839,7 @@ fn exec_end_to_end() {
     );
 
     let pk_prog = compile_sql(&b, "SELECT email, balance FROM users WHERE id = $1").unwrap();
-    let r = execute_program(&mut b, &pk_prog, &[Value::Int64(2)]).unwrap();
+    let r = execute_compiled_plan(&mut b, &pk_prog, &[Value::Int64(2)]).unwrap();
     assert_eq!(
         r.rows,
         vec![vec![Value::Text("bob@zenon.io".into()), Value::Int64(450)]]
@@ -877,7 +866,7 @@ fn exec_end_to_end() {
         "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders",
     )
     .unwrap();
-    let r = execute_program(&mut b, &preagg, &[]).unwrap();
+    let r = execute_compiled_plan(&mut b, &preagg, &[]).unwrap();
     assert_eq!(b.preagg_hits.get(), 4);
     assert_eq!(b.pages_scanned.get(), 0);
     assert_eq!(

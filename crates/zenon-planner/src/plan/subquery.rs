@@ -1,14 +1,14 @@
 use zenon_core::{Result, ZenonError};
 
-use crate::ast::{AggFuncAst, Expr, QueryStmt, SelectItem};
-use crate::ir::{AggSpec, BoundExpr, OutputCol};
+use crate::sql::ast::{AggFuncAst, Expr, QueryStmt, SelectItem};
+use super::ir::{AggSpec, BoundExpr, OutputCol};
 
-use super::{Scope, bind_expr_with_ctes};
+use super::bind::{Scope, bind_expr_with_ctes};
 
 #[derive(Debug, Clone)]
-pub(in crate::planner) struct CteScopeMeta {
-    pub(in crate::planner) name: String,
-    pub(in crate::planner) output_cols: Vec<OutputCol>,
+pub(super) struct CteScopeMeta {
+    pub(super) name: String,
+    pub(super) output_cols: Vec<OutputCol>,
 }
 
 pub(super) fn bind_exists_subquery(
@@ -97,7 +97,7 @@ pub(super) fn bind_scalar_subquery(query: &QueryStmt, ctes: &[CteScopeMeta]) -> 
     })
 }
 
-pub(in crate::planner) fn contains_col(expr: &BoundExpr) -> bool {
+pub(super) fn contains_col(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::Col { .. } => true,
         BoundExpr::Literal(_)
@@ -131,7 +131,7 @@ pub(in crate::planner) fn contains_col(expr: &BoundExpr) -> bool {
     }
 }
 
-pub(in crate::planner) fn contains_agg_ast(expr: &Expr) -> bool {
+pub(super) fn contains_agg_ast(expr: &Expr) -> bool {
     match expr {
         Expr::Aggregate { .. } => true,
         Expr::Literal(_)
@@ -225,7 +225,7 @@ pub(crate) fn col_indices_used(expr: &BoundExpr, out: &mut Vec<u16>) {
     }
 }
 
-pub(in crate::planner) fn shift_cols(expr: &BoundExpr, delta: u16) -> BoundExpr {
+pub(super) fn shift_cols(expr: &BoundExpr, delta: u16) -> BoundExpr {
     match expr {
         BoundExpr::Col { idx, col_type } => BoundExpr::Col {
             idx: idx - delta,
@@ -314,7 +314,7 @@ pub(in crate::planner) fn shift_cols(expr: &BoundExpr, delta: u16) -> BoundExpr 
     }
 }
 
-pub(in crate::planner) fn rewrite_agg_expr(
+pub(super) fn rewrite_agg_expr(
     expr: &BoundExpr,
     group_exprs: &[BoundExpr],
     aggs: &mut Vec<AggSpec>,

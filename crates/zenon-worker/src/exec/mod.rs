@@ -14,8 +14,8 @@ use zenon_core::{
 };
 use zenon_observability::{AnalyzeMode, PmuSession};
 use zenon_planner::{
-    CatalogProvider, CompiledFilterJit, CompiledPlan, CompiledProgram, DdlPlan, OutputCol,
-    PhysicalPlan, TxControlPlan, compile_batch_pipeline, format_explain,
+    CatalogProvider, CompiledFilterJit, CompiledPlan, DdlPlan, OutputCol, PhysicalPlan,
+    TxControlPlan, compile_batch_pipeline, format_explain,
 };
 
 pub use eval::{coerce_value, eval_expr};
@@ -248,28 +248,17 @@ pub fn execute_compiled_plan<B: QueryBackend>(
     compiled: &CompiledPlan,
     params: &[Value],
 ) -> Result<ExecResult> {
+    if compiled.schema_epoch != 0 && backend.schema_epoch() != compiled.schema_epoch {
+        return Err(ZenonError::InvalidArg(format!(
+            "compiled plan schema epoch {} is stale (current {})",
+            compiled.schema_epoch,
+            backend.schema_epoch()
+        )));
+    }
     if let Some(pipeline) = &compiled.batch_pipeline {
         return join::stream::execute_batch_pipeline(&*backend, pipeline, params);
     }
     execute_plan_with_jit(backend, &compiled.plan, params, compiled.jit_filter.clone())
-}
-
-pub fn execute_program<B: QueryBackend>(
-    backend: &mut B,
-    program: &CompiledProgram,
-    params: &[Value],
-) -> Result<ExecResult> {
-    if program.schema_epoch != 0 && backend.schema_epoch() != program.schema_epoch {
-        return Err(ZenonError::InvalidArg(format!(
-            "compiled program schema epoch {} is stale (current {})",
-            program.schema_epoch,
-            backend.schema_epoch()
-        )));
-    }
-    if let Some(pipeline) = &program.batch_pipeline {
-        return join::stream::execute_batch_pipeline(&*backend, pipeline, params);
-    }
-    execute_plan_with_jit(backend, &program.plan, params, program.jit_filter.clone())
 }
 
 pub fn execute_plan<B: QueryBackend>(

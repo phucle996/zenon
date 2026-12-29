@@ -1,18 +1,19 @@
+use std::fmt::Write;
 use std::sync::Arc;
 
 use ahash::RandomState;
 use hashbrown::HashMap;
+use zenon_core::vocab::{fast_hash_bytes, keyword_str};
 use zenon_core::{Result, TableId, wyhash_bytes};
 
-use crate::fingerprint::format_sql_tokens;
-use crate::ir::{CompiledPlan, PhysicalPlan};
-use crate::lexer::tokenize;
-use crate::parser::parse_tokens;
-use crate::pipeline::compile_batch_pipeline;
-
-use super::cost::{collect_referenced_tables, compute_tables_stats_epoch};
+use crate::sql::{Token, TokenKind, parse_tokens, tokenize};
+use super::CatalogProvider;
+use super::backup::{build_sql_subtask, plan_can_stream};
+use super::ir::{CompiledPlan, PhysicalPlan};
+use super::optimize::{collect_referenced_tables, compute_tables_stats_epoch};
+use super::pipeline::compile_batch_pipeline;
+use super::plan_statement_with_micro_cache;
 use super::wcte::{DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats};
-use super::{CatalogProvider, plan_statement_with_micro_cache};
 
 const RAW_IDX_EMPTY: u32 = 0;
 const RAW_IDX_TOMBSTONE: u32 = 1;
@@ -419,12 +420,17 @@ pub fn plan_sql_cached_arc<C: CatalogProvider>(
     let mut referenced_tables = Vec::new();
     collect_referenced_tables(&plan, &mut referenced_tables);
     let stats_epoch = compute_tables_stats_epoch(catalog, &referenced_tables);
+    let sub_task = build_sql_subtask(&plan, ns_id, epoch);
+    let can_stream_chunks = plan_can_stream(&plan);
     let compiled = Arc::new(CompiledPlan {
         fingerprint,
+        schema_epoch: epoch,
         plan,
         output_cols,
         batch_pipeline,
         jit_filter,
+        sub_task,
+        can_stream_chunks,
     });
     if !matches!(
         compiled.plan,
@@ -448,4 +454,85 @@ pub fn plan_sql_cached<C: CatalogProvider>(
     sql: &str,
 ) -> Result<CompiledPlan> {
     plan_sql_cached_arc(catalog, cache, sql).map(|arc| (*arc).clone())
+}
+
+pub(crate) fn format_sql_tokens(tokens: &[Token], mask_literals: bool, cap_hint: usize) -> String {
+    let mut out = String::with_capacity(cap_hint);
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(tok.kind, TokenKind::Eof | TokenKind::Semicolon) {
+            break;
+        }
+        if idx > 0 {
+            out.push(' ');
+        }
+        match &tok.kind {
+            TokenKind::Keyword(kw) => out.push_str(keyword_str(*kw)),
+            TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => out.push_str(s),
+            TokenKind::IntLit(v) => {
+                if mask_literals {
+                    out.push('?');
+                } else {
+                    let _ = write!(out, "i:{v}");
+                }
+            }
+            TokenKind::FloatLit(v) => {
+                if mask_literals {
+                    out.push('?');
+                } else {
+                    let _ = write!(out, "f:{}", v.to_bits());
+                }
+            }
+            TokenKind::DecimalLit(s) => {
+                if mask_literals {
+                    out.push('?');
+                } else {
+                    out.push_str("d:");
+                    out.push_str(s);
+                }
+            }
+            TokenKind::StringLit(s) => {
+                if mask_literals {
+                    out.push('?');
+                } else {
+                    out.push('\'');
+                    out.push_str(s);
+                    out.push('\'');
+                }
+            }
+            TokenKind::Param(p) => {
+                let _ = write!(out, "${p}");
+            }
+            TokenKind::Eq => out.push('='),
+            TokenKind::Neq => out.push_str("!="),
+            TokenKind::Lt => out.push('<'),
+            TokenKind::Le => out.push_str("<="),
+            TokenKind::Gt => out.push('>'),
+            TokenKind::Ge => out.push_str(">="),
+            TokenKind::Plus => out.push('+'),
+            TokenKind::Minus => out.push('-'),
+            TokenKind::Star => out.push('*'),
+            TokenKind::Slash => out.push('/'),
+            TokenKind::Percent => out.push('%'),
+            TokenKind::Concat => out.push_str("||"),
+            TokenKind::DoubleColon => out.push_str("::"),
+            TokenKind::LParen => out.push('('),
+            TokenKind::RParen => out.push(')'),
+            TokenKind::Comma => out.push(','),
+            TokenKind::Dot => out.push('.'),
+            TokenKind::Semicolon | TokenKind::Eof => {}
+        }
+    }
+    out
+}
+
+pub fn normalize_sql_fingerprint(sql: &str) -> String {
+    let Ok(tokens) = tokenize(sql) else {
+        return sql.trim().to_ascii_lowercase();
+    };
+    format_sql_tokens(&tokens, true, sql.len())
+}
+
+pub fn sql_fingerprint_hash(sql: &str) -> u64 {
+    let fp = normalize_sql_fingerprint(sql);
+    fast_hash_bytes(fp.as_bytes())
 }

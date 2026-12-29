@@ -1,7 +1,7 @@
 use zenon_core::{AutoIdKind, ColType, IndexId, RowLockClause, TableId, Value};
 use zenon_identity::PermMask;
 
-use crate::ast::{
+use crate::sql::ast::{
     AggFuncAst, AlterTableStmt, BinOpAst, CopyStmt, CreateIndexStmt, CreateRollupStmt,
     CreateSnapshotStmt, CreateTableStmt, DropIndexStmt, DropTableStmt, IsolationLevel, JoinType,
     UnaryOpAst,
@@ -747,10 +747,11 @@ impl PhysicalPlan {
 #[derive(Debug, Clone)]
 pub struct CompiledPlan {
     pub fingerprint: String,
+    pub schema_epoch: u64,
     pub plan: PhysicalPlan,
     pub output_cols: Vec<OutputCol>,
-    pub batch_pipeline: Option<crate::pipeline::BatchPipelinePlan>,
+    pub batch_pipeline: Option<super::pipeline::BatchPipelinePlan>,
     pub jit_filter: Option<std::sync::Arc<crate::jit::CompiledFilterJit>>,
+    pub sub_task: zenon_core::SubTaskDesc,
+    pub can_stream_chunks: bool,
 }
-
-pub use crate::planner::PlanCache;

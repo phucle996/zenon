@@ -34,7 +34,7 @@ pub use exec::join::{flat_table, hash_table};
 pub use exec::{
     BatchCursor, EvaluatedZonePred, ExecLimits, ExecResult, IndexRangeScanReq, InsertOutcome,
     QueryBackend, RowLockStep, TxExecResult, coerce_value, eval_expr, execute_compiled_plan,
-    execute_plan, execute_program,
+    execute_plan,
 };
 pub use hlc::{
     HLC_LOGICAL_BITS, HLC_LOGICAL_MASK, HLC_PHYSICAL_MASK, HlcClock, hlc_logical, hlc_physical_ms,
@@ -45,7 +45,9 @@ pub use parallel::{
     parallel_encode_write_shards, parallel_map_pages, partition_indices_by_key,
 };
 pub use rollup::{RollupDef, RollupStore};
-pub use runtime::{WorkerJob, WorkerPool, WorkerPoolConfig, WorkerReq, WorkerStats};
+pub use runtime::{
+    WorkerJob, WorkerPool, WorkerPoolConfig, WorkerReq, WorkerStats, WorkerTask,
+};
 pub use scheduler::{
     DEFAULT_ANTI_STARVE_HIGH_STREAK, DEFAULT_FUEL_QUANTUM, FuelScheduler, FuelStepOutcome,
     FuelTaskSlot, SLOT_NONE, SLOT_STATE_DONE, SLOT_STATE_FREE, SLOT_STATE_READY,

@@ -3,7 +3,9 @@ use zenon_core::{
     TASK_FLAG_READ_ONLY, ZenonError, wyhash_bytes, wyhash_u64,
 };
 
-use super::{CompiledTaskPlan, TaskColdMeta};
+use super::ir::PhysicalPlan;
+use super::primary_table_id;
+use zenon_core::TASK_FLAG_HIGH_PRIORITY;
 
 pub const BACKUP_KIND_PAX_SEGMENT: u8 = 5;
 
@@ -47,7 +49,76 @@ pub struct BackupPlanCold {
     pub base_candidates: Box<[Option<BaseChunkRef>]>,
 }
 
-pub fn plan_backup(mut input: BackupTaskInput) -> Result<CompiledTaskPlan> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupPlan {
+    pub fingerprint: u64,
+    pub total_fuel: u64,
+    pub sub_tasks: Box<[SubTaskDesc]>,
+    pub cold: BackupPlanCold,
+}
+
+pub fn plan_can_stream(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::PkPointLookup { .. }
+        | PhysicalPlan::PkMultiLookup { .. }
+        | PhysicalPlan::IndexLookup { .. }
+        | PhysicalPlan::ParallelTableScan { .. }
+        | PhysicalPlan::Values { .. } => true,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Limit { input, .. } => plan_can_stream(input),
+        PhysicalPlan::HashJoin { sink, .. } | PhysicalPlan::CoLocatedJoin { sink, .. } => {
+            *sink == super::ir::JoinSink::StreamChunks
+        }
+        _ => false,
+    }
+}
+
+pub fn build_sql_subtask(plan: &PhysicalPlan, ns_id: u32, schema_epoch: u64) -> SubTaskDesc {
+    let (kind, is_high, is_read_only, fuel_cost) = match plan {
+        PhysicalPlan::PkPointLookup { .. }
+        | PhysicalPlan::PkMultiLookup { .. }
+        | PhysicalPlan::Values { .. } => (SubTaskKind::SqlPointLookup, true, true, 1),
+        PhysicalPlan::IndexLookup { .. } | PhysicalPlan::PreAggregateShortcut { .. } => {
+            (SubTaskKind::SqlIndexScan, true, true, 8)
+        }
+        PhysicalPlan::DmlInsert { .. }
+        | PhysicalPlan::DmlUpdate { .. }
+        | PhysicalPlan::DmlDelete { .. }
+        | PhysicalPlan::Ddl(_)
+        | PhysicalPlan::TxControl(_)
+        | PhysicalPlan::BoxOp(_) => (SubTaskKind::SqlDml, true, false, 4),
+        PhysicalPlan::HashJoin { .. }
+        | PhysicalPlan::CoLocatedJoin { .. }
+        | PhysicalPlan::HashAggregate { .. }
+        | PhysicalPlan::WithCte { .. }
+        | PhysicalPlan::WriteCtePipeline(_) => (SubTaskKind::SqlBatchPipeline, false, true, 64),
+        _ => (SubTaskKind::SqlTableScan, false, true, 32),
+    };
+    let mut flags = if is_high { TASK_FLAG_HIGH_PRIORITY } else { 0 };
+    if is_read_only {
+        flags |= TASK_FLAG_READ_ONLY;
+    }
+    let table_id = primary_table_id(plan).map_or(0, |t| t.0 as u64);
+    SubTaskDesc {
+        task_id: 0,
+        offset: 0,
+        arg0: table_id,
+        arg1: schema_epoch,
+        sub_id: 0,
+        ns_id,
+        fuel_cost,
+        payload_len: 0,
+        source_idx: 0,
+        part_index: 0,
+        part_count: 1,
+        kind: kind as u8,
+        flags,
+        target_core: TARGET_CORE_ANY,
+    }
+}
+
+pub fn plan_backup(mut input: BackupTaskInput) -> Result<BackupPlan> {
     if input.chunk_size_bytes == 0 || input.chunk_size_bytes > u32::MAX as usize {
         return Err(ZenonError::InvalidArg(
             "backup chunk_size_bytes must be 1..=u32::MAX".into(),
@@ -139,18 +210,17 @@ pub fn plan_backup(mut input: BackupTaskInput) -> Result<CompiledTaskPlan> {
         }
     }
 
-    Ok(CompiledTaskPlan {
+    Ok(BackupPlan {
         fingerprint: fp,
-        schema_epoch: 0,
         total_fuel,
         sub_tasks: sub_tasks.into_boxed_slice(),
-        cold: TaskColdMeta::Backup(BackupPlanCold {
+        cold: BackupPlanCold {
             backup_id: input.backup_id,
             base_backup_id: input.base_backup_id,
             chunk_size_bytes: input.chunk_size_bytes as u32,
             total_raw_bytes,
             sources: input.sources.into_boxed_slice(),
             base_candidates: base_candidates.into_boxed_slice(),
-        }),
+        },
     })
 }

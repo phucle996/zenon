@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::ir::{BoxOpPlan, DmlAccessPath, PhysicalPlan, WriteCteStepKind};
+use super::ir::{BoxOpPlan, DmlAccessPath, PhysicalPlan, WriteCteStepKind};
 
 #[cold]
 pub fn format_explain(plan: &PhysicalPlan) -> Vec<String> {

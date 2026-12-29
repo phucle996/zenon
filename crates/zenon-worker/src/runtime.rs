@@ -9,7 +9,6 @@ use zenon_core::{
     CoreId, Result, SpscRing, SubTaskDesc, SubTaskKind, TARGET_CORE_ANY, TASK_FLAG_HIGH_PRIORITY,
     Value, ZenonError, encode_key_into, pin_thread_to_core,
 };
-use zenon_planner::{ScatterTask, estimate_row_bytes};
 
 use crate::arena::{
     CHUNK_SLOT_BYTES, DEFAULT_SCRATCH_BYTES, DEFAULT_SLOTS_PER_WORKER, IsolatedWorkerArena,
@@ -56,8 +55,16 @@ pub enum WorkerJob {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerTask {
+    pub req_id: u32,
+    pub target_core: CoreId,
+    pub limit_hint: Option<u64>,
+    pub initial_credits: u16,
+}
+
 pub struct WorkerReq {
-    pub task: ScatterTask,
+    pub task: WorkerTask,
     pub job: WorkerJob,
     pub cancel_flag: Arc<AtomicBool>,
     pub credits: Arc<AtomicU32>,
@@ -257,9 +264,9 @@ impl WorkerPool {
         &self.credits
     }
 
-    pub fn dispatch_scatter(
+    pub fn dispatch_task(
         &mut self,
-        task: ScatterTask,
+        task: WorkerTask,
         job: WorkerJob,
     ) -> Result<Arc<AtomicBool>> {
         let initial_credits = if task.initial_credits == 0 {
@@ -662,7 +669,6 @@ fn pack_rows_into_chunks(rows: &[Vec<Value>], limit_hint: Option<u64>) -> Vec<Ve
 
     for row in &rows[..take_n] {
         row_buf.clear();
-        let _est = estimate_row_bytes(row);
         encode_key_into(row, &mut row_buf);
         let entry_len = 4 + row_buf.len();
         if !cur.is_empty() && cur.len() + entry_len > CHUNK_MAX_PAYLOAD {

@@ -662,7 +662,6 @@ dependencies = [
  "serde_json",
  "zenon-core",
  "zenon-identity",
- "zenon-topology",
 ]
 
 [[package]]

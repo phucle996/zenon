@@ -4,9 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use zenon_core::{CoreClock, Result, SubTaskDesc, ZenonError};
-use zenon_planner::{
-    BackupSourceDesc, BackupTaskInput, BaseChunkRef, TaskColdMeta, plan_backup,
-};
+use zenon_planner::{BackupSourceDesc, BackupTaskInput, BaseChunkRef, plan_backup};
 use zenon_worker::{DEFAULT_FUEL_QUANTUM, FuelScheduler, FuelStepOutcome};
 
 use crate::format::{
@@ -74,9 +72,7 @@ pub fn run_parallel_backup(req: &BackupRequest, target: &dyn BackupTarget) -> Re
         base_chunks,
     })?;
 
-    let TaskColdMeta::Backup(cold) = &plan.cold else {
-        return Err(ZenonError::InvalidArg("expected BackupPlanCold".into()));
-    };
+    let cold = &plan.cold;
 
     let archive_name = format!("backup_{:016x}", req.backup_id);
     let lane_count = workers.min(plan.sub_tasks.len().max(1));

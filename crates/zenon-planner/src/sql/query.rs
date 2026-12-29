@@ -1,7 +1,7 @@
 use zenon_core::{Result, RowLockClause, RowLockMode, RowLockPolicy, ZenonError};
 
-use crate::ast::*;
-use crate::lexer::{Keyword, TokenKind};
+use super::ast::*;
+use super::{Keyword, TokenKind};
 
 use super::{Parser, parse_agg_func};
 

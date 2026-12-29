@@ -387,9 +387,9 @@ fn flat_stream_limit_early_stop() {
         limit: Some(5),
         offset: 0,
     };
-    let program = zenon_planner::compile_plan(plan, None, 0, 0);
-    assert!(program.batch_pipeline.is_some());
-    let res = crate::exec::execute_program(&mut backend, &program, &[]).unwrap();
+    let compiled = zenon_planner::compile_plan(plan, 1, 0, String::new());
+    assert!(compiled.batch_pipeline.is_some());
+    let res = crate::exec::execute_compiled_plan(&mut backend, &compiled, &[]).unwrap();
     assert_eq!(res.rows.len(), 5);
     assert_eq!(pulled.load(Ordering::Relaxed), 1);
 }
