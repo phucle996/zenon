@@ -1,7 +1,9 @@
 use std::ptr::NonNull;
 
-use crate::ast::{BinOpAst, UnaryOpAst};
-use crate::ir::BoundExpr;
+use zenon_core::CpuIsaLevel;
+
+use crate::sql::ast::{BinOpAst, UnaryOpAst};
+use crate::plan::ir::BoundExpr;
 
 use super::{JitFilterFn, JitPlanMeta, MAX_JIT_COLS, MAX_JIT_DEPTH, MAX_JIT_IN_LIST, MAX_JIT_PARAMS};
 
@@ -208,7 +210,11 @@ const CC_G: u8 = 0x8F;
 pub(super) fn compile_x86_64_filter(
     expr: &BoundExpr,
     meta: &JitPlanMeta,
+    isa_level: CpuIsaLevel,
 ) -> Option<JitCodePage> {
+    if !(CpuIsaLevel::X86_64V1..=CpuIsaLevel::X86_64V4).contains(&isa_level) {
+        return None;
+    }
     let mut a = X64Asm::new();
 
     let lbl_loop = a.new_label();

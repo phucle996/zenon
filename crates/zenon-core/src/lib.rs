@@ -14,13 +14,14 @@ pub use mem::{
 pub use sys::probe;
 pub use sys::{
     BlockFileId, BlockIo, BootstrapHardwareProfile, Clock, CoreClock, CorePlan, CoreTopologyPlan,
-    CpuIsa, DEFAULT_LOGISTICS_RING_CAP, FrontlineLaneHandle, KernelCapabilities, KernelGeneration,
-    KernelVersion, LaneBinding, LogisticsLaneInbox, LogisticsTask, NetHardwareInfo, NicQueueInfo,
-    RdmaDeviceInfo, Rng, SelectedBlockIoPath, SelectedSockIoPath, SelectedTransport, StorageEnv,
-    bootstrap_probe, build_core_topology, build_lane_bindings, configure_frontline_thread,
-    configure_logistics_thread, configure_shadow_thread, create_lane_pair, fdatasync_fd,
-    file_len_fd, fsync_dir, open_and_prealloc_fd, pin_thread_to_core, pread_all_fd, probe_cpu,
-    probe_isa, probe_kernel, probe_kernel_capabilities, probe_net, pwrite_all_fd,
+    CpuArch, CpuIsa, CpuIsaLevel, DEFAULT_LOGISTICS_RING_CAP, FrontlineLaneHandle,
+    KernelCapabilities, KernelGeneration, KernelVersion, LaneBinding, LogisticsLaneInbox,
+    LogisticsTask, NetHardwareInfo, NicQueueInfo, RdmaDeviceInfo, Rng, SelectedBlockIoPath,
+    SelectedSockIoPath, SelectedTransport, StorageEnv, bootstrap_probe, build_core_topology,
+    build_lane_bindings, cached_cpu_isa, configure_frontline_thread, configure_logistics_thread,
+    configure_shadow_thread, create_lane_pair, fdatasync_fd, file_len_fd, fsync_dir,
+    open_and_prealloc_fd, pin_thread_to_core, pread_all_fd, probe_cpu, probe_isa, probe_kernel,
+    probe_kernel_capabilities, probe_net, pwrite_all_fd,
 };
 pub use types::ids::*;
 pub use types::vocab;

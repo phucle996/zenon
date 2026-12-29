@@ -15,9 +15,9 @@ pub use lanes::{
     create_lane_pair, pin_thread_to_core,
 };
 pub use probe::{
-    BootstrapHardwareProfile, CorePlan, CpuIsa, KernelCapabilities, KernelGeneration,
-    KernelVersion, NetHardwareInfo, NicQueueInfo, RdmaDeviceInfo, SelectedBlockIoPath,
-    SelectedSockIoPath, SelectedTransport, bootstrap_probe, probe_cpu, probe_isa, probe_kernel,
-    probe_kernel_capabilities, probe_net,
+    BootstrapHardwareProfile, CorePlan, CpuArch, CpuIsa, CpuIsaLevel, KernelCapabilities,
+    KernelGeneration, KernelVersion, NetHardwareInfo, NicQueueInfo, RdmaDeviceInfo,
+    SelectedBlockIoPath, SelectedSockIoPath, SelectedTransport, bootstrap_probe, cached_cpu_isa,
+    probe_cpu, probe_isa, probe_kernel, probe_kernel_capabilities, probe_net,
 };
 pub use storage_env::{BlockFileId, BlockIo, Clock, Rng, StorageEnv};

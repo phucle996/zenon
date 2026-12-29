@@ -1,13 +1,15 @@
+#[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+mod aarch64;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod x86_64;
 
 use std::fmt;
 use std::sync::Arc;
 
-use zenon_core::{ColType, Value};
+use zenon_core::{ColType, CpuArch, CpuIsa, CpuIsaLevel, Value, cached_cpu_isa};
 
-use crate::ast::{BinOpAst, UnaryOpAst};
-use crate::ir::{BoundExpr, PhysicalPlan};
+use crate::sql::ast::{BinOpAst, UnaryOpAst};
+use crate::plan::ir::{BoundExpr, PhysicalPlan};
 
 pub const MAX_JIT_COLS: usize = 16;
 pub const MAX_JIT_PARAMS: usize = 16;
@@ -96,13 +98,17 @@ impl JitPlanMeta {
 
 pub struct CompiledFilterJit {
     pub meta: JitPlanMeta,
+    pub isa_level: CpuIsaLevel,
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     page: x86_64::JitCodePage,
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+    page: aarch64::JitCodePage,
 }
 
 impl fmt::Debug for CompiledFilterJit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledFilterJit")
+            .field("isa_level", &self.isa_level)
             .field("col_count", &self.meta.col_count)
             .field("param_count", &self.meta.param_count)
             .field(
@@ -115,7 +121,7 @@ impl fmt::Debug for CompiledFilterJit {
 
 impl PartialEq for CompiledFilterJit {
     fn eq(&self, other: &Self) -> bool {
-        self.meta == other.meta
+        self.meta == other.meta && self.isa_level == other.isa_level
     }
 }
 
@@ -137,42 +143,79 @@ impl CompiledFilterJit {
         self.meta.requires_non_null_for_tribool
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ))]
     #[inline(always)]
     pub fn entry(&self) -> JitFilterFn {
         self.page.entry()
     }
 
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    )))]
     pub fn entry(&self) -> JitFilterFn {
-        unreachable!("CompiledFilterJit is only constructed on x86_64 Linux")
+        unreachable!("CompiledFilterJit is only constructed on supported JIT architectures")
     }
 
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ))]
     pub fn code_bytes(&self) -> &[u8] {
         self.page.code_bytes()
     }
 
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    )))]
     pub fn code_bytes(&self) -> &[u8] {
         &[]
     }
 }
 
 pub fn compile_filter_jit(expr: &BoundExpr) -> Option<Arc<CompiledFilterJit>> {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    {
-        let mut meta = JitPlanMeta::new();
-        if !analyze_bool(expr, &mut meta, 0) || meta.col_count == 0 {
-            return None;
+    compile_filter_jit_for_isa(expr, cached_cpu_isa())
+}
+
+pub fn compile_filter_jit_for_isa(
+    expr: &BoundExpr,
+    isa: CpuIsa,
+) -> Option<Arc<CompiledFilterJit>> {
+    match isa.arch {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        CpuArch::X86_64 => {
+            let mut meta = JitPlanMeta::new();
+            if !analyze_bool(expr, &mut meta, 0) || meta.col_count == 0 {
+                return None;
+            }
+            let page = x86_64::compile_x86_64_filter(expr, &meta, isa.level)?;
+            Some(Arc::new(CompiledFilterJit {
+                meta,
+                isa_level: isa.level,
+                page,
+            }))
         }
-        let page = x86_64::compile_x86_64_filter(expr, &meta)?;
-        Some(Arc::new(CompiledFilterJit { meta, page }))
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
-    {
-        let _ = expr;
-        None
+        #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
+        CpuArch::Aarch64 => {
+            let mut meta = JitPlanMeta::new();
+            if !analyze_bool(expr, &mut meta, 0) || meta.col_count == 0 {
+                return None;
+            }
+            let page = aarch64::compile_aarch64_filter(expr, &meta, isa.level)?;
+            Some(Arc::new(CompiledFilterJit {
+                meta,
+                isa_level: isa.level,
+                page,
+            }))
+        }
+        _ => {
+            let _ = expr;
+            None
+        }
     }
 }
 
@@ -193,7 +236,10 @@ fn extract_scan_filter(plan: &PhysicalPlan) -> Option<&BoundExpr> {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux"),
+    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+))]
 fn analyze_bool(expr: &BoundExpr, meta: &mut JitPlanMeta, depth: u8) -> bool {
     if depth >= MAX_JIT_DEPTH {
         return false;
@@ -264,7 +310,10 @@ fn analyze_bool(expr: &BoundExpr, meta: &mut JitPlanMeta, depth: u8) -> bool {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_os = "linux"),
+    all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+))]
 fn analyze_i64(expr: &BoundExpr, meta: &mut JitPlanMeta, depth: u8) -> bool {
     if depth >= MAX_JIT_DEPTH {
         return false;
@@ -319,7 +368,7 @@ mod tests {
                     }),
                 }),
                 right: Box::new(BoundExpr::Param {
-                    idx: crate::ir::ParamIdx(0),
+                    idx: crate::plan::ir::ParamIdx(0),
                     expected_type: Some(ColType::Int64),
                 }),
             }),
@@ -378,5 +427,30 @@ mod tests {
             )
         };
         assert_eq!(ov_n, usize::MAX);
+
+        let v1_isa = CpuIsa {
+            arch: CpuArch::X86_64,
+            level: CpuIsaLevel::X86_64V1,
+            sse42_crc32c: false,
+            avx2: false,
+            avx512f: false,
+            vaes: false,
+            rdtscp: false,
+            nonstop_tsc: false,
+        };
+        let v1_jit = compile_filter_jit_for_isa(&expr, v1_isa).expect("v1 fallback must compile");
+        assert_eq!(v1_jit.isa_level, CpuIsaLevel::X86_64V1);
+
+        let foreign = CpuIsa {
+            arch: CpuArch::Unknown,
+            level: CpuIsaLevel::Generic,
+            sse42_crc32c: false,
+            avx2: false,
+            avx512f: false,
+            vaes: false,
+            rdtscp: false,
+            nonstop_tsc: false,
+        };
+        assert!(compile_filter_jit_for_isa(&expr, foreign).is_none());
     }
 }

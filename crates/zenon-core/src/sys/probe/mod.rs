@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
-pub use cpu::{CorePlan, CpuIsa, probe_cpu, probe_isa};
+pub use cpu::{CorePlan, CpuArch, CpuIsa, CpuIsaLevel, cached_cpu_isa, probe_cpu, probe_isa};
 pub use kernel::{
     KernelCapabilities, KernelGeneration, KernelVersion, probe_kernel, probe_kernel_capabilities,
 };
@@ -71,7 +71,7 @@ impl BootstrapHardwareProfile {
         let i = &self.isa;
         let n = &self.net;
         format!(
-            "linux {} ({:?}) io[blk={:?} sock={:?}] uring[fixed={} pbuf={} zc={} multi={} sqpoll={} atomic={} zcrx={} bbr={} ktls={}] cpu[{}C/{}T numa={} frontline={} logistics={} cache={}K/{}K/{}K hp2m={}/{} thp={}] isa[sse42={} avx2={} avx512={} vaes={} rdtscp={} tsc={}] net[peer={:?} client={:?} rdma={} nics={} xdp={}]",
+            "linux {} ({:?}) io[blk={:?} sock={:?}] uring[fixed={} pbuf={} zc={} multi={} sqpoll={} atomic={} zcrx={} bbr={} ktls={}] cpu[{}C/{}T numa={} frontline={} logistics={} cache={}K/{}K/{}K hp2m={}/{} thp={}] isa[level={} sse42={} avx2={} avx512={} vaes={} rdtscp={} tsc={}] net[peer={:?} client={:?} rdma={} nics={} xdp={}]",
             k.version,
             k.generation,
             self.block_io_path,
@@ -96,6 +96,7 @@ impl BootstrapHardwareProfile {
             c.hugepages_2m_free,
             c.hugepages_2m_total,
             c.thp_enabled,
+            i.level.as_str(),
             i.sse42_crc32c,
             i.avx2,
             i.avx512f,

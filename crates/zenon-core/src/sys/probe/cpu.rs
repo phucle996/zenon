@@ -1,18 +1,63 @@
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::CoreId;
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CpuArch {
+    Unknown = 0,
+    X86_64 = 1,
+    Aarch64 = 2,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CpuIsaLevel {
+    Generic = 0,
+    X86_64V1 = 1,
+    X86_64V2 = 2,
+    X86_64V3 = 3,
+    X86_64V4 = 4,
+    Arm64V8 = 10,
+    Arm64V82 = 11,
+}
+
+impl CpuIsaLevel {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::X86_64V1 => "x86_64-v1",
+            Self::X86_64V2 => "x86_64-v2",
+            Self::X86_64V3 => "x86_64-v3",
+            Self::X86_64V4 => "x86_64-v4",
+            Self::Arm64V8 => "arm64-v8",
+            Self::Arm64V82 => "arm64-v8.2",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuIsa {
+    pub arch: CpuArch,
+    pub level: CpuIsaLevel,
     pub sse42_crc32c: bool,
     pub avx2: bool,
     pub avx512f: bool,
     pub vaes: bool,
     pub rdtscp: bool,
     pub nonstop_tsc: bool,
+}
+
+static CACHED_CPU_ISA: OnceLock<CpuIsa> = OnceLock::new();
+
+#[inline]
+pub fn cached_cpu_isa() -> CpuIsa {
+    *CACHED_CPU_ISA.get_or_init(probe_isa)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,24 +80,60 @@ pub fn probe_isa() -> CpuIsa {
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let flags_line = cpuinfo
         .lines()
-        .find(|line| line.starts_with("flags"))
+        .find(|line| line.starts_with("flags") || line.starts_with("Features"))
         .and_then(|line| line.split_once(':'))
         .map(|(_, rhs)| rhs)
         .unwrap_or("");
     let has_flag = |name: &str| flags_line.split_whitespace().any(|tok| tok == name);
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let (sse42_crc32c, avx2, avx512f, vaes) = (
-        std::is_x86_feature_detected!("sse4.2"),
-        std::is_x86_feature_detected!("avx2"),
-        std::is_x86_feature_detected!("avx512f"),
-        std::is_x86_feature_detected!("vaes"),
-    );
+    #[cfg(target_arch = "x86_64")]
+    let (arch, level, sse42_crc32c, avx2, avx512f, vaes) = {
+        let sse42 = std::is_x86_feature_detected!("sse4.2");
+        let popcnt = std::is_x86_feature_detected!("popcnt");
+        let cx16 = std::is_x86_feature_detected!("cmpxchg16b");
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        let bmi1 = std::is_x86_feature_detected!("bmi1");
+        let bmi2 = std::is_x86_feature_detected!("bmi2");
+        let fma = std::is_x86_feature_detected!("fma");
+        let avx512f = std::is_x86_feature_detected!("avx512f");
+        let avx512bw = std::is_x86_feature_detected!("avx512bw");
+        let avx512dq = std::is_x86_feature_detected!("avx512dq");
+        let avx512vl = std::is_x86_feature_detected!("avx512vl");
+        let vaes = std::is_x86_feature_detected!("vaes");
+        let v2 = sse42 && popcnt && cx16;
+        let v3 = v2 && avx2 && bmi1 && bmi2 && fma;
+        let v4 = v3 && avx512f && avx512bw && avx512dq && avx512vl;
+        let level = if v4 {
+            CpuIsaLevel::X86_64V4
+        } else if v3 {
+            CpuIsaLevel::X86_64V3
+        } else if v2 {
+            CpuIsaLevel::X86_64V2
+        } else {
+            CpuIsaLevel::X86_64V1
+        };
+        (CpuArch::X86_64, level, sse42, avx2, avx512f, vaes)
+    };
 
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    let (sse42_crc32c, avx2, avx512f, vaes) = (false, false, false, false);
+    #[cfg(target_arch = "aarch64")]
+    let (arch, level, sse42_crc32c, avx2, avx512f, vaes) = {
+        let has_v82 = cfg!(target_os = "macos")
+            || (has_flag("atomics") && has_flag("crc32"));
+        let level = if has_v82 {
+            CpuIsaLevel::Arm64V82
+        } else {
+            CpuIsaLevel::Arm64V8
+        };
+        (CpuArch::Aarch64, level, false, false, false, false)
+    };
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let (arch, level, sse42_crc32c, avx2, avx512f, vaes) =
+        (CpuArch::Unknown, CpuIsaLevel::Generic, false, false, false, false);
 
     CpuIsa {
+        arch,
+        level,
         sse42_crc32c,
         avx2,
         avx512f,
