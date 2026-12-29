@@ -52,5 +52,6 @@ Apply Linux kernel and NGINX systems engineering discipline across all compiled 
 
 ## 10. Lean Function-Proof Tests & Zero Test Bloat
 - Unit tests exist strictly to prove the core contract of a function; write concise tests focused on the function itself rather than proliferating per-edge-case or per-scenario tests.
-- Keep test function names short and direct (e.g., `format_json`, `encode_proto`, `sign_put`, `validate_config`), never long sentence-style descriptions.
-- Tests written to reproduce or verify a bug fix are temporary: write them to confirm the fix, then delete them afterward instead of letting regression tests accumulate and bloat the codebase.
+- Keep test function names short and direct (e.g., `format_json`, `encode_proto`, `sign_put`, `proto_auth_dos`, `index_tlp_oracle`), never long sentence-style descriptions.
+- Place a concise 1–2 line `///` doc comment above each test function stating the exact contract, CVE/RFC, or edge case it protects so passing tests are never mistakenly deleted as dead weight.
+- Tests written purely as temporary throwaway debug harnesses are deleted once verified; permanent contract/invariant/CVE tests stay concise and documented.
