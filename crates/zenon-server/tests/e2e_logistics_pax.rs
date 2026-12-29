@@ -11,7 +11,7 @@ use zenon_core::{CoreClock, Lsn, SECTOR_SIZE, TableId, TabletId};
 use zenon_server::{AdminStats, AuthMode, ServerConfig, ZenonServer};
 use zenon_storage::{PaxManifest, PaxManifestEntry, encode_manifest};
 use zenon_tls::{
-    ALPN_ZENON_NATIVE, ClientAuthMode, TlsEngine, TlsFilePaths, TlsPemBundle, pki_gen,
+    AlpnProtocol, ClientAuthMode, TlsEngine, TlsFilePaths, TlsPemBundle, pki_gen,
 };
 use zenon_wal::WalConfig;
 
@@ -392,7 +392,7 @@ fn logistics_lane_sighup() {
                 peer_ca_path: None,
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             false,
         )
         .unwrap(),
@@ -407,7 +407,7 @@ fn logistics_lane_sighup() {
             peer_ca_pem: Some(ca.cert_pem),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_NATIVE.to_vec()],
+        AlpnProtocol::Native,
         false,
     )
     .unwrap();

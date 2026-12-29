@@ -92,12 +92,13 @@ pub fn parse_peer_cert_der(der: &[u8]) -> Result<ParsedPeerCert> {
 
     let (serial_bytes, tbs) = expect_tag(tbs, 0x02)?;
     let serial = CertSerial::from_slice(serial_bytes)?;
+    let mut parsed = ParsedPeerCert::with_serial(serial);
+
     let (_, tbs) = expect_tag(tbs, 0x30)?;
     let (_, tbs) = expect_tag(tbs, 0x30)?;
     let (_, tbs) = expect_tag(tbs, 0x30)?;
     let (mut subject, tbs) = expect_tag(tbs, 0x30)?;
 
-    let mut common_name = None;
     while !subject.is_empty() {
         let (mut rdn_set, rest_subj) = expect_tag(subject, 0x31)?;
         subject = rest_subj;
@@ -107,18 +108,19 @@ pub fn parse_peer_cert_der(der: &[u8]) -> Result<ParsedPeerCert> {
             let (oid, rest_atv) = expect_tag(atv, 0x06)?;
             let attr = read_tlv_raw(rest_atv)?;
             if oid == OID_COMMON_NAME
-                && common_name.is_none()
+                && parsed.common_name().is_none()
                 && matches!(attr.tag, 0x0C | 0x13 | 0x14 | 0x16)
                 && let Ok(s) = std::str::from_utf8(attr.val)
             {
-                common_name = Some(s.to_owned());
+                parsed.set_common_name(s);
             }
         }
     }
 
     let (_, mut tail) = expect_tag(tbs, 0x30)?;
-    let mut san_uris = Vec::new();
-    let mut san_dns = Vec::new();
+    let mut uri_node_id: Option<u32> = None;
+    let mut dns_node_id: Option<u32> = None;
+    let mut has_spiffe_user = false;
 
     while !tail.is_empty() {
         let field = read_tlv_raw(tail)?;
@@ -145,13 +147,32 @@ pub fn parse_peer_cert_der(der: &[u8]) -> Result<ParsedPeerCert> {
                 names = gn.rest;
                 match gn.tag {
                     0x82 => {
-                        if let Ok(dns) = std::str::from_utf8(gn.val) {
-                            san_dns.push(dns.to_owned());
+                        if dns_node_id.is_none()
+                            && let Ok(dns) = std::str::from_utf8(gn.val)
+                            && let Some(rest) = dns
+                                .strip_prefix("node-")
+                                .and_then(|s| s.strip_suffix(".zenon.internal"))
+                            && let Ok(id) = rest.parse::<u32>()
+                        {
+                            dns_node_id = Some(id);
                         }
                     }
                     0x86 => {
                         if let Ok(uri) = std::str::from_utf8(gn.val) {
-                            san_uris.push(uri.to_owned());
+                            if uri_node_id.is_none()
+                                && let Some(rest) = uri.strip_prefix("spiffe://zenon/node/")
+                                && let Ok(id) = rest.parse::<u32>()
+                            {
+                                uri_node_id = Some(id);
+                            }
+                            if !has_spiffe_user
+                                && let Some(user) = uri.strip_prefix("spiffe://zenon/user/")
+                                && !user.is_empty()
+                                && !user.contains('/')
+                            {
+                                parsed.set_spiffe_user(user);
+                                has_spiffe_user = true;
+                            }
                         }
                     }
                     _ => {}
@@ -160,10 +181,6 @@ pub fn parse_peer_cert_der(der: &[u8]) -> Result<ParsedPeerCert> {
         }
     }
 
-    Ok(ParsedPeerCert {
-        serial,
-        common_name,
-        san_uris,
-        san_dns,
-    })
+    parsed.node_id = uri_node_id.or(dns_node_id);
+    Ok(parsed)
 }

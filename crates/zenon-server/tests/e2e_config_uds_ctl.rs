@@ -10,7 +10,7 @@ use zenon_config::{ZenonConfig, load_with_lkg_fallback};
 use zenon_core::bootstrap_probe;
 use zenon_server::{AdminStats, AuthMode, ServerConfig, ZenonServer};
 use zenon_tls::{
-    ALPN_ZENON_NATIVE, ClientAuthMode, TlsEngine, TlsFilePaths, TlsPemBundle, pki_gen,
+    AlpnProtocol, ClientAuthMode, TlsEngine, TlsFilePaths, TlsPemBundle, pki_gen,
 };
 use zenon_transport::{CtlOp, CtlStatus, UdsClient, WireValue};
 
@@ -163,7 +163,7 @@ fn uds_ctl_and_tls_revoke() {
                 peer_ca_path: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             false,
         )
         .unwrap(),
@@ -199,7 +199,7 @@ fn uds_ctl_and_tls_revoke() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             false,
         )
         .unwrap()

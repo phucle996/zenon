@@ -519,7 +519,6 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "base64",
- "hashbrown",
  "libc",
  "ring",
  "rustls",

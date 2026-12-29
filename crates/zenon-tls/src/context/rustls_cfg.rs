@@ -18,6 +18,36 @@ use crate::cert::{CertSerial, parse_peer_cert_der};
 pub const ALPN_ZENON_NATIVE: &[u8] = b"zenon-native/1";
 pub const ALPN_ZENON_PEER: &[u8] = b"zenon-peer/1";
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlpnProtocol {
+    Native = 1,
+    Peer = 2,
+}
+
+const _: () = assert!(std::mem::size_of::<AlpnProtocol>() == 1);
+
+impl AlpnProtocol {
+    #[inline(always)]
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Native => ALPN_ZENON_NATIVE,
+            Self::Peer => ALPN_ZENON_PEER,
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw == ALPN_ZENON_NATIVE {
+            Some(Self::Native)
+        } else if raw == ALPN_ZENON_PEER {
+            Some(Self::Peer)
+        } else {
+            None
+        }
+    }
+}
+
 pub const SUPPORTED_TLS_VERSIONS: &[&SupportedProtocolVersion] =
     &[&rustls::version::TLS13, &rustls::version::TLS12];
 const TLS13_ONLY_VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
@@ -76,7 +106,7 @@ pub struct TlsBundle {
 #[derive(Debug)]
 struct ZenonClientCertVerifier {
     inner: Arc<dyn ClientCertVerifier>,
-    revoked: Arc<ArcSwap<Vec<CertSerial>>>,
+    revoked: Arc<ArcSwap<Box<[CertSerial]>>>,
 }
 
 impl ClientCertVerifier for ZenonClientCertVerifier {
@@ -167,7 +197,7 @@ fn parse_root_store(pem: &[u8]) -> Result<RootCertStore> {
 pub fn build_client_config(
     ca_pem: &[u8],
     client_identity: Option<(&[u8], &[u8])>,
-    alpn: Vec<Vec<u8>>,
+    alpn: AlpnProtocol,
 ) -> Result<Arc<ClientConfig>> {
     build_client_config_with_policy(ca_pem, client_identity, alpn, TlsVersionPolicy::Tls12And13)
 }
@@ -175,7 +205,7 @@ pub fn build_client_config(
 pub fn build_client_config_with_policy(
     ca_pem: &[u8],
     client_identity: Option<(&[u8], &[u8])>,
-    alpn: Vec<Vec<u8>>,
+    alpn: AlpnProtocol,
     policy: TlsVersionPolicy,
 ) -> Result<Arc<ClientConfig>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -194,7 +224,7 @@ pub fn build_client_config_with_policy(
         }
         None => builder.with_no_client_auth(),
     };
-    cfg.alpn_protocols = alpn;
+    cfg.alpn_protocols = vec![alpn.as_bytes().to_vec()];
     cfg.enable_secret_extraction = true;
     Ok(Arc::new(cfg))
 }
@@ -202,9 +232,9 @@ pub fn build_client_config_with_policy(
 pub(crate) fn compile_bundle(
     pem: &TlsPemBundle,
     client_auth_mode: ClientAuthMode,
-    alpn: &[Vec<u8>],
+    alpn: AlpnProtocol,
     policy: TlsVersionPolicy,
-    revoked: &Arc<ArcSwap<Vec<CertSerial>>>,
+    revoked: &Arc<ArcSwap<Box<[CertSerial]>>>,
     epoch: u64,
 ) -> Result<TlsBundle> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -239,7 +269,7 @@ pub(crate) fn compile_bundle(
                 .map_err(|e| ZenonError::InvalidArg(format!("invalid server cert/key: {e}")))?
         }
     };
-    server_cfg.alpn_protocols = alpn.to_vec();
+    server_cfg.alpn_protocols = vec![alpn.as_bytes().to_vec()];
     server_cfg.send_tls13_tickets = 0;
     server_cfg.enable_secret_extraction = true;
 
@@ -247,7 +277,7 @@ pub(crate) fn compile_bundle(
         Some(ca_pem) => Some(build_client_config_with_policy(
             ca_pem,
             Some((&pem.cert_pem, &pem.key_pem)),
-            alpn.to_vec(),
+            alpn,
             policy,
         )?),
         None => None,

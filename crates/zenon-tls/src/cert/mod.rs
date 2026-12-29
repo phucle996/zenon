@@ -7,6 +7,7 @@ pub use der_parser::parse_peer_cert_der;
 
 pub(crate) const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 pub(crate) const OID_SAN: &[u8] = &[0x55, 0x1D, 0x11];
+pub const MAX_CERT_IDENTITY_LEN: usize = 64;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -66,44 +67,71 @@ impl CertSerial {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedPeerCert {
     pub serial: CertSerial,
-    pub common_name: Option<String>,
-    pub san_uris: Vec<String>,
-    pub san_dns: Vec<String>,
+    pub node_id: Option<u32>,
+    common_name_len: u8,
+    common_name: [u8; MAX_CERT_IDENTITY_LEN],
+    spiffe_user_len: u8,
+    spiffe_user: [u8; MAX_CERT_IDENTITY_LEN],
 }
 
 impl ParsedPeerCert {
-    pub fn extract_node_id(&self) -> Option<u32> {
-        for uri in &self.san_uris {
-            if let Some(rest) = uri.strip_prefix("spiffe://zenon/node/")
-                && let Ok(id) = rest.parse::<u32>()
-            {
-                return Some(id);
-            }
+    #[inline]
+    pub const fn with_serial(serial: CertSerial) -> Self {
+        Self {
+            serial,
+            node_id: None,
+            common_name_len: 0,
+            common_name: [0u8; MAX_CERT_IDENTITY_LEN],
+            spiffe_user_len: 0,
+            spiffe_user: [0u8; MAX_CERT_IDENTITY_LEN],
         }
-        for dns in &self.san_dns {
-            if let Some(rest) = dns
-                .strip_prefix("node-")
-                .and_then(|s| s.strip_suffix(".zenon.internal"))
-                && let Ok(id) = rest.parse::<u32>()
-            {
-                return Some(id);
-            }
-        }
-        None
     }
 
-    pub fn extract_identity_username(&self) -> Option<&str> {
-        for uri in &self.san_uris {
-            if let Some(user) = uri.strip_prefix("spiffe://zenon/user/")
-                && !user.is_empty()
-                && !user.contains('/')
-            {
-                return Some(user);
-            }
+    #[inline]
+    pub(crate) fn set_common_name(&mut self, s: &str) {
+        let b = s.as_bytes();
+        if b.is_empty() || b.len() > MAX_CERT_IDENTITY_LEN {
+            return;
         }
-        self.common_name.as_deref().filter(|s| !s.is_empty())
+        self.common_name[..b.len()].copy_from_slice(b);
+        self.common_name_len = b.len() as u8;
+    }
+
+    #[inline]
+    pub(crate) fn set_spiffe_user(&mut self, s: &str) {
+        let b = s.as_bytes();
+        if b.is_empty() || b.len() > MAX_CERT_IDENTITY_LEN {
+            return;
+        }
+        self.spiffe_user[..b.len()].copy_from_slice(b);
+        self.spiffe_user_len = b.len() as u8;
+    }
+
+    #[inline]
+    pub fn common_name(&self) -> Option<&str> {
+        let n = (self.common_name_len as usize).min(MAX_CERT_IDENTITY_LEN);
+        if n == 0 {
+            return None;
+        }
+        // SAFETY: `set_common_name` only copies bytes from a valid `&str`.
+        Some(unsafe { std::str::from_utf8_unchecked(&self.common_name[..n]) })
+    }
+
+    #[inline]
+    pub const fn extract_node_id(&self) -> Option<u32> {
+        self.node_id
+    }
+
+    #[inline]
+    pub fn extract_identity_username(&self) -> Option<&str> {
+        let u = (self.spiffe_user_len as usize).min(MAX_CERT_IDENTITY_LEN);
+        if u > 0 {
+            // SAFETY: `set_spiffe_user` only copies bytes from a valid `&str`.
+            return Some(unsafe { std::str::from_utf8_unchecked(&self.spiffe_user[..u]) });
+        }
+        self.common_name()
     }
 }

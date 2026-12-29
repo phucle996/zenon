@@ -3,7 +3,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use zenon_identity::ScramClient;
-use zenon_tls::{CertSerial, TlsEngine, TlsStream};
+use zenon_tls::{AlpnProtocol, CertSerial, TlsEngine, TlsStream};
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
     ErrorRespPayload, HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload,
@@ -97,7 +97,7 @@ pub struct Znw1Client {
     pub next_stream_id: u32,
     pub topology_epoch: u64,
     pub identity_epoch: u64,
-    pub alpn: Option<Vec<u8>>,
+    pub alpn: Option<AlpnProtocol>,
     pub peer_cert_serial: Option<CertSerial>,
     pub ktls_active: bool,
     pub hints: Vec<TopologyHintPayload>,

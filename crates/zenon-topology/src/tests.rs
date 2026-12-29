@@ -854,7 +854,7 @@ fn peer_mesh_crc32c() {
 fn peer_mesh_mtls_revoke() {
     use std::sync::Arc;
     use zenon_core::bootstrap_probe;
-    use zenon_tls::{ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsPemBundle, pki_gen};
+    use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsPemBundle, pki_gen};
 
     let enable_ktls = bootstrap_probe()
         .map(|p| p.kernel.ktls_available)
@@ -898,7 +898,7 @@ fn peer_mesh_mtls_revoke() {
                     peer_ca_pem: Some(ca.cert_pem.clone()),
                 },
                 ClientAuthMode::MtlsCertIdentity,
-                vec![ALPN_ZENON_PEER.to_vec()],
+                AlpnProtocol::Peer,
                 enable_ktls,
             )
             .unwrap(),

@@ -11,7 +11,7 @@ use zenon_server::{
     AuthMode, FailureDomain, NodeId, PeerSpec, ReplicaRole, ServerConfig, TopologyMode, ZenonServer,
 };
 use zenon_tls::{
-    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, AcceptedTlsStream, ClientAuthMode, TlsEngine, TlsPemBundle,
+    AlpnProtocol, AcceptedTlsStream, ClientAuthMode, TlsEngine, TlsPemBundle,
     pki_gen,
 };
 use zenon_transport::{AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_SCRAM, WireValue};
@@ -79,7 +79,7 @@ fn mtls_cert_reload_revoke() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             enable_ktls,
         )
         .unwrap(),
@@ -109,7 +109,7 @@ fn mtls_cert_reload_revoke() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             enable_ktls,
         )
         .unwrap()
@@ -120,7 +120,7 @@ fn mtls_cert_reload_revoke() {
     let rogue_cli = mk_client_engine(&rogue_cert);
 
     let mut root_conn = Znw1Client::connect_tls_raw(addr, &root_cli, "localhost").unwrap();
-    assert_eq!(root_conn.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+    assert_eq!(root_conn.alpn, Some(AlpnProtocol::Native));
     let root_ack = root_conn.hello("root", "system").unwrap();
     assert_eq!(root_ack.auth_required, AUTH_REQUIRED_CERT_IDENTITY);
 
@@ -140,7 +140,7 @@ fn mtls_cert_reload_revoke() {
 
     let mut alice_conn =
         Znw1Client::connect_tls(addr, &alice_cli, "localhost", "alice", "", "tls_ns").unwrap();
-    assert_eq!(alice_conn.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+    assert_eq!(alice_conn.alpn, Some(AlpnProtocol::Native));
     for sql in [
         "CREATE TABLE docs (id BIGINT PRIMARY KEY, val BIGINT NOT NULL)",
         "INSERT INTO docs (id, val) VALUES (1, 100)",
@@ -260,7 +260,7 @@ fn mtls_scram_2fa_revoke() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsWithScram,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             enable_ktls,
         )
         .unwrap(),
@@ -290,7 +290,7 @@ fn mtls_scram_2fa_revoke() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             enable_ktls,
         )
         .unwrap()
@@ -425,7 +425,7 @@ fn cluster_mtls_peer_revoke() {
                         peer_ca_pem: Some(ca.cert_pem.clone()),
                     },
                     ClientAuthMode::MtlsCertIdentity,
-                    vec![ALPN_ZENON_PEER.to_vec()],
+                    AlpnProtocol::Peer,
                     enable_ktls,
                 )
                 .unwrap(),
@@ -528,7 +528,7 @@ fn cluster_mtls_peer_revoke() {
             peer_ca_pem: Some(ca.cert_pem.clone()),
         },
         ClientAuthMode::MtlsCertIdentity,
-        vec![ALPN_ZENON_PEER.to_vec()],
+        AlpnProtocol::Peer,
         enable_ktls,
     )
     .unwrap();
@@ -561,7 +561,7 @@ fn cluster_mtls_peer_revoke() {
             peer_ca_pem: Some(ca.cert_pem),
         },
         ClientAuthMode::MtlsCertIdentity,
-        vec![ALPN_ZENON_PEER.to_vec()],
+        AlpnProtocol::Peer,
         enable_ktls,
     )
     .unwrap();

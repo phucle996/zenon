@@ -41,7 +41,7 @@ fn pki_gen_and_x509_parse() {
     let parsed_node = parse_peer_cert_der(node_der.as_ref()).unwrap();
     assert_eq!(parsed_node.serial, node_leaf.serial);
     assert_eq!(parsed_node.serial.to_hex(), "0102030405060708");
-    assert_eq!(parsed_node.common_name.as_deref(), Some("node-7"));
+    assert_eq!(parsed_node.common_name(), Some("node-7"));
     assert_eq!(parsed_node.extract_node_id(), Some(7));
     assert_eq!(parsed_node.extract_identity_username(), Some("node-7"));
 
@@ -85,7 +85,7 @@ fn tls12_and_tls13_modes() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             false,
         )
         .unwrap(),
@@ -97,7 +97,7 @@ fn tls12_and_tls13_modes() {
         for _ in 0..2 {
             let (tcp, _) = listener.accept().unwrap();
             let mut acc = srv_ref.accept_blocking(tcp).unwrap();
-            assert_eq!(acc.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+            assert_eq!(acc.alpn, Some(AlpnProtocol::Native));
             assert!(acc.peer_cert.is_none());
             let mut buf = [0u8; 4];
             acc.stream.read_exact(&mut buf).unwrap();
@@ -112,7 +112,7 @@ fn tls12_and_tls13_modes() {
         let cfg = build_client_config_with_policy(
             &ca.cert_pem,
             None,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             policy,
         )
         .unwrap();
@@ -137,7 +137,7 @@ fn tls12_and_tls13_modes() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             false,
         )
         .unwrap(),
@@ -149,7 +149,7 @@ fn tls12_and_tls13_modes() {
         for _ in 0..2 {
             let (tcp, _) = listener.accept().unwrap();
             let mut acc = srv_ref.accept_blocking(tcp).unwrap();
-            assert_eq!(acc.alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+            assert_eq!(acc.alpn, Some(AlpnProtocol::Native));
             assert_eq!(
                 acc.peer_cert
                     .as_ref()
@@ -175,7 +175,7 @@ fn tls12_and_tls13_modes() {
         let cfg = build_client_config_with_policy(
             &ca.cert_pem,
             Some((&cli_leaf.cert_pem, &cli_leaf.key_pem)),
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             policy,
         )
         .unwrap();
@@ -198,7 +198,7 @@ fn tls12_and_tls13_modes() {
             peer_ca_pem: Some(ca.cert_pem),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_NATIVE.to_vec()],
+        AlpnProtocol::Native,
         false,
     )
     .unwrap();
@@ -232,7 +232,7 @@ fn hot_reload_and_revocation() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsWithScram,
-            vec![ALPN_ZENON_PEER.to_vec()],
+            AlpnProtocol::Peer,
             false,
         )
         .unwrap(),
@@ -246,7 +246,7 @@ fn hot_reload_and_revocation() {
             peer_ca_pem: Some(ca.cert_pem.clone()),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_PEER.to_vec()],
+        AlpnProtocol::Peer,
         false,
     )
     .unwrap();
@@ -360,7 +360,7 @@ fn ktls_abi_and_loopback() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             true,
         )
         .unwrap(),
@@ -373,7 +373,7 @@ fn ktls_abi_and_loopback() {
             peer_ca_pem: Some(ca.cert_pem),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_NATIVE.to_vec()],
+        AlpnProtocol::Native,
         true,
     )
     .unwrap();

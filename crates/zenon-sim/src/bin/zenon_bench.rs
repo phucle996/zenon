@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zenon_identity::ScramClient;
-use zenon_tls::{ALPN_ZENON_NATIVE, ClientAuthMode, TlsEngine, TlsPemBundle, TlsStream, pki_gen};
+use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsPemBundle, TlsStream, pki_gen};
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
     ErrorRespPayload, HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload,
@@ -711,7 +711,7 @@ fn main() {
             TlsEngine::from_pem(
                 &bundle,
                 ClientAuthMode::None,
-                vec![ALPN_ZENON_NATIVE.to_vec()],
+                AlpnProtocol::Native,
                 tls_ktls,
             )
             .expect("build znw1 client tls engine"),

@@ -14,7 +14,7 @@ use zenon_server::{
     AuthMode, NodeId, PeerSpec, ServerConfig, TopologyMode, ZenonServer, parse_peer_specs,
     parse_topology_mode,
 };
-use zenon_tls::{ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths};
+use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsFilePaths};
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
@@ -392,7 +392,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
         let client_engine = TlsEngine::from_files(
             paths,
             tls_client_auth,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             enable_ktls,
         )
         .map_err(|e| format!("failed to initialize client TLS engine: {e}"))?;
@@ -418,7 +418,7 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
         let peer_engine = TlsEngine::from_files(
             paths,
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_PEER.to_vec()],
+            AlpnProtocol::Peer,
             enable_ktls,
         )
         .map_err(|e| format!("failed to initialize peer TLS engine: {e}"))?;

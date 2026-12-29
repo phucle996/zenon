@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
 use crate::cert::{CertSerial, ParsedPeerCert};
+use crate::context::AlpnProtocol;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,7 +137,7 @@ pub struct AcceptedTlsStream {
     pub stream: TlsStream,
     pub peer_cert: Option<ParsedPeerCert>,
     pub tls_epoch: u64,
-    pub alpn: Option<Vec<u8>>,
+    pub alpn: Option<AlpnProtocol>,
     pub ktls_active: bool,
 }
 

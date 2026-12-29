@@ -16,8 +16,8 @@ use crate::transport::ktls::{
 use crate::transport::{AcceptedTlsStream, TlsSessionMeta, TlsStream};
 
 pub use rustls_cfg::{
-    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, SUPPORTED_TLS_VERSIONS, TlsBundle,
-    TlsFilePaths, TlsPemBundle, TlsVersionPolicy, build_client_config,
+    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, AlpnProtocol, ClientAuthMode, SUPPORTED_TLS_VERSIONS,
+    TlsBundle, TlsFilePaths, TlsPemBundle, TlsVersionPolicy, build_client_config,
     build_client_config_with_policy,
 };
 use rustls_cfg::{compile_bundle, read_pem_files};
@@ -54,10 +54,10 @@ pub fn check_tls_epoch_asm(meta: &TlsSessionMeta, current_epoch: u64) -> bool {
 
 pub struct TlsEngine {
     bundle: ArcSwap<TlsBundle>,
-    revoked: Arc<ArcSwap<Vec<CertSerial>>>,
+    revoked: Arc<ArcSwap<Box<[CertSerial]>>>,
     epoch: AtomicU64,
     paths: Option<TlsFilePaths>,
-    alpn: Vec<Vec<u8>>,
+    alpn: AlpnProtocol,
     client_auth_mode: ClientAuthMode,
     version_policy: TlsVersionPolicy,
     enable_ktls: bool,
@@ -68,7 +68,7 @@ impl TlsEngine {
     pub fn from_pem(
         pem: &TlsPemBundle,
         client_auth_mode: ClientAuthMode,
-        alpn: Vec<Vec<u8>>,
+        alpn: AlpnProtocol,
         enable_ktls: bool,
     ) -> Result<Self> {
         Self::from_pem_with_policy(
@@ -83,16 +83,17 @@ impl TlsEngine {
     pub fn from_pem_with_policy(
         pem: &TlsPemBundle,
         client_auth_mode: ClientAuthMode,
-        alpn: Vec<Vec<u8>>,
+        alpn: AlpnProtocol,
         version_policy: TlsVersionPolicy,
         enable_ktls: bool,
     ) -> Result<Self> {
-        let revoked = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let empty: Box<[CertSerial]> = Box::new([]);
+        let revoked = Arc::new(ArcSwap::from_pointee(empty));
         let initial_epoch = 1;
         let compiled = compile_bundle(
             pem,
             client_auth_mode,
-            &alpn,
+            alpn,
             version_policy,
             &revoked,
             initial_epoch,
@@ -113,7 +114,7 @@ impl TlsEngine {
     pub fn from_files(
         paths: TlsFilePaths,
         client_auth_mode: ClientAuthMode,
-        alpn: Vec<Vec<u8>>,
+        alpn: AlpnProtocol,
         enable_ktls: bool,
     ) -> Result<Self> {
         let pem = read_pem_files(&paths)?;
@@ -136,7 +137,7 @@ impl TlsEngine {
         let compiled = compile_bundle(
             pem,
             self.client_auth_mode,
-            &self.alpn,
+            self.alpn,
             self.version_policy,
             &self.revoked,
             next_epoch,
@@ -149,11 +150,11 @@ impl TlsEngine {
     pub fn revoke_serial(&self, serial: CertSerial) -> u64 {
         let _guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.revoked.load();
-        let mut next = (**cur).clone();
+        let mut next = cur.to_vec();
         if let Err(pos) = next.binary_search(&serial) {
             next.insert(pos, serial);
         }
-        self.revoked.store(Arc::new(next));
+        self.revoked.store(Arc::new(next.into_boxed_slice()));
 
         let next_epoch = self.epoch.load(Ordering::Acquire) + 1;
         let cur_bundle = self.bundle.load();
@@ -239,7 +240,7 @@ impl TlsEngine {
                 .map_err(|e| ZenonError::AuthFailed(format!("TLS server flush failed: {e}")))?;
         }
 
-        let alpn = conn.alpn_protocol().map(|p| p.to_vec());
+        let alpn = conn.alpn_protocol().and_then(AlpnProtocol::from_bytes);
         let peer_cert = match conn.peer_certificates().and_then(|c| c.first()) {
             Some(leaf) => Some(parse_peer_cert_der(leaf.as_ref())?),
             None => None,
@@ -298,7 +299,7 @@ impl TlsEngine {
                 .map_err(|e| ZenonError::AuthFailed(format!("TLS client flush failed: {e}")))?;
         }
 
-        let alpn = conn.alpn_protocol().map(|p| p.to_vec());
+        let alpn = conn.alpn_protocol().and_then(AlpnProtocol::from_bytes);
         let peer_cert = match conn.peer_certificates().and_then(|c| c.first()) {
             Some(leaf) => Some(parse_peer_cert_der(leaf.as_ref())?),
             None => None,

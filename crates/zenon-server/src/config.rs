@@ -6,7 +6,7 @@ use std::time::Duration;
 use zenon_config::{ObservabilityConfig, StreamConfig, ZenonConfig};
 use zenon_core::{BootstrapHardwareProfile, Result, ZenonError};
 use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
-use zenon_tls::{ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, TlsEngine, TlsFilePaths};
+use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsFilePaths};
 use zenon_topology::{
     DEFAULT_DEAD_NODE_TIMEOUT_MS, FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode,
 };
@@ -231,7 +231,7 @@ impl ServerConfig {
                 let eng = TlsEngine::from_files(
                     paths,
                     client_auth,
-                    vec![ALPN_ZENON_NATIVE.to_vec()],
+                    AlpnProtocol::Native,
                     enable_ktls,
                 )?;
                 Some(Arc::new(eng))
@@ -254,7 +254,7 @@ impl ServerConfig {
                 let eng = TlsEngine::from_files(
                     paths,
                     ClientAuthMode::MtlsCertIdentity,
-                    vec![ALPN_ZENON_PEER.to_vec()],
+                    AlpnProtocol::Peer,
                     enable_ktls,
                 )?;
                 Some(Arc::new(eng))

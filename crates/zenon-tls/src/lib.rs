@@ -5,10 +5,10 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
-pub use cert::{CertSerial, ParsedPeerCert, parse_peer_cert_der, pki_gen};
+pub use cert::{CertSerial, MAX_CERT_IDENTITY_LEN, ParsedPeerCert, parse_peer_cert_der, pki_gen};
 pub use context::{
-    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, ClientAuthMode, SUPPORTED_TLS_VERSIONS, TlsBundle,
-    TlsEngine, TlsFilePaths, TlsPemBundle, TlsVersionPolicy, build_client_config,
+    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, AlpnProtocol, ClientAuthMode, SUPPORTED_TLS_VERSIONS,
+    TlsBundle, TlsEngine, TlsFilePaths, TlsPemBundle, TlsVersionPolicy, build_client_config,
     build_client_config_with_policy, check_tls_epoch_asm, check_tls_epoch_fast,
     install_sighup_flag,
 };

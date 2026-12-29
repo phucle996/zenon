@@ -7,7 +7,7 @@ use zenon_core::ZenonError;
 use zenon_identity::{ActorContext, IdentityEngine, PermMask, ROOT_LEVEL, check_perm_fast};
 use zenon_sim::SimRng;
 use zenon_tls::{
-    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, CertSerial, ClientAuthMode, ParsedPeerCert, TlsEngine,
+    AlpnProtocol, CertSerial, ClientAuthMode, ParsedPeerCert, TlsEngine,
     TlsHandshakeLimiter, TlsPemBundle, TlsSessionMeta, check_tls_epoch_asm, check_tls_epoch_fast,
     parse_peer_cert_der, pki_gen,
 };
@@ -167,7 +167,7 @@ fn tls_der_mtls_fuzz() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::MtlsWithScram,
-            vec![ALPN_ZENON_PEER.to_vec()],
+            AlpnProtocol::Peer,
             false,
         )
         .unwrap(),
@@ -180,7 +180,7 @@ fn tls_der_mtls_fuzz() {
     let peer_srv_thread = thread::spawn(move || {
         let (tcp1, _) = listener.accept().unwrap();
         let mut acc1 = srv_ref.accept_blocking(tcp1).unwrap();
-        assert_eq!(acc1.alpn.as_deref(), Some(ALPN_ZENON_PEER));
+        assert_eq!(acc1.alpn, Some(AlpnProtocol::Peer));
         let nid1 = acc1.peer_cert.as_ref().and_then(|c| c.extract_node_id());
         assert_eq!(nid1, Some(7));
         assert_ne!(nid1, Some(9));
@@ -210,7 +210,7 @@ fn tls_der_mtls_fuzz() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_PEER.to_vec()],
+            AlpnProtocol::Peer,
             false,
         )
         .unwrap();
@@ -229,7 +229,7 @@ fn tls_der_mtls_fuzz() {
             peer_ca_pem: Some(ca.cert_pem.clone()),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_PEER.to_vec()],
+        AlpnProtocol::Peer,
         false,
     )
     .unwrap();
@@ -306,7 +306,7 @@ fn tls_der_mtls_fuzz() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             false,
         )
         .unwrap(),
@@ -392,7 +392,7 @@ fn tls_der_mtls_fuzz() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             false,
         )
         .unwrap();
@@ -416,7 +416,7 @@ fn tls_der_mtls_fuzz() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsWithScram,
-            vec![ALPN_ZENON_PEER.to_vec()],
+            AlpnProtocol::Peer,
             false,
         )
         .unwrap(),
@@ -475,12 +475,7 @@ fn tls_der_mtls_fuzz() {
     let mut metas: Vec<(CertSerial, TlsSessionMeta, bool)> = serials
         .iter()
         .map(|&s| {
-            let fake_cert = ParsedPeerCert {
-                serial: s,
-                common_name: None,
-                san_uris: Vec::new(),
-                san_dns: Vec::new(),
-            };
+            let fake_cert = ParsedPeerCert::with_serial(s);
             let meta = TlsSessionMeta::new(ep_reload, Some(&fake_cert));
             (s, meta, false)
         })
@@ -563,7 +558,7 @@ fn tls_der_mtls_fuzz() {
             peer_ca_pem: Some(ca.cert_pem.clone()),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_PEER.to_vec()],
+        AlpnProtocol::Peer,
         false,
     )
     .unwrap();
@@ -578,7 +573,7 @@ fn tls_der_mtls_fuzz() {
             peer_ca_pem: Some(ca.cert_pem),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_PEER.to_vec()],
+        AlpnProtocol::Peer,
         false,
     )
     .unwrap();

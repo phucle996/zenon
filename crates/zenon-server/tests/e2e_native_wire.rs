@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::{host_ktls_enabled, temp_data_dir, test_wal_config};
 use zenon_identity::ScramClient;
 use zenon_server::{AuthMode, ServerConfig, ZenonServer};
-use zenon_tls::{ALPN_ZENON_NATIVE, ClientAuthMode, TlsEngine, TlsPemBundle, TlsStream, pki_gen};
+use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsPemBundle, TlsStream, pki_gen};
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_SCRAM, ErrorRespPayload,
     ExecPreparedReq, HelloAck, HelloReq, NativeFlags, NativeFrameHeader, NativeOp, OkAckPayload,
@@ -79,7 +79,7 @@ impl NativeClient {
         }
     }
 
-    fn connect_tls(addr: SocketAddr, cli_engine: &TlsEngine) -> (Self, Option<Vec<u8>>, bool) {
+    fn connect_tls(addr: SocketAddr, cli_engine: &TlsEngine) -> (Self, Option<AlpnProtocol>, bool) {
         let tcp = TcpStream::connect(addr).unwrap();
         let _ = tcp.set_nodelay(true);
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -696,7 +696,7 @@ fn znw1_tls_ktls_ns_rbac() {
             peer_ca_pem: Some(ca.cert_pem.clone()),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_NATIVE.to_vec()],
+        AlpnProtocol::Native,
         enable_ktls,
     )
     .unwrap();
@@ -708,7 +708,7 @@ fn znw1_tls_ktls_ns_rbac() {
             peer_ca_pem: Some(ca.cert_pem.clone()),
         },
         ClientAuthMode::None,
-        vec![ALPN_ZENON_NATIVE.to_vec()],
+        AlpnProtocol::Native,
         enable_ktls,
     )
     .unwrap();
@@ -722,7 +722,7 @@ fn znw1_tls_ktls_ns_rbac() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsWithScram,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             enable_ktls,
         )
         .unwrap(),
@@ -743,7 +743,7 @@ fn znw1_tls_ktls_ns_rbac() {
     let native_addr = server.listen_addr();
 
     let (mut root_cli, root_alpn, _ktls) = NativeClient::connect_tls(native_addr, &root_cli_tls);
-    assert_eq!(root_alpn.as_deref(), Some(ALPN_ZENON_NATIVE));
+    assert_eq!(root_alpn, Some(AlpnProtocol::Native));
     let root_hello = root_cli.hello("root", "system").unwrap();
     assert_eq!(root_hello.auth_required, AUTH_REQUIRED_SCRAM);
     root_cli.auth_scram("root_secret").unwrap();
@@ -768,7 +768,7 @@ fn znw1_tls_ktls_ns_rbac() {
     let gamma_id = ns_list.iter().find(|n| n.name == "ns_gamma").unwrap().ns_id;
 
     let (mut alice_alpha, alpn_a, _) = NativeClient::connect_tls(native_addr, &alice_cli_tls);
-    assert_eq!(alpn_a.as_deref(), Some(ALPN_ZENON_NATIVE));
+    assert_eq!(alpn_a, Some(AlpnProtocol::Native));
     let a_hello = alice_alpha.hello("alice", "ns_alpha").unwrap();
     assert_eq!(a_hello.auth_required, AUTH_REQUIRED_SCRAM);
     assert_eq!(a_hello.ns_id, alpha_id);
@@ -860,7 +860,7 @@ fn znw1_tls_ktls_ns_rbac() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_NATIVE.to_vec()],
+            AlpnProtocol::Native,
             enable_ktls,
         )
         .unwrap(),
@@ -880,7 +880,7 @@ fn znw1_tls_ktls_ns_rbac() {
     let native_addr2 = server2.listen_addr();
 
     let (mut cert_alice, alpn_c, _) = NativeClient::connect_tls(native_addr2, &alice_cli_tls);
-    assert_eq!(alpn_c.as_deref(), Some(ALPN_ZENON_NATIVE));
+    assert_eq!(alpn_c, Some(AlpnProtocol::Native));
     let cert_hello = cert_alice.hello("alice", "ns_alpha").unwrap();
     assert_eq!(cert_hello.auth_required, AUTH_REQUIRED_CERT_IDENTITY);
     assert_eq!(cert_hello.ns_id, alpha_id);

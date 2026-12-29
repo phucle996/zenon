@@ -12,7 +12,7 @@ use zenon_identity::ScramClient;
 use zenon_pool::PoolableResource;
 use zenon_stream::WireNotifySend;
 use zenon_tls::{
-    ALPN_ZENON_NATIVE, KtlsUpgrade, TlsStream, build_client_config, try_upgrade_client_to_ktls,
+    AlpnProtocol, KtlsUpgrade, TlsStream, build_client_config, try_upgrade_client_to_ktls,
 };
 use zenon_transport::{
     AUTH_REQUIRED_CERT_IDENTITY, AUTH_REQUIRED_NONE, AUTH_REQUIRED_PASSWORD, AUTH_REQUIRED_SCRAM,
@@ -134,7 +134,7 @@ fn connect_stream(cfg: &ClientConfig) -> Result<NativeStream> {
         .as_ref()
         .map(|(cert, key)| (cert.as_slice(), key.as_slice()));
 
-    let client_cfg = build_client_config(&ca_pem, client_ident, vec![ALPN_ZENON_NATIVE.to_vec()])?;
+    let client_cfg = build_client_config(&ca_pem, client_ident, AlpnProtocol::Native)?;
     let sni = ServerName::try_from(cfg.resolved_server_name())
         .map_err(|e| ZenonError::InvalidArg(format!("invalid TLS server name: {e}")))?;
     let mut tls_conn = ClientConnection::new(Arc::clone(&client_cfg), sni)
