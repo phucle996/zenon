@@ -14,15 +14,14 @@ pub use snapshot::LocalSnapshotInfo;
 
 const REGISTRY_DIR_NAME: &str = "namespaces";
 
-#[inline(never)]
-pub fn namespace_fanout_bucket_asm(ns_id: u32) -> (u8, u8) {
+#[inline(always)]
+pub const fn namespace_fanout_bucket_asm(ns_id: u32) -> (u8, u8) {
     (((ns_id >> 8) & 0xff) as u8, (ns_id & 0xff) as u8)
 }
 
 #[inline]
 pub fn namespace_dir(base_dir: &Path, ns_id: u32) -> PathBuf {
-    let hi = (ns_id >> 8) & 0xff;
-    let lo = ns_id & 0xff;
+    let (hi, lo) = namespace_fanout_bucket_asm(ns_id);
     base_dir.join(format!(
         "{REGISTRY_DIR_NAME}/{hi:02x}/{lo:02x}/ns_{ns_id:08x}"
     ))

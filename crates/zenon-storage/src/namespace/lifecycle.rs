@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use hashbrown::HashMap;
+use hashbrown::hash_map::Entry;
 use zenon_core::{Lsn, Result, TableId, ZenonError};
 
 use super::namespace_dir;
@@ -79,37 +80,35 @@ impl NamespaceLifecycleManager {
             return Err(ZenonError::NotFound(format!("namespace {ns_id} not found")));
         }
 
-        if self.active.contains_key(&ns_id) {
-            self.registry
-                .set_state(ns_id, NamespaceState::Active, now_ms);
-            let slot = self.active.get_mut(&ns_id).unwrap();
-            slot.last_active_ms = now_ms;
-            return Ok(slot);
+        match self.active.entry(ns_id) {
+            Entry::Occupied(entry) => {
+                self.registry
+                    .set_state(ns_id, NamespaceState::Active, now_ms);
+                let slot = entry.into_mut();
+                slot.last_active_ms = now_ms;
+                Ok(slot)
+            }
+            Entry::Vacant(entry) => {
+                let pax_dir = namespace_dir(&self.base_dir, ns_id).join("pax");
+                let pax_store = PaxDiskStore::open(&pax_dir)?;
+                let disk_bytes: u64 = pax_store
+                    .active_manifest()
+                    .entries
+                    .iter()
+                    .map(|e| e.file_bytes)
+                    .sum();
+                self.registry
+                    .set_state(ns_id, NamespaceState::Active, now_ms);
+                Ok(entry.insert(ActiveNamespaceSlot {
+                    ns_id,
+                    pax_store,
+                    ram_bytes: 0,
+                    disk_bytes,
+                    active_conns: 0,
+                    last_active_ms: now_ms,
+                }))
+            }
         }
-
-        let pax_dir = namespace_dir(&self.base_dir, ns_id).join("pax");
-        let pax_store = PaxDiskStore::open(&pax_dir)?;
-        let disk_bytes: u64 = pax_store
-            .active_manifest()
-            .entries
-            .iter()
-            .map(|e| e.file_bytes)
-            .sum();
-
-        self.active.insert(
-            ns_id,
-            ActiveNamespaceSlot {
-                ns_id,
-                pax_store,
-                ram_bytes: 0,
-                disk_bytes,
-                active_conns: 0,
-                last_active_ms: now_ms,
-            },
-        );
-        self.registry
-            .set_state(ns_id, NamespaceState::Active, now_ms);
-        Ok(self.active.get_mut(&ns_id).unwrap())
     }
 
     pub fn check_ram_quota(&self, ns_id: u32, add_bytes: u64) -> Result<()> {
@@ -201,17 +200,19 @@ impl NamespaceLifecycleManager {
         };
         let fallback_disk_bytes = meta.pax_disk_bytes;
 
-        if !self.active.contains_key(&ns_id) {
-            if tablets.is_empty() {
-                self.registry
-                    .set_state(ns_id, NamespaceState::Dormant, now_ms);
-                return Ok(fallback_disk_bytes);
+        let slot = match self.active.get_mut(&ns_id) {
+            Some(slot) => slot,
+            None => {
+                if tablets.is_empty() {
+                    self.registry
+                        .set_state(ns_id, NamespaceState::Dormant, now_ms);
+                    return Ok(fallback_disk_bytes);
+                }
+                self.activate_lazy(ns_id, now_ms)?
             }
-            self.activate_lazy(ns_id, now_ms)?;
-        }
+        };
 
         let total_disk_bytes = {
-            let slot = self.active.get_mut(&ns_id).unwrap();
             if !tablets.is_empty() {
                 let manifest = slot.pax_store.commit_checkpoint(tablets, checkpoint_lsn)?;
                 slot.disk_bytes = manifest.entries.iter().map(|e| e.file_bytes).sum();

@@ -7,7 +7,7 @@ use hashbrown::{HashMap, HashTable};
 use zenon_core::{Result, ZenonError, crc32c};
 
 use super::{REGISTRY_DIR_NAME, namespace_dir};
-use crate::pax::hash_bytes_u64;
+use zenon_core::wyhash_bytes as hash_bytes_u64;
 use crate::pax_store::fsync_dir;
 
 pub const SYSTEM_NS_ID: u32 = 0;
@@ -78,8 +78,8 @@ pub struct NamespaceMeta {
     pub last_active_ms: u64,
 }
 
-#[inline(never)]
-pub fn check_quota_ram_asm(used: u64, add: u64, limit: u64) -> bool {
+#[inline(always)]
+pub const fn check_quota_ram_asm(used: u64, add: u64, limit: u64) -> bool {
     used.saturating_add(add) <= limit
 }
 

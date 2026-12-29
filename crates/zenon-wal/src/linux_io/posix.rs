@@ -58,7 +58,7 @@ impl Drop for LinuxPosixEnv {
 
 impl BlockIo for LinuxPosixEnv {
     fn open_direct(&mut self, path: &Path, prealloc_bytes: u64) -> Result<BlockFileId> {
-        let fd = open_and_prealloc_fd(path, prealloc_bytes, &mut self.scratch_io, true)?;
+        let (fd, _) = open_and_prealloc_fd(path, prealloc_bytes, &mut self.scratch_io, true)?;
         match self.alloc_slot(fd) {
             Ok(id) => Ok(id),
             Err(e) => {
@@ -106,7 +106,7 @@ impl BlockIo for LinuxPosixEnv {
         if !(offset as usize).is_multiple_of(SECTOR_SIZE) {
             return Err(ZenonError::InvalidArg("O_DIRECT offset unaligned".into()));
         }
-        pread_all_fd(fd, buf.as_mut_ptr(), buf.len(), offset)
+        pread_all_fd(fd, buf, offset)
     }
 
     fn write_at(
@@ -123,7 +123,7 @@ impl BlockIo for LinuxPosixEnv {
                 "O_DIRECT write alignment invalid".into(),
             ));
         }
-        pwrite_all_fd(fd, buf.as_ptr(), aligned_len, offset)?;
+        pwrite_all_fd(fd, &buf[..aligned_len], offset)?;
         Ok(aligned_len)
     }
 
@@ -142,11 +142,11 @@ impl BlockIo for LinuxPosixEnv {
                 if aligned_len > data.len() {
                     self.scratch_io[data.len()..aligned_len].fill(0);
                 }
-                pwrite_all_fd(fd, self.scratch_io.as_ptr(), aligned_len, offset)?;
+                pwrite_all_fd(fd, &self.scratch_io[..aligned_len], offset)?;
             } else {
                 let mut tmp = AlignedBuf::new_zeroed(aligned_len, SECTOR_SIZE);
                 tmp[..data.len()].copy_from_slice(data);
-                pwrite_all_fd(fd, tmp.as_ptr(), aligned_len, offset)?;
+                pwrite_all_fd(fd, &tmp[..aligned_len], offset)?;
             }
         }
         fdatasync_fd(fd)

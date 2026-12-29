@@ -101,7 +101,7 @@ impl TableStore {
                         .tablets
                         .get_mut(&tid)
                         .ok_or_else(|| ZenonError::NotFound(format!("tablet {}", tid.0)))?;
-                    tablet.put(put.pk_bytes.to_vec(), put.tuple_bytes.to_vec(), rec.tx_id)?;
+                    tablet.put_bytes(put.pk_bytes, put.tuple_bytes, rec.tx_id)?;
                     tablet.last_lsn = tablet.last_lsn.max(rec.tablet_lsn);
                     tablet.raft_term = tablet.raft_term.max(rec.raft_term);
                     applied += 1;

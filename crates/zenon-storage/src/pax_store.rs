@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use hashbrown::HashSet;
 use zenon_core::{
     AlignedBuf, Lsn, PageId, Result, SECTOR_SIZE, TableId, TabletId, TxId, ZenonError, align_up,
-    crc32c,
+    crc32c, fdatasync_fd, pwrite_all_fd,
 };
+pub(crate) use zenon_core::fsync_dir;
 
 use crate::pax::{
     ColdPaxPage, ColdPaxTablet, PaxColumn, read_bloom, read_pre_agg, read_zone_map, write_bloom,
@@ -81,8 +82,8 @@ pub fn encode_cold_pax_tablet(tablet: &ColdPaxTablet, table_id: TableId) -> Resu
         write_len_bytes(&mut out, &page.min_pk)?;
         write_len_bytes(&mut out, &page.max_pk)?;
 
-        write_u32_len(&mut out, page.pk_keys.len())?;
-        for k in &page.pk_keys {
+        write_u32_len(&mut out, page.pk_count())?;
+        for k in page.iter_pk_keys() {
             write_len_bytes(&mut out, k)?;
         }
 
@@ -178,9 +179,12 @@ pub fn decode_cold_pax_tablet(bytes: &[u8]) -> Result<(TableId, ColdPaxTablet)> 
         let max_pk = read_len_bytes(payload, &mut pos)?.to_vec();
 
         let pk_count = read_checked_count(payload, &mut pos, 4)?;
-        let mut pk_keys = Vec::with_capacity(pk_count);
+        let mut pk_offsets = Vec::with_capacity(pk_count + 1);
+        pk_offsets.push(0u32);
+        let mut pk_data = Vec::with_capacity(pk_count * 12);
         for _ in 0..pk_count {
-            pk_keys.push(read_len_bytes(payload, &mut pos)?.to_vec());
+            pk_data.extend_from_slice(read_len_bytes(payload, &mut pos)?);
+            pk_offsets.push(pk_data.len() as u32);
         }
 
         let tx_count = read_checked_count(payload, &mut pos, 8)?;
@@ -222,7 +226,8 @@ pub fn decode_cold_pax_tablet(bytes: &[u8]) -> Result<(TableId, ColdPaxTablet)> 
             all_visible: page_all_visible,
             min_pk,
             max_pk,
-            pk_keys,
+            pk_offsets,
+            pk_data,
             row_tx_ids,
             pk_bloom,
             columns,
@@ -654,70 +659,8 @@ fn write_manifest_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn pwrite_all_and_fdatasync(fd: &OwnedFd, buf: &[u8]) -> Result<()> {
-    let mut off = 0usize;
-    while off < buf.len() {
-        // SAFETY: fd is open and buf[off..] is valid for buf.len() - off bytes.
-        let n = unsafe {
-            libc::pwrite(
-                fd.as_raw_fd(),
-                buf.as_ptr().add(off).cast::<libc::c_void>(),
-                buf.len() - off,
-                off as libc::off_t,
-            )
-        };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(ZenonError::Io(err));
-        }
-        if n == 0 {
-            return Err(ZenonError::Io(std::io::Error::new(
-                ErrorKind::WriteZero,
-                "short write to pax store file",
-            )));
-        }
-        off += n as usize;
-    }
-
-    loop {
-        // SAFETY: fd is an open file descriptor owned by this call.
-        if unsafe { libc::fdatasync(fd.as_raw_fd()) } == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != ErrorKind::Interrupted {
-            return Err(ZenonError::Io(err));
-        }
-    }
-}
-
-pub(crate) fn fsync_dir(dir: &Path) -> Result<()> {
-    let c_path = CString::new(dir.as_os_str().as_encoded_bytes())
-        .map_err(|_| ZenonError::InvalidArg("nul byte in pax dir path".into()))?;
-    // SAFETY: c_path is NUL-terminated.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(ZenonError::Io(std::io::Error::last_os_error()));
-    }
-    // SAFETY: fd is a freshly opened, uniquely owned directory descriptor.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    loop {
-        // SAFETY: owned holds a valid open directory fd.
-        if unsafe { libc::fsync(owned.as_raw_fd()) } == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != ErrorKind::Interrupted {
-            return Err(ZenonError::Io(err));
-        }
-    }
+    pwrite_all_fd(fd.as_raw_fd(), buf, 0)?;
+    fdatasync_fd(fd.as_raw_fd())
 }
 
 fn estimate_tablet_bytes(tablet: &ColdPaxTablet) -> usize {
@@ -736,9 +679,7 @@ fn estimate_tablet_bytes(tablet: &ColdPaxTablet) -> usize {
             + page.zone_maps.len() * ZONE_MAP_BYTES
             + page.bloom_filters.len() * BLOOM_BYTES
             + page.pre_aggregates.len() * PRE_AGG_BYTES;
-        for k in &page.pk_keys {
-            cap += 4 + k.len();
-        }
+        cap += page.pk_count() * 4 + page.pk_data.len();
         for col in &page.columns {
             cap += match col {
                 PaxColumn::Bool { values, nulls } => 9 + values.len() + nulls.len() * 8,

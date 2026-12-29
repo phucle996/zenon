@@ -1,9 +1,12 @@
-use std::ffi::CString;
 use std::os::fd::RawFd;
 use std::path::Path;
 
 use io_uring::{IoUring, opcode, squeue, types};
-use zenon_core::{AlignedBuf, Result, SECTOR_SIZE, ZenonError};
+use zenon_core::{
+    AlignedBuf, Result, SECTOR_SIZE, ZenonError, open_and_prealloc_fd, pread_all_fd,
+};
+
+use crate::linux_io::submit_and_wait_eintr;
 
 use super::barrier::{InOrderCommitBarrier, PendingTxHandle, RingSlotPool};
 use super::sector::{
@@ -83,74 +86,15 @@ pub struct PerCoreRingWal {
 fn open_and_init_segment(
     path: &Path,
     segment_bytes: u64,
-    zero_buf: &AlignedBuf,
+    zero_buf: &mut AlignedBuf,
 ) -> Result<(RawFd, u64)> {
-    let c_path = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| ZenonError::InvalidArg("nul byte in wal path".into()))?;
-    // SAFETY: c_path is NUL-terminated; O_DIRECT bypasses kernel page cache.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_DIRECT | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(ZenonError::Io(std::io::Error::last_os_error()));
-    }
-
-    // SAFETY: libc::stat is POD and initialized before fstat.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: valid fd and writable stat buffer.
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        let err = std::io::Error::last_os_error();
-        // SAFETY: closing uniquely owned fd on error.
-        unsafe { libc::close(fd) };
-        return Err(ZenonError::Io(err));
-    }
-
-    if (st.st_size as u64) < segment_bytes {
-        // QUIRK: pre-writing zeroed extents converts ext4/xfs unwritten extents once so hot-path RWF_DSYNC overwrites incur zero metadata journal syncs.
-        // SAFETY: valid fd, mode 0 allocates and extends file to segment_bytes.
-        let rc = unsafe { libc::fallocate(fd, 0, 0, segment_bytes as libc::off_t) };
-        if rc != 0 {
-            // SAFETY: fallback to ftruncate when filesystem rejects fallocate.
-            let _ = unsafe { libc::ftruncate(fd, segment_bytes as libc::off_t) };
-        }
-        let mut off = 0u64;
-        while off < segment_bytes {
-            let chunk = ((segment_bytes - off) as usize).min(zero_buf.len());
-            // SAFETY: zero_buf is 4 KiB-aligned and chunk is sector-aligned.
-            let written = unsafe {
-                libc::pwrite(
-                    fd,
-                    zero_buf.as_ptr().cast::<libc::c_void>(),
-                    chunk,
-                    off as libc::off_t,
-                )
-            };
-            if written != chunk as isize {
-                let err = std::io::Error::last_os_error();
-                // SAFETY: closing uniquely owned fd on error.
-                unsafe { libc::close(fd) };
-                return Err(ZenonError::Io(err));
-            }
-            off += chunk as u64;
-        }
-        // SAFETY: valid fd, persists initial converted extents once during bootstrap.
-        if unsafe { libc::fdatasync(fd) } != 0 {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: closing uniquely owned fd on error.
-            unsafe { libc::close(fd) };
-            return Err(ZenonError::Io(err));
-        }
+    let (fd, prev_size) = open_and_prealloc_fd(path, segment_bytes, zero_buf, false)?;
+    if prev_size < segment_bytes {
         return Ok((fd, 0));
     }
-
     let mut sec0 = AlignedBuf::new_zeroed(SECTOR_SIZE, SECTOR_SIZE);
-    // SAFETY: sec0 is 4 KiB-aligned for O_DIRECT pread of sector 0.
-    let n = unsafe { libc::pread(fd, sec0.as_mut_ptr().cast::<libc::c_void>(), SECTOR_SIZE, 0) };
-    let existing_gen = if n == SECTOR_SIZE as isize {
+    let n = pread_all_fd(fd, &mut sec0[..SECTOR_SIZE], 0).unwrap_or(0);
+    let existing_gen = if n == SECTOR_SIZE {
         parse_sector_header(&sec0)
             .map_or(0, |(seg_gen, seq, _, _)| if seq == 0 { seg_gen } else { 0 })
     } else {
@@ -185,7 +129,7 @@ fn probe_rwf_dsync(
             .push(&entry)
             .map_err(|_| ZenonError::Full("sq full during RWF_DSYNC probe".into()))?;
     }
-    ring.submit_and_wait(1)?;
+    submit_and_wait_eintr(ring, 1)?;
     let cqe = ring
         .completion()
         .next()
@@ -215,14 +159,14 @@ impl PerCoreRingWal {
                 ZenonError::KernelUnsupported(format!("io_uring ring wal init failed: {e}"))
             })?;
 
-        let arena = AlignedBuf::new_zeroed(RING_FIXED_SLOTS * RING_SLOT_BUF_BYTES, SECTOR_SIZE);
+        let mut arena = AlignedBuf::new_zeroed(RING_FIXED_SLOTS * RING_SLOT_BUF_BYTES, SECTOR_SIZE);
         let l1_scratch = AlignedBuf::new_zeroed(SECTOR_SIZE, SECTOR_SIZE);
 
         let mut fds = Vec::with_capacity(cfg.num_segments);
         let mut existing_gens = Vec::with_capacity(cfg.num_segments);
         for idx in 0..cfg.num_segments {
             let path = dir.join(format!("wal_core_{}_slot_{idx}.seg", cfg.core_id));
-            match open_and_init_segment(&path, cfg.segment_bytes, &arena) {
+            match open_and_init_segment(&path, cfg.segment_bytes, &mut arena) {
                 Ok((fd, seg_gen)) => {
                     fds.push(fd);
                     existing_gens.push(seg_gen);
@@ -576,7 +520,7 @@ impl PerCoreRingWal {
             } else {
                 0
             };
-            self.ring.submit_and_wait(want_cqe)?;
+            submit_and_wait_eintr(&mut self.ring, want_cqe)?;
 
             let mut ready = [0u64; RING_FIXED_SLOTS * 4];
             let mut ready_len = 0usize;

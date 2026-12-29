@@ -158,7 +158,6 @@ struct WalReaderSlot {
     max_lag_entries: AtomicU64,
     ns_filter: AtomicU64,
     is_critical: AtomicBool,
-    meta: RwLock<Option<WalReaderMeta>>,
 }
 
 impl WalReaderSlot {
@@ -171,9 +170,22 @@ impl WalReaderSlot {
             max_lag_entries: AtomicU64::new(0),
             ns_filter: AtomicU64::new(ALL_NAMESPACES_SENTINEL),
             is_critical: AtomicBool::new(false),
-            meta: RwLock::new(None),
         }
     }
+}
+
+#[repr(align(64))]
+struct BrokerMasks {
+    active_mask: AtomicU64,
+    critical_mask: AtomicU64,
+}
+
+#[repr(align(64))]
+struct BrokerPublishState {
+    latest_lsn: AtomicU64,
+    evicted_up_to_lsn: AtomicU64,
+    total_published: AtomicU64,
+    total_evictions: AtomicU64,
 }
 
 struct RingData {
@@ -185,13 +197,10 @@ struct RingData {
 }
 
 pub struct WalRingBroker {
-    active_mask: AtomicU64,
-    critical_mask: AtomicU64,
-    latest_lsn: AtomicU64,
-    evicted_up_to_lsn: AtomicU64,
-    total_published: AtomicU64,
-    total_evictions: AtomicU64,
+    masks: BrokerMasks,
+    publish: BrokerPublishState,
     readers: Box<[WalReaderSlot; MAX_WAL_READERS]>,
+    reader_meta: Box<[RwLock<Option<WalReaderMeta>>; MAX_WAL_READERS]>,
     ring: RwLock<RingData>,
     wake_mu: Mutex<u64>,
     wake_cv: Condvar,
@@ -203,14 +212,21 @@ impl WalRingBroker {
         let slots = vec![None; cap].into_boxed_slice();
         let readers: Box<[WalReaderSlot; MAX_WAL_READERS]> =
             Box::new(std::array::from_fn(|_| WalReaderSlot::new()));
+        let reader_meta: Box<[RwLock<Option<WalReaderMeta>>; MAX_WAL_READERS]> =
+            Box::new(std::array::from_fn(|_| RwLock::new(None)));
         Self {
-            active_mask: AtomicU64::new(0),
-            critical_mask: AtomicU64::new(0),
-            latest_lsn: AtomicU64::new(initial_lsn),
-            evicted_up_to_lsn: AtomicU64::new(initial_lsn),
-            total_published: AtomicU64::new(0),
-            total_evictions: AtomicU64::new(0),
+            masks: BrokerMasks {
+                active_mask: AtomicU64::new(0),
+                critical_mask: AtomicU64::new(0),
+            },
+            publish: BrokerPublishState {
+                latest_lsn: AtomicU64::new(initial_lsn),
+                evicted_up_to_lsn: AtomicU64::new(initial_lsn),
+                total_published: AtomicU64::new(0),
+                total_evictions: AtomicU64::new(0),
+            },
             readers,
+            reader_meta,
             ring: RwLock::new(RingData {
                 slots,
                 mask: cap - 1,
@@ -230,32 +246,32 @@ impl WalRingBroker {
 
     #[inline(always)]
     pub fn latest_lsn(&self) -> u64 {
-        self.latest_lsn.load(Ordering::Acquire)
+        self.publish.latest_lsn.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     pub fn evicted_up_to_lsn(&self) -> u64 {
-        self.evicted_up_to_lsn.load(Ordering::Acquire)
+        self.publish.evicted_up_to_lsn.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     pub fn active_reader_mask(&self) -> u64 {
-        self.active_mask.load(Ordering::Acquire)
+        self.masks.active_mask.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     pub fn active_reader_count(&self) -> u32 {
-        self.active_mask.load(Ordering::Acquire).count_ones()
+        self.masks.active_mask.load(Ordering::Acquire).count_ones()
     }
 
     #[inline(always)]
     pub fn total_published(&self) -> u64 {
-        self.total_published.load(Ordering::Relaxed)
+        self.publish.total_published.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
     pub fn total_evictions(&self) -> u64 {
-        self.total_evictions.load(Ordering::Relaxed)
+        self.publish.total_evictions.load(Ordering::Relaxed)
     }
 
     pub fn register_reader(&self, spec: WalReaderSpec) -> Result<WalReaderId> {
@@ -264,7 +280,7 @@ impl WalRingBroker {
                 "wal reader name length must be 1..=128".into(),
             ));
         }
-        let mut cur = self.active_mask.load(Ordering::Acquire);
+        let mut cur = self.masks.active_mask.load(Ordering::Acquire);
         let slot_idx = loop {
             let free = !cur;
             if free == 0 {
@@ -274,7 +290,7 @@ impl WalRingBroker {
             }
             let idx = free.trailing_zeros() as usize;
             let bit = 1u64 << idx;
-            match self.active_mask.compare_exchange_weak(
+            match self.masks.active_mask.compare_exchange_weak(
                 cur,
                 cur | bit,
                 Ordering::AcqRel,
@@ -294,7 +310,7 @@ impl WalRingBroker {
             .ns_filter
             .map_or(ALL_NAMESPACES_SENTINEL, |n| u64::from(n.0));
 
-        let evicted = self.evicted_up_to_lsn.load(Ordering::Acquire);
+        let evicted = self.publish.evicted_up_to_lsn.load(Ordering::Acquire);
         let (init_lsn, gap) = if spec.start_after_lsn > 0 && spec.start_after_lsn < evicted {
             (evicted, spec.start_after_lsn.saturating_add(1))
         } else {
@@ -308,7 +324,7 @@ impl WalRingBroker {
         slot.max_lag_entries.store(max_lag, Ordering::Release);
         slot.ns_filter.store(ns_raw, Ordering::Release);
         slot.is_critical.store(is_crit, Ordering::Release);
-        *slot.meta.write().unwrap() = Some(WalReaderMeta {
+        *self.reader_meta[slot_idx].write().unwrap() = Some(WalReaderMeta {
             name: spec.name,
             kind: spec.kind,
             durable: spec.durable,
@@ -316,9 +332,9 @@ impl WalRingBroker {
 
         let bit = 1u64 << slot_idx;
         if is_crit {
-            self.critical_mask.fetch_or(bit, Ordering::AcqRel);
+            self.masks.critical_mask.fetch_or(bit, Ordering::AcqRel);
         } else {
-            self.critical_mask.fetch_and(!bit, Ordering::AcqRel);
+            self.masks.critical_mask.fetch_and(!bit, Ordering::AcqRel);
         }
         Ok(WalReaderId(slot_idx as u8))
     }
@@ -329,12 +345,12 @@ impl WalRingBroker {
             return false;
         }
         let bit = id.bit();
-        self.critical_mask.fetch_and(!bit, Ordering::AcqRel);
-        let prev = self.active_mask.fetch_and(!bit, Ordering::AcqRel);
+        self.masks.critical_mask.fetch_and(!bit, Ordering::AcqRel);
+        let prev = self.masks.active_mask.fetch_and(!bit, Ordering::AcqRel);
         if (prev & bit) == 0 {
             return false;
         }
-        *self.readers[idx].meta.write().unwrap() = None;
+        *self.reader_meta[idx].write().unwrap() = None;
         true
     }
 
@@ -372,7 +388,7 @@ impl WalRingBroker {
         if slot_max_lsn == 0 {
             return 0;
         }
-        let mut active = self.active_mask.load(Ordering::Acquire);
+        let mut active = self.masks.active_mask.load(Ordering::Acquire);
         let mut pins = 0u64;
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
@@ -390,8 +406,8 @@ impl WalRingBroker {
         if slot_max_lsn == 0 {
             return 0;
         }
-        let mut mask =
-            self.active_mask.load(Ordering::Acquire) & self.critical_mask.load(Ordering::Acquire);
+        let mut mask = self.masks.active_mask.load(Ordering::Acquire)
+            & self.masks.critical_mask.load(Ordering::Acquire);
         let mut pins = 0u64;
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
@@ -407,7 +423,7 @@ impl WalRingBroker {
     #[inline]
     pub fn reclaimable_lsn(&self, checkpoint_lsn: u64) -> u64 {
         let mut effective = checkpoint_lsn;
-        let mut active = self.active_mask.load(Ordering::Acquire);
+        let mut active = self.masks.active_mask.load(Ordering::Acquire);
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
             let bit = 1u64 << idx;
@@ -423,8 +439,8 @@ impl WalRingBroker {
     #[inline]
     pub fn reclaimable_critical_lsn(&self, checkpoint_lsn: u64) -> u64 {
         let mut effective = checkpoint_lsn;
-        let mut mask =
-            self.active_mask.load(Ordering::Acquire) & self.critical_mask.load(Ordering::Acquire);
+        let mut mask = self.masks.active_mask.load(Ordering::Acquire)
+            & self.masks.critical_mask.load(Ordering::Acquire);
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             let bit = 1u64 << idx;
@@ -464,9 +480,13 @@ impl WalRingBroker {
             return latest;
         }
 
-        self.evicted_up_to_lsn.store(evicted, Ordering::Release);
-        self.latest_lsn.store(latest, Ordering::Release);
-        self.total_published.fetch_add(pushed, Ordering::Relaxed);
+        self.publish
+            .evicted_up_to_lsn
+            .store(evicted, Ordering::Release);
+        self.publish.latest_lsn.store(latest, Ordering::Release);
+        self.publish
+            .total_published
+            .fetch_add(pushed, Ordering::Relaxed);
         self.enforce_evictable_bounds(latest, evicted);
 
         let mut epoch = self.wake_mu.lock().unwrap();
@@ -476,8 +496,8 @@ impl WalRingBroker {
     }
 
     fn enforce_evictable_bounds(&self, latest_lsn: u64, evicted_up_to_lsn: u64) {
-        let mut evictable =
-            self.active_mask.load(Ordering::Acquire) & !self.critical_mask.load(Ordering::Acquire);
+        let mut evictable = self.masks.active_mask.load(Ordering::Acquire)
+            & !self.masks.critical_mask.load(Ordering::Acquire);
         while evictable != 0 {
             let idx = evictable.trailing_zeros() as usize;
             let bit = 1u64 << idx;
@@ -504,7 +524,9 @@ impl WalRingBroker {
                 slot.acked_lsn.fetch_max(min_allowed, Ordering::Release);
                 slot.cursor_lsn.fetch_max(min_allowed, Ordering::Release);
                 slot.evictions.fetch_add(1, Ordering::Relaxed);
-                self.total_evictions.fetch_add(1, Ordering::Relaxed);
+                self.publish
+                    .total_evictions
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -532,7 +554,9 @@ impl WalRingBroker {
     ) -> WalPollOutcome {
         out.clear();
         let idx = id.0 as usize;
-        if idx >= MAX_WAL_READERS || (self.active_mask.load(Ordering::Acquire) & id.bit()) == 0 {
+        if idx >= MAX_WAL_READERS
+            || (self.masks.active_mask.load(Ordering::Acquire) & id.bit()) == 0
+        {
             return WalPollOutcome::Empty;
         }
         let slot = &self.readers[idx];
@@ -541,7 +565,7 @@ impl WalRingBroker {
             let resume = slot
                 .cursor_lsn
                 .load(Ordering::Acquire)
-                .max(self.evicted_up_to_lsn.load(Ordering::Acquire));
+                .max(self.publish.evicted_up_to_lsn.load(Ordering::Acquire));
             return WalPollOutcome::GapDetected {
                 missed_from_lsn: gap_from,
                 resume_lsn: resume,
@@ -602,13 +626,13 @@ impl WalRingBroker {
 
     pub fn snapshot_durable_checkpoints(&self) -> Vec<SavedWalReaderCheckpoint> {
         let mut out = Vec::new();
-        let mut active = self.active_mask.load(Ordering::Acquire);
+        let mut active = self.masks.active_mask.load(Ordering::Acquire);
         while active != 0 {
             let idx = active.trailing_zeros() as usize;
             let bit = 1u64 << idx;
             active &= !bit;
             let slot = &self.readers[idx];
-            let meta_guard = slot.meta.read().unwrap();
+            let meta_guard = self.reader_meta[idx].read().unwrap();
             let Some(meta) = meta_guard.as_ref() else {
                 continue;
             };

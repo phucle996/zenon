@@ -2,15 +2,12 @@ use std::sync::Arc;
 
 use zenon_core::{
     BloomFilter64, PageId, PreAggregates, Result, TableSchema, TabletId, TxId, Value, ZenonError,
-    ZoneMap, decode_tuple,
+    ZoneMap, decode_tuple, wyhash_bytes,
 };
 
 use crate::undo::RowVersionMeta;
 
-use super::{
-    ColdDeltaOverlay, ColdPaxPage, ColdPaxTablet, HotSealRow, PAX_PAGE_ROWS, PaxColumn,
-    hash_bytes_u64,
-};
+use super::{ColdDeltaOverlay, ColdPaxPage, ColdPaxTablet, HotSealRow, PAX_PAGE_ROWS, PaxColumn};
 
 impl ColdPaxTablet {
     pub fn seal_from_hot(
@@ -58,7 +55,9 @@ impl ColdPaxTablet {
             let mut zone_maps = vec![ZoneMap::default(); col_count];
             let mut bloom_filters = vec![BloomFilter64::default(); col_count];
             let mut pre_aggregates = vec![PreAggregates::default(); col_count];
-            let mut pk_keys = Vec::with_capacity(row_count);
+            let mut pk_offsets = Vec::with_capacity(row_count + 1);
+            pk_offsets.push(0u32);
+            let mut pk_data = Vec::with_capacity(row_count * 12);
             let mut pk_bloom = BloomFilter64::default();
             let mut tx_ids = Vec::with_capacity(row_count);
             let mut page_all_visible = true;
@@ -69,8 +68,9 @@ impl ColdPaxTablet {
                     page_all_visible = false;
                 }
                 tx_ids.push(row.meta.tx_id);
-                pk_keys.push(row.key.to_vec());
-                pk_bloom.insert_u64(hash_bytes_u64(row.key));
+                pk_data.extend_from_slice(row.key);
+                pk_offsets.push(pk_data.len() as u32);
+                pk_bloom.insert_u64(wyhash_bytes(row.key));
 
                 let decoded = decode_tuple(schema, row.payload)?;
                 for (c_idx, val) in decoded.iter().enumerate() {
@@ -97,8 +97,16 @@ impl ColdPaxTablet {
                 tablet_pre_aggregates[c].merge(&pre_aggregates[c]);
             }
 
-            let min_pk = pk_keys.first().cloned().unwrap_or_default();
-            let max_pk = pk_keys.last().cloned().unwrap_or_default();
+            let min_pk = if row_count > 0 {
+                pk_data[pk_offsets[0] as usize..pk_offsets[1] as usize].to_vec()
+            } else {
+                Vec::new()
+            };
+            let max_pk = if row_count > 0 {
+                pk_data[pk_offsets[row_count - 1] as usize..pk_offsets[row_count] as usize].to_vec()
+            } else {
+                Vec::new()
+            };
 
             pages.push(ColdPaxPage {
                 page_id: PageId((page_idx + 1) as u64),
@@ -106,7 +114,8 @@ impl ColdPaxTablet {
                 all_visible: page_all_visible,
                 min_pk,
                 max_pk,
-                pk_keys,
+                pk_offsets,
+                pk_data,
                 row_tx_ids: tx_ids,
                 pk_bloom,
                 columns,
@@ -157,7 +166,7 @@ impl ColdDeltaOverlay {
                 tuple_buf.clear();
                 page.encode_row_tuple(schema, local_row, &mut tuple_buf)?;
                 owned_rows.push((
-                    page.pk_keys[local_row].clone(),
+                    page.pk_key(local_row).to_vec(),
                     RowVersionMeta::live(page.row_tx_id(local_row)),
                     tuple_buf.clone(),
                 ));
@@ -208,7 +217,7 @@ fn record_column_stats(
             agg.add_i64(v);
             bf.insert_u64(v as u64);
         }
-        Value::Int64(n) | Value::Timestamp(n) => {
+        Value::Int64(n) | Value::Timestamp(n) | Value::Decimal64 { val: n, .. } => {
             zm.record_i64(*n);
             agg.add_i64(*n);
             bf.insert_u64(*n as u64);
@@ -231,20 +240,27 @@ fn record_column_stats(
             zm.row_count += 1;
             agg.row_count += 1;
             if is_pk {
-                bf.insert_u64(hash_bytes_u64(s.as_bytes()));
+                bf.insert_u64(wyhash_bytes(s.as_bytes()));
             }
         }
         Value::Bytes(b) | Value::Jsonb(b) => {
             zm.row_count += 1;
             agg.row_count += 1;
             if is_pk {
-                bf.insert_u64(hash_bytes_u64(b));
+                bf.insert_u64(wyhash_bytes(b));
             }
         }
         Value::Uuid(u) | Value::Ulid(u) => {
             zm.record_bytes16(*u);
             agg.row_count += 1;
             bf.insert_bytes16(u);
+        }
+        Value::Decimal128 { raw, .. } => {
+            zm.row_count += 1;
+            agg.row_count += 1;
+            if is_pk {
+                bf.insert_bytes16(raw);
+            }
         }
     }
 }

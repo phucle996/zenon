@@ -16,6 +16,22 @@ const RING_ENTRIES: u32 = 256;
 const SCRATCH_IO_BYTES: usize = 4 * 1024 * 1024;
 const MIN_MEMLOCK_FOR_4M_ARENA: u64 = 64 * 1024 * 1024;
 
+// QUIRK: Linux io_uring_enter(2) is not restarted by SA_RESTART and returns Ok(submitted) with 0 CQEs when a signal interrupts after SQE submission.
+#[inline]
+pub(crate) fn submit_and_wait_eintr(ring: &mut IoUring, want: usize) -> std::io::Result<()> {
+    loop {
+        match ring.submit_and_wait(want) {
+            Ok(_) => {
+                if want == 0 || !ring.completion().is_empty() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub struct LinuxIoUringEnv {
     ring: IoUring,
     fixed_fds: Vec<Option<RawFd>>,
@@ -133,7 +149,7 @@ impl LinuxIoUringEnv {
                 .push(&entry)
                 .map_err(|_| ZenonError::Full("io_uring sq full".into()))?;
         }
-        self.ring.submit_and_wait(1)?;
+        submit_and_wait_eintr(&mut self.ring, 1)?;
         let cqe = self
             .ring
             .completion()
@@ -168,11 +184,10 @@ impl LinuxIoUringEnv {
             sq.push(&fsync_entry)
                 .map_err(|_| ZenonError::Full("io_uring sq full".into()))?;
         }
-        self.ring.submit_and_wait(2)?;
-
         let mut reaped = 0usize;
         let mut first_err: Option<ZenonError> = None;
         while reaped < 2 {
+            submit_and_wait_eintr(&mut self.ring, 2 - reaped)?;
             for cqe in self.ring.completion() {
                 reaped += 1;
                 let res = cqe.result();
@@ -190,9 +205,6 @@ impl LinuxIoUringEnv {
                         "short O_DIRECT write",
                     )));
                 }
-            }
-            if reaped < 2 {
-                self.ring.submit_and_wait(2 - reaped)?;
             }
         }
         if let Some(err) = first_err {
@@ -272,7 +284,7 @@ impl Drop for LinuxIoUringEnv {
 
 impl BlockIo for LinuxIoUringEnv {
     fn open_direct(&mut self, path: &Path, prealloc_bytes: u64) -> Result<BlockFileId> {
-        let fd = open_and_prealloc_fd(path, prealloc_bytes, &mut self.scratch_io, false)?;
+        let (fd, _) = open_and_prealloc_fd(path, prealloc_bytes, &mut self.scratch_io, false)?;
         match self.alloc_fixed_slot(fd) {
             Ok(id) => Ok(id),
             Err(e) => {

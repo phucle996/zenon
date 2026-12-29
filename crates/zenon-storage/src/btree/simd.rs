@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use zenon_core::pack_be_u64_prefix;
+
 #[inline(always)]
 pub(crate) fn extract_head_i32(key: &[u8], prefix_len: usize) -> i32 {
     let rem = key.len().saturating_sub(prefix_len);
@@ -16,33 +18,6 @@ pub(crate) fn extract_head_i32(key: &[u8], prefix_len: usize) -> i32 {
         b0 | b1 | b2
     };
     (raw ^ 0x8000_0000) as i32
-}
-
-#[inline(always)]
-pub(crate) fn pack_prefix_u64(bytes: &[u8]) -> u64 {
-    let n = bytes.len();
-    if n >= 8 {
-        return u64::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-    }
-    let mut acc = 0u64;
-    let mut i = 0usize;
-    let mut shift = 56u32;
-    if n >= 4 {
-        acc = (u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64) << 32;
-        i = 4;
-        shift = 24;
-    }
-    if n - i >= 2 {
-        acc |= (u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u64) << (shift - 8);
-        i += 2;
-        shift = shift.saturating_sub(16);
-    }
-    if i < n {
-        acc |= (bytes[i] as u64) << shift;
-    }
-    acc
 }
 
 #[inline(always)]
@@ -104,7 +79,7 @@ pub(crate) fn compare_prefix_long(
 ) -> Ordering {
     let cmp8 = needle.len().min(8);
     let mask = PREFIX_MASKS[cmp8];
-    let n_word = pack_prefix_u64(needle) & mask;
+    let n_word = pack_be_u64_prefix(needle) & mask;
     let p_word = prefix_inline & mask;
     match n_word.cmp(&p_word) {
         Ordering::Equal => {
@@ -136,7 +111,7 @@ pub(crate) fn compare_prefix_short(
     debug_assert!(prefix_len > 0 && prefix_len <= 8);
     let cmp_len = needle.len().min(prefix_len);
     let mask = PREFIX_MASKS[cmp_len];
-    let n_word = pack_prefix_u64(needle) & mask;
+    let n_word = pack_be_u64_prefix(needle) & mask;
     let p_word = prefix_inline & mask;
     match n_word.cmp(&p_word) {
         Ordering::Equal => {

@@ -9,7 +9,6 @@ pub use format::{
     encoded_record_len,
 };
 pub use linux_io::{BlockIoPath, LinuxCoreRing, LinuxIoUringEnv, LinuxKernelEnv, LinuxPosixEnv};
-pub use ring as ring_wal;
 pub use ring::{
     CHUNK_FLAG_CONT, CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES,
     MAX_WAL_READERS, PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE,

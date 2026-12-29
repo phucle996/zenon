@@ -5,9 +5,10 @@ use zenon_core::{RowMetaFlags, TX_ID_NONE, TxId};
 use crate::undo::RowVersionMeta;
 
 use super::arena::{ByteArena, ByteSpan};
+use zenon_core::pack_be_u64_prefix;
+
 use super::simd::{
-    compare_prefix_long, compare_prefix_short, extract_head_i32, lcp_len, pack_prefix_u64,
-    simd_lower_bound_16,
+    compare_prefix_long, compare_prefix_short, extract_head_i32, lcp_len, simd_lower_bound_16,
 };
 
 pub(crate) const NODE_CAP: usize = 16;
@@ -341,7 +342,7 @@ fn rebuild_node_prefix_and_heads(
     let first = arena.get(keys[0]);
     let last = arena.get(keys[len - 1]);
     let p = lcp_len(first, last).min(u16::MAX as usize);
-    let prefix_inline = pack_prefix_u64(&first[..p]);
+    let prefix_inline = pack_be_u64_prefix(&first[..p]);
     for i in 0..len {
         heads[i] = extract_head_i32(arena.get(keys[i]), p);
     }

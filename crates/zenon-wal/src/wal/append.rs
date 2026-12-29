@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use zenon_core::{AlignedBuf, Lsn, Result, SECTOR_SIZE, StorageEnv, TabletId, align_up};
 
 use crate::format::{
-    BATCH_HEADER_SIZE, WalRecord, encode_record_into, encoded_record_len, finalize_batch,
+    BATCH_HEADER_SIZE, WalRecord, WalRecordMeta, encode_record_parts_into, encoded_record_len,
+    finalize_batch,
 };
 
 use super::{
@@ -13,18 +14,37 @@ use super::{
 
 impl<E: StorageEnv> CoreWal<E> {
     pub fn append_record(&mut self, rec: &WalRecord) -> Lsn {
-        let effective_lsn = if rec.tablet_lsn.0 == 0 {
+        self.append_record_parts(
+            WalRecordMeta {
+                kind: rec.kind,
+                tablet_id: rec.tablet_id,
+                raft_term: rec.raft_term,
+                tablet_lsn: rec.tablet_lsn,
+                tx_id: rec.tx_id,
+            },
+            &[],
+            &rec.payload,
+        )
+    }
+
+    pub(crate) fn append_record_parts(
+        &mut self,
+        meta: WalRecordMeta,
+        prefix: &[u8],
+        payload: &[u8],
+    ) -> Lsn {
+        let effective_lsn = if meta.tablet_lsn.0 == 0 {
             let assigned = Lsn(self.next_lsn);
             self.next_lsn += 1;
             assigned
         } else {
-            if rec.tablet_lsn.0 >= self.next_lsn {
-                self.next_lsn = rec.tablet_lsn.0 + 1;
+            if meta.tablet_lsn.0 >= self.next_lsn {
+                self.next_lsn = meta.tablet_lsn.0 + 1;
             }
-            rec.tablet_lsn
+            meta.tablet_lsn
         };
 
-        let stride = encoded_record_len(rec.payload.len());
+        let stride = encoded_record_len(prefix.len() + payload.len());
         if self.batch_pos + stride > self.batch_buf.len() {
             let needed = align_up(self.batch_pos + stride, SECTOR_SIZE);
             let new_cap = needed.max(self.batch_buf.len() * 2);
@@ -34,13 +54,19 @@ impl<E: StorageEnv> CoreWal<E> {
         }
 
         let rel_offset = self.batch_pos;
-        let written = encode_record_into(&mut self.batch_buf[rel_offset..], rec, effective_lsn);
+        let written = encode_record_parts_into(
+            &mut self.batch_buf[rel_offset..],
+            meta,
+            effective_lsn,
+            prefix,
+            payload,
+        );
         debug_assert_eq!(written, stride);
         self.batch_pos += written;
 
         self.pending_entries.push(PendingEntry {
             tablet_lsn: effective_lsn,
-            tablet_id: rec.tablet_id,
+            tablet_id: meta.tablet_id,
             rel_offset: rel_offset as u32,
             len: written as u32,
         });
@@ -49,6 +75,12 @@ impl<E: StorageEnv> CoreWal<E> {
         }
 
         effective_lsn
+    }
+
+    pub fn discard_pending(&mut self) {
+        self.pending_entries.clear();
+        self.batch_pos = BATCH_HEADER_SIZE;
+        self.pending_max_lsn = self.flushed_lsn;
     }
 
     pub fn flush_group_commit(&mut self, sync: bool) -> Result<Lsn> {

@@ -5,7 +5,7 @@ mod simd;
 use zenon_core::{Result, RowMetaFlags, TX_ID_NONE, TxId, ZenonError};
 
 use crate::page::PAGE_PAYLOAD_MAX;
-use crate::undo::{RowVersionMeta, Snapshot, UNDO_PTR_NONE, UndoLog, UndoRecord};
+use crate::undo::{RowVersionMeta, Snapshot, UNDO_PTR_NONE, UndoLog};
 
 use arena::{ByteArena, ByteSpan};
 use node::{InternalNode, LeafNode, NODE_CAP, NODE_NONE, NodeIdx};
@@ -221,17 +221,14 @@ impl HotBTree {
                 let old_span = self.leaves[leaf_idx as usize].vals[slot];
                 let old_len = old_span.len_usize();
                 let new_len = payload.len();
-                let old_payload = self.arena.get(old_span).to_vec();
-                let new_span = self.arena.replace_unique(old_span, payload)?;
-                let undo_ptr = undo.push_for_tx(
+                let undo_ptr = undo.push_record(
                     tx_id,
-                    UndoRecord {
-                        prev_tx_id: existing.tx_id,
-                        prev_undo_ptr: existing.undo_ptr,
-                        prev_deleted: existing.is_deleted(),
-                        prev_payload: old_payload,
-                    },
+                    existing.tx_id,
+                    existing.undo_ptr,
+                    existing.is_deleted(),
+                    self.arena.get(old_span),
                 );
+                let new_span = self.arena.replace_unique(old_span, payload)?;
                 let mut flags = RowMetaFlags::LIVE;
                 flags.set_lock_bits(
                     existing.flags.is_locked_ex(),
@@ -277,17 +274,14 @@ impl HotBTree {
         }
         let old_span = self.leaves[leaf_idx as usize].vals[slot];
         let old_len = old_span.len_usize();
-        let old_payload = self.arena.get(old_span).to_vec();
-        self.arena.mark_dead(old_span);
-        let undo_ptr = undo.push_for_tx(
+        let undo_ptr = undo.push_record(
             tx_id,
-            UndoRecord {
-                prev_tx_id: meta.tx_id,
-                prev_undo_ptr: meta.undo_ptr,
-                prev_deleted: meta.is_deleted(),
-                prev_payload: old_payload,
-            },
+            meta.tx_id,
+            meta.undo_ptr,
+            meta.is_deleted(),
+            self.arena.get(old_span),
         );
+        self.arena.mark_dead(old_span);
         let mut flags = RowMetaFlags::DEAD;
         flags.set_lock_bits(
             meta.flags.is_locked_ex(),
@@ -402,15 +396,12 @@ impl HotBTree {
                 let undo_ptr = if meta.intent_tx == tx_id {
                     meta.undo_ptr
                 } else {
-                    let old_payload = self.arena.get(old_span).to_vec();
-                    undo.push_for_tx(
+                    undo.push_record(
                         tx_id,
-                        UndoRecord {
-                            prev_tx_id: meta.tx_id,
-                            prev_undo_ptr: meta.undo_ptr,
-                            prev_deleted: meta.is_deleted(),
-                            prev_payload: old_payload,
-                        },
+                        meta.tx_id,
+                        meta.undo_ptr,
+                        meta.is_deleted(),
+                        self.arena.get(old_span),
                     )
                 };
                 let mut updated_flags = flags;
@@ -488,13 +479,13 @@ impl HotBTree {
             return Ok(true);
         }
 
-        let prev = undo.get(undo_ptr).ok_or_else(|| {
+        let (prev, prev_payload) = undo.get(undo_ptr).ok_or_else(|| {
             ZenonError::Corruption("missing undo record during intent abort".into())
         })?;
         let old_span = self.leaves[leaf_idx as usize].vals[slot];
         let old_len = old_span.len_usize();
-        let new_len = prev.prev_payload.len();
-        let new_span = self.arena.replace_unique(old_span, &prev.prev_payload)?;
+        let new_len = prev_payload.len();
+        let new_span = self.arena.replace_unique(old_span, prev_payload)?;
         let leaf = &mut self.leaves[leaf_idx as usize];
         leaf.vals[slot] = new_span;
         leaf.set_meta(
@@ -660,6 +651,39 @@ impl HotBTree {
             }
         }
         self.maybe_compact_arena();
+    }
+
+    pub fn transform_live_payloads<F>(&mut self, mut f: F) -> Result<()>
+    where
+        F: FnMut(&[u8], &[u8], &mut Vec<u8>) -> Result<()>,
+    {
+        let mut scratch = Vec::with_capacity(128);
+        let mut leaf_idx = self.head_leaf;
+        while leaf_idx != NODE_NONE {
+            let next_leaf = self.leaves[leaf_idx as usize].next;
+            let len = self.leaves[leaf_idx as usize].len as usize;
+            for slot in 0..len {
+                let meta = self.leaves[leaf_idx as usize].meta_at(slot);
+                if !meta.is_live() {
+                    continue;
+                }
+                let key_span = self.leaves[leaf_idx as usize].keys[slot];
+                let old_span = self.leaves[leaf_idx as usize].vals[slot];
+                let old_len = old_span.len_usize();
+                scratch.clear();
+                f(
+                    self.arena.get(key_span),
+                    self.arena.get(old_span),
+                    &mut scratch,
+                )?;
+                let new_span = self.arena.replace_unique(old_span, &scratch)?;
+                self.leaves[leaf_idx as usize].vals[slot] = new_span;
+                self.approx_bytes = self.approx_bytes.saturating_sub(old_len) + scratch.len();
+            }
+            leaf_idx = next_leaf;
+        }
+        self.maybe_compact_arena();
+        Ok(())
     }
 
     pub fn clear(&mut self) {
@@ -1213,14 +1237,14 @@ where
     F: Fn(TxId) -> bool,
 {
     while ptr != UNDO_PTR_NONE {
-        let Some(rec) = undo.get(ptr) else {
+        let Some((rec, payload)) = undo.get(ptr) else {
             break;
         };
         if snap.is_visible(rec.prev_tx_id, committed_check) {
             if rec.prev_deleted {
                 return VisibleLookup::Deleted;
             }
-            return VisibleLookup::Value(rec.prev_payload.as_slice());
+            return VisibleLookup::Value(payload);
         }
         ptr = rec.prev_undo_ptr;
     }
@@ -1248,157 +1272,4 @@ where
 }
 
 #[cfg(test)]
-mod unit_tests {
-    use super::simd::{
-        compare_prefix, extract_head_i32, lcp_len, pack_prefix_u64, scalar_lower_bound_16,
-        simd_lower_bound_16,
-    };
-    use super::*;
-    use std::cmp::Ordering;
-
-    #[test]
-    fn simd_head_bounds() {
-        let mut heads = [i32::MAX; 16];
-        for (i, slot) in heads.iter_mut().enumerate() {
-            *slot = ((i as u32 * 100) ^ 0x8000_0000) as i32;
-        }
-        for len in 0..=16 {
-            for probe in [0u32, 1, 100, 150, 700, 1500, 1600, u32::MAX] {
-                let needle = (probe ^ 0x8000_0000) as i32;
-                assert_eq!(
-                    simd_lower_bound_16(&heads, len, needle),
-                    scalar_lower_bound_16(&heads, len, needle)
-                );
-            }
-        }
-        let dup = [
-            0,
-            0,
-            5,
-            5,
-            5,
-            9,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-            i32::MAX,
-        ];
-        assert_eq!(simd_lower_bound_16(&dup, 6, 5), 2);
-        assert_eq!(simd_lower_bound_16(&dup, 6, 6), 5);
-        assert_eq!(simd_lower_bound_16(&dup, 6, 0), 0);
-        assert_eq!(simd_lower_bound_16(&dup, 6, -1), 0);
-        assert_eq!(simd_lower_bound_16(&dup, 6, 10), 6);
-    }
-
-    #[test]
-    fn prefix_helpers() {
-        assert_eq!(
-            lcp_len(b"https://api.velda.dev/a", b"https://api.velda.dev/b"),
-            22
-        );
-        assert_eq!(lcp_len(b"abc", b"abd"), 2);
-        assert_eq!(lcp_len(b"abc", b"abc\0"), 3);
-        let p_short = b"abc";
-        assert_eq!(
-            compare_prefix(b"ab", pack_prefix_u64(p_short), 3, p_short),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_prefix(b"abc", pack_prefix_u64(p_short), 3, p_short),
-            Ordering::Equal
-        );
-        assert_eq!(
-            compare_prefix(b"abcd", pack_prefix_u64(p_short), 3, p_short),
-            Ordering::Equal
-        );
-        assert_eq!(
-            compare_prefix(b"abd", pack_prefix_u64(p_short), 3, p_short),
-            Ordering::Greater
-        );
-        assert!(extract_head_i32(b"abcd", 0) < extract_head_i32(b"abce", 0));
-    }
-
-    #[test]
-    fn flat_index_order_split_merge() {
-        let mut tree = HotBTree::new();
-        let mut undo = UndoLog::new();
-        let snap = Snapshot {
-            read_ts: TxId(10_000),
-            active_txs: vec![],
-        };
-
-        for i in 0u64..1200 {
-            let k = format!("https://api.velda.dev/v1/users/u_{i:06}").into_bytes();
-            let v = format!("row_{i}").into_bytes();
-            tree.put_version(&k, &v, TxId(i + 1), &mut undo).unwrap();
-        }
-        for i in (0u64..600).rev() {
-            let k = format!("https://api.velda.dev/v1/admins/a_{i:06}").into_bytes();
-            let v = format!("adm_{i}").into_bytes();
-            tree.put_version(&k, &v, TxId(2000 + i), &mut undo).unwrap();
-        }
-        assert_eq!(tree.len(), 1800);
-
-        let mut prev_k: Option<Vec<u8>> = None;
-        let mut seen = 0usize;
-        for (k, _, _) in tree.scan_raw() {
-            if let Some(pk) = prev_k.as_deref() {
-                assert!(pk < k);
-            }
-            prev_k = Some(k.to_vec());
-            seen += 1;
-        }
-        assert_eq!(seen, 1800);
-
-        let range = tree.scan_visible(
-            Some(b"https://api.velda.dev/v1/users/u_000100"),
-            Some(b"https://api.velda.dev/v1/users/u_000110"),
-            &snap,
-            &undo,
-        );
-        assert_eq!(range.len(), 10);
-        assert_eq!(range[0].1, b"row_100");
-        assert_eq!(range[9].1, b"row_109");
-
-        let (split_key, right) = tree.split_at_mid().unwrap();
-        assert_eq!(tree.len() + right.len(), 1800);
-        assert!(tree.scan_raw().all(|(k, _, _)| k < split_key.as_slice()));
-        assert!(right.scan_raw().all(|(k, _, _)| k >= split_key.as_slice()));
-
-        tree.merge_from(right);
-        assert_eq!(tree.len(), 1800);
-        assert_eq!(
-            tree.get_visible(b"https://api.velda.dev/v1/users/u_001199", &snap, &undo),
-            Some(b"row_1199".as_slice())
-        );
-    }
-
-    #[test]
-    fn memory_reclaim_abort_and_clear() {
-        let mut tree = HotBTree::new();
-        let mut undo = UndoLog::new();
-        for i in 0u64..1000 {
-            tree.write_intent(&i.to_be_bytes(), Some(&[0xAB; 48]), TxId(i + 1), &mut undo)
-                .unwrap();
-        }
-        for i in 1u64..1000 {
-            tree.resolve_intent_abort(&i.to_be_bytes(), TxId(i + 1), &undo)
-                .unwrap();
-        }
-        let st = tree.memory_stats();
-        assert_eq!(st.live_entries, 1);
-        assert_eq!(st.empty_leaves, 0);
-        assert_eq!(st.leaf_count, 1);
-        assert_eq!(st.leaf_struct_bytes, 768);
-        assert!(st.total_allocated_bytes < 4096);
-
-        tree.clear();
-        assert_eq!(tree.memory_stats().total_allocated_bytes, 0);
-    }
-}
+mod tests;

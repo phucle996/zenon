@@ -1,12 +1,13 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use zenon_core::{
-    Lsn, RaftTerm, Result, StorageEnv, TableId, TabletId, TxId, ZenonError, route_core_by_bytes_asm,
+    Lsn, RaftTerm, Result, StorageEnv, TableId, TabletId, TxId, ZenonError, route_core_by_bytes,
 };
 
-use crate::format::{WalRecord, WalRecordKind};
+use crate::format::{WalRecordKind, WalRecordMeta};
 use crate::wal::{CoreWal, WalConfig};
+
+use super::worker_pool::{DispatchGuard, RawJob, ShardWorkerPool};
 
 pub const PART_WAL_ENV_MAGIC: u32 = 0x5A50_5731;
 pub const PART_WAL_TAG_SINGLE: u8 = 1;
@@ -14,6 +15,106 @@ pub const PART_WAL_TAG_PREPARE: u8 = 2;
 pub const PART_WAL_TAG_COMMIT: u8 = 3;
 
 const PART_WAL_ENV_HDR_SIZE: usize = 16;
+const INLINE_SHARD_TASKS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct ShardDispatchSpec {
+    use_hlcs: bool,
+    tx_id: TxId,
+    fixed_hlc: u64,
+    expected_shards: u16,
+    tag: u8,
+    kind: WalRecordKind,
+    record_commits: bool,
+}
+
+#[repr(align(64))]
+struct ShardTask<E: StorageEnv> {
+    shard: *mut CoreWal<E>,
+    items_ptr: *const ShardWriteItem,
+    indices_ptr: *const usize,
+    indices_len: usize,
+    hlcs_ptr: *const u64,
+    out_lsns: *mut Lsn,
+    tx_id: TxId,
+    fixed_hlc: u64,
+    result: Result<()>,
+    core_idx: usize,
+    expected_shards: u16,
+    tag: u8,
+    kind: WalRecordKind,
+}
+
+impl<E: StorageEnv> ShardTask<E> {
+    fn empty() -> Self {
+        Self {
+            shard: std::ptr::null_mut(),
+            items_ptr: std::ptr::null(),
+            indices_ptr: std::ptr::null(),
+            indices_len: 0,
+            hlcs_ptr: std::ptr::null(),
+            out_lsns: std::ptr::null_mut(),
+            tx_id: TxId(0),
+            fixed_hlc: 0,
+            result: Ok(()),
+            core_idx: 0,
+            expected_shards: 0,
+            tag: 0,
+            kind: WalRecordKind::Put,
+        }
+    }
+}
+
+#[inline(always)]
+fn encode_envelope_hdr(tag: u8, expected_shards: u16, hlc_ts: u64) -> [u8; PART_WAL_ENV_HDR_SIZE] {
+    let mut hdr = [0u8; PART_WAL_ENV_HDR_SIZE];
+    hdr[0..4].copy_from_slice(&PART_WAL_ENV_MAGIC.to_le_bytes());
+    hdr[4] = tag;
+    hdr[5] = 0;
+    hdr[6..8].copy_from_slice(&expected_shards.to_le_bytes());
+    hdr[8..16].copy_from_slice(&hlc_ts.to_le_bytes());
+    hdr
+}
+
+fn execute_shard_task<E: StorageEnv>(task: &mut ShardTask<E>) {
+    // SAFETY: task.shard points exclusively to a distinct CoreWal<E> for this
+    // core_idx, indices_ptr/out_lsns span disjoint slices of length indices_len,
+    // and all pointees remain alive until wait_all completes.
+    let shard = unsafe { &mut *task.shard };
+    let indices = unsafe { std::slice::from_raw_parts(task.indices_ptr, task.indices_len) };
+    let out_lsns = unsafe { std::slice::from_raw_parts_mut(task.out_lsns, task.indices_len) };
+
+    for (pos, &idx) in indices.iter().enumerate() {
+        // SAFETY: idx was validated < items.len() before dispatch.
+        let item = unsafe { &*task.items_ptr.add(idx) };
+        let (tx_id, hlc_ts) = if task.hlcs_ptr.is_null() {
+            (task.tx_id, task.fixed_hlc)
+        } else {
+            // SAFETY: hlcs_ptr points to scratch_hlcs of length items.len().
+            (item.tx_id, unsafe { *task.hlcs_ptr.add(idx) })
+        };
+        let hdr = encode_envelope_hdr(task.tag, task.expected_shards, hlc_ts);
+        out_lsns[pos] = shard.append_record_parts(
+            WalRecordMeta {
+                kind: task.kind,
+                tablet_id: item.tablet_id,
+                raft_term: RaftTerm(0),
+                tablet_lsn: Lsn(0),
+                tx_id,
+            },
+            &hdr,
+            &item.payload,
+        );
+    }
+    task.result = shard.flush_group_commit(true).map(|_| ());
+}
+
+unsafe fn run_shard_task<E: StorageEnv>(ctx: *mut ()) {
+    // SAFETY: ctx points to a unique ShardTask<E> owned by the parent stack
+    // frame for the entire lifetime of this worker execution.
+    let task = unsafe { &mut *ctx.cast::<ShardTask<E>>() };
+    execute_shard_task(task);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardWriteItem {
@@ -41,28 +142,17 @@ pub struct RecoveredPartitionedRecord {
     pub payload: Vec<u8>,
 }
 
-struct DecodedEnvelope<'a> {
-    tag: u8,
-    hlc_ts: u64,
-    payload: &'a [u8],
+pub(super) struct DecodedEnvelope<'a> {
+    pub(super) tag: u8,
+    pub(super) hlc_ts: u64,
+    pub(super) payload: &'a [u8],
 }
 
-fn shard_dir(base_dir: &Path, core_idx: usize) -> PathBuf {
+pub(super) fn shard_dir(base_dir: &Path, core_idx: usize) -> PathBuf {
     base_dir.join(format!("wal_core_{core_idx:02}"))
 }
 
-fn encode_envelope(tag: u8, expected_shards: u16, hlc_ts: u64, payload: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(PART_WAL_ENV_HDR_SIZE + payload.len());
-    buf.extend_from_slice(&PART_WAL_ENV_MAGIC.to_le_bytes());
-    buf.push(tag);
-    buf.push(0);
-    buf.extend_from_slice(&expected_shards.to_le_bytes());
-    buf.extend_from_slice(&hlc_ts.to_le_bytes());
-    buf.extend_from_slice(payload);
-    buf
-}
-
-fn decode_envelope(raw: &[u8]) -> Option<DecodedEnvelope<'_>> {
+pub(super) fn decode_envelope(raw: &[u8]) -> Option<DecodedEnvelope<'_>> {
     if raw.len() < PART_WAL_ENV_HDR_SIZE {
         return None;
     }
@@ -84,9 +174,29 @@ pub struct PartitionedWalCluster<E: StorageEnv> {
     commits_per_shard: Vec<u64>,
     total_barriers: u64,
     next_hlc: u64,
+    workers: Option<ShardWorkerPool>,
+    scratch_buckets: Vec<Vec<usize>>,
+    scratch_touched: Vec<usize>,
+    scratch_hlcs: Vec<u64>,
+    scratch_lsns: Vec<Lsn>,
 }
 
 impl<E: StorageEnv> PartitionedWalCluster<E> {
+    pub(super) fn from_shards(shards: Vec<CoreWal<E>>, next_hlc: u64) -> Self {
+        let num_cores = shards.len();
+        Self {
+            shards,
+            commits_per_shard: vec![0u64; num_cores],
+            total_barriers: 0,
+            next_hlc,
+            workers: None,
+            scratch_buckets: vec![Vec::new(); num_cores],
+            scratch_touched: Vec::with_capacity(num_cores),
+            scratch_hlcs: Vec::new(),
+            scratch_lsns: Vec::new(),
+        }
+    }
+
     pub fn open<F>(
         base_dir: &Path,
         num_cores: usize,
@@ -107,89 +217,7 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
             let dir = shard_dir(base_dir, core_idx);
             shards.push(CoreWal::open(env, dir, cfg)?);
         }
-
-        Ok(Self {
-            shards,
-            commits_per_shard: vec![0u64; num_cores],
-            total_barriers: 0,
-            next_hlc: 1,
-        })
-    }
-
-    pub fn recover_open<F>(
-        base_dir: &Path,
-        num_cores: usize,
-        cfg: WalConfig,
-        mut make_env: F,
-    ) -> Result<(Self, Vec<RecoveredPartitionedRecord>)>
-    where
-        F: FnMut(usize) -> Result<E>,
-    {
-        if num_cores == 0 {
-            return Err(ZenonError::InvalidArg("num_cores must be >= 1".into()));
-        }
-        cfg.validate()?;
-
-        let mut shards = Vec::with_capacity(num_cores);
-        let mut committed_records = Vec::new();
-        let mut prepared_records = Vec::new();
-        let mut committed_multi_txs: HashSet<TxId> = HashSet::new();
-        let mut max_hlc = 0u64;
-
-        for core_idx in 0..num_cores {
-            let env = make_env(core_idx)?;
-            let dir = shard_dir(base_dir, core_idx);
-            let (wal, raw_records) = CoreWal::recover(env, dir, cfg)?;
-            shards.push(wal);
-
-            for rec in raw_records {
-                let Some(decoded) = decode_envelope(&rec.payload) else {
-                    continue;
-                };
-                max_hlc = max_hlc.max(decoded.hlc_ts);
-                match decoded.tag {
-                    PART_WAL_TAG_SINGLE => {
-                        committed_records.push(RecoveredPartitionedRecord {
-                            core_idx,
-                            lsn: rec.tablet_lsn,
-                            tablet_id: rec.tablet_id,
-                            tx_id: rec.tx_id,
-                            hlc_ts: decoded.hlc_ts,
-                            payload: decoded.payload.to_vec(),
-                        });
-                    }
-                    PART_WAL_TAG_PREPARE => {
-                        prepared_records.push(RecoveredPartitionedRecord {
-                            core_idx,
-                            lsn: rec.tablet_lsn,
-                            tablet_id: rec.tablet_id,
-                            tx_id: rec.tx_id,
-                            hlc_ts: decoded.hlc_ts,
-                            payload: decoded.payload.to_vec(),
-                        });
-                    }
-                    PART_WAL_TAG_COMMIT if core_idx == 0 => {
-                        committed_multi_txs.insert(rec.tx_id);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        for rec in prepared_records {
-            if committed_multi_txs.contains(&rec.tx_id) {
-                committed_records.push(rec);
-            }
-        }
-        committed_records.sort_by_key(|r| (r.hlc_ts, r.core_idx, r.lsn));
-
-        let cluster = Self {
-            shards,
-            commits_per_shard: vec![0u64; num_cores],
-            total_barriers: 0,
-            next_hlc: max_hlc.saturating_add(1),
-        };
-        Ok((cluster, committed_records))
+        Ok(Self::from_shards(shards, 1))
     }
 
     #[inline(always)]
@@ -214,7 +242,7 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
 
     #[inline]
     pub fn route_core(&self, table_id: TableId, key_bytes: &[u8]) -> usize {
-        route_core_by_bytes_asm(table_id.0, key_bytes, self.shards.len() as u64) as usize
+        route_core_by_bytes(table_id.0, key_bytes, self.shards.len() as u64) as usize
     }
 
     pub fn append_and_sync_shard(
@@ -232,31 +260,33 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
             )));
         }
         let ts = self.resolve_hlc(hlc_ts);
-        let rec = WalRecord {
-            kind: WalRecordKind::Put,
-            tablet_id,
-            raft_term: RaftTerm(0),
-            tablet_lsn: Lsn(0),
-            tx_id,
-            payload: encode_envelope(PART_WAL_TAG_SINGLE, 1, ts, payload),
-        };
-        let lsn = self.shards[core_idx].append_record(&rec);
+        let hdr = encode_envelope_hdr(PART_WAL_TAG_SINGLE, 1, ts);
+        let lsn = self.shards[core_idx].append_record_parts(
+            WalRecordMeta {
+                kind: WalRecordKind::Put,
+                tablet_id,
+                raft_term: RaftTerm(0),
+                tablet_lsn: Lsn(0),
+                tx_id,
+            },
+            &hdr,
+            payload,
+        );
         self.shards[core_idx].flush_group_commit(true)?;
         self.commits_per_shard[core_idx] += 1;
         self.total_barriers += 1;
         Ok(lsn)
     }
 
-    pub fn commit_parallel_batch(&mut self, items: &[ShardWriteItem]) -> Result<Vec<(usize, Lsn)>>
-    where
-        E: Send,
-    {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
+    fn scatter_items(&mut self, items: &[ShardWriteItem], collect_hlcs: bool) -> Result<()> {
         let num_cores = self.shards.len();
-        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); num_cores];
-        let mut resolved_hlcs = Vec::with_capacity(items.len());
+        for bucket in &mut self.scratch_buckets {
+            bucket.clear();
+        }
+        self.scratch_touched.clear();
+        if collect_hlcs {
+            self.scratch_hlcs.clear();
+        }
         for (idx, item) in items.iter().enumerate() {
             if item.core_idx >= num_cores {
                 return Err(ZenonError::InvalidArg(format!(
@@ -264,88 +294,158 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
                     item.core_idx
                 )));
             }
-            resolved_hlcs.push(self.resolve_hlc(item.hlc_ts));
-            buckets[item.core_idx].push(idx);
+            if collect_hlcs {
+                let hlc = self.resolve_hlc(item.hlc_ts);
+                self.scratch_hlcs.push(hlc);
+            }
+            self.scratch_buckets[item.core_idx].push(idx);
         }
+        for core_idx in 0..num_cores {
+            if !self.scratch_buckets[core_idx].is_empty() {
+                self.scratch_touched.push(core_idx);
+            }
+        }
+        Ok(())
+    }
 
-        let touched_shards = buckets.iter().filter(|b| !b.is_empty()).count();
-        let mut results = vec![(0usize, Lsn(0)); items.len()];
-
+    fn dispatch_touched_shards(
+        &mut self,
+        items: &[ShardWriteItem],
+        spec: ShardDispatchSpec,
+        results: &mut [(usize, Lsn)],
+    ) -> Result<()>
+    where
+        E: Send,
+    {
+        let touched_shards = self.scratch_touched.len();
         if touched_shards == 1 {
-            let core_idx = buckets.iter().position(|b| !b.is_empty()).unwrap();
+            let core_idx = self.scratch_touched[0];
             let shard = &mut self.shards[core_idx];
-            for &idx in &buckets[core_idx] {
+            let bucket = &self.scratch_buckets[core_idx];
+            for &idx in bucket {
                 let item = &items[idx];
-                let rec = WalRecord {
-                    kind: WalRecordKind::Put,
-                    tablet_id: item.tablet_id,
-                    raft_term: RaftTerm(0),
-                    tablet_lsn: Lsn(0),
-                    tx_id: item.tx_id,
-                    payload: encode_envelope(
-                        PART_WAL_TAG_SINGLE,
-                        1,
-                        resolved_hlcs[idx],
-                        &item.payload,
-                    ),
+                let (rec_tx, rec_hlc) = if spec.use_hlcs {
+                    (item.tx_id, self.scratch_hlcs[idx])
+                } else {
+                    (spec.tx_id, spec.fixed_hlc)
                 };
-                let lsn = shard.append_record(&rec);
+                let hdr = encode_envelope_hdr(spec.tag, spec.expected_shards, rec_hlc);
+                let lsn = shard.append_record_parts(
+                    WalRecordMeta {
+                        kind: spec.kind,
+                        tablet_id: item.tablet_id,
+                        raft_term: RaftTerm(0),
+                        tablet_lsn: Lsn(0),
+                        tx_id: rec_tx,
+                    },
+                    &hdr,
+                    &item.payload,
+                );
                 results[idx] = (core_idx, lsn);
             }
             shard.flush_group_commit(true)?;
-            self.commits_per_shard[core_idx] += buckets[core_idx].len() as u64;
+            if spec.record_commits {
+                self.commits_per_shard[core_idx] += bucket.len() as u64;
+            }
             self.total_barriers += 1;
-            return Ok(results);
+            return Ok(());
         }
 
-        let shard_outcomes = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(touched_shards);
-            for (core_idx, (shard, item_indices)) in
-                self.shards.iter_mut().zip(buckets.iter()).enumerate()
-            {
-                if item_indices.is_empty() {
-                    continue;
-                }
-                let hlcs = &resolved_hlcs;
-                handles.push(scope.spawn(move || -> Result<(usize, Vec<(usize, Lsn)>)> {
-                    let mut local = Vec::with_capacity(item_indices.len());
-                    for &idx in item_indices {
-                        let item = &items[idx];
-                        let rec = WalRecord {
-                            kind: WalRecordKind::Put,
-                            tablet_id: item.tablet_id,
-                            raft_term: RaftTerm(0),
-                            tablet_lsn: Lsn(0),
-                            tx_id: item.tx_id,
-                            payload: encode_envelope(
-                                PART_WAL_TAG_SINGLE,
-                                1,
-                                hlcs[idx],
-                                &item.payload,
-                            ),
-                        };
-                        let lsn = shard.append_record(&rec);
-                        local.push((idx, lsn));
-                    }
-                    shard.flush_group_commit(true)?;
-                    Ok((core_idx, local))
-                }));
-            }
+        let num_workers = self.shards.len().saturating_sub(1);
+        if self.workers.is_none() {
+            self.workers = Some(ShardWorkerPool::new(num_workers)?);
+        }
 
-            let mut out = Vec::with_capacity(handles.len());
-            for handle in handles {
-                out.push(handle.join().expect("wal shard worker panicked"));
+        let mut total_lsn_slots = 0usize;
+        for &core_idx in &self.scratch_touched {
+            let len = self.scratch_buckets[core_idx].len();
+            total_lsn_slots += ((len + 7) & !7).max(8);
+        }
+        if self.scratch_lsns.len() < total_lsn_slots {
+            self.scratch_lsns.resize(total_lsn_slots, Lsn(0));
+        }
+
+        let shards_base = self.shards.as_mut_ptr();
+        let lsns_base = self.scratch_lsns.as_mut_ptr();
+        let hlcs_ptr = if spec.use_hlcs {
+            self.scratch_hlcs.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        let items_ptr = items.as_ptr();
+        let pool = self.workers.as_ref().expect("wal worker pool initialized");
+
+        let mut inline_tasks: [ShardTask<E>; INLINE_SHARD_TASKS];
+        let mut overflow_tasks: Vec<ShardTask<E>>;
+        let tasks: &mut [ShardTask<E>] = if touched_shards <= INLINE_SHARD_TASKS {
+            inline_tasks = std::array::from_fn(|_| ShardTask::empty());
+            &mut inline_tasks[..touched_shards]
+        } else {
+            overflow_tasks = (0..touched_shards).map(|_| ShardTask::empty()).collect();
+            &mut overflow_tasks[..]
+        };
+
+        let mut lsn_offset = 0usize;
+        for (task, &core_idx) in tasks.iter_mut().zip(self.scratch_touched.iter()) {
+            let bucket = &self.scratch_buckets[core_idx];
+            let len = bucket.len();
+            // SAFETY: core_idx values in scratch_touched are strictly distinct and
+            // < self.shards.len(); lsn_offset advances by padded stride >= len within
+            // scratch_lsns so every task owns disjoint shard and output LSN slices.
+            task.shard = unsafe { shards_base.add(core_idx) };
+            task.items_ptr = items_ptr;
+            task.indices_ptr = bucket.as_ptr();
+            task.indices_len = len;
+            task.hlcs_ptr = hlcs_ptr;
+            task.out_lsns = unsafe { lsns_base.add(lsn_offset) };
+            task.tx_id = spec.tx_id;
+            task.fixed_hlc = spec.fixed_hlc;
+            task.result = Ok(());
+            task.core_idx = core_idx;
+            task.expected_shards = spec.expected_shards;
+            task.tag = spec.tag;
+            task.kind = spec.kind;
+            lsn_offset += ((len + 7) & !7).max(8);
+        }
+
+        {
+            let (first_task, rest_tasks) = tasks.split_first_mut().expect("touched_shards >= 2");
+            let mut guard = DispatchGuard {
+                pool,
+                dispatched: 0,
+                waited: false,
+            };
+            for (worker_idx, task) in rest_tasks.iter_mut().enumerate() {
+                let ctx = (task as *mut ShardTask<E>).cast::<()>();
+                pool.dispatch(
+                    worker_idx,
+                    RawJob {
+                        func: run_shard_task::<E>,
+                        ctx,
+                    },
+                );
+                guard.dispatched = worker_idx + 1;
             }
-            out
-        });
+            execute_shard_task(first_task);
+            if let Some(payload) = guard.wait_all() {
+                std::panic::resume_unwind(payload);
+            }
+        }
 
         let mut first_err: Option<ZenonError> = None;
-        for outcome in shard_outcomes {
-            match outcome {
-                Ok((core_idx, local)) => {
-                    self.commits_per_shard[core_idx] += local.len() as u64;
+        let mut read_offset = 0usize;
+        for task in tasks.iter_mut() {
+            let core_idx = task.core_idx;
+            let len = task.indices_len;
+            match std::mem::replace(&mut task.result, Ok(())) {
+                Ok(()) => {
+                    if spec.record_commits {
+                        self.commits_per_shard[core_idx] += len as u64;
+                    }
                     self.total_barriers += 1;
-                    for (idx, lsn) in local {
+                    let bucket = &self.scratch_buckets[core_idx];
+                    let lsns = &self.scratch_lsns[read_offset..read_offset + len];
+                    for (&idx, &lsn) in bucket.iter().zip(lsns.iter()) {
                         results[idx] = (core_idx, lsn);
                     }
                 }
@@ -355,10 +455,37 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
                     }
                 }
             }
+            read_offset += ((len + 7) & !7).max(8);
         }
+
         if let Some(err) = first_err {
             return Err(err);
         }
+        Ok(())
+    }
+
+    pub fn commit_parallel_batch(&mut self, items: &[ShardWriteItem]) -> Result<Vec<(usize, Lsn)>>
+    where
+        E: Send,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.scatter_items(items, true)?;
+        let mut results = vec![(0usize, Lsn(0)); items.len()];
+        self.dispatch_touched_shards(
+            items,
+            ShardDispatchSpec {
+                use_hlcs: true,
+                tx_id: TxId(0),
+                fixed_hlc: 0,
+                expected_shards: 1,
+                tag: PART_WAL_TAG_SINGLE,
+                kind: WalRecordKind::Put,
+                record_commits: true,
+            },
+            &mut results,
+        )?;
         Ok(results)
     }
 
@@ -378,83 +505,25 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
                 shard_lsns: Vec::new(),
             });
         }
-        let num_cores = self.shards.len();
-        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); num_cores];
-        for (idx, item) in items.iter().enumerate() {
-            if item.core_idx >= num_cores {
-                return Err(ZenonError::InvalidArg(format!(
-                    "core_idx {} out of bounds for {num_cores} cores",
-                    item.core_idx
-                )));
-            }
-            buckets[item.core_idx].push(idx);
-        }
-
+        self.scatter_items(items, false)?;
         let ts = self.resolve_hlc(hlc_ts);
-        let touched_shards = buckets.iter().filter(|b| !b.is_empty()).count();
-        let expected_shards = u16::try_from(touched_shards)
+        let expected_shards = u16::try_from(self.scratch_touched.len())
             .map_err(|_| ZenonError::InvalidArg("too many shards in atomic tx".into()))?;
         let mut results = vec![(0usize, Lsn(0)); items.len()];
 
-        let shard_outcomes = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(touched_shards);
-            for (core_idx, (shard, item_indices)) in
-                self.shards.iter_mut().zip(buckets.iter()).enumerate()
-            {
-                if item_indices.is_empty() {
-                    continue;
-                }
-                handles.push(scope.spawn(move || -> Result<(usize, Vec<(usize, Lsn)>)> {
-                    let mut local = Vec::with_capacity(item_indices.len());
-                    for &idx in item_indices {
-                        let item = &items[idx];
-                        let rec = WalRecord {
-                            kind: WalRecordKind::TxPrepare,
-                            tablet_id: item.tablet_id,
-                            raft_term: RaftTerm(0),
-                            tablet_lsn: Lsn(0),
-                            tx_id,
-                            payload: encode_envelope(
-                                PART_WAL_TAG_PREPARE,
-                                expected_shards,
-                                ts,
-                                &item.payload,
-                            ),
-                        };
-                        let lsn = shard.append_record(&rec);
-                        local.push((idx, lsn));
-                    }
-                    shard.flush_group_commit(true)?;
-                    Ok((core_idx, local))
-                }));
-            }
-
-            let mut out = Vec::with_capacity(handles.len());
-            for handle in handles {
-                out.push(handle.join().expect("wal shard prepare worker panicked"));
-            }
-            out
-        });
-
-        let mut first_err: Option<ZenonError> = None;
-        for outcome in shard_outcomes {
-            match outcome {
-                Ok((core_idx, local)) => {
-                    self.total_barriers += 1;
-                    for (idx, lsn) in local {
-                        results[idx] = (core_idx, lsn);
-                    }
-                }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
+        self.dispatch_touched_shards(
+            items,
+            ShardDispatchSpec {
+                use_hlcs: false,
+                tx_id,
+                fixed_hlc: ts,
+                expected_shards,
+                tag: PART_WAL_TAG_PREPARE,
+                kind: WalRecordKind::TxPrepare,
+                record_commits: false,
+            },
+            &mut results,
+        )?;
         Ok(PreparedMultiShardBatch {
             hlc_ts: ts,
             expected_shards,
@@ -469,15 +538,18 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
         expected_shards: u16,
     ) -> Result<Lsn> {
         let ts = self.resolve_hlc(hlc_ts);
-        let commit_rec = WalRecord {
-            kind: WalRecordKind::TxCommit,
-            tablet_id: TabletId(0),
-            raft_term: RaftTerm(0),
-            tablet_lsn: Lsn(0),
-            tx_id,
-            payload: encode_envelope(PART_WAL_TAG_COMMIT, expected_shards, ts, &[]),
-        };
-        let lsn = self.shards[0].append_record(&commit_rec);
+        let hdr = encode_envelope_hdr(PART_WAL_TAG_COMMIT, expected_shards, ts);
+        let lsn = self.shards[0].append_record_parts(
+            WalRecordMeta {
+                kind: WalRecordKind::TxCommit,
+                tablet_id: TabletId(0),
+                raft_term: RaftTerm(0),
+                tablet_lsn: Lsn(0),
+                tx_id,
+            },
+            &hdr,
+            &[],
+        );
         self.shards[0].flush_group_commit(true)?;
         self.total_barriers += 1;
         Ok(lsn)
@@ -526,210 +598,5 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
             }
             hlc_ts
         }
-    }
-}
-
-pub fn recover_partitioned_hlc<E: StorageEnv, F>(
-    base_dir: &Path,
-    num_cores: usize,
-    cfg: WalConfig,
-    make_env: F,
-) -> Result<Vec<RecoveredPartitionedRecord>>
-where
-    F: FnMut(usize) -> Result<E>,
-{
-    let (cluster, records) =
-        PartitionedWalCluster::recover_open(base_dir, num_cores, cfg, make_env)?;
-    let _ = cluster.close()?;
-    Ok(records)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use zenon_core::{SECTOR_SIZE, TableId, TabletId, TxId};
-    use zenon_sim::SimulatedEnv;
-
-    use super::*;
-    use crate::LinuxKernelEnv;
-
-    fn test_cfg() -> WalConfig {
-        WalConfig {
-            segment_size: (SECTOR_SIZE as u64) * 8,
-            batch_buf_size: SECTOR_SIZE * 4,
-            gc_live_ratio_threshold: 0.5,
-        }
-    }
-
-    #[test]
-    fn partitioned_wal_parallel_commit_and_hlc_recovery() {
-        let dir = PathBuf::from("/sim/partitioned_wal_4core");
-        let cfg = test_cfg();
-        let num_cores = 4usize;
-
-        let mut cluster = PartitionedWalCluster::open(&dir, num_cores, cfg, |c| {
-            Ok(SimulatedEnv::new(100 + c as u64))
-        })
-        .unwrap();
-        assert_eq!(cluster.num_cores(), num_cores);
-
-        let routed = cluster.route_core(TableId(7), b"user:42");
-        assert!(routed < num_cores);
-        assert_eq!(routed, cluster.route_core(TableId(7), b"user:42"));
-
-        let single_lsn = cluster
-            .append_and_sync_shard(2, TabletId(10), TxId(1), 50, b"single-c2")
-            .unwrap();
-        assert_eq!(single_lsn, Lsn(1));
-
-        let batch = vec![
-            ShardWriteItem {
-                core_idx: 3,
-                tablet_id: TabletId(11),
-                tx_id: TxId(2),
-                hlc_ts: 30,
-                payload: b"batch-c3-t30".to_vec(),
-            },
-            ShardWriteItem {
-                core_idx: 0,
-                tablet_id: TabletId(12),
-                tx_id: TxId(3),
-                hlc_ts: 40,
-                payload: b"batch-c0-t40".to_vec(),
-            },
-            ShardWriteItem {
-                core_idx: 1,
-                tablet_id: TabletId(13),
-                tx_id: TxId(4),
-                hlc_ts: 20,
-                payload: b"batch-c1-t20".to_vec(),
-            },
-            ShardWriteItem {
-                core_idx: 2,
-                tablet_id: TabletId(14),
-                tx_id: TxId(5),
-                hlc_ts: 40,
-                payload: b"batch-c2-t40".to_vec(),
-            },
-        ];
-        let batch_lsns = cluster.commit_parallel_batch(&batch).unwrap();
-        assert_eq!(batch_lsns.len(), 4);
-        assert_eq!(batch_lsns[0].0, 3);
-        assert_eq!(batch_lsns[1].0, 0);
-        assert_eq!(batch_lsns[2].0, 1);
-        assert_eq!(batch_lsns[3].0, 2);
-
-        let atomic_items = vec![
-            ShardWriteItem {
-                core_idx: 1,
-                tablet_id: TabletId(21),
-                tx_id: TxId(100),
-                hlc_ts: 60,
-                payload: b"atomic-ok-c1".to_vec(),
-            },
-            ShardWriteItem {
-                core_idx: 3,
-                tablet_id: TabletId(23),
-                tx_id: TxId(100),
-                hlc_ts: 60,
-                payload: b"atomic-ok-c3".to_vec(),
-            },
-        ];
-        let atomic_lsns = cluster
-            .commit_atomic_multi_shard(TxId(100), 60, &atomic_items)
-            .unwrap();
-        assert_eq!(atomic_lsns.len(), 2);
-
-        let incomplete_items = vec![
-            ShardWriteItem {
-                core_idx: 0,
-                tablet_id: TabletId(30),
-                tx_id: TxId(200),
-                hlc_ts: 70,
-                payload: b"atomic-torn-c0".to_vec(),
-            },
-            ShardWriteItem {
-                core_idx: 2,
-                tablet_id: TabletId(32),
-                tx_id: TxId(200),
-                hlc_ts: 70,
-                payload: b"atomic-torn-c2".to_vec(),
-            },
-        ];
-        let prepared = cluster
-            .prepare_multi_shard(TxId(200), 70, &incomplete_items)
-            .unwrap();
-        assert_eq!(prepared.expected_shards, 2);
-
-        assert_eq!(cluster.total_commits(), 7);
-        assert!(cluster.total_barriers() >= 10);
-
-        let mut envs = cluster.into_envs();
-        for env in &mut envs {
-            env.crash_power_loss();
-        }
-        let mut env_iter = envs.into_iter();
-        let recovered = recover_partitioned_hlc(&dir, num_cores, cfg, |_| {
-            Ok(env_iter.next().expect("shard env"))
-        })
-        .unwrap();
-
-        let observed: Vec<(u64, usize, u64, &[u8])> = recovered
-            .iter()
-            .map(|r| (r.hlc_ts, r.core_idx, r.tx_id.0, r.payload.as_slice()))
-            .collect();
-        assert_eq!(
-            observed,
-            vec![
-                (20, 1, 4, b"batch-c1-t20".as_slice()),
-                (30, 3, 2, b"batch-c3-t30".as_slice()),
-                (40, 0, 3, b"batch-c0-t40".as_slice()),
-                (40, 2, 5, b"batch-c2-t40".as_slice()),
-                (50, 2, 1, b"single-c2".as_slice()),
-                (60, 1, 100, b"atomic-ok-c1".as_slice()),
-                (60, 3, 100, b"atomic-ok-c3".as_slice()),
-            ]
-        );
-        assert!(recovered.iter().all(|r| r.tx_id != TxId(200)));
-    }
-
-    #[test]
-    fn partitioned_wal_linux_kernel_parallel_batch() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test_partitioned_wal_linux");
-        let _ = std::fs::remove_dir_all(&dir);
-        let cfg = test_cfg();
-        let num_cores = 4usize;
-
-        let mut cluster = PartitionedWalCluster::open(&dir, num_cores, cfg, |c| {
-            LinuxKernelEnv::new(500 + c as u64)
-        })
-        .unwrap();
-
-        let items: Vec<ShardWriteItem> = (0..num_cores)
-            .map(|c| ShardWriteItem {
-                core_idx: c,
-                tablet_id: TabletId(1 + c as u64),
-                tx_id: TxId(10 + c as u64),
-                hlc_ts: 100 - c as u64,
-                payload: format!("linux-core-{c}").into_bytes(),
-            })
-            .collect();
-        let lsns = cluster.commit_parallel_batch(&items).unwrap();
-        assert_eq!(lsns.len(), num_cores);
-
-        let _ = cluster.close().unwrap();
-
-        let recovered = recover_partitioned_hlc(&dir, num_cores, cfg, |c| {
-            LinuxKernelEnv::new(600 + c as u64)
-        })
-        .unwrap();
-        assert_eq!(recovered.len(), num_cores);
-        let hlc_order: Vec<(u64, usize)> =
-            recovered.iter().map(|r| (r.hlc_ts, r.core_idx)).collect();
-        assert_eq!(hlc_order, vec![(97, 3), (98, 2), (99, 1), (100, 0)]);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

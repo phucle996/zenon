@@ -1,9 +1,13 @@
 pub mod barrier;
 pub mod broker;
 pub mod cluster;
+mod cluster_recover;
+#[cfg(test)]
+mod cluster_tests;
 pub mod io_ring;
 pub mod recovery;
 pub mod sector;
+mod worker_pool;
 
 use zenon_core::SECTOR_SIZE;
 
@@ -15,8 +19,8 @@ pub use broker::{
 pub use cluster::{
     PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE, PART_WAL_TAG_SINGLE,
     PartitionedWalCluster, PreparedMultiShardBatch, RecoveredPartitionedRecord, ShardWriteItem,
-    recover_partitioned_hlc,
 };
+pub use cluster_recover::recover_partitioned_hlc;
 pub use io_ring::{PerCoreRingWal, PerCoreRingWalConfig};
 pub use recovery::{
     RecoveredCoreWal, RecoveredSlot, recover_multi_core_hlc_ordered, recover_ring_slot_bytes,

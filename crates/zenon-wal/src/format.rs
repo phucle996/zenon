@@ -45,6 +45,15 @@ impl WalRecordKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalRecordMeta {
+    pub kind: WalRecordKind,
+    pub tablet_id: TabletId,
+    pub raft_term: RaftTerm,
+    pub tablet_lsn: Lsn,
+    pub tx_id: TxId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalRecord {
     pub kind: WalRecordKind,
@@ -80,30 +89,67 @@ pub const fn encoded_record_len(payload_len: usize) -> usize {
     align_up(RECORD_HEADER_SIZE + payload_len, RECORD_ALIGN)
 }
 
-pub fn encode_record_into(dst: &mut [u8], rec: &WalRecord, effective_lsn: Lsn) -> usize {
-    let payload_len = rec.payload.len();
+pub fn encode_record_parts_into(
+    dst: &mut [u8],
+    meta: WalRecordMeta,
+    effective_lsn: Lsn,
+    prefix: &[u8],
+    payload: &[u8],
+) -> usize {
+    let payload_len = prefix.len().saturating_add(payload.len());
     let stride = encoded_record_len(payload_len);
-    debug_assert!(dst.len() >= stride);
+    let Some(out) = dst.get_mut(..stride) else {
+        return 0;
+    };
 
-    dst[0..4].copy_from_slice(&WAL_RECORD_MAGIC.to_le_bytes());
-    dst[4] = WAL_VERSION;
-    dst[5] = rec.kind as u8;
-    dst[6..8].copy_from_slice(&0u16.to_le_bytes());
-    dst[8..16].copy_from_slice(&rec.tablet_id.0.to_le_bytes());
-    dst[16..24].copy_from_slice(&rec.raft_term.0.to_le_bytes());
-    dst[24..32].copy_from_slice(&effective_lsn.0.to_le_bytes());
-    dst[32..40].copy_from_slice(&rec.tx_id.0.to_le_bytes());
-    dst[40..44].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    let mut hdr = [0u8; RECORD_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&WAL_RECORD_MAGIC.to_le_bytes());
+    hdr[4] = WAL_VERSION;
+    hdr[5] = meta.kind as u8;
+    hdr[8..16].copy_from_slice(&meta.tablet_id.0.to_le_bytes());
+    hdr[16..24].copy_from_slice(&meta.raft_term.0.to_le_bytes());
+    hdr[24..32].copy_from_slice(&effective_lsn.0.to_le_bytes());
+    hdr[32..40].copy_from_slice(&meta.tx_id.0.to_le_bytes());
+    hdr[40..44].copy_from_slice(&(payload_len as u32).to_le_bytes());
 
-    let crc = crc32c_append(crc32c(&dst[0..44]), &rec.payload);
-    dst[44..48].copy_from_slice(&crc.to_le_bytes());
+    let mut crc = crc32c(&hdr[0..44]);
+    if !prefix.is_empty() {
+        crc = crc32c_append(crc, prefix);
+    }
+    crc = crc32c_append(crc, payload);
+    hdr[44..48].copy_from_slice(&crc.to_le_bytes());
 
-    let payload_end = RECORD_HEADER_SIZE + payload_len;
-    dst[RECORD_HEADER_SIZE..payload_end].copy_from_slice(&rec.payload);
-    if stride > payload_end {
-        dst[payload_end..stride].fill(0);
+    if let Some((hdr_dst, rest)) = out.split_at_mut_checked(RECORD_HEADER_SIZE) {
+        hdr_dst.copy_from_slice(&hdr);
+        if let Some((pre_dst, after_pre)) = rest.split_at_mut_checked(prefix.len()) {
+            if !prefix.is_empty() {
+                pre_dst.copy_from_slice(prefix);
+            }
+            if let Some((pay_dst, pad_dst)) = after_pre.split_at_mut_checked(payload.len()) {
+                pay_dst.copy_from_slice(payload);
+                if !pad_dst.is_empty() {
+                    pad_dst.fill(0);
+                }
+            }
+        }
     }
     stride
+}
+
+pub fn encode_record_into(dst: &mut [u8], rec: &WalRecord, effective_lsn: Lsn) -> usize {
+    encode_record_parts_into(
+        dst,
+        WalRecordMeta {
+            kind: rec.kind,
+            tablet_id: rec.tablet_id,
+            raft_term: rec.raft_term,
+            tablet_lsn: rec.tablet_lsn,
+            tx_id: rec.tx_id,
+        },
+        effective_lsn,
+        &[],
+        &rec.payload,
+    )
 }
 
 pub fn decode_record(src: &[u8]) -> Result<(WalRecord, usize)> {

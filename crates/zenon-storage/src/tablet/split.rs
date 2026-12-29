@@ -50,7 +50,7 @@ impl TableStore {
                             buf.clear();
                             page.encode_row_tuple(&self.schema, r, &mut buf)?;
                             let item = (
-                                page.pk_keys[r].clone(),
+                                page.pk_key(r).to_vec(),
                                 RowVersionMeta::live(page.row_tx_id(r)),
                                 buf.clone(),
                             );
@@ -234,7 +234,7 @@ impl TableStore {
                 && let Some(first_page) = cold.pages.iter().find(|p| p.row_count > 0)
             {
                 if self.schema.layout.partition_cols == self.schema.layout.pk_cols {
-                    self.bucket_for_partition_key(&first_page.pk_keys[0]).0 as usize
+                    self.bucket_for_partition_key(first_page.pk_key(0)).0 as usize
                 } else {
                     let row = first_page.decode_row(&self.schema, 0);
                     part_vals.clear();

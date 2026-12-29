@@ -90,20 +90,16 @@ impl Tablet {
         locked_sh: bool,
         has_waiters: bool,
     ) {
-        if self
+        let clearing = !locked_ex && !locked_sh && !has_waiters;
+        let in_hot = self
             .hot
-            .set_row_lock_bits(pk_bytes, locked_ex, locked_sh, has_waiters)
-        {
-            return;
-        }
-        if self
+            .set_row_lock_bits(pk_bytes, locked_ex, locked_sh, has_waiters);
+        let in_overlay = self
             .delta
             .overlay
-            .set_row_lock_bits(pk_bytes, locked_ex, locked_sh, has_waiters)
-        {
-            return;
-        }
-        if let Some(cold) = self.cold.as_ref()
+            .set_row_lock_bits(pk_bytes, locked_ex, locked_sh, has_waiters);
+        if ((!in_hot && !in_overlay) || clearing)
+            && let Some(cold) = self.cold.as_ref()
             && let Some((_, _, global_idx)) = cold.find_row_by_key(pk_bytes)
         {
             self.delta
@@ -136,20 +132,25 @@ impl Tablet {
             && self.hot.len() >= 2
     }
 
-    pub fn put(&mut self, pk_bytes: Vec<u8>, payload: Vec<u8>, tx_id: TxId) -> Result<()> {
+    pub fn put_bytes(&mut self, pk_bytes: &[u8], payload: &[u8], tx_id: TxId) -> Result<()> {
         if let Some((_, _, global_idx)) = self
             .cold
             .as_ref()
-            .and_then(|c| c.find_row_by_key(&pk_bytes))
+            .and_then(|c| c.find_row_by_key(pk_bytes))
         {
             self.delta.mark_deleted(global_idx);
             return self
                 .delta
                 .overlay
-                .put_version(&pk_bytes, &payload, tx_id, &mut self.undo);
+                .put_version(pk_bytes, payload, tx_id, &mut self.undo);
         }
         self.hot
-            .put_version(&pk_bytes, &payload, tx_id, &mut self.undo)
+            .put_version(pk_bytes, payload, tx_id, &mut self.undo)
+    }
+
+    #[inline]
+    pub fn put(&mut self, pk_bytes: Vec<u8>, payload: Vec<u8>, tx_id: TxId) -> Result<()> {
+        self.put_bytes(&pk_bytes, &payload, tx_id)
     }
 
     pub fn delete(&mut self, pk_bytes: &[u8], tx_id: TxId) -> Result<bool> {
@@ -294,7 +295,7 @@ impl Tablet {
                     tuple_buf.clear();
                     page.encode_row_tuple(schema, local_row, &mut tuple_buf)?;
                     rows.push((
-                        page.pk_keys[local_row].clone(),
+                        page.pk_key(local_row).to_vec(),
                         RowVersionMeta::live(page.row_tx_id(local_row)),
                         tuple_buf.clone(),
                     ));
@@ -452,6 +453,24 @@ impl TableStore {
 
     pub fn tablets_iter(&self) -> impl Iterator<Item = &Tablet> {
         self.tablets.values()
+    }
+
+    pub fn tablets_iter_mut(&mut self) -> impl Iterator<Item = &mut Tablet> {
+        self.tablets.values_mut()
+    }
+
+    #[inline]
+    pub fn row_flags(&self, pk_bytes: &[u8]) -> Option<zenon_core::RowMetaFlags> {
+        if self.schema.layout.partition_cols == self.schema.layout.pk_cols {
+            let tid = self.route_tablet(pk_bytes, pk_bytes);
+            return self.tablets.get(&tid).and_then(|t| t.row_flags(pk_bytes));
+        }
+        for tablet in self.tablets.values() {
+            if let Some(flags) = tablet.row_flags(pk_bytes) {
+                return Some(flags);
+            }
+        }
+        None
     }
 
     pub fn set_row_lock_bits(

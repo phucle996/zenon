@@ -248,7 +248,7 @@ impl ColdPaxPage {
         write_u32(&mut out, self.row_count as u32);
         write_bloom(&mut out, &self.pk_bloom);
 
-        for k in &self.pk_keys {
+        for k in self.iter_pk_keys() {
             write_u32(&mut out, k.len() as u32);
             out.extend_from_slice(k);
         }
@@ -289,13 +289,24 @@ impl ColdPaxPage {
         let row_count = read_u32(src, &mut pos)? as usize;
         let pk_bloom = read_bloom(src, &mut pos)?;
 
-        let mut pk_keys = Vec::with_capacity(row_count);
+        let mut pk_offsets = Vec::with_capacity(row_count + 1);
+        pk_offsets.push(0u32);
+        let mut pk_data = Vec::with_capacity(row_count * 12);
         for _ in 0..row_count {
             let klen = read_u32(src, &mut pos)? as usize;
-            pk_keys.push(read_bytes(src, &mut pos, klen)?.to_vec());
+            pk_data.extend_from_slice(read_bytes(src, &mut pos, klen)?);
+            pk_offsets.push(pk_data.len() as u32);
         }
-        let min_pk = pk_keys.first().cloned().unwrap_or_default();
-        let max_pk = pk_keys.last().cloned().unwrap_or_default();
+        let min_pk = if row_count > 0 {
+            pk_data[pk_offsets[0] as usize..pk_offsets[1] as usize].to_vec()
+        } else {
+            Vec::new()
+        };
+        let max_pk = if row_count > 0 {
+            pk_data[pk_offsets[row_count - 1] as usize..pk_offsets[row_count] as usize].to_vec()
+        } else {
+            Vec::new()
+        };
 
         let tx_count = read_u32(src, &mut pos)? as usize;
         let mut row_tx_ids = Vec::with_capacity(tx_count);
@@ -326,7 +337,8 @@ impl ColdPaxPage {
             all_visible,
             min_pk,
             max_pk,
-            pk_keys,
+            pk_offsets,
+            pk_data,
             row_tx_ids,
             pk_bloom,
             columns,

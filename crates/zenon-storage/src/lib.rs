@@ -1,12 +1,12 @@
-pub mod btree;
-pub mod buffer_pool;
-pub mod namespace;
-pub mod page;
-pub mod pax;
-pub mod pax_store;
-pub mod snapshot;
-pub mod tablet;
-pub mod undo;
+mod btree;
+mod buffer_pool;
+mod namespace;
+mod page;
+mod pax;
+mod pax_store;
+mod snapshot;
+mod tablet;
+mod undo;
 
 pub use btree::HotBTree;
 pub use buffer_pool::{BufferPool, FrameMeta};
@@ -22,7 +22,7 @@ pub use page::{
 };
 pub use pax::{
     ColdDeltaOverlay, ColdPaxPage, ColdPaxTablet, HotSealRow, LOCAL_REPACK_DEAD_THRESHOLD,
-    PAX_PAGE_ROWS, PaxColumn, hash_bytes_u64,
+    PAX_PAGE_ROWS, PaxColumn,
 };
 pub use pax_store::{
     MANIFEST_MAGIC, MANIFEST_VERSION, PAX_FILE_MAGIC, PAX_FILE_VERSION, PaxDiskStore, PaxManifest,
