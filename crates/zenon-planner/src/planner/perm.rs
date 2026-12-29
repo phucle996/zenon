@@ -106,39 +106,7 @@ fn collect_query_perms<'a>(
         owned_visible = Vec::with_capacity(outer_ctes.len() + q.ctes.len());
         owned_visible.extend_from_slice(outer_ctes);
         for cte in &q.ctes {
-            match &cte.body {
-                CteBody::Query(subq) => collect_query_perms(subq, &owned_visible, out),
-                CteBody::Insert(ins) => {
-                    push_perm(out, insert_perm_mask(ins), Some(ins.table.as_str()));
-                    if let InsertSource::Query(subq) = &ins.source {
-                        collect_query_perms(subq, &owned_visible, out);
-                    }
-                }
-                CteBody::Update(upd) => {
-                    push_perm(out, PermMask::UPDATE, Some(upd.table.as_str()));
-                    if let Some(from) = &upd.from
-                        && !owned_visible
-                            .iter()
-                            .any(|c| c.eq_ignore_ascii_case(&from.name))
-                    {
-                        push_perm(out, PermMask::SELECT, Some(from.name.as_str()));
-                    }
-                    if let Some(f) = &upd.filter {
-                        collect_expr_perms(f, &owned_visible, out);
-                    }
-                }
-                CteBody::Delete(del) => {
-                    push_perm(out, PermMask::DELETE, Some(del.table.as_str()));
-                    if let Some(f) = &del.filter {
-                        collect_expr_perms(f, &owned_visible, out);
-                    }
-                }
-                CteBody::BoxPop { .. }
-                | CteBody::BoxClaim { .. }
-                | CteBody::BoxPushFromCte { .. } => {
-                    push_perm(out, PermMask::INSERT | PermMask::SELECT, None);
-                }
-            }
+            collect_cte_body_perms(&cte.body, &owned_visible, out);
             owned_visible.push(cte.name.as_str());
         }
         &owned_visible
@@ -241,7 +209,7 @@ pub fn required_permissions(stmt: &Statement) -> Vec<(PermMask, Option<&str>)> {
             }
         }
         _ => {
-            let (mask, table) = required_permission(stmt);
+            let (mask, table) = single_stmt_permission(stmt);
             if mask != PermMask::NONE {
                 out.push((mask, table));
             }
@@ -250,42 +218,18 @@ pub fn required_permissions(stmt: &Statement) -> Vec<(PermMask, Option<&str>)> {
     out
 }
 
-pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
+fn single_stmt_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
     match stmt {
-        Statement::Query(q) => {
-            let mut perms = Vec::new();
-            collect_query_perms(q, &[], &mut perms);
-            perms.into_iter().next().unwrap_or((PermMask::NONE, None))
-        }
-        Statement::WithDml { .. } => required_permissions(stmt)
-            .into_iter()
-            .next()
-            .unwrap_or((PermMask::NONE, None)),
-        Statement::Insert(s) => (insert_perm_mask(s), Some(s.table.as_str())),
         Statement::Update(s) => (PermMask::UPDATE, Some(s.table.as_str())),
         Statement::Delete(s) => (PermMask::DELETE, Some(s.table.as_str())),
         Statement::CreateTable(s) => (PermMask::CREATE_TABLE, Some(s.name.as_str())),
+        Statement::AlterTable(s) => (PermMask::CREATE_TABLE, Some(s.table.as_str())),
         Statement::DropTable(s) => (PermMask::DROP_TABLE, Some(s.name.as_str())),
         Statement::CreateIndex(s) => (PermMask::CREATE_INDEX, Some(s.table.as_str())),
         Statement::DropIndex(_) => (PermMask::DROP_INDEX, None),
         Statement::CreateRollup(s) => (PermMask::CREATE_ROLLUP, Some(s.table.as_str())),
         Statement::CreateSnapshot(s) => (PermMask::CREATE_SNAPSHOT, s.table.as_deref()),
         Statement::Copy(s) => (PermMask::COPY, Some(s.table.as_str())),
-        Statement::Explain {
-            analyze,
-            perf,
-            stmt,
-        } => {
-            let mut extra = PermMask::EXPLAIN;
-            if *analyze {
-                extra |= PermMask::ANALYZE;
-            }
-            if *perf {
-                extra |= PermMask::ANALYZE | PermMask::PERF;
-            }
-            let (mask, table) = required_permission(stmt);
-            (mask | extra, table)
-        }
         Statement::CreateRole(_) => (PermMask::CREATE_ROLE, None),
         Statement::DropRole(_) => (PermMask::DROP_ROLE, None),
         Statement::CreateUser(_) => (PermMask::CREATE_USER, None),
@@ -318,7 +262,11 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         | Statement::DropBoxRule { .. } => (PermMask::CREATE_TABLE, None),
         Statement::BoxOp(BoxOpStmt::Peek { .. }) => (PermMask::SELECT, None),
         Statement::BoxOp(_) => (PermMask::INSERT, None),
-        Statement::ShowNamespaces
+        Statement::Query(_)
+        | Statement::WithDml { .. }
+        | Statement::Insert(_)
+        | Statement::Explain { .. }
+        | Statement::ShowNamespaces
         | Statement::ShowTables
         | Statement::ShowBoxes
         | Statement::ShowBoxRules
@@ -329,6 +277,9 @@ pub fn required_permission(stmt: &Statement) -> (PermMask, Option<&str>) {
         | Statement::Begin { .. }
         | Statement::Commit
         | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::RollbackToSavepoint(_)
+        | Statement::ReleaseSavepoint(_)
         | Statement::Set { .. }
         | Statement::Show { .. } => (PermMask::NONE, None),
     }

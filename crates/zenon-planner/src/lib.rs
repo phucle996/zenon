@@ -1,5 +1,6 @@
 pub mod ast;
-pub mod flat_ir;
+pub mod explain;
+pub mod fingerprint;
 pub mod ir;
 pub mod lexer;
 pub mod parser;
@@ -9,24 +10,28 @@ pub mod program;
 pub mod scatter;
 
 pub use ast::{
-    AggFuncAst, AlterNamespaceAction, BinOpAst, BoxOpStmt, BoxRuleActionAst, BoxRuleTriggerAst,
-    ColumnDefAst, CopyDirection, CopyStmt, CreateBoxRuleStmt, CreateBoxStmt, CreateIndexStmt,
-    CreateNamespaceStmt, CreateRoleStmt, CreateRollupStmt, CreateSnapshotStmt, CreateTableStmt,
-    CreateUserStmt, CteBody, CteDef, DeleteStmt, DropIndexStmt, DropRoleStmt, DropTableStmt, Expr,
-    GrantRevokeStmt, InsertSource, InsertStmt, IsolationLevel, JoinClause, JoinType, LiteralAst,
-    OnConflictAction, OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst,
-    SelectItem, Statement, TableRef, UnaryOpAst, UpdateStmt,
+    AggFuncAst, AlterNamespaceAction, AlterTableAction, AlterTableStmt, BinOpAst, BoxOpStmt,
+    BoxRuleActionAst, BoxRuleTriggerAst, ColumnDefAst, CopyDirection, CopyStmt, CreateBoxRuleStmt,
+    CreateBoxStmt, CreateIndexStmt, CreateNamespaceStmt, CreateRoleStmt, CreateRollupStmt,
+    CreateSnapshotStmt, CreateTableStmt, CreateUserStmt, CteBody, CteDef, DeleteStmt,
+    DropIndexStmt, DropRoleStmt, DropTableStmt, Expr, GrantRevokeStmt, IndexColumnAst,
+    InsertSource, InsertStmt, IsolationLevel, JoinClause, JoinType, LiteralAst, OnConflictAction,
+    OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst, SelectItem, Statement,
+    TableRef, UnaryOpAst, UpdateStmt,
 };
-pub use flat_ir::{ExprId, FlatExprArena, FlatExprNode, FlatPlanArena, FlatPlanOp, PlanId};
+pub use explain::format_explain;
+pub use fingerprint::{normalize_sql_fingerprint, sql_fingerprint_hash};
 pub use ir::{
-    AggSpec, BoundExpr, BoundOnConflict, BoxOpPlan, CompiledPlan, CteGuard, CtePlan, DdlPlan,
-    JoinBuildSide, JoinSink, OuterDmlKind, OutputCol, ParamIdx, PhysicalPlan, PlanCache,
-    PreAggSpec, ScalarFuncKind, ShardRoutingHint, SortKey, TxControlPlan, WriteCteFinal,
-    WriteCtePipeline, WriteCteStep, WriteCteStepKind, ZoneOp, ZonePredicate,
-    box_record_json_output_cols, box_record_output_cols, format_explain, normalize_sql_fingerprint,
-    resolve_shard_hint, resolve_shard_hint_asm, sql_fingerprint_hash, value_col_type,
+    AggSpec, BoundExpr, BoundOnConflict, BoundRangeBound, BoxOpPlan, CompiledPlan, CteGuard,
+    CtePlan, DdlPlan, DmlAccessPath, DmlIndexScan, IndexRangePlan, JoinBuildSide, JoinSink,
+    OuterDmlKind, OutputCol, ParamIdx, PhysicalPlan, PkMultiKey, PlanCache, PreAggSpec,
+    ScalarFuncKind, SortKey, TxControlPlan, WriteCteFinal, WriteCtePipeline, WriteCteStep,
+    WriteCteStepKind, ZoneOp, ZonePredicate, box_record_json_output_cols, box_record_output_cols,
 };
-pub use lexer::{Keyword, Token, TokenKind, lookup_keyword, tokenize};
+pub use lexer::{
+    Keyword, SqlFirstKeyword, Token, TokenKind, classify_first_keyword, is_control_or_meta_sql,
+    lookup_keyword, tokenize,
+};
 pub use parser::{parse_multi, parse_sql};
 pub use pipeline::{
     BatchPipelinePlan, BuildTableSpec, FinalizeOp, FlatAggOp, FlatGroupAggSpec, PROBE_OP_EXISTS,
@@ -35,8 +40,9 @@ pub use pipeline::{
 };
 pub use planner::{
     CatalogProvider, DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats,
+    compile_check_constraint, compile_default_literal, compile_index_predicate,
     compute_micro_query_hash, plan_sql, plan_sql_cached, plan_sql_cached_arc, plan_statement,
-    plan_statement_with_micro_cache, required_permission, required_permissions,
+    plan_statement_with_micro_cache, required_permissions,
 };
 pub use program::{
     CompiledProgram, DmlWriteKind, OpCode, TxPlanKind, compile_plan, compile_sql, primary_table_id,

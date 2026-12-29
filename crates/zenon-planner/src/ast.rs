@@ -3,6 +3,7 @@ use zenon_core::{AutoIdKind, BoxMode, ColType, RowLockClause};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     CreateTable(CreateTableStmt),
+    AlterTable(AlterTableStmt),
     DropTable(DropTableStmt),
     CreateIndex(CreateIndexStmt),
     DropIndex(DropIndexStmt),
@@ -26,6 +27,9 @@ pub enum Statement {
     },
     Commit,
     Rollback,
+    Savepoint(String),
+    RollbackToSavepoint(String),
+    ReleaseSavepoint(String),
     Set {
         key: String,
         value: String,
@@ -199,7 +203,7 @@ pub enum PartitionSpec {
     Range,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDefAst {
     pub name: String,
     pub col_type: ColType,
@@ -207,15 +211,43 @@ pub struct ColumnDefAst {
     pub primary_key: bool,
     pub unique: bool,
     pub auto_id: AutoIdKind,
+    pub default_expr: Option<Expr>,
+    pub check_expr: Option<Expr>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CreateTableStmt {
     pub if_not_exists: bool,
     pub name: String,
     pub columns: Vec<ColumnDefAst>,
     pub primary_key: Vec<String>,
+    pub checks: Vec<(Option<String>, Expr)>,
     pub partition: Option<PartitionSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterTableAction {
+    AddColumn(ColumnDefAst),
+    DropColumn {
+        name: String,
+        if_exists: bool,
+    },
+    RenameColumn {
+        old_name: String,
+        new_name: String,
+    },
+    SetNotNull {
+        col_name: String,
+    },
+    DropNotNull {
+        col_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTableStmt {
+    pub table: String,
+    pub action: AlterTableAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,13 +257,20 @@ pub struct DropTableStmt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexColumnAst {
+    pub name: String,
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndexStmt {
     pub unique: bool,
     pub local: bool,
     pub if_not_exists: bool,
     pub name: String,
     pub table: String,
-    pub columns: Vec<String>,
+    pub columns: Vec<IndexColumnAst>,
+    pub predicate: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,7 +371,10 @@ pub struct GrantRevokeStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OnConflictAction {
     DoNothing,
-    DoUpdate { assignments: Vec<(String, Expr)> },
+    DoUpdate {
+        assignments: Vec<(String, Expr)>,
+        filter: Option<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -493,6 +535,7 @@ pub enum LiteralAst {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Decimal(String),
     String(String),
 }
 

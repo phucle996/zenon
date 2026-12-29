@@ -10,6 +10,13 @@ use zenon_topology::{
 
 use crate::*;
 
+fn required_permission(stmt: &Statement) -> (zenon_identity::PermMask, Option<&str>) {
+    required_permissions(stmt)
+        .into_iter()
+        .next()
+        .unwrap_or((zenon_identity::PermMask::NONE, None))
+}
+
 struct TestCatalog {
     tables: HashMap<TableId, TableSchema>,
     by_name: HashMap<String, TableId>,
@@ -89,16 +96,20 @@ fn make_catalog() -> TestCatalog {
         name: "idx_users_email".into(),
         table_id: TableId(1),
         cols: vec![2],
+        col_desc: vec![false],
         unique: true,
         kind: IndexKind::Global,
+        predicate: Vec::new(),
     });
     users.indexes.push(IndexDef {
         id: IndexId(11),
         name: "idx_users_local_tier".into(),
         table_id: TableId(1),
         cols: vec![3],
+        col_desc: vec![false],
         unique: false,
         kind: IndexKind::Local,
+        predicate: Vec::new(),
     });
     cat.add_table(users);
 
@@ -125,8 +136,10 @@ fn make_catalog() -> TestCatalog {
         name: "idx_orders_local_user".into(),
         table_id: TableId(2),
         cols: vec![2],
+        col_desc: vec![false],
         unique: false,
         kind: IndexKind::Local,
+        predicate: Vec::new(),
     });
     cat.add_table(orders);
 
@@ -1709,11 +1722,22 @@ fn join_sink_classification() {
 
     let on_filt = compile_sql(
         &cat,
-        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id AND o.amount > 5 LIMIT 10",
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id AND u.id < o.amount LIMIT 10",
     )
     .unwrap();
     assert_eq!(unwrap_join(&on_filt.plan), (JoinSink::StreamChunks, None));
     assert!(on_filt.can_stream_chunks);
+
+    let on_pushed = compile_sql(
+        &cat,
+        "SELECT u.id, o.amount FROM users u INNER JOIN orders o ON u.id = o.user_id AND o.amount > 5 LIMIT 10",
+    )
+    .unwrap();
+    assert_eq!(
+        unwrap_join(&on_pushed.plan),
+        (JoinSink::StreamChunks, Some(10))
+    );
+    assert!(on_pushed.can_stream_chunks);
 
     let where_pushed = compile_sql(
         &cat,
@@ -2147,11 +2171,45 @@ fn flat_plan_arena_linear_passes() {
         "SELECT f.id, d.weight FROM dim d INNER JOIN fact f ON d.id = f.dim_id LIMIT 25",
     )
     .unwrap();
-    let arena = FlatPlanArena::from_physical(&plan);
-    assert!(arena.ops.len() >= 4);
-    assert!(!arena.exprs.nodes.is_empty());
-    let roundtrip = arena.into_physical();
-    assert_eq!(roundtrip, plan);
+    let PhysicalPlan::Limit { input, limit, .. } = &plan else {
+        panic!("expected Limit, got {plan:?}");
+    };
+    assert_eq!(*limit, Some(25));
+    let PhysicalPlan::Project { input, .. } = input.as_ref() else {
+        panic!("expected Project, got {input:?}");
+    };
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        build_side,
+        sink,
+        output_swapped,
+        limit_hint,
+        ..
+    } = input.as_ref()
+    else {
+        panic!("expected HashJoin, got {input:?}");
+    };
+    assert_eq!(*build_side, JoinBuildSide::Right);
+    assert_eq!(*sink, JoinSink::StreamChunks);
+    assert!(*output_swapped);
+    assert_eq!(*limit_hint, Some(25));
+    assert!(matches!(
+        left.as_ref(),
+        PhysicalPlan::ParallelTableScan {
+            table_id: TableId(601),
+            needed_cols: Some(cols),
+            ..
+        } if cols == &[0, 1]
+    ));
+    assert!(matches!(
+        right.as_ref(),
+        PhysicalPlan::ParallelTableScan {
+            table_id: TableId(602),
+            needed_cols: Some(cols),
+            ..
+        } if cols == &[0, 1]
+    ));
 }
 
 #[test]
@@ -2195,4 +2253,324 @@ fn plan_box_and_with_dml() {
         pipe.steps[1].kind,
         WriteCteStepKind::InsertFromCte { src_cte_idx: 0, .. }
     ));
+}
+
+#[test]
+fn ordered_and_partial_index_plan() {
+    use zenon_core::{IndexPredAtom, IndexPredOp};
+
+    let mut cat = TestCatalog::new();
+    let mut events = TableSchema::new(
+        TableId(701),
+        TenantId(1),
+        DbId(1),
+        "events".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("tenant_id", ColType::Int64, false),
+            col("created_at", ColType::Int64, false),
+            col("email", ColType::Text, false),
+            col("deleted_at", ColType::Int64, true),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    );
+    events.indexes.push(IndexDef {
+        id: IndexId(701),
+        name: "idx_events_tenant_ts".into(),
+        table_id: TableId(701),
+        cols: vec![1, 2],
+        col_desc: vec![false, false],
+        unique: false,
+        kind: IndexKind::Global,
+        predicate: Vec::new(),
+    });
+    events.indexes.push(IndexDef {
+        id: IndexId(702),
+        name: "idx_events_active_email".into(),
+        table_id: TableId(701),
+        cols: vec![3],
+        col_desc: vec![false],
+        unique: true,
+        kind: IndexKind::Global,
+        predicate: vec![IndexPredAtom {
+            col: 4,
+            op: IndexPredOp::IsNull,
+        }],
+    });
+    cat.add_table(events);
+
+    let ddl = parse_sql(
+        "CREATE UNIQUE INDEX idx_active ON events (tenant_id ASC, created_at DESC) WHERE deleted_at IS NULL",
+    )
+    .unwrap();
+    assert!(matches!(
+        ddl,
+        Statement::CreateIndex(CreateIndexStmt {
+            unique: true,
+            ref columns,
+            predicate: Some(_),
+            ..
+        }) if columns.len() == 2 && !columns[0].desc && columns[1].desc
+    ));
+
+    let cursor_plan = plan_sql(
+        &cat,
+        "SELECT id, created_at FROM events WHERE tenant_id = 7 AND created_at < 1000 ORDER BY created_at DESC LIMIT 20",
+    )
+    .unwrap();
+    let PhysicalPlan::Limit { input, limit, .. } = &cursor_plan else {
+        panic!("expected Limit(IndexLookup), got {cursor_plan:?}");
+    };
+    assert_eq!(*limit, Some(20));
+    assert!(matches!(
+        input.as_ref(),
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(701),
+            reverse: true,
+            limit_hint: Some(20),
+            range: Some(IndexRangePlan { upper: Some(_), .. }),
+            ..
+        }
+    ));
+
+    let partial_hit = plan_sql(
+        &cat,
+        "SELECT id FROM events WHERE email = 'a@b.c' AND deleted_at IS NULL",
+    )
+    .unwrap();
+    assert!(matches!(
+        partial_hit,
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(702),
+            ..
+        }
+    ));
+
+    let partial_miss = plan_sql(&cat, "SELECT id FROM events WHERE email = 'a@b.c'").unwrap();
+    assert!(matches!(partial_miss, PhysicalPlan::ParallelTableScan { .. }));
+
+    let like_plan = plan_sql(
+        &cat,
+        "SELECT id FROM events WHERE email LIKE 'alice%' AND deleted_at IS NULL",
+    )
+    .unwrap();
+    assert!(matches!(
+        like_plan,
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(702),
+            range: Some(IndexRangePlan {
+                like_prefix: Some(ref p),
+                ..
+            }),
+            ..
+        } if p == "alice"
+    ));
+
+    let ok_conflict = plan_sql(
+        &cat,
+        "INSERT INTO events (id, tenant_id, created_at, email) VALUES (1, 1, 10, 'a@b') ON CONFLICT (email) DO NOTHING",
+    )
+    .unwrap();
+    assert!(matches!(
+        ok_conflict,
+        PhysicalPlan::DmlInsert {
+            on_conflict: Some(BoundOnConflict::DoNothing { ref target_cols }),
+            ..
+        } if target_cols == &[3]
+    ));
+    assert!(
+        plan_sql(
+            &cat,
+            "INSERT INTO events (id, tenant_id, created_at, email) VALUES (1, 1, 10, 'a@b') ON CONFLICT (tenant_id) DO NOTHING",
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn index_coverage_matrix() {
+    use zenon_core::{IndexPredAtom, IndexPredOp};
+
+    let mut cat = TestCatalog::new();
+    let mut orders = TableSchema::new(
+        TableId(81),
+        TenantId(1),
+        DbId(1),
+        "orders".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("tenant_id", ColType::Int64, false),
+            col("bal", ColType::Decimal64(2), false),
+            col("ver", ColType::Int64, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    );
+    orders.indexes.push(IndexDef {
+        id: IndexId(801),
+        name: "idx_orders_tenant_bal".into(),
+        table_id: TableId(81),
+        cols: vec![1, 2],
+        col_desc: vec![false, false],
+        unique: false,
+        kind: IndexKind::Global,
+        predicate: Vec::new(),
+    });
+    orders.indexes.push(IndexDef {
+        id: IndexId(802),
+        name: "idx_orders_low_bal".into(),
+        table_id: TableId(81),
+        cols: vec![2],
+        col_desc: vec![false],
+        unique: false,
+        kind: IndexKind::Global,
+        predicate: vec![IndexPredAtom {
+            col: 2,
+            op: IndexPredOp::Lt(Value::Decimal64 {
+                val: 10_000,
+                scale: 2,
+            }),
+        }],
+    });
+    cat.add_table(orders);
+
+    let mut items = TableSchema::new(
+        TableId(82),
+        TenantId(1),
+        DbId(1),
+        "items".into(),
+        vec![
+            col("id", ColType::Int64, false),
+            col("order_id", ColType::Int64, false),
+            col("tenant_id", ColType::Int64, false),
+        ],
+        vec![0],
+        zenon_core::PartitionSpec::pure_range(),
+    );
+    items.indexes.push(IndexDef {
+        id: IndexId(803),
+        name: "idx_items_tenant".into(),
+        table_id: TableId(82),
+        cols: vec![2],
+        col_desc: vec![false],
+        unique: false,
+        kind: IndexKind::Global,
+        predicate: Vec::new(),
+    });
+    cat.add_table(items);
+
+    let unsound_partial = plan_sql(&cat, "SELECT id FROM orders WHERE bal < 500").unwrap();
+    assert!(
+        matches!(unsound_partial, PhysicalPlan::ParallelTableScan { .. }),
+        "bal < 500 must NOT match partial index bal < 100.00: {unsound_partial:?}"
+    );
+    let sound_partial = plan_sql(&cat, "SELECT id FROM orders WHERE bal < 50").unwrap();
+    assert!(matches!(
+        sound_partial,
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(802),
+            ..
+        }
+    ));
+    let between_partial =
+        plan_sql(&cat, "SELECT id FROM orders WHERE bal BETWEEN 10 AND 90").unwrap();
+    assert!(matches!(
+        between_partial,
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(802),
+            ..
+        }
+    ));
+    let in_partial = plan_sql(&cat, "SELECT id FROM orders WHERE bal IN (10, 50)").unwrap();
+    assert!(matches!(
+        in_partial,
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(802),
+            ..
+        }
+    ));
+
+    let join_plan = plan_sql(
+        &cat,
+        "SELECT o.id, i.id FROM orders o JOIN items i ON o.id = i.order_id WHERE o.tenant_id = 7 AND i.tenant_id = 7",
+    )
+    .unwrap();
+    let join_exp = format_explain(&join_plan).join("\n");
+    assert!(
+        !join_exp.contains("ParallelTableScan"),
+        "JOIN pushdown must upgrade both scans:\n{join_exp}"
+    );
+
+    let upd_pk_extra =
+        plan_sql(&cat, "UPDATE orders SET ver = ver + 1 WHERE id = 42 AND ver = 5").unwrap();
+    assert!(matches!(
+        upd_pk_extra,
+        PhysicalPlan::DmlUpdate {
+            access: DmlAccessPath::PkPoint(_),
+            ..
+        }
+    ));
+
+    let wcte_idx = plan_sql(
+        &cat,
+        "WITH u AS (UPDATE orders SET ver = ver + 1 WHERE tenant_id = 7 RETURNING id) SELECT id FROM u",
+    )
+    .unwrap();
+    let PhysicalPlan::WriteCtePipeline(pipe) = wcte_idx else {
+        panic!("expected WriteCtePipeline");
+    };
+    assert!(matches!(
+        &pipe.steps[0].kind,
+        WriteCteStepKind::Update {
+            access: DmlAccessPath::Index(idx),
+            ..
+        } if idx.index_id == IndexId(801)
+    ));
+
+    let pk_in = plan_sql(&cat, "SELECT id FROM orders WHERE id IN (1, 2, 3)").unwrap();
+    assert!(matches!(pk_in, PhysicalPlan::PkMultiLookup { .. }));
+    let pk_or = plan_sql(&cat, "SELECT id FROM orders WHERE id = 1 OR id = 2").unwrap();
+    assert!(matches!(pk_or, PhysicalPlan::PkMultiLookup { .. }));
+    let idx_or = plan_sql(
+        &cat,
+        "SELECT id FROM orders WHERE tenant_id = 7 OR tenant_id = 8",
+    )
+    .unwrap();
+    assert!(matches!(
+        idx_or,
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(801),
+            range: Some(IndexRangePlan { ref in_list, .. }),
+            ..
+        } if in_list.len() == 2
+    ));
+
+    let multi_bound = plan_sql(
+        &cat,
+        "SELECT id FROM orders WHERE tenant_id = 7 AND bal >= 100 AND bal >= 200 AND bal <= 500 AND bal <= 300",
+    )
+    .unwrap();
+    assert!(matches!(
+        multi_bound,
+        PhysicalPlan::IndexLookup {
+            index_id: IndexId(801),
+            residual_filter: None,
+            range: Some(IndexRangePlan {
+                lower: Some(BoundRangeBound {
+                    expr: BoundExpr::Literal(Value::Decimal64 { val: 20_000, scale: 2 }),
+                    inclusive: true,
+                }),
+                upper: Some(BoundRangeBound {
+                    expr: BoundExpr::Literal(Value::Decimal64 { val: 30_000, scale: 2 }),
+                    inclusive: true,
+                }),
+                ..
+            }),
+            ..
+        }
+    ));
+
+    let cast_pk = plan_sql(&cat, "SELECT id FROM orders WHERE id::BIGINT = 42").unwrap();
+    assert!(matches!(cast_pk, PhysicalPlan::PkPointLookup { .. }));
 }

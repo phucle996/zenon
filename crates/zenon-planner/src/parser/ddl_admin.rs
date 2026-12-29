@@ -229,8 +229,11 @@ impl Parser {
         if self.consume_kw(Keyword::Namespace) {
             return self.parse_alter_namespace();
         }
+        if self.consume_kw(Keyword::Table) {
+            return Ok(Statement::AlterTable(self.parse_alter_table()?));
+        }
         Err(ZenonError::InvalidSql(
-            "ALTER supports USER or NAMESPACE".into(),
+            "ALTER supports TABLE, USER, or NAMESPACE".into(),
         ))
     }
 

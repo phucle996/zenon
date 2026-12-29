@@ -10,8 +10,17 @@ use crate::ast::*;
 use crate::lexer::{Keyword, Token, TokenKind, tokenize};
 
 pub fn parse_sql(sql: &str) -> Result<Statement> {
-    let tokens = tokenize(sql)?;
-    let mut p = Parser { tokens, pos: 0 };
+    parse_tokens(tokenize(sql)?)
+}
+
+const MAX_PARSE_DEPTH: u16 = 64;
+
+pub(crate) fn parse_tokens(tokens: Vec<Token>) -> Result<Statement> {
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let stmt = p.parse_statement()?;
     while p.consume_kind(&TokenKind::Semicolon) {}
     if !matches!(p.peek_kind(), TokenKind::Eof) {
@@ -26,7 +35,11 @@ pub fn parse_sql(sql: &str) -> Result<Statement> {
 
 pub fn parse_multi(sql: &str) -> Result<Vec<Statement>> {
     let tokens = tokenize(sql)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let mut out = Vec::new();
     loop {
         while p.consume_kind(&TokenKind::Semicolon) {}
@@ -41,9 +54,22 @@ pub fn parse_multi(sql: &str) -> Result<Vec<Statement>> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: u16,
 }
 
 impl Parser {
+    #[inline]
+    pub(super) fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(ZenonError::InvalidSql(format!(
+                "SQL nesting depth exceeds maximum ({MAX_PARSE_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     #[inline]
     fn peek(&self) -> &Token {
         &self.tokens[self.pos]
@@ -270,6 +296,11 @@ impl Parser {
                     return Ok(Statement::RollbackSnapshot { ns_name, snap_name });
                 }
                 let _ = self.consume_kw(Keyword::Transaction) || self.consume_kw(Keyword::Work);
+                if self.consume_kw(Keyword::To) {
+                    let _ = self.consume_ident_ci("savepoint");
+                    let name = self.expect_ident()?;
+                    return Ok(Statement::RollbackToSavepoint(name));
+                }
                 Ok(Statement::Rollback)
             }
             TokenKind::Keyword(Keyword::Snapshot) => {
@@ -361,6 +392,17 @@ impl Parser {
                 Ok(Statement::DescribeTable { name })
             }
             TokenKind::Ident(s) if s.eq_ignore_ascii_case("box") => self.parse_box_op(),
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("savepoint") => {
+                self.advance();
+                let name = self.expect_ident()?;
+                Ok(Statement::Savepoint(name))
+            }
+            TokenKind::Ident(s) if s.eq_ignore_ascii_case("release") => {
+                self.advance();
+                let _ = self.consume_ident_ci("savepoint");
+                let name = self.expect_ident()?;
+                Ok(Statement::ReleaseSavepoint(name))
+            }
             other => Err(ZenonError::InvalidSql(format!(
                 "unexpected token {:?} at start of statement (offset {})",
                 other,

@@ -14,8 +14,8 @@ pub(crate) fn estimate_row_width_bytes(cols: &[OutputCol]) -> usize {
         sum += match c.col_type {
             ColType::Bool => 2,
             ColType::Int32 => 5,
-            ColType::Int64 | ColType::Float64 | ColType::Timestamp => 9,
-            ColType::Uuid | ColType::Ulid => 17,
+            ColType::Int64 | ColType::Float64 | ColType::Timestamp | ColType::Decimal64(_) => 9,
+            ColType::Uuid | ColType::Ulid | ColType::Decimal128(_) => 17,
             ColType::Text | ColType::Bytes | ColType::Jsonb => 28,
         };
     }
@@ -35,6 +35,7 @@ pub(super) fn collect_referenced_tables(plan: &PhysicalPlan, out: &mut Vec<Table
     match plan {
         PhysicalPlan::PreAggregateShortcut { table_id, .. }
         | PhysicalPlan::PkPointLookup { table_id, .. }
+        | PhysicalPlan::PkMultiLookup { table_id, .. }
         | PhysicalPlan::IndexLookup { table_id, .. }
         | PhysicalPlan::ParallelTableScan { table_id, .. }
         | PhysicalPlan::DmlInsert { table_id, .. }

@@ -1,14 +1,13 @@
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use zenon_core::vocab::keyword_str;
-use zenon_core::{Result, TableId};
+use zenon_core::{Result, TableId, wyhash_bytes};
 
-use crate::ir::{CompiledPlan, PhysicalPlan, normalize_sql_fingerprint};
-use crate::lexer::{TokenKind, tokenize};
-use crate::parser::parse_sql;
+use crate::fingerprint::format_sql_tokens;
+use crate::ir::{CompiledPlan, PhysicalPlan};
+use crate::lexer::tokenize;
+use crate::parser::parse_tokens;
 use crate::pipeline::compile_batch_pipeline;
 
 use super::cost::{collect_referenced_tables, compute_tables_stats_epoch};
@@ -43,89 +42,9 @@ impl RawIdxSlot {
 
 #[inline(always)]
 fn hash_raw_sql(ns_id: u32, sql: &[u8]) -> u32 {
-    let mut h: u64 = (ns_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (sql.len() as u64);
-    let mut i = 0usize;
-    while i + 8 <= sql.len() {
-        let word = u64::from_le_bytes([
-            sql[i],
-            sql[i + 1],
-            sql[i + 2],
-            sql[i + 3],
-            sql[i + 4],
-            sql[i + 5],
-            sql[i + 6],
-            sql[i + 7],
-        ]);
-        h = (h ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
-        i += 8;
-    }
-    if i < sql.len() {
-        let mut tail = 0u64;
-        let mut shift = 0u32;
-        while i < sql.len() {
-            tail |= (sql[i] as u64) << shift;
-            shift += 8;
-            i += 1;
-        }
-        h = (h ^ tail).wrapping_mul(0x517C_C1B7_2722_0A95);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    h ^= h >> 33;
+    let h = wyhash_bytes(sql) ^ (ns_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let folded = (h as u32) ^ ((h >> 32) as u32);
     if folded < 2 { 2 } else { folded }
-}
-
-fn canonical_cache_key(sql: &str) -> String {
-    let Ok(tokens) = tokenize(sql) else {
-        return sql.trim().to_string();
-    };
-    let mut out = String::with_capacity(sql.len());
-    for (idx, tok) in tokens.iter().enumerate() {
-        if matches!(tok.kind, TokenKind::Eof | TokenKind::Semicolon) {
-            break;
-        }
-        if idx > 0 {
-            out.push(' ');
-        }
-        match &tok.kind {
-            TokenKind::Keyword(kw) => out.push_str(keyword_str(*kw)),
-            TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => out.push_str(s),
-            TokenKind::IntLit(v) => {
-                let _ = write!(out, "i:{v}");
-            }
-            TokenKind::FloatLit(v) => {
-                let _ = write!(out, "f:{}", v.to_bits());
-            }
-            TokenKind::StringLit(s) => {
-                out.push('\'');
-                out.push_str(s);
-                out.push('\'');
-            }
-            TokenKind::Param(p) => {
-                let _ = write!(out, "${p}");
-            }
-            TokenKind::Eq => out.push('='),
-            TokenKind::Neq => out.push_str("!="),
-            TokenKind::Lt => out.push('<'),
-            TokenKind::Le => out.push_str("<="),
-            TokenKind::Gt => out.push('>'),
-            TokenKind::Ge => out.push_str(">="),
-            TokenKind::Plus => out.push('+'),
-            TokenKind::Minus => out.push('-'),
-            TokenKind::Star => out.push('*'),
-            TokenKind::Slash => out.push('/'),
-            TokenKind::Percent => out.push('%'),
-            TokenKind::Concat => out.push_str("||"),
-            TokenKind::DoubleColon => out.push_str("::"),
-            TokenKind::LParen => out.push('('),
-            TokenKind::RParen => out.push(')'),
-            TokenKind::Comma => out.push(','),
-            TokenKind::Dot => out.push('.'),
-            TokenKind::Semicolon | TokenKind::Eof => {}
-        }
-    }
-    out
 }
 
 struct CacheEntry {
@@ -481,7 +400,8 @@ pub fn plan_sql_cached_arc<C: CatalogProvider>(
     if let Some(hit) = cache.get_raw_checked(catalog, ns_id, sql, epoch) {
         return Ok(hit);
     }
-    let base_key = canonical_cache_key(sql);
+    let tokens = tokenize(sql)?;
+    let base_key = format_sql_tokens(&tokens, false, sql.len());
     let cache_key = if ns_id == 1 {
         base_key
     } else {
@@ -490,7 +410,8 @@ pub fn plan_sql_cached_arc<C: CatalogProvider>(
     if let Some(hit) = cache.get_canon_checked(catalog, &cache_key, ns_id, sql, epoch) {
         return Ok(hit);
     }
-    let stmt = parse_sql(sql)?;
+    let fingerprint = format_sql_tokens(&tokens, true, sql.len());
+    let stmt = parse_tokens(tokens)?;
     let plan = plan_statement_with_micro_cache(catalog, &stmt, &mut cache.micro_cache)?;
     let output_cols = plan.output_cols().to_vec();
     let batch_pipeline = compile_batch_pipeline(&plan);
@@ -498,7 +419,7 @@ pub fn plan_sql_cached_arc<C: CatalogProvider>(
     collect_referenced_tables(&plan, &mut referenced_tables);
     let stats_epoch = compute_tables_stats_epoch(catalog, &referenced_tables);
     let compiled = Arc::new(CompiledPlan {
-        fingerprint: normalize_sql_fingerprint(sql),
+        fingerprint,
         plan,
         output_cols,
         batch_pipeline,

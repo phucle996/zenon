@@ -1,11 +1,9 @@
-use zenon_core::{AutoIdKind, Result, TableSchema, ZenonError};
+use zenon_core::{Result, ZenonError};
 
-use crate::ast::{
-    BinOpAst, CteBody, Expr, OnConflictAction, OnConflictClause, QueryStmt, SelectItem, UnaryOpAst,
-};
-use crate::ir::{BoundOnConflict, CteGuard, OutputCol};
+use crate::ast::{BinOpAst, CteBody, Expr, QueryStmt, SelectItem, UnaryOpAst};
+use crate::ir::{CteGuard, OutputCol};
 
-use super::super::expr::{CteScopeMeta, Scope, bind_expr_with_ctes, coerce_bound_for_type};
+use super::super::expr::CteScopeMeta;
 
 pub(in crate::planner) fn query_uses_wcte_pipeline(q: &QueryStmt) -> bool {
     if q.ctes.is_empty() {
@@ -132,78 +130,6 @@ pub(super) fn extract_existence_guard(
         residual.push(c.clone());
     }
     (guard, combine_ast_conjuncts(residual))
-}
-
-pub(super) struct ResolvedInsertCols {
-    pub(super) col_indices: Vec<u16>,
-    pub(super) explicit_len: usize,
-    pub(super) auto_cols: Vec<(u16, AutoIdKind)>,
-}
-
-pub(super) fn resolve_insert_columns(
-    schema: &TableSchema,
-    columns: &[String],
-) -> Result<ResolvedInsertCols> {
-    let mut col_indices: Vec<u16> = if columns.is_empty() {
-        (0..schema.cols.len() as u16).collect()
-    } else {
-        let mut idxs = Vec::with_capacity(columns.len());
-        for name in columns {
-            let idx = schema.col_index(name).ok_or_else(|| {
-                ZenonError::InvalidSql(format!(
-                    "unknown column '{name}' in table '{}'",
-                    schema.name
-                ))
-            })?;
-            idxs.push(idx as u16);
-        }
-        idxs
-    };
-    let explicit_len = col_indices.len();
-    let mut auto_cols = Vec::new();
-    for (idx, col) in schema.cols.iter().enumerate() {
-        let idx_u16 = idx as u16;
-        if col.auto_id != AutoIdKind::None && !col_indices.contains(&idx_u16) {
-            auto_cols.push((idx_u16, col.auto_id));
-            col_indices.push(idx_u16);
-        }
-    }
-    Ok(ResolvedInsertCols {
-        col_indices,
-        explicit_len,
-        auto_cols,
-    })
-}
-
-pub(super) fn bind_on_conflict(
-    schema: &TableSchema,
-    table_scope: &Scope,
-    on_conflict: &Option<OnConflictClause>,
-    visible_ctes: &[CteScopeMeta],
-) -> Result<Option<BoundOnConflict>> {
-    match on_conflict {
-        None => Ok(None),
-        Some(oc) => match &oc.action {
-            OnConflictAction::DoNothing => Ok(Some(BoundOnConflict::DoNothing)),
-            OnConflictAction::DoUpdate { assignments } => {
-                let mut upsert_scope = table_scope.clone();
-                let excl_scope = Scope::from_table(schema, Some("excluded"));
-                upsert_scope.extend(&excl_scope);
-                let mut bound_assigns = Vec::with_capacity(assignments.len());
-                for (col_name, val_expr) in assignments {
-                    let col_idx = schema.col_index(col_name).ok_or_else(|| {
-                        ZenonError::InvalidSql(format!("unknown column '{col_name}'"))
-                    })?;
-                    let mut b = bind_expr_with_ctes(val_expr, &upsert_scope, visible_ctes)?;
-                    coerce_bound_for_type(&mut b, schema.cols[col_idx].col_type)?;
-                    bound_assigns.push((col_idx as u16, b));
-                }
-                Ok(Some(BoundOnConflict::DoUpdate {
-                    assignments: bound_assigns,
-                }))
-            }
-        },
-    }
 }
 
 pub(super) fn apply_col_aliases(

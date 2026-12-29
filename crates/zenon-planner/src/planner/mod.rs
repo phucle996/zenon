@@ -1,8 +1,10 @@
 mod bind;
 mod cache;
 pub(crate) mod cost;
+mod ddl_compile;
 mod dml;
 pub(crate) mod expr;
+mod index_match;
 pub(crate) mod optimize;
 mod perm;
 mod wcte;
@@ -17,7 +19,10 @@ use crate::ir::{
 use crate::parser::parse_sql;
 
 pub use cache::{PlanCache, plan_sql_cached, plan_sql_cached_arc};
-pub use perm::{required_permission, required_permissions};
+pub use ddl_compile::{
+    compile_check_constraint, compile_default_literal, compile_index_predicate,
+};
+pub use perm::required_permissions;
 pub use wcte::{
     DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats, compute_micro_query_hash,
 };
@@ -65,6 +70,7 @@ fn plan_statement_inner<C: CatalogProvider>(
         }
         Statement::BoxOp(op) => plan_box_op(op),
         Statement::CreateTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateTable(s.clone()))),
+        Statement::AlterTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::AlterTable(s.clone()))),
         Statement::DropTable(s) => Ok(PhysicalPlan::Ddl(DdlPlan::DropTable(s.clone()))),
         Statement::CreateIndex(s) => Ok(PhysicalPlan::Ddl(DdlPlan::CreateIndex(s.clone()))),
         Statement::DropIndex(s) => Ok(PhysicalPlan::Ddl(DdlPlan::DropIndex(s.clone()))),
@@ -75,6 +81,15 @@ fn plan_statement_inner<C: CatalogProvider>(
         })),
         Statement::Commit => Ok(PhysicalPlan::TxControl(TxControlPlan::Commit)),
         Statement::Rollback => Ok(PhysicalPlan::TxControl(TxControlPlan::Rollback)),
+        Statement::Savepoint(name) => {
+            Ok(PhysicalPlan::TxControl(TxControlPlan::Savepoint(name.clone())))
+        }
+        Statement::RollbackToSavepoint(name) => Ok(PhysicalPlan::TxControl(
+            TxControlPlan::RollbackToSavepoint(name.clone()),
+        )),
+        Statement::ReleaseSavepoint(name) => Ok(PhysicalPlan::TxControl(
+            TxControlPlan::ReleaseSavepoint(name.clone()),
+        )),
         Statement::Set { key, value } => Ok(PhysicalPlan::TxControl(TxControlPlan::Set {
             key: key.clone(),
             value: value.clone(),

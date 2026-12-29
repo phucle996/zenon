@@ -708,8 +708,11 @@ pub fn estimate_row_bytes(row: &[Value]) -> usize {
             Value::Null => 1,
             Value::Bool(_) => 2,
             Value::Int32(_) => 5,
-            Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 9,
-            Value::Uuid(_) | Value::Ulid(_) => 17,
+            Value::Int64(_)
+            | Value::Float64(_)
+            | Value::Timestamp(_)
+            | Value::Decimal64 { .. } => 9,
+            Value::Uuid(_) | Value::Ulid(_) | Value::Decimal128 { .. } => 17,
             Value::Text(s) => 5 + s.len(),
             Value::Bytes(b) | Value::Jsonb(b) => 5 + b.len(),
         };

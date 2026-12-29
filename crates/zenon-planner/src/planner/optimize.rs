@@ -1,12 +1,52 @@
 use crate::ast::JoinType;
-use crate::ir::{BoundExpr, JoinSink, PhysicalPlan};
+use crate::ir::{BoundExpr, JoinBuildSide, JoinSink, PhysicalPlan};
 
+use super::CatalogProvider;
 use super::expr::{
     col_indices_used, combine_conjuncts, extract_zone_predicate, shift_cols, split_conjuncts,
 };
 
-pub(super) fn optimize_logical(plan: &mut PhysicalPlan) {
+pub(super) fn optimize_logical<C: CatalogProvider>(catalog: &C, plan: &mut PhysicalPlan) {
     push_down_filters(plan);
+    upgrade_table_scans(catalog, plan);
+}
+
+fn upgrade_table_scans<C: CatalogProvider>(catalog: &C, plan: &mut PhysicalPlan) {
+    match plan {
+        PhysicalPlan::ParallelTableScan {
+            table_id,
+            filter,
+            projection,
+            output_cols,
+            ..
+        } if filter.is_some() && is_identity_proj(projection) => {
+            if let Some(schema) = catalog.table_by_id(*table_id) {
+                let f = filter.take();
+                let proj = std::mem::take(projection);
+                let out = std::mem::take(output_cols);
+                *plan = super::bind::plan_base_table_access(schema, f, proj, out);
+            }
+        }
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Distinct { input }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::RowLock { input, .. } => upgrade_table_scans(catalog, input),
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::CoLocatedJoin { left, right, .. } => {
+            upgrade_table_scans(catalog, left);
+            upgrade_table_scans(catalog, right);
+        }
+        PhysicalPlan::WithCte { ctes, main, .. } => {
+            for cte in ctes {
+                upgrade_table_scans(catalog, &mut cte.plan);
+            }
+            upgrade_table_scans(catalog, main);
+        }
+        _ => {}
+    }
 }
 
 fn push_down_filters(plan: &mut PhysicalPlan) {
@@ -104,7 +144,7 @@ fn push_down_filters(plan: &mut PhysicalPlan) {
     }
 }
 
-fn attach_filter_to_child(child: &mut PhysicalPlan, pred: BoundExpr) {
+pub(super) fn attach_filter_to_child(child: &mut PhysicalPlan, pred: BoundExpr) {
     match child {
         PhysicalPlan::ParallelTableScan {
             zone_predicates,
@@ -284,6 +324,52 @@ pub(super) fn prune_scan_columns(plan: &mut PhysicalPlan, used: Option<&[u16]>) 
             prune_scan_columns(left, Some(&l_used));
             prune_scan_columns(right, Some(&r_used));
         }
+        PhysicalPlan::PkPointLookup {
+            residual_filter,
+            projection,
+            col_mask,
+            ..
+        }
+        | PhysicalPlan::PkMultiLookup {
+            residual_filter,
+            projection,
+            col_mask,
+            ..
+        }
+        | PhysicalPlan::IndexLookup {
+            residual_filter,
+            projection,
+            col_mask,
+            ..
+        } => {
+            let mut cols = Vec::new();
+            if let Some(f) = residual_filter {
+                col_indices_used(f, &mut cols);
+            }
+            match used {
+                Some(u_cols) => {
+                    for &u in u_cols {
+                        if let Some(e) = projection.get(u as usize) {
+                            col_indices_used(e, &mut cols);
+                        }
+                    }
+                }
+                None => {
+                    for e in projection {
+                        col_indices_used(e, &mut cols);
+                    }
+                }
+            }
+            let mut mask = 0u64;
+            for c in cols {
+                if c >= 64 {
+                    mask = u64::MAX;
+                    break;
+                }
+                mask |= 1u64 << c;
+            }
+            *col_mask = mask;
+        }
         PhysicalPlan::ParallelTableScan {
             filter,
             projection,
@@ -322,6 +408,112 @@ pub(super) fn prune_scan_columns(plan: &mut PhysicalPlan, used: Option<&[u16]>) 
             prune_scan_columns(main, used);
         }
         _ => {}
+    }
+}
+
+pub(super) fn orient_joins_by_cost<C: CatalogProvider>(
+    catalog: &C,
+    plan: &mut PhysicalPlan,
+) -> Option<u64> {
+    match plan {
+        PhysicalPlan::ParallelTableScan {
+            table_id,
+            zone_predicates,
+            filter,
+            ..
+        } => catalog.estimated_rows(*table_id).map(|base| {
+            if !zone_predicates.is_empty() {
+                (base / 4).max(1)
+            } else if filter.is_some() {
+                (base / 2).max(1)
+            } else {
+                base
+            }
+        }),
+        PhysicalPlan::PkPointLookup { .. } => Some(1),
+        PhysicalPlan::PkMultiLookup { in_exprs, .. } => Some(in_exprs.len().max(1) as u64),
+        PhysicalPlan::IndexLookup { table_id, .. } => {
+            catalog.estimated_rows(*table_id).map(|b| (b / 16).max(1))
+        }
+        PhysicalPlan::Values { rows, .. } => Some(rows.len() as u64),
+        PhysicalPlan::Filter { input, .. } => {
+            orient_joins_by_cost(catalog, input).map(|b| (b / 2).max(1))
+        }
+        PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Distinct { input }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::RowLock { input, .. } => orient_joins_by_cost(catalog, input),
+        PhysicalPlan::Limit { input, limit, .. } => {
+            let est = orient_joins_by_cost(catalog, input);
+            match *limit {
+                Some(l) => Some(est.map_or(l as u64, |n| n.min(l as u64))),
+                None => est,
+            }
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            on_filter,
+            build_side,
+            output_swapped,
+            ..
+        }
+        | PhysicalPlan::CoLocatedJoin {
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            on_filter,
+            build_side,
+            output_swapped,
+            ..
+        } => {
+            let l_est = orient_joins_by_cost(catalog, left);
+            let r_est = orient_joins_by_cost(catalog, right);
+            match *join_type {
+                JoinType::Right => {
+                    if matches!((l_est, r_est), (Some(l), Some(r)) if r <= l) {
+                        *build_side = JoinBuildSide::Right;
+                    } else {
+                        std::mem::swap(left, right);
+                        std::mem::swap(left_keys, right_keys);
+                        *join_type = JoinType::Left;
+                        *build_side = JoinBuildSide::Right;
+                        *output_swapped = !*output_swapped;
+                    }
+                }
+                JoinType::Inner => {
+                    if matches!((l_est, r_est), (Some(l), Some(r)) if l < r) && on_filter.is_none()
+                    {
+                        std::mem::swap(left, right);
+                        std::mem::swap(left_keys, right_keys);
+                        *build_side = JoinBuildSide::Right;
+                        *output_swapped = !*output_swapped;
+                    } else if matches!((l_est, r_est), (Some(l), Some(r)) if l < r) {
+                        *build_side = JoinBuildSide::Left;
+                    } else {
+                        *build_side = JoinBuildSide::Right;
+                    }
+                }
+                _ => *build_side = JoinBuildSide::Right,
+            }
+            match (l_est, r_est) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        PhysicalPlan::WithCte { ctes, main, .. } => {
+            for cte in ctes {
+                orient_joins_by_cost(catalog, &mut cte.plan);
+            }
+            orient_joins_by_cost(catalog, main)
+        }
+        _ => None,
     }
 }
 

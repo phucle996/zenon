@@ -7,7 +7,8 @@ use crate::ir::{BoundExpr, OutputCol, ParamIdx, ScalarFuncKind, ZoneOp, ZonePred
 
 pub(crate) use subquery::col_indices_used;
 pub(super) use subquery::{CteScopeMeta, contains_agg_ast, rewrite_agg_expr, shift_cols};
-use subquery::{bind_exists_subquery, bind_scalar_subquery, contains_col};
+pub(super) use subquery::contains_col;
+use subquery::{bind_exists_subquery, bind_scalar_subquery};
 
 #[derive(Debug, Clone)]
 pub(super) struct ScopeCol {
@@ -20,6 +21,7 @@ pub(super) struct ScopeCol {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Scope {
     pub(super) cols: Vec<ScopeCol>,
+    pub(super) row_width: u16,
 }
 
 impl Scope {
@@ -29,6 +31,7 @@ impl Scope {
             .cols
             .iter()
             .enumerate()
+            .filter(|(_, c)| !c.dropped)
             .map(|(i, c)| ScopeCol {
                 qualifier: qualifier.clone(),
                 name: c.name.clone(),
@@ -36,7 +39,10 @@ impl Scope {
                 col_type: c.col_type,
             })
             .collect();
-        Self { cols }
+        Self {
+            cols,
+            row_width: schema.cols.len() as u16,
+        }
     }
 
     pub(super) fn from_outputs(outputs: &[OutputCol], qualifier: &str) -> Self {
@@ -50,11 +56,14 @@ impl Scope {
                 col_type: c.col_type,
             })
             .collect();
-        Self { cols }
+        Self {
+            cols,
+            row_width: outputs.len() as u16,
+        }
     }
 
     pub(super) fn extend(&mut self, other: &Scope) {
-        let base = self.cols.len() as u16;
+        let base = self.row_width;
         for c in &other.cols {
             self.cols.push(ScopeCol {
                 qualifier: c.qualifier.clone(),
@@ -63,6 +72,28 @@ impl Scope {
                 col_type: c.col_type,
             });
         }
+        self.row_width = self.row_width.saturating_add(other.row_width);
+    }
+
+    pub(super) fn raw_table_projection(schema: &TableSchema) -> (Vec<BoundExpr>, Vec<OutputCol>) {
+        let exprs = schema
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| BoundExpr::Col {
+                idx: i as u16,
+                col_type: c.col_type,
+            })
+            .collect();
+        let out = schema
+            .cols
+            .iter()
+            .map(|c| OutputCol {
+                name: c.name.clone(),
+                col_type: c.col_type,
+            })
+            .collect();
+        (exprs, out)
     }
 
     pub(super) fn resolve(&self, table: Option<&str>, name: &str) -> Result<(u16, ColType)> {
@@ -78,6 +109,9 @@ impl Scope {
         }
         let mut found: Option<(u16, ColType)> = None;
         for c in &self.cols {
+            if c.qualifier.eq_ignore_ascii_case("excluded") {
+                continue;
+            }
             if c.name.eq_ignore_ascii_case(name) {
                 if found.is_some() {
                     return Err(ZenonError::InvalidSql(format!(
@@ -127,6 +161,61 @@ pub(super) fn coerce_bound_for_type(expr: &mut BoundExpr, target: ColType) -> Re
                     .ok_or_else(|| ZenonError::InvalidArg(format!("invalid ULID literal '{s}'")))?;
                 *expr = BoundExpr::Literal(Value::Ulid(bytes));
             }
+            ColType::Decimal64(scale) => {
+                let val = zenon_core::parse_decimal64(s, scale)?;
+                *expr = BoundExpr::Literal(Value::Decimal64 { val, scale });
+            }
+            ColType::Decimal128(scale) => {
+                let val = zenon_core::parse_decimal128(s, scale)?;
+                *expr = BoundExpr::Literal(Value::decimal128(val, scale));
+            }
+            _ => {}
+        },
+        BoundExpr::Literal(Value::Float64(f)) => match target {
+            ColType::Decimal64(scale) => {
+                let val = zenon_core::parse_decimal64(&f.to_string(), scale)?;
+                *expr = BoundExpr::Literal(Value::Decimal64 { val, scale });
+            }
+            ColType::Decimal128(scale) => {
+                let val = zenon_core::parse_decimal128(&f.to_string(), scale)?;
+                *expr = BoundExpr::Literal(Value::decimal128(val, scale));
+            }
+            _ => {}
+        },
+        BoundExpr::Literal(Value::Int64(n)) => match target {
+            ColType::Decimal64(scale) => {
+                let val = zenon_core::rescale_i64(*n, 0, scale)?;
+                *expr = BoundExpr::Literal(Value::Decimal64 { val, scale });
+            }
+            ColType::Decimal128(scale) => {
+                let val = zenon_core::rescale_i128(*n as i128, 0, scale)?;
+                *expr = BoundExpr::Literal(Value::decimal128(val, scale));
+            }
+            _ => {}
+        },
+        BoundExpr::Literal(Value::Decimal128 { raw, scale }) => match target {
+            ColType::Decimal64(ts) => {
+                let v = zenon_core::rescale_i128(zenon_core::dec128_to_i128(*raw), *scale, ts)?;
+                let n = i64::try_from(v).map_err(|_| {
+                    ZenonError::NumericOverflow(format!("value overflows DECIMAL64({ts})"))
+                })?;
+                *expr = BoundExpr::Literal(Value::Decimal64 { val: n, scale: ts });
+            }
+            ColType::Decimal128(ts) if *scale != ts => {
+                let v = zenon_core::rescale_i128(zenon_core::dec128_to_i128(*raw), *scale, ts)?;
+                *expr = BoundExpr::Literal(Value::decimal128(v, ts));
+            }
+            _ => {}
+        },
+        BoundExpr::Literal(Value::Decimal64 { val, scale }) => match target {
+            ColType::Decimal64(ts) if *scale != ts => {
+                let v = zenon_core::rescale_i64(*val, *scale, ts)?;
+                *expr = BoundExpr::Literal(Value::Decimal64 { val: v, scale: ts });
+            }
+            ColType::Decimal128(ts) => {
+                let v = zenon_core::rescale_i128(*val as i128, *scale, ts)?;
+                *expr = BoundExpr::Literal(Value::decimal128(v, ts));
+            }
             _ => {}
         },
         _ => {}
@@ -149,6 +238,23 @@ pub(super) fn bind_expr_with_ctes(
             LiteralAst::Bool(b) => Value::Bool(*b),
             LiteralAst::Int(v) => Value::Int64(*v),
             LiteralAst::Float(v) => Value::Float64(*v),
+            LiteralAst::Decimal(s) => {
+                let (abs, scale, neg) = zenon_core::parse_decimal_parts(s)?;
+                let v128 = if neg {
+                    if abs == (i128::MAX as u128) + 1 {
+                        i128::MIN
+                    } else {
+                        -(abs as i128)
+                    }
+                } else if abs <= i128::MAX as u128 {
+                    abs as i128
+                } else {
+                    return Err(ZenonError::NumericOverflow(format!(
+                        "decimal literal '{s}' overflow"
+                    )));
+                };
+                Value::decimal128(v128, scale)
+            }
             LiteralAst::String(s) => Value::Text(s.clone()),
         })),
         Expr::Param(idx) => Ok(BoundExpr::Param {
@@ -171,11 +277,9 @@ pub(super) fn bind_expr_with_ctes(
                     | BinOpAst::Gt
                     | BinOpAst::Ge
             ) {
-                if matches!(l, BoundExpr::Col { .. }) {
-                    let lt = l.inferred_type();
+                if let Some((_, lt)) = unwrap_col_expr(&l) {
                     coerce_bound_for_type(&mut r, lt)?;
-                } else if matches!(r, BoundExpr::Col { .. }) {
-                    let rt = r.inferred_type();
+                } else if let Some((_, rt)) = unwrap_col_expr(&r) {
                     coerce_bound_for_type(&mut l, rt)?;
                 } else {
                     let lt = l.inferred_type();
@@ -211,7 +315,10 @@ pub(super) fn bind_expr_with_ctes(
             let mut items = Vec::with_capacity(list.len());
             for item in list {
                 let mut bi = bind_expr_with_ctes(item, scope, ctes)?;
-                if matches!(lhs_ty, ColType::Uuid | ColType::Ulid) {
+                if matches!(
+                    lhs_ty,
+                    ColType::Uuid | ColType::Ulid | ColType::Decimal64(_) | ColType::Decimal128(_)
+                ) {
                     coerce_bound_for_type(&mut bi, lhs_ty)?;
                 }
                 items.push(bi);
@@ -232,7 +339,10 @@ pub(super) fn bind_expr_with_ctes(
             let lhs_ty = bound.inferred_type();
             let mut blo = bind_expr_with_ctes(lo, scope, ctes)?;
             let mut bhi = bind_expr_with_ctes(hi, scope, ctes)?;
-            if matches!(lhs_ty, ColType::Uuid | ColType::Ulid) {
+            if matches!(
+                lhs_ty,
+                ColType::Uuid | ColType::Ulid | ColType::Decimal64(_) | ColType::Decimal128(_)
+            ) {
                 coerce_bound_for_type(&mut blo, lhs_ty)?;
                 coerce_bound_for_type(&mut bhi, lhs_ty)?;
             }
@@ -347,6 +457,98 @@ pub(super) fn bind_expr_with_ctes(
     }
 }
 
+pub(super) fn unwrap_col_expr(expr: &BoundExpr) -> Option<(u16, ColType)> {
+    match expr {
+        BoundExpr::Col { idx, col_type } => Some((*idx, *col_type)),
+        BoundExpr::Cast { expr, target } => {
+            let (idx, col_type) = unwrap_col_expr(expr)?;
+            if *target == col_type {
+                Some((idx, col_type))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_or_in_items(
+    expr: &BoundExpr,
+    target: &mut Option<(u16, ColType)>,
+    out: &mut Vec<BoundExpr>,
+) -> bool {
+    match expr {
+        BoundExpr::Binary {
+            op: BinOpAst::Or,
+            left,
+            right,
+        } => collect_or_in_items(left, target, out) && collect_or_in_items(right, target, out),
+        BoundExpr::Binary {
+            op: BinOpAst::Eq,
+            left,
+            right,
+        } => {
+            let (col, rhs) = match (unwrap_col_expr(left), unwrap_col_expr(right)) {
+                (Some(c), _) if !contains_col(right) => (c, right.as_ref()),
+                (_, Some(c)) if !contains_col(left) => (c, left.as_ref()),
+                _ => return false,
+            };
+            match target {
+                None => *target = Some(col),
+                Some(prev) if prev.0 != col.0 => return false,
+                _ => {}
+            }
+            out.push(rhs.clone());
+            true
+        }
+        BoundExpr::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
+            let Some(col) = unwrap_col_expr(expr) else {
+                return false;
+            };
+            if list.iter().any(contains_col) {
+                return false;
+            }
+            match target {
+                None => *target = Some(col),
+                Some(prev) if prev.0 != col.0 => return false,
+                _ => {}
+            }
+            out.extend(list.iter().cloned());
+            true
+        }
+        _ => false,
+    }
+}
+
+fn normalize_or_to_in(expr: BoundExpr) -> BoundExpr {
+    if !matches!(
+        expr,
+        BoundExpr::Binary {
+            op: BinOpAst::Or,
+            ..
+        }
+    ) {
+        return expr;
+    }
+    let mut target = None;
+    let mut items = Vec::new();
+    if collect_or_in_items(&expr, &mut target, &mut items)
+        && let Some((idx, col_type)) = target
+        && !items.is_empty()
+    {
+        return BoundExpr::InList {
+            expr: Box::new(BoundExpr::Col { idx, col_type }),
+            list: items,
+            negated: false,
+        };
+    }
+    expr
+}
+
 pub(super) fn split_conjuncts(expr: BoundExpr, out: &mut Vec<BoundExpr>) {
     if let BoundExpr::Binary {
         op: BinOpAst::And,
@@ -357,7 +559,7 @@ pub(super) fn split_conjuncts(expr: BoundExpr, out: &mut Vec<BoundExpr>) {
         split_conjuncts(*left, out);
         split_conjuncts(*right, out);
     } else {
-        out.push(expr);
+        out.push(normalize_or_to_in(expr));
     }
 }
 
@@ -376,7 +578,7 @@ pub(super) fn combine_conjuncts(mut exprs: Vec<BoundExpr>) -> Option<BoundExpr> 
     Some(acc)
 }
 
-fn extract_col_eq_const(expr: &BoundExpr) -> Option<(u16, BoundExpr)> {
+pub(super) fn extract_col_eq_const(expr: &BoundExpr) -> Option<(u16, BoundExpr)> {
     let BoundExpr::Binary {
         op: BinOpAst::Eq,
         left,
@@ -385,15 +587,59 @@ fn extract_col_eq_const(expr: &BoundExpr) -> Option<(u16, BoundExpr)> {
     else {
         return None;
     };
-    if let BoundExpr::Col { idx, .. } = left.as_ref()
+    if let Some((idx, _)) = unwrap_col_expr(left)
         && !contains_col(right)
     {
-        return Some((*idx, (**right).clone()));
+        return Some((idx, (**right).clone()));
     }
-    if let BoundExpr::Col { idx, .. } = right.as_ref()
+    if let Some((idx, _)) = unwrap_col_expr(right)
         && !contains_col(left)
     {
-        return Some((*idx, (**left).clone()));
+        return Some((idx, (**left).clone()));
+    }
+    None
+}
+
+pub(super) fn match_pk_multi_columns(
+    pk_cols: &[u16],
+    conjuncts: &[BoundExpr],
+) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>, Vec<usize>)> {
+    let (&last_col, prefix_cols) = pk_cols.split_last()?;
+    let mut prefix_exprs = Vec::with_capacity(prefix_cols.len());
+    let mut used = Vec::with_capacity(pk_cols.len());
+    for &target_col in prefix_cols {
+        let mut matched = None;
+        for (ci, c) in conjuncts.iter().enumerate() {
+            if used.contains(&ci) {
+                continue;
+            }
+            if let Some((col_idx, rhs)) = extract_col_eq_const(c)
+                && col_idx == target_col
+            {
+                matched = Some((rhs, ci));
+                break;
+            }
+        }
+        let (rhs, ci) = matched?;
+        prefix_exprs.push(rhs);
+        used.push(ci);
+    }
+    for (ci, c) in conjuncts.iter().enumerate() {
+        if used.contains(&ci) {
+            continue;
+        }
+        if let BoundExpr::InList {
+            expr,
+            list,
+            negated: false,
+        } = c
+            && unwrap_col_expr(expr).is_some_and(|(idx, _)| idx == last_col)
+            && !list.is_empty()
+            && !list.iter().any(contains_col)
+        {
+            used.push(ci);
+            return Some((prefix_exprs, list.clone(), used));
+        }
     }
     None
 }
@@ -434,6 +680,7 @@ pub(super) fn extract_zone_predicate(expr: &BoundExpr) -> Option<ZonePredicate> 
                     | ColType::Timestamp
                     | ColType::Uuid
                     | ColType::Ulid
+                    | ColType::Decimal64(_)
             ) {
                 return None;
             }
@@ -461,6 +708,7 @@ pub(super) fn extract_zone_predicate(expr: &BoundExpr) -> Option<ZonePredicate> 
                     | ColType::Timestamp
                     | ColType::Uuid
                     | ColType::Ulid
+                    | ColType::Decimal64(_)
             ) {
                 return None;
             }

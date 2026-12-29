@@ -14,6 +14,7 @@ pub enum TokenKind {
     QuotedIdent(String),
     IntLit(i64),
     FloatLit(f64),
+    DecimalLit(String),
     StringLit(String),
     Param(u16),
     Eq,
@@ -313,6 +314,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                     i += 1;
                 }
                 let mut is_float = false;
+                let mut has_exp = false;
                 if i < len && bytes[i] == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
                     is_float = true;
                     i += 1;
@@ -322,6 +324,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                 }
                 if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
                     is_float = true;
+                    has_exp = true;
                     i += 1;
                     if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
                         i += 1;
@@ -338,19 +341,28 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                 }
                 let raw = &input[start..i];
                 if is_float {
-                    let v: f64 = raw.parse().map_err(|_| {
-                        ZenonError::InvalidSql(format!("invalid float literal '{raw}'"))
-                    })?;
+                    if !has_exp && raw.len() > 15 {
+                        tokens.push(Token {
+                            kind: TokenKind::DecimalLit(raw.to_owned()),
+                            pos,
+                        });
+                    } else {
+                        let v: f64 = raw.parse().map_err(|_| {
+                            ZenonError::InvalidSql(format!("invalid float literal '{raw}'"))
+                        })?;
+                        tokens.push(Token {
+                            kind: TokenKind::FloatLit(v),
+                            pos,
+                        });
+                    }
+                } else if let Ok(v) = raw.parse::<i64>() {
                     tokens.push(Token {
-                        kind: TokenKind::FloatLit(v),
+                        kind: TokenKind::IntLit(v),
                         pos,
                     });
                 } else {
-                    let v: i64 = raw.parse().map_err(|_| {
-                        ZenonError::InvalidSql(format!("invalid int literal '{raw}'"))
-                    })?;
                     tokens.push(Token {
-                        kind: TokenKind::IntLit(v),
+                        kind: TokenKind::DecimalLit(raw.to_owned()),
                         pos,
                     });
                 }
@@ -388,4 +400,156 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
         pos: len,
     });
     Ok(tokens)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlFirstKeyword {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    With,
+    Explain,
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    Release,
+    Set,
+    Show,
+    Describe,
+    Create,
+    Alter,
+    Drop,
+    Copy,
+    ControlOther,
+    Other,
+}
+
+#[inline]
+fn next_ident_word(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let word_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == word_start {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes.get(word_start..i)?).ok()?;
+    Some((s, i))
+}
+
+#[inline]
+pub fn classify_first_keyword(sql: &str) -> SqlFirstKeyword {
+    let bytes = sql.as_bytes();
+    let Some((word, _)) = next_ident_word(bytes, 0) else {
+        return SqlFirstKeyword::Other;
+    };
+    match lookup_keyword(word) {
+        Some(Keyword::Select) => SqlFirstKeyword::Select,
+        Some(Keyword::Insert) => SqlFirstKeyword::Insert,
+        Some(Keyword::Update) => SqlFirstKeyword::Update,
+        Some(Keyword::Delete) => SqlFirstKeyword::Delete,
+        Some(Keyword::With) => SqlFirstKeyword::With,
+        Some(Keyword::Explain) => SqlFirstKeyword::Explain,
+        Some(Keyword::Begin) => SqlFirstKeyword::Begin,
+        Some(Keyword::Commit) => SqlFirstKeyword::Commit,
+        Some(Keyword::Rollback) => SqlFirstKeyword::Rollback,
+        Some(Keyword::Set) => SqlFirstKeyword::Set,
+        Some(Keyword::Show) => SqlFirstKeyword::Show,
+        Some(Keyword::Create) => SqlFirstKeyword::Create,
+        Some(Keyword::Alter) => SqlFirstKeyword::Alter,
+        Some(Keyword::Drop) => SqlFirstKeyword::Drop,
+        Some(Keyword::Copy) => SqlFirstKeyword::Copy,
+        Some(Keyword::Grant | Keyword::Revoke | Keyword::Snapshot | Keyword::Clone) => {
+            SqlFirstKeyword::ControlOther
+        }
+        _ => {
+            if word.eq_ignore_ascii_case("savepoint") {
+                SqlFirstKeyword::Savepoint
+            } else if word.eq_ignore_ascii_case("release") {
+                SqlFirstKeyword::Release
+            } else if word.eq_ignore_ascii_case("describe") || word.eq_ignore_ascii_case("desc") {
+                SqlFirstKeyword::Describe
+            } else if word.eq_ignore_ascii_case("reset") {
+                SqlFirstKeyword::ControlOther
+            } else {
+                SqlFirstKeyword::Other
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn is_control_or_meta_sql(sql: &str, in_system_ns: bool) -> bool {
+    let bytes = sql.as_bytes();
+    let Some((w1, next_pos)) = next_ident_word(bytes, 0) else {
+        return false;
+    };
+    match lookup_keyword(w1) {
+        Some(
+            Keyword::Insert
+            | Keyword::Update
+            | Keyword::Delete
+            | Keyword::With
+            | Keyword::Explain
+            | Keyword::Begin
+            | Keyword::Commit
+            | Keyword::Set
+            | Keyword::Copy,
+        ) => false,
+        Some(Keyword::Select) => {
+            if in_system_ns {
+                return true;
+            }
+            bytes
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"system."))
+        }
+        Some(Keyword::Rollback) => next_ident_word(bytes, next_pos)
+            .is_some_and(|(w2, _)| {
+                w2.eq_ignore_ascii_case("namespace") || w2.eq_ignore_ascii_case("snapshot")
+            }),
+        Some(
+            Keyword::Show
+            | Keyword::Create
+            | Keyword::Alter
+            | Keyword::Drop
+            | Keyword::Grant
+            | Keyword::Revoke
+            | Keyword::Snapshot
+            | Keyword::Clone,
+        ) => true,
+        _ => {
+            w1.eq_ignore_ascii_case("describe")
+                || w1.eq_ignore_ascii_case("desc")
+                || w1.eq_ignore_ascii_case("reset")
+        }
+    }
 }

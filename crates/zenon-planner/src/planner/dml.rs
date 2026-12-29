@@ -1,18 +1,143 @@
 use zenon_core::{AutoIdKind, Result, TableSchema, ZenonError};
 use zenon_identity::PermMask;
 
-use crate::ast::{DeleteStmt, InsertSource, InsertStmt, OnConflictAction, SelectItem, UpdateStmt};
+use crate::ast::{
+    DeleteStmt, Expr, InsertSource, InsertStmt, OnConflictAction, OnConflictClause, SelectItem,
+    UpdateStmt,
+};
 use crate::ir::{
-    BoundExpr, BoundOnConflict, CteGuard, OuterDmlKind, OutputCol, PhysicalPlan, WriteCteFinal,
-    WriteCtePipeline, WriteCteStep, WriteCteStepKind,
+    BoundExpr, BoundOnConflict, CteGuard, DmlAccessPath, DmlIndexScan, OuterDmlKind, OutputCol,
+    PhysicalPlan, PkMultiKey, WriteCteFinal, WriteCtePipeline, WriteCteStep, WriteCteStepKind,
 };
 
 use super::CatalogProvider;
 use super::bind::plan_query_with_ctes;
+use super::ddl_compile::bind_on_conflict_target;
 use super::expr::{
-    Scope, bind_expr, coerce_bound_for_type, default_col_name, expand_select_items,
-    match_key_columns, split_conjuncts,
+    CteScopeMeta, Scope, bind_expr, bind_expr_with_ctes, coerce_bound_for_type, combine_conjuncts,
+    default_col_name, expand_select_items, match_key_columns, match_pk_multi_columns,
+    split_conjuncts,
 };
+use super::index_match::select_best_ordered_index;
+
+pub(super) struct ResolvedInsertCols {
+    pub(super) col_indices: Vec<u16>,
+    pub(super) explicit_len: usize,
+    pub(super) auto_cols: Vec<(u16, AutoIdKind)>,
+}
+
+pub(super) fn resolve_insert_columns(
+    schema: &TableSchema,
+    columns: &[String],
+) -> Result<ResolvedInsertCols> {
+    let mut col_indices: Vec<u16> = if columns.is_empty() {
+        schema
+            .cols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.dropped)
+            .map(|(i, _)| i as u16)
+            .collect()
+    } else {
+        let mut idxs = Vec::with_capacity(columns.len());
+        for name in columns {
+            let idx = schema.col_index(name).ok_or_else(|| {
+                ZenonError::InvalidSql(format!(
+                    "unknown column '{name}' in table '{}'",
+                    schema.name
+                ))
+            })?;
+            idxs.push(idx as u16);
+        }
+        idxs
+    };
+    let explicit_len = col_indices.len();
+    let mut auto_cols = Vec::new();
+    for (idx, col) in schema.cols.iter().enumerate() {
+        let idx_u16 = idx as u16;
+        if !col.dropped && col.auto_id != AutoIdKind::None && !col_indices.contains(&idx_u16) {
+            auto_cols.push((idx_u16, col.auto_id));
+            col_indices.push(idx_u16);
+        }
+    }
+    Ok(ResolvedInsertCols {
+        col_indices,
+        explicit_len,
+        auto_cols,
+    })
+}
+
+pub(super) fn bind_on_conflict(
+    schema: &TableSchema,
+    table_scope: &Scope,
+    on_conflict: &Option<OnConflictClause>,
+    visible_ctes: &[CteScopeMeta],
+) -> Result<Option<BoundOnConflict>> {
+    let Some(oc) = on_conflict else {
+        return Ok(None);
+    };
+    let target_cols = bind_on_conflict_target(schema, &oc.target_cols)?;
+    match &oc.action {
+        OnConflictAction::DoNothing => Ok(Some(BoundOnConflict::DoNothing { target_cols })),
+        OnConflictAction::DoUpdate {
+            assignments,
+            filter,
+        } => {
+            let mut upsert_scope = table_scope.clone();
+            let excl_scope = Scope::from_table(schema, Some("excluded"));
+            upsert_scope.extend(&excl_scope);
+            let mut bound_assigns = Vec::with_capacity(assignments.len());
+            for (col_name, val_expr) in assignments {
+                let col_idx = schema.col_index(col_name).ok_or_else(|| {
+                    ZenonError::InvalidSql(format!("unknown column '{col_name}'"))
+                })?;
+                let mut b = bind_expr_with_ctes(val_expr, &upsert_scope, visible_ctes)?;
+                coerce_bound_for_type(&mut b, schema.cols[col_idx].col_type)?;
+                bound_assigns.push((col_idx as u16, b));
+            }
+            let bound_filter = match filter {
+                Some(f) => Some(bind_expr_with_ctes(f, &upsert_scope, visible_ctes)?),
+                None => None,
+            };
+            Ok(Some(BoundOnConflict::DoUpdate {
+                target_cols,
+                assignments: bound_assigns,
+                filter: bound_filter,
+            }))
+        }
+    }
+}
+
+pub(super) fn bind_insert_values(
+    schema: &TableSchema,
+    raw_rows: &[Vec<Expr>],
+    resolved: &ResolvedInsertCols,
+    visible_ctes: &[CteScopeMeta],
+) -> Result<Vec<Vec<BoundExpr>>> {
+    let empty_scope = Scope::default();
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for raw_row in raw_rows {
+        if raw_row.len() != resolved.explicit_len {
+            return Err(ZenonError::InvalidSql(format!(
+                "INSERT value count {} does not match column count {}",
+                raw_row.len(),
+                resolved.explicit_len
+            )));
+        }
+        let mut b_row = Vec::with_capacity(resolved.col_indices.len());
+        for (i, expr) in raw_row.iter().enumerate() {
+            let mut b = bind_expr_with_ctes(expr, &empty_scope, visible_ctes)?;
+            let target_ty = schema.cols[resolved.col_indices[i] as usize].col_type;
+            coerce_bound_for_type(&mut b, target_ty)?;
+            b_row.push(b);
+        }
+        for &(_, kind) in &resolved.auto_cols {
+            b_row.push(BoundExpr::AutoId(kind));
+        }
+        rows.push(b_row);
+    }
+    Ok(rows)
+}
 
 pub(super) fn plan_insert<C: CatalogProvider>(
     catalog: &C,
@@ -21,82 +146,17 @@ pub(super) fn plan_insert<C: CatalogProvider>(
     let schema = catalog
         .table_by_name(&ins.table)
         .ok_or_else(|| ZenonError::NotFound(format!("table '{}' not found", ins.table)))?;
-    let mut col_indices: Vec<u16> = if ins.columns.is_empty() {
-        (0..schema.cols.len() as u16).collect()
-    } else {
-        let mut idxs = Vec::with_capacity(ins.columns.len());
-        for name in &ins.columns {
-            let idx = schema.col_index(name).ok_or_else(|| {
-                ZenonError::InvalidSql(format!("unknown column '{name}' in table '{}'", ins.table))
-            })?;
-            idxs.push(idx as u16);
-        }
-        idxs
-    };
-    let explicit_len = col_indices.len();
-    let mut auto_cols: Vec<(u16, AutoIdKind)> = Vec::new();
-    for (idx, col) in schema.cols.iter().enumerate() {
-        let idx_u16 = idx as u16;
-        if col.auto_id != AutoIdKind::None && !col_indices.contains(&idx_u16) {
-            auto_cols.push((idx_u16, col.auto_id));
-            col_indices.push(idx_u16);
-        }
-    }
-
+    let resolved = resolve_insert_columns(schema, &ins.columns)?;
     let table_scope = Scope::from_table(schema, None);
-    let on_conflict = match &ins.on_conflict {
-        None => None,
-        Some(oc) => match &oc.action {
-            OnConflictAction::DoNothing => Some(BoundOnConflict::DoNothing),
-            OnConflictAction::DoUpdate { assignments } => {
-                let mut upsert_scope = table_scope.clone();
-                let excl_scope = Scope::from_table(schema, Some("excluded"));
-                upsert_scope.extend(&excl_scope);
-                let mut bound_assigns = Vec::with_capacity(assignments.len());
-                for (col_name, val_expr) in assignments {
-                    let col_idx = schema.col_index(col_name).ok_or_else(|| {
-                        ZenonError::InvalidSql(format!("unknown column '{col_name}'"))
-                    })?;
-                    let mut b = bind_expr(val_expr, &upsert_scope)?;
-                    coerce_bound_for_type(&mut b, schema.cols[col_idx].col_type)?;
-                    bound_assigns.push((col_idx as u16, b));
-                }
-                Some(BoundOnConflict::DoUpdate {
-                    assignments: bound_assigns,
-                })
-            }
-        },
-    };
+    let on_conflict = bind_on_conflict(schema, &table_scope, &ins.on_conflict, &[])?;
     let (returning, output_cols) = bind_returning(&ins.returning, &table_scope)?;
 
     match &ins.source {
         InsertSource::Values(raw_rows) => {
-            let empty_scope = Scope::default();
-            let mut rows = Vec::with_capacity(raw_rows.len());
-            for raw_row in raw_rows {
-                if raw_row.len() != explicit_len {
-                    return Err(ZenonError::InvalidSql(format!(
-                        "INSERT value count {} does not match column count {}",
-                        raw_row.len(),
-                        explicit_len
-                    )));
-                }
-                let mut b_row = Vec::with_capacity(col_indices.len());
-                for (i, expr) in raw_row.iter().enumerate() {
-                    let mut b = bind_expr(expr, &empty_scope)?;
-                    let target_ty = schema.cols[col_indices[i] as usize].col_type;
-                    coerce_bound_for_type(&mut b, target_ty)?;
-                    b_row.push(b);
-                }
-                for &(_, kind) in &auto_cols {
-                    b_row.push(BoundExpr::AutoId(kind));
-                }
-                rows.push(b_row);
-            }
-
+            let rows = bind_insert_values(schema, raw_rows, &resolved, &[])?;
             Ok(PhysicalPlan::DmlInsert {
                 table_id: schema.id,
-                col_indices,
+                col_indices: resolved.col_indices,
                 rows,
                 on_conflict,
                 returning,
@@ -105,11 +165,11 @@ pub(super) fn plan_insert<C: CatalogProvider>(
         }
         InsertSource::Query(subq) => {
             let input_plan = plan_query_with_ctes(catalog, subq, &[], &[])?;
-            if input_plan.output_cols().len() != explicit_len {
+            if input_plan.output_cols().len() != resolved.explicit_len {
                 return Err(ZenonError::InvalidSql(format!(
                     "INSERT SELECT column count {} does not match target column count {}",
                     input_plan.output_cols().len(),
-                    explicit_len
+                    resolved.explicit_len
                 )));
             }
             let mask = if matches!(on_conflict, Some(BoundOnConflict::DoUpdate { .. })) {
@@ -139,8 +199,8 @@ pub(super) fn plan_insert<C: CatalogProvider>(
                     micro_hash: 0,
                     kind: WriteCteStepKind::InsertFromQuery {
                         table_id: schema.id,
-                        col_indices: col_indices[..explicit_len].to_vec(),
-                        auto_cols,
+                        col_indices: resolved.col_indices[..resolved.explicit_len].to_vec(),
+                        auto_cols: resolved.auto_cols,
                         input: Box::new(input_plan),
                         on_conflict,
                         returning,
@@ -181,14 +241,14 @@ pub(super) fn plan_update<C: CatalogProvider>(
         Some(f) => Some(bind_expr(f, &scope)?),
         None => None,
     };
-    let pk_lookup = extract_exact_pk_lookup(schema, filter.as_ref());
+    let access = plan_dml_access(schema, filter.as_ref());
     let (returning, output_cols) = bind_returning(&upd.returning, &scope)?;
 
     Ok(PhysicalPlan::DmlUpdate {
         table_id: schema.id,
         assignments,
         filter,
-        pk_lookup,
+        access,
         returning,
         output_cols,
     })
@@ -206,31 +266,222 @@ pub(super) fn plan_delete<C: CatalogProvider>(
         Some(f) => Some(bind_expr(f, &scope)?),
         None => None,
     };
-    let pk_lookup = extract_exact_pk_lookup(schema, filter.as_ref());
+    let access = plan_dml_access(schema, filter.as_ref());
     let (returning, output_cols) = bind_returning(&del.returning, &scope)?;
 
     Ok(PhysicalPlan::DmlDelete {
         table_id: schema.id,
         filter,
-        pk_lookup,
+        access,
         returning,
         output_cols,
     })
 }
 
-pub(super) fn extract_exact_pk_lookup(
+pub(super) fn plan_dml_access(
     schema: &TableSchema,
     filter: Option<&BoundExpr>,
-) -> Option<Vec<BoundExpr>> {
-    let f = filter?;
+) -> DmlAccessPath {
+    let Some(f) = filter else {
+        return DmlAccessPath::FullScan;
+    };
     let mut conjuncts = Vec::new();
     split_conjuncts(f.clone(), &mut conjuncts);
-    let (keys, used) = match_key_columns(&schema.layout.pk_cols, &conjuncts)?;
-    if used.len() == conjuncts.len() {
-        Some(keys)
+
+    if let Some((keys, _)) = match_key_columns(&schema.layout.pk_cols, &conjuncts) {
+        return DmlAccessPath::PkPoint(keys);
+    }
+    if let Some((prefix_exprs, in_exprs, _)) =
+        match_pk_multi_columns(&schema.layout.pk_cols, &conjuncts)
+    {
+        return DmlAccessPath::PkMulti(Box::new(PkMultiKey {
+            prefix_exprs,
+            in_exprs,
+        }));
+    }
+    if schema.indexes.is_empty() {
+        return DmlAccessPath::FullScan;
+    }
+
+    let bucket_prune = if !schema.pure_range && !schema.layout.partition_cols.is_empty() {
+        match_key_columns(&schema.layout.partition_cols, &conjuncts).map(|(keys, _)| keys)
     } else {
         None
+    };
+    let Some(matched) =
+        select_best_ordered_index(schema, &conjuncts, &[], false, bucket_prune.is_some())
+    else {
+        return DmlAccessPath::FullScan;
+    };
+    let idx_def = &schema.indexes[matched.idx_pos];
+    let residual: Vec<BoundExpr> = conjuncts
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !matched.used.contains(i))
+        .map(|(_, e)| e)
+        .collect();
+    DmlAccessPath::Index(Box::new(DmlIndexScan {
+        index_id: idx_def.id,
+        is_local: idx_def.kind == zenon_core::IndexKind::Local,
+        bucket_prune,
+        key_exprs: matched.key_exprs,
+        range: matched.range,
+        residual_filter: combine_conjuncts(residual),
+    }))
+}
+
+fn expr_is_cte_evaluable(expr: &BoundExpr, table_cols: u16) -> bool {
+    match expr {
+        BoundExpr::Col { idx, .. } => *idx >= table_cols,
+        BoundExpr::Literal(_) | BoundExpr::Param { .. } | BoundExpr::AutoId(_) => true,
+        BoundExpr::Binary { left, right, .. } => {
+            expr_is_cte_evaluable(left, table_cols) && expr_is_cte_evaluable(right, table_cols)
+        }
+        BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. }
+        | BoundExpr::Cast { expr, .. } => expr_is_cte_evaluable(expr, table_cols),
+        BoundExpr::InList { expr, list, .. } => {
+            expr_is_cte_evaluable(expr, table_cols)
+                && list.iter().all(|e| expr_is_cte_evaluable(e, table_cols))
+        }
+        BoundExpr::Between { expr, lo, hi, .. } => {
+            expr_is_cte_evaluable(expr, table_cols)
+                && expr_is_cte_evaluable(lo, table_cols)
+                && expr_is_cte_evaluable(hi, table_cols)
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            expr_is_cte_evaluable(expr, table_cols) && expr_is_cte_evaluable(pattern, table_cols)
+        }
+        BoundExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|e| expr_is_cte_evaluable(e, table_cols))
+                && when_then.iter().all(|(w, t)| {
+                    expr_is_cte_evaluable(w, table_cols) && expr_is_cte_evaluable(t, table_cols)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| expr_is_cte_evaluable(e, table_cols))
+        }
+        BoundExpr::ScalarFunc { args, .. } => {
+            args.iter().all(|e| expr_is_cte_evaluable(e, table_cols))
+        }
+        BoundExpr::CteExists { .. }
+        | BoundExpr::CteScalarCount { .. }
+        | BoundExpr::CteScalarSubquery { .. } => true,
+        BoundExpr::Aggregate { .. } => false,
     }
+}
+
+fn shift_cte_cols(expr: &mut BoundExpr, table_cols: u16) {
+    match expr {
+        BoundExpr::Col { idx, .. } => *idx = idx.saturating_sub(table_cols),
+        BoundExpr::Literal(_)
+        | BoundExpr::Param { .. }
+        | BoundExpr::AutoId(_)
+        | BoundExpr::CteExists { .. }
+        | BoundExpr::CteScalarCount { .. }
+        | BoundExpr::CteScalarSubquery { .. }
+        | BoundExpr::Aggregate { .. } => {}
+        BoundExpr::Binary { left, right, .. } => {
+            shift_cte_cols(left, table_cols);
+            shift_cte_cols(right, table_cols);
+        }
+        BoundExpr::Unary { expr, .. }
+        | BoundExpr::IsNull { expr, .. }
+        | BoundExpr::Cast { expr, .. } => shift_cte_cols(expr, table_cols),
+        BoundExpr::InList { expr, list, .. } => {
+            shift_cte_cols(expr, table_cols);
+            for item in list {
+                shift_cte_cols(item, table_cols);
+            }
+        }
+        BoundExpr::Between { expr, lo, hi, .. } => {
+            shift_cte_cols(expr, table_cols);
+            shift_cte_cols(lo, table_cols);
+            shift_cte_cols(hi, table_cols);
+        }
+        BoundExpr::Like { expr, pattern, .. } => {
+            shift_cte_cols(expr, table_cols);
+            shift_cte_cols(pattern, table_cols);
+        }
+        BoundExpr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(o) = operand {
+                shift_cte_cols(o, table_cols);
+            }
+            for (w, t) in when_then {
+                shift_cte_cols(w, table_cols);
+                shift_cte_cols(t, table_cols);
+            }
+            if let Some(e) = else_expr {
+                shift_cte_cols(e, table_cols);
+            }
+        }
+        BoundExpr::ScalarFunc { args, .. } => {
+            for a in args {
+                shift_cte_cols(a, table_cols);
+            }
+        }
+    }
+}
+
+pub(super) fn plan_dml_from_cte_access(
+    schema: &TableSchema,
+    filter: Option<&BoundExpr>,
+) -> DmlAccessPath {
+    let Some(f) = filter else {
+        return DmlAccessPath::FullScan;
+    };
+    if schema.layout.pk_cols.is_empty() {
+        return DmlAccessPath::FullScan;
+    }
+    let table_cols = schema.cols.len() as u16;
+    let mut conjuncts = Vec::new();
+    split_conjuncts(f.clone(), &mut conjuncts);
+
+    let mut pk_exprs = Vec::with_capacity(schema.layout.pk_cols.len());
+    for &pk_col in &schema.layout.pk_cols {
+        let mut found: Option<BoundExpr> = None;
+        for c in &conjuncts {
+            if let BoundExpr::Binary {
+                op: crate::ast::BinOpAst::Eq,
+                left,
+                right,
+                ..
+            } = c
+            {
+                if matches!(left.as_ref(), BoundExpr::Col { idx, .. } if *idx == pk_col)
+                    && expr_is_cte_evaluable(right, table_cols)
+                {
+                    let mut rhs = (**right).clone();
+                    shift_cte_cols(&mut rhs, table_cols);
+                    found = Some(rhs);
+                    break;
+                }
+                if matches!(right.as_ref(), BoundExpr::Col { idx, .. } if *idx == pk_col)
+                    && expr_is_cte_evaluable(left, table_cols)
+                {
+                    let mut lhs = (**left).clone();
+                    shift_cte_cols(&mut lhs, table_cols);
+                    found = Some(lhs);
+                    break;
+                }
+            }
+        }
+        let Some(expr) = found else {
+            return DmlAccessPath::FullScan;
+        };
+        pk_exprs.push(expr);
+    }
+    DmlAccessPath::PkPoint(pk_exprs)
 }
 
 pub(super) fn bind_returning(

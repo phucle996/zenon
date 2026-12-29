@@ -83,6 +83,7 @@ impl Parser {
             TokenKind::StringLit(s) | TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => s,
             TokenKind::IntLit(v) => v.to_string(),
             TokenKind::FloatLit(v) => v.to_string(),
+            TokenKind::DecimalLit(s) => s,
             TokenKind::Keyword(Keyword::True) => "true".into(),
             TokenKind::Keyword(Keyword::False) => "false".into(),
             TokenKind::Keyword(Keyword::Default) => "default".into(),
@@ -202,7 +203,15 @@ impl Parser {
             } else if self.consume_kw(Keyword::Update) {
                 self.expect_kw(Keyword::Set)?;
                 let assignments = self.parse_assignments()?;
-                OnConflictAction::DoUpdate { assignments }
+                let filter = if self.consume_kw(Keyword::Where) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                OnConflictAction::DoUpdate {
+                    assignments,
+                    filter,
+                }
             } else {
                 return Err(ZenonError::InvalidSql(
                     "ON CONFLICT DO requires NOTHING or UPDATE".into(),
@@ -603,7 +612,7 @@ impl Parser {
     }
 
     pub(super) fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.with_depth(Self::parse_or)
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
@@ -636,14 +645,14 @@ impl Parser {
         if self.consume_kw(Keyword::Not) {
             if self.consume_kw(Keyword::Exists) {
                 self.expect_kind(TokenKind::LParen)?;
-                let query = self.parse_query()?;
+                let query = self.with_depth(Self::parse_query)?;
                 self.expect_kind(TokenKind::RParen)?;
                 return Ok(Expr::Exists {
                     query: Box::new(query),
                     negated: true,
                 });
             }
-            let expr = self.parse_not()?;
+            let expr = self.with_depth(Self::parse_not)?;
             return Ok(Expr::Unary {
                 op: UnaryOpAst::Not,
                 expr: Box::new(expr),
@@ -775,10 +784,28 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr> {
         if self.consume_kind(&TokenKind::Minus) {
-            let expr = self.parse_unary()?;
+            let expr = self.with_depth(Self::parse_unary)?;
             return match expr {
-                Expr::Literal(LiteralAst::Int(v)) => Ok(Expr::Literal(LiteralAst::Int(-v))),
+                Expr::Literal(LiteralAst::Int(v)) => match v.checked_neg() {
+                    Some(n) => Ok(Expr::Literal(LiteralAst::Int(n))),
+                    None => Ok(Expr::Unary {
+                        op: UnaryOpAst::Neg,
+                        expr: Box::new(Expr::Literal(LiteralAst::Int(v))),
+                    }),
+                },
                 Expr::Literal(LiteralAst::Float(v)) => Ok(Expr::Literal(LiteralAst::Float(-v))),
+                Expr::Literal(LiteralAst::Decimal(s)) => {
+                    let neg = if let Some(rest) = s.strip_prefix('-') {
+                        rest.to_owned()
+                    } else {
+                        format!("-{s}")
+                    };
+                    if let Ok(v) = neg.parse::<i64>() {
+                        Ok(Expr::Literal(LiteralAst::Int(v)))
+                    } else {
+                        Ok(Expr::Literal(LiteralAst::Decimal(neg)))
+                    }
+                }
                 other => Ok(Expr::Unary {
                     op: UnaryOpAst::Neg,
                     expr: Box::new(other),
@@ -786,7 +813,7 @@ impl Parser {
             };
         }
         if self.consume_kind(&TokenKind::Plus) {
-            return self.parse_unary();
+            return self.with_depth(Self::parse_unary);
         }
         self.parse_postfix()
     }
@@ -812,6 +839,10 @@ impl Parser {
             TokenKind::FloatLit(v) => {
                 self.advance();
                 Ok(Expr::Literal(LiteralAst::Float(v)))
+            }
+            TokenKind::DecimalLit(s) => {
+                self.advance();
+                Ok(Expr::Literal(LiteralAst::Decimal(s)))
             }
             TokenKind::StringLit(s) => {
                 self.advance();

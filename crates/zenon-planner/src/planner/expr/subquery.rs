@@ -97,7 +97,7 @@ pub(super) fn bind_scalar_subquery(query: &QueryStmt, ctes: &[CteScopeMeta]) -> 
     })
 }
 
-pub(super) fn contains_col(expr: &BoundExpr) -> bool {
+pub(in crate::planner) fn contains_col(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::Col { .. } => true,
         BoundExpr::Literal(_)

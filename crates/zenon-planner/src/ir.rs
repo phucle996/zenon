@@ -1,14 +1,11 @@
-use std::fmt::Write as _;
-
-use zenon_core::vocab::{fast_hash_bytes_asm, keyword_str};
 use zenon_core::{AutoIdKind, ColType, IndexId, RowLockClause, TableId, Value};
 use zenon_identity::PermMask;
 
 use crate::ast::{
-    AggFuncAst, BinOpAst, CopyStmt, CreateIndexStmt, CreateRollupStmt, CreateSnapshotStmt,
-    CreateTableStmt, DropIndexStmt, DropTableStmt, IsolationLevel, JoinType, UnaryOpAst,
+    AggFuncAst, AlterTableStmt, BinOpAst, CopyStmt, CreateIndexStmt, CreateRollupStmt,
+    CreateSnapshotStmt, CreateTableStmt, DropIndexStmt, DropTableStmt, IsolationLevel, JoinType,
+    UnaryOpAst,
 };
-use crate::lexer::{TokenKind, tokenize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ParamIdx(pub u16);
@@ -106,7 +103,7 @@ impl BoundExpr {
     pub fn inferred_type(&self) -> ColType {
         match self {
             Self::Col { col_type, .. } => *col_type,
-            Self::Literal(v) => value_col_type(v),
+            Self::Literal(v) => v.col_type().unwrap_or(ColType::Int64),
             Self::Param { expected_type, .. } => expected_type.unwrap_or(ColType::Int64),
             Self::Binary { op, left, right } => match op {
                 BinOpAst::Eq
@@ -121,10 +118,25 @@ impl BoundExpr {
                 BinOpAst::Add | BinOpAst::Sub | BinOpAst::Mul | BinOpAst::Div | BinOpAst::Mod => {
                     let lt = left.inferred_type();
                     let rt = right.inferred_type();
-                    if lt == ColType::Float64 || rt == ColType::Float64 {
-                        ColType::Float64
-                    } else {
-                        ColType::Int64
+                    match (lt, rt) {
+                        (ColType::Decimal128(sa), ColType::Decimal128(sb))
+                        | (ColType::Decimal128(sa), ColType::Decimal64(sb))
+                        | (ColType::Decimal64(sa), ColType::Decimal128(sb)) => {
+                            ColType::Decimal128(sa.max(sb))
+                        }
+                        (ColType::Decimal128(s), _) | (_, ColType::Decimal128(s)) => {
+                            ColType::Decimal128(s)
+                        }
+                        (ColType::Decimal64(sa), ColType::Decimal64(sb)) => {
+                            ColType::Decimal64(sa.max(sb))
+                        }
+                        (ColType::Decimal64(s), ColType::Float64)
+                        | (ColType::Float64, ColType::Decimal64(s)) => ColType::Decimal64(s),
+                        (ColType::Decimal64(s), _) | (_, ColType::Decimal64(s)) => {
+                            ColType::Decimal64(s)
+                        }
+                        (ColType::Float64, _) | (_, ColType::Float64) => ColType::Float64,
+                        _ => ColType::Int64,
                     }
                 }
             },
@@ -151,6 +163,7 @@ impl BoundExpr {
                 AggFuncAst::Avg => ColType::Float64,
                 AggFuncAst::Sum => match arg.as_ref().map(|a| a.inferred_type()) {
                     Some(ColType::Float64) => ColType::Float64,
+                    Some(ColType::Decimal64(s) | ColType::Decimal128(s)) => ColType::Decimal128(s),
                     _ => ColType::Int64,
                 },
                 AggFuncAst::Min | AggFuncAst::Max => arg
@@ -181,22 +194,6 @@ impl BoundExpr {
             Self::CteScalarCount { .. } => ColType::Int64,
             Self::CteScalarSubquery { col_type, .. } => *col_type,
         }
-    }
-}
-
-#[inline]
-pub fn value_col_type(v: &Value) -> ColType {
-    match v {
-        Value::Bool(_) => ColType::Bool,
-        Value::Int32(_) => ColType::Int32,
-        Value::Int64(_) | Value::Null => ColType::Int64,
-        Value::Float64(_) => ColType::Float64,
-        Value::Text(_) => ColType::Text,
-        Value::Bytes(_) => ColType::Bytes,
-        Value::Timestamp(_) => ColType::Timestamp,
-        Value::Uuid(_) => ColType::Uuid,
-        Value::Jsonb(_) => ColType::Jsonb,
-        Value::Ulid(_) => ColType::Ulid,
     }
 }
 
@@ -300,13 +297,13 @@ pub enum WriteCteStepKind {
         from_cte_idx: Option<u16>,
         assignments: Vec<(u16, BoundExpr)>,
         filter: Option<BoundExpr>,
-        pk_lookup: Option<Vec<BoundExpr>>,
+        access: DmlAccessPath,
         returning: Vec<BoundExpr>,
     },
     Delete {
         table_id: TableId,
         filter: Option<BoundExpr>,
-        pk_lookup: Option<Vec<BoundExpr>>,
+        access: DmlAccessPath,
         returning: Vec<BoundExpr>,
     },
     SelectCte {
@@ -466,14 +463,61 @@ pub struct WriteCtePipeline {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct BoundRangeBound {
+    pub expr: BoundExpr,
+    pub inclusive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexRangePlan {
+    pub col_idx: u16,
+    pub col_type: ColType,
+    pub lower: Option<BoundRangeBound>,
+    pub upper: Option<BoundRangeBound>,
+    pub like_prefix: Option<String>,
+    pub in_list: Vec<BoundExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PkMultiKey {
+    pub prefix_exprs: Vec<BoundExpr>,
+    pub in_exprs: Vec<BoundExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DmlAccessPath {
+    FullScan,
+    PkPoint(Vec<BoundExpr>),
+    PkMulti(Box<PkMultiKey>),
+    Index(Box<DmlIndexScan>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmlIndexScan {
+    pub index_id: IndexId,
+    pub is_local: bool,
+    pub bucket_prune: Option<Vec<BoundExpr>>,
+    pub key_exprs: Vec<BoundExpr>,
+    pub range: Option<IndexRangePlan>,
+    pub residual_filter: Option<BoundExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoundOnConflict {
-    DoNothing,
-    DoUpdate { assignments: Vec<(u16, BoundExpr)> },
+    DoNothing {
+        target_cols: Vec<u16>,
+    },
+    DoUpdate {
+        target_cols: Vec<u16>,
+        assignments: Vec<(u16, BoundExpr)>,
+        filter: Option<BoundExpr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DdlPlan {
     CreateTable(CreateTableStmt),
+    AlterTable(AlterTableStmt),
     DropTable(DropTableStmt),
     CreateIndex(CreateIndexStmt),
     DropIndex(DropIndexStmt),
@@ -486,6 +530,9 @@ pub enum TxControlPlan {
     Begin { isolation: Option<IsolationLevel> },
     Commit,
     Rollback,
+    Savepoint(String),
+    RollbackToSavepoint(String),
+    ReleaseSavepoint(String),
     Set { key: String, value: String },
     Show { key: String },
     Copy(CopyStmt),
@@ -520,6 +567,16 @@ pub enum PhysicalPlan {
         key_exprs: Vec<BoundExpr>,
         residual_filter: Option<BoundExpr>,
         projection: Vec<BoundExpr>,
+        col_mask: u64,
+        output_cols: Vec<OutputCol>,
+    },
+    PkMultiLookup {
+        table_id: TableId,
+        prefix_exprs: Vec<BoundExpr>,
+        in_exprs: Vec<BoundExpr>,
+        residual_filter: Option<BoundExpr>,
+        projection: Vec<BoundExpr>,
+        col_mask: u64,
         output_cols: Vec<OutputCol>,
     },
     IndexLookup {
@@ -528,8 +585,12 @@ pub enum PhysicalPlan {
         is_local: bool,
         bucket_prune: Option<Vec<BoundExpr>>,
         key_exprs: Vec<BoundExpr>,
+        range: Option<IndexRangePlan>,
+        reverse: bool,
+        limit_hint: Option<usize>,
         residual_filter: Option<BoundExpr>,
         projection: Vec<BoundExpr>,
+        col_mask: u64,
         output_cols: Vec<OutputCol>,
     },
     ParallelTableScan {
@@ -629,14 +690,14 @@ pub enum PhysicalPlan {
         table_id: TableId,
         assignments: Vec<(u16, BoundExpr)>,
         filter: Option<BoundExpr>,
-        pk_lookup: Option<Vec<BoundExpr>>,
+        access: DmlAccessPath,
         returning: Vec<BoundExpr>,
         output_cols: Vec<OutputCol>,
     },
     DmlDelete {
         table_id: TableId,
         filter: Option<BoundExpr>,
-        pk_lookup: Option<Vec<BoundExpr>>,
+        access: DmlAccessPath,
         returning: Vec<BoundExpr>,
         output_cols: Vec<OutputCol>,
     },
@@ -658,6 +719,7 @@ impl PhysicalPlan {
             Self::Values { output_cols, .. }
             | Self::PreAggregateShortcut { output_cols, .. }
             | Self::PkPointLookup { output_cols, .. }
+            | Self::PkMultiLookup { output_cols, .. }
             | Self::IndexLookup { output_cols, .. }
             | Self::ParallelTableScan { output_cols, .. }
             | Self::WithCte { output_cols, .. }
@@ -680,446 +742,6 @@ impl PhysicalPlan {
             Self::Ddl(_) | Self::TxControl(_) => &[],
         }
     }
-}
-
-pub fn format_explain(plan: &PhysicalPlan) -> Vec<String> {
-    let mut lines = Vec::new();
-    fmt_plan_node(plan, 0, &mut lines);
-    lines
-}
-
-fn fmt_plan_node(plan: &PhysicalPlan, depth: usize, out: &mut Vec<String>) {
-    let indent = "  ".repeat(depth);
-    match plan {
-        PhysicalPlan::Values { rows, .. } => {
-            out.push(format!("{indent}Values (rows={})", rows.len()));
-        }
-        PhysicalPlan::PreAggregateShortcut { table_id, aggs, .. } => {
-            out.push(format!(
-                "{indent}PreAggregateShortcut [O(1) Cold-PAX] (table_id={}, aggs={})",
-                table_id.0,
-                aggs.len()
-            ));
-        }
-        PhysicalPlan::PkPointLookup {
-            table_id,
-            residual_filter,
-            ..
-        } => {
-            out.push(format!(
-                "{indent}PkPointLookup [Single-Tablet Fast Path] (table_id={}, residual={})",
-                table_id.0,
-                residual_filter.is_some()
-            ));
-        }
-        PhysicalPlan::IndexLookup {
-            table_id,
-            index_id,
-            is_local,
-            bucket_prune,
-            residual_filter,
-            ..
-        } => {
-            let kind = if *is_local { "LOCAL" } else { "GLOBAL" };
-            out.push(format!(
-                "{indent}IndexLookup [{kind}] (table_id={}, index_id={}, bucket_prune={}, residual={})",
-                table_id.0,
-                index_id.0,
-                bucket_prune.is_some(),
-                residual_filter.is_some()
-            ));
-        }
-        PhysicalPlan::ParallelTableScan {
-            table_id,
-            bucket_prune,
-            zone_predicates,
-            filter,
-            needed_cols,
-            ..
-        } => {
-            let mut line = format!(
-                "{indent}ParallelTableScan [Morsel+AVX2] (table_id={}, bucket_prune={}, zone_preds={}, filter={}",
-                table_id.0,
-                bucket_prune.is_some(),
-                zone_predicates.len(),
-                filter.is_some()
-            );
-            if let Some(cols) = needed_cols {
-                let _ = write!(line, ", cols={}", cols.len());
-            }
-            line.push(')');
-            out.push(line);
-        }
-        PhysicalPlan::WithCte { ctes, main, .. } => {
-            out.push(format!("{indent}WithCte (count={})", ctes.len()));
-            for cte in ctes {
-                out.push(format!("{indent}  CTE {}", cte.name));
-                fmt_plan_node(&cte.plan, depth + 2, out);
-            }
-            fmt_plan_node(main, depth + 1, out);
-        }
-        PhysicalPlan::CteScan {
-            cte_idx, filter, ..
-        } => {
-            out.push(format!(
-                "{indent}CteScan (cte_idx={}, filter={})",
-                cte_idx,
-                filter.is_some()
-            ));
-        }
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            join_type,
-            left_keys,
-            build_side,
-            sink,
-            output_swapped,
-            limit_hint,
-            ..
-        } => {
-            let mut line = format!(
-                "{indent}HashJoin ({join_type:?}, keys={}, build={build_side:?}, sink={sink:?}",
-                left_keys.len()
-            );
-            if *output_swapped {
-                line.push_str(", swapped=true");
-            }
-            if let Some(n) = limit_hint {
-                let _ = write!(line, ", limit={n}");
-            }
-            line.push(')');
-            out.push(line);
-            fmt_plan_node(left, depth + 1, out);
-            fmt_plan_node(right, depth + 1, out);
-        }
-        PhysicalPlan::CoLocatedJoin {
-            left,
-            right,
-            join_type,
-            left_keys,
-            build_side,
-            sink,
-            output_swapped,
-            limit_hint,
-            ..
-        } => {
-            let mut line = format!(
-                "{indent}CoLocatedJoin [Partition-Aligned] ({join_type:?}, keys={}, build={build_side:?}, sink={sink:?}",
-                left_keys.len()
-            );
-            if *output_swapped {
-                line.push_str(", swapped=true");
-            }
-            if let Some(n) = limit_hint {
-                let _ = write!(line, ", limit={n}");
-            }
-            line.push(')');
-            out.push(line);
-            fmt_plan_node(left, depth + 1, out);
-            fmt_plan_node(right, depth + 1, out);
-        }
-        PhysicalPlan::HashAggregate {
-            input,
-            group_exprs,
-            aggs,
-            having,
-            ..
-        } => {
-            out.push(format!(
-                "{indent}HashAggregate (groups={}, aggs={}, having={})",
-                group_exprs.len(),
-                aggs.len(),
-                having.is_some()
-            ));
-            fmt_plan_node(input, depth + 1, out);
-        }
-        PhysicalPlan::Filter { input, .. } => {
-            out.push(format!("{indent}Filter"));
-            fmt_plan_node(input, depth + 1, out);
-        }
-        PhysicalPlan::Project { input, exprs, .. } => {
-            out.push(format!("{indent}Project (cols={})", exprs.len()));
-            fmt_plan_node(input, depth + 1, out);
-        }
-        PhysicalPlan::Distinct { input } => {
-            out.push(format!("{indent}Distinct"));
-            fmt_plan_node(input, depth + 1, out);
-        }
-        PhysicalPlan::Sort { input, keys } => {
-            out.push(format!("{indent}Sort (keys={})", keys.len()));
-            fmt_plan_node(input, depth + 1, out);
-        }
-        PhysicalPlan::Limit {
-            input,
-            limit,
-            offset,
-        } => {
-            out.push(format!("{indent}Limit (limit={limit:?}, offset={offset})"));
-            fmt_plan_node(input, depth + 1, out);
-        }
-        PhysicalPlan::RowLock {
-            input,
-            table_id,
-            lock,
-            limit,
-            offset,
-            ..
-        } => {
-            out.push(format!(
-                "{indent}RowLock (table_id={}, mode={:?}, policy={:?}, limit={limit:?}, offset={offset})",
-                table_id.0, lock.mode, lock.policy
-            ));
-            fmt_plan_node(input, depth + 1, out);
-        }
-        PhysicalPlan::DmlInsert {
-            table_id,
-            rows,
-            on_conflict,
-            ..
-        } => {
-            out.push(format!(
-                "{indent}DmlInsert (table_id={}, rows={}, on_conflict={})",
-                table_id.0,
-                rows.len(),
-                on_conflict.is_some()
-            ));
-        }
-        PhysicalPlan::DmlUpdate {
-            table_id,
-            pk_lookup,
-            ..
-        } => {
-            out.push(format!(
-                "{indent}DmlUpdate (table_id={}, pk_fast_path={})",
-                table_id.0,
-                pk_lookup.is_some()
-            ));
-        }
-        PhysicalPlan::DmlDelete {
-            table_id,
-            pk_lookup,
-            ..
-        } => {
-            out.push(format!(
-                "{indent}DmlDelete (table_id={}, pk_fast_path={})",
-                table_id.0,
-                pk_lookup.is_some()
-            ));
-        }
-        PhysicalPlan::WriteCtePipeline(pipe) => {
-            out.push(format!(
-                "{indent}WriteCtePipeline (steps={}, perms={}, micro_cache_hits={})",
-                pipe.steps.len(),
-                pipe.required_perms.len(),
-                pipe.micro_cache_hits
-            ));
-            for step in &pipe.steps {
-                out.push(format!(
-                    "{indent}  Step[{}] {} guard={:?} hash={:#018x}",
-                    step.cte_idx, step.cte_name, step.guard, step.micro_hash
-                ));
-            }
-            fmt_plan_node(&pipe.final_query.plan, depth + 1, out);
-        }
-        PhysicalPlan::BoxOp(op) => match op {
-            BoxOpPlan::Push { box_name, .. } => {
-                out.push(format!("{indent}BoxOp::Push (box={box_name})"));
-            }
-            BoxOpPlan::Claim {
-                box_name,
-                limit,
-                lease_ms,
-                ..
-            } => {
-                out.push(format!(
-                    "{indent}BoxOp::Claim (box={box_name}, limit={limit}, lease_ms={lease_ms})"
-                ));
-            }
-            BoxOpPlan::Ack { box_name, seqs } => {
-                out.push(format!(
-                    "{indent}BoxOp::Ack (box={box_name}, seqs={})",
-                    seqs.len()
-                ));
-            }
-            BoxOpPlan::Pop {
-                box_name, limit, ..
-            } => {
-                out.push(format!(
-                    "{indent}BoxOp::Pop (box={box_name}, limit={limit})"
-                ));
-            }
-            BoxOpPlan::Peek {
-                box_name,
-                limit,
-                as_json,
-                ..
-            } => {
-                out.push(format!(
-                    "{indent}BoxOp::Peek (box={box_name}, limit={limit}, as_json={as_json})"
-                ));
-            }
-        },
-        PhysicalPlan::Ddl(d) => out.push(format!("{indent}Ddl ({d:?})")),
-        PhysicalPlan::TxControl(t) => out.push(format!("{indent}TxControl ({t:?})")),
-        PhysicalPlan::Explain {
-            analyze,
-            perf,
-            inner,
-            ..
-        } => {
-            out.push(format!("{indent}Explain (analyze={analyze}, perf={perf})"));
-            fmt_plan_node(inner, depth + 1, out);
-        }
-    }
-}
-
-pub fn normalize_sql_fingerprint(sql: &str) -> String {
-    let Ok(tokens) = tokenize(sql) else {
-        return sql.trim().to_ascii_lowercase();
-    };
-    let mut out = String::with_capacity(sql.len());
-    for (idx, tok) in tokens.iter().enumerate() {
-        if matches!(tok.kind, TokenKind::Eof | TokenKind::Semicolon) {
-            break;
-        }
-        if idx > 0 {
-            out.push(' ');
-        }
-        match &tok.kind {
-            TokenKind::Keyword(kw) => out.push_str(keyword_str(*kw)),
-            TokenKind::Ident(s) | TokenKind::QuotedIdent(s) => out.push_str(s),
-            TokenKind::IntLit(_) | TokenKind::FloatLit(_) | TokenKind::StringLit(_) => {
-                out.push('?');
-            }
-            TokenKind::Param(p) => {
-                let _ = write!(out, "${p}");
-            }
-            TokenKind::Eq => out.push('='),
-            TokenKind::Neq => out.push_str("!="),
-            TokenKind::Lt => out.push('<'),
-            TokenKind::Le => out.push_str("<="),
-            TokenKind::Gt => out.push('>'),
-            TokenKind::Ge => out.push_str(">="),
-            TokenKind::Plus => out.push('+'),
-            TokenKind::Minus => out.push('-'),
-            TokenKind::Star => out.push('*'),
-            TokenKind::Slash => out.push('/'),
-            TokenKind::Percent => out.push('%'),
-            TokenKind::Concat => out.push_str("||"),
-            TokenKind::DoubleColon => out.push_str("::"),
-            TokenKind::LParen => out.push('('),
-            TokenKind::RParen => out.push(')'),
-            TokenKind::Comma => out.push(','),
-            TokenKind::Dot => out.push('.'),
-            TokenKind::Semicolon | TokenKind::Eof => {}
-        }
-    }
-    out
-}
-
-pub fn sql_fingerprint_hash(sql: &str) -> u64 {
-    let fp = normalize_sql_fingerprint(sql);
-    fast_hash_bytes_asm(fp.as_bytes())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShardRoutingHint {
-    FixedHash(u64),
-    ParamSingleI64(u16),
-    ParamSingleBytes(u16),
-    MultiShard,
-}
-
-impl PhysicalPlan {
-    pub fn shard_routing_hint(&self) -> ShardRoutingHint {
-        match self {
-            Self::PkPointLookup { key_exprs, .. } if key_exprs.len() == 1 => {
-                extract_single_expr_hint(&key_exprs[0])
-            }
-            Self::IndexLookup {
-                bucket_prune: Some(exprs),
-                ..
-            }
-            | Self::ParallelTableScan {
-                bucket_prune: Some(exprs),
-                ..
-            } if exprs.len() == 1 => extract_single_expr_hint(&exprs[0]),
-            Self::DmlInsert { rows, .. } if rows.len() == 1 && !rows[0].is_empty() => {
-                extract_single_expr_hint(&rows[0][0])
-            }
-            Self::Project { input, .. }
-            | Self::Filter { input, .. }
-            | Self::Limit { input, .. }
-            | Self::Sort { input, .. }
-            | Self::RowLock { input, .. } => input.shard_routing_hint(),
-            _ => ShardRoutingHint::MultiShard,
-        }
-    }
-}
-
-fn extract_single_expr_hint(expr: &BoundExpr) -> ShardRoutingHint {
-    match expr {
-        BoundExpr::Literal(Value::Int64(v)) | BoundExpr::Literal(Value::Timestamp(v)) => {
-            ShardRoutingHint::FixedHash(zenon_core::wyhash_u64(*v as u64))
-        }
-        BoundExpr::Literal(Value::Int32(v)) => {
-            ShardRoutingHint::FixedHash(zenon_core::wyhash_u64(*v as i64 as u64))
-        }
-        BoundExpr::Literal(Value::Text(s)) => {
-            ShardRoutingHint::FixedHash(zenon_core::wyhash_bytes(s.as_bytes()))
-        }
-        BoundExpr::Literal(Value::Bytes(b)) => {
-            ShardRoutingHint::FixedHash(zenon_core::wyhash_bytes(b))
-        }
-        BoundExpr::Literal(Value::Uuid(u)) | BoundExpr::Literal(Value::Ulid(u)) => {
-            ShardRoutingHint::FixedHash(zenon_core::wyhash_bytes(u))
-        }
-        BoundExpr::Param {
-            idx,
-            expected_type: Some(ColType::Int64 | ColType::Int32 | ColType::Timestamp),
-        } => ShardRoutingHint::ParamSingleI64(idx.0),
-        BoundExpr::Param { idx, .. } => ShardRoutingHint::ParamSingleBytes(idx.0),
-        _ => ShardRoutingHint::MultiShard,
-    }
-}
-
-#[inline]
-pub fn resolve_shard_hint(
-    hint: ShardRoutingHint,
-    params: &[Value],
-    ns_shards: u16,
-) -> Option<u16> {
-    if ns_shards <= 1 {
-        return Some(0);
-    }
-    match hint {
-        ShardRoutingHint::FixedHash(h) => Some(zenon_core::fast_range_u16(h, ns_shards)),
-        ShardRoutingHint::ParamSingleI64(idx) => {
-            let v = params.get(idx as usize)?.as_i64()?;
-            Some(zenon_core::shard_for_u64(v as u64, ns_shards))
-        }
-        ShardRoutingHint::ParamSingleBytes(idx) => match params.get(idx as usize)? {
-            Value::Int64(v) | Value::Timestamp(v) => {
-                Some(zenon_core::shard_for_u64(*v as u64, ns_shards))
-            }
-            Value::Int32(v) => Some(zenon_core::shard_for_u64(*v as i64 as u64, ns_shards)),
-            Value::Text(s) => Some(zenon_core::shard_for_bytes(s.as_bytes(), ns_shards)),
-            Value::Bytes(b) => Some(zenon_core::shard_for_bytes(b, ns_shards)),
-            Value::Uuid(u) | Value::Ulid(u) => Some(zenon_core::shard_for_bytes(u, ns_shards)),
-            _ => None,
-        },
-        ShardRoutingHint::MultiShard => None,
-    }
-}
-
-#[inline(never)]
-pub fn resolve_shard_hint_asm(
-    hint: ShardRoutingHint,
-    params: &[Value],
-    ns_shards: u16,
-) -> Option<u16> {
-    resolve_shard_hint(hint, params, ns_shards)
 }
 
 #[derive(Debug, Clone)]

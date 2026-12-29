@@ -1,7 +1,9 @@
 mod guard;
 mod micro_cache;
+mod patch;
+mod shape;
 
-use zenon_core::vocab::{fast_hash_bytes_asm, fast_hash_u64_asm};
+use zenon_core::vocab::fast_hash_bytes;
 use zenon_core::{Result, TableId, ZenonError};
 use zenon_identity::PermMask;
 
@@ -12,22 +14,22 @@ use crate::ir::{
 };
 
 use super::CatalogProvider;
-use super::bind::plan_query_with_ctes;
-use super::dml::{bind_returning, extract_exact_pk_lookup};
+use super::bind::{plan_query_body, plan_query_with_ctes};
+use super::dml::{
+    bind_insert_values, bind_on_conflict, bind_returning, plan_dml_access,
+    plan_dml_from_cte_access, resolve_insert_columns,
+};
 use super::expr::{
     CteScopeMeta, Scope, bind_expr_with_ctes, coerce_bound_for_type, expand_select_items,
 };
 
 pub(super) use guard::query_uses_wcte_pipeline;
-pub use micro_cache::{
-    DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats, compute_micro_query_hash,
-};
+pub use micro_cache::{DEFAULT_MICRO_CACHE_CAP, MicroPlanCache, MicroPlanCacheStats};
+pub use shape::compute_micro_query_hash;
 
-use guard::{
-    ResolvedInsertCols, apply_col_aliases, bind_on_conflict, extract_existence_guard,
-    resolve_insert_columns,
-};
-use micro_cache::{encode_micro_shape, patch_step_from_ast};
+use guard::{apply_col_aliases, extract_existence_guard};
+use patch::patch_step_from_ast;
+use shape::encode_micro_shape;
 
 fn add_perm(perms: &mut Vec<(TableId, PermMask)>, table_id: TableId, mask: PermMask) {
     if mask == PermMask::NONE {
@@ -44,6 +46,7 @@ fn collect_plan_read_perms(plan: &PhysicalPlan, perms: &mut Vec<(TableId, PermMa
     match plan {
         PhysicalPlan::PreAggregateShortcut { table_id, .. }
         | PhysicalPlan::PkPointLookup { table_id, .. }
+        | PhysicalPlan::PkMultiLookup { table_id, .. }
         | PhysicalPlan::IndexLookup { table_id, .. }
         | PhysicalPlan::ParallelTableScan { table_id, .. } => {
             add_perm(perms, *table_id, PermMask::SELECT);
@@ -134,135 +137,35 @@ fn collect_step_perms(step: &WriteCteStep, perms: &mut Vec<(TableId, PermMask)>)
     }
 }
 
-pub(super) fn plan_write_cte_pipeline<C: CatalogProvider>(
-    catalog: &C,
-    q: &QueryStmt,
-    mut micro_cache: Option<&mut MicroPlanCache>,
-) -> Result<PhysicalPlan> {
-    let schema_epoch = catalog.schema_epoch();
-    let ns_id = catalog.namespace_id();
-
-    let mut steps = Vec::with_capacity(q.ctes.len());
-    let mut visible_meta: Vec<CteScopeMeta> = Vec::with_capacity(q.ctes.len());
-    let mut visible_plans: Vec<CtePlan> = Vec::with_capacity(q.ctes.len());
-    let mut required_perms: Vec<(TableId, PermMask)> = Vec::new();
-    let mut micro_cache_hits = 0u32;
-
-    for (i, cte) in q.ctes.iter().enumerate() {
-        let cte_idx = i as u16;
-        let visible_names: Vec<&str> = visible_meta.iter().map(|c| c.name.as_str()).collect();
-        let mut shape_sig = Vec::with_capacity(128);
-        encode_micro_shape(
-            ns_id,
-            &cte.body,
-            &cte.col_aliases,
-            &visible_names,
-            &mut shape_sig,
-        );
-        let micro_hash = fast_hash_u64_asm(fast_hash_bytes_asm(&shape_sig));
-
-        let mut cached_step = None;
-        if let Some(cache) = micro_cache.as_deref_mut()
-            && let Some(mut tpl) = cache.lookup(micro_hash, &shape_sig, schema_epoch)
-        {
-            tpl.cte_idx = cte_idx;
-            tpl.cte_name = cte.name.clone();
-            if patch_step_from_ast(catalog, &mut tpl, &cte.body, &visible_meta).is_ok() {
-                micro_cache_hits += 1;
-                cached_step = Some(tpl);
-            }
-        }
-
-        let step = match cached_step {
-            Some(s) => s,
-            None => {
-                let built = compile_cte_step(
-                    catalog,
-                    cte,
-                    cte_idx,
-                    micro_hash,
-                    &visible_meta,
-                    &visible_plans,
-                )?;
-                if let Some(cache) = micro_cache.as_deref_mut()
-                    && is_cacheable_step(&built)
-                {
-                    cache.insert(micro_hash, shape_sig, built.clone(), schema_epoch);
-                }
-                built
-            }
-        };
-
-        collect_step_perms(&step, &mut required_perms);
-
-        let meta = CteScopeMeta {
-            name: cte.name.clone(),
-            output_cols: step.output_cols.clone(),
-        };
-        visible_meta.push(meta);
-        visible_plans.push(CtePlan {
-            name: cte.name.clone(),
-            plan: PhysicalPlan::Values {
-                rows: Vec::new(),
-                output_cols: step.output_cols.clone(),
-            },
-            output_cols: step.output_cols.clone(),
-        });
-        steps.push(step);
-    }
-
-    let final_query_stmt = QueryStmt {
-        ctes: Vec::new(),
-        distinct: q.distinct,
-        projection: q.projection.clone(),
-        from: q.from.clone(),
-        joins: q.joins.clone(),
-        filter: q.filter.clone(),
-        group_by: q.group_by.clone(),
-        having: q.having.clone(),
-        order_by: q.order_by.clone(),
-        limit: q.limit,
-        offset: q.offset,
-        row_lock: q.row_lock,
-    };
-    let final_plan =
-        plan_query_with_ctes(catalog, &final_query_stmt, &visible_plans, &visible_meta)?;
-    collect_plan_read_perms(&final_plan, &mut required_perms);
-    required_perms.sort_by_key(|(tid, _)| tid.0);
-
-    let output_cols = final_plan.output_cols().to_vec();
-    Ok(PhysicalPlan::WriteCtePipeline(WriteCtePipeline {
-        steps,
-        final_query: WriteCteFinal {
-            plan: Box::new(final_plan),
-            output_cols: output_cols.clone(),
-        },
-        required_perms,
-        output_cols,
-        micro_cache_hits,
-        outer_dml: None,
-    }))
+struct CompiledWcteSteps {
+    steps: Vec<WriteCteStep>,
+    visible_meta: Vec<CteScopeMeta>,
+    visible_plans: Vec<CtePlan>,
+    required_perms: Vec<(TableId, PermMask)>,
+    micro_cache_hits: u32,
 }
 
-pub(super) fn plan_with_dml<C: CatalogProvider>(
+fn compile_wcte_steps<C: CatalogProvider>(
     catalog: &C,
     ctes: &[CteDef],
-    target: &CteBody,
+    extra_cap: usize,
     mut micro_cache: Option<&mut MicroPlanCache>,
-) -> Result<PhysicalPlan> {
+) -> Result<CompiledWcteSteps> {
     let schema_epoch = catalog.schema_epoch();
     let ns_id = catalog.namespace_id();
+    let cap = ctes.len() + extra_cap;
 
-    let mut steps = Vec::with_capacity(ctes.len() + 1);
-    let mut visible_meta: Vec<CteScopeMeta> = Vec::with_capacity(ctes.len() + 1);
-    let mut visible_plans: Vec<CtePlan> = Vec::with_capacity(ctes.len() + 1);
+    let mut steps = Vec::with_capacity(cap);
+    let mut visible_meta: Vec<CteScopeMeta> = Vec::with_capacity(cap);
+    let mut visible_plans: Vec<CtePlan> = Vec::with_capacity(cap);
+    let mut visible_names: Vec<&str> = Vec::with_capacity(ctes.len());
     let mut required_perms: Vec<(TableId, PermMask)> = Vec::new();
+    let mut shape_sig = Vec::with_capacity(128);
     let mut micro_cache_hits = 0u32;
 
     for (i, cte) in ctes.iter().enumerate() {
         let cte_idx = i as u16;
-        let visible_names: Vec<&str> = visible_meta.iter().map(|c| c.name.as_str()).collect();
-        let mut shape_sig = Vec::with_capacity(128);
+        shape_sig.clear();
         encode_micro_shape(
             ns_id,
             &cte.body,
@@ -270,7 +173,7 @@ pub(super) fn plan_with_dml<C: CatalogProvider>(
             &visible_names,
             &mut shape_sig,
         );
-        let micro_hash = fast_hash_u64_asm(fast_hash_bytes_asm(&shape_sig));
+        let micro_hash = fast_hash_bytes(&shape_sig);
 
         let mut cached_step = None;
         if let Some(cache) = micro_cache.as_deref_mut()
@@ -298,13 +201,14 @@ pub(super) fn plan_with_dml<C: CatalogProvider>(
                 if let Some(cache) = micro_cache.as_deref_mut()
                     && is_cacheable_step(&built)
                 {
-                    cache.insert(micro_hash, shape_sig, built.clone(), schema_epoch);
+                    cache.insert(micro_hash, shape_sig.clone(), built.clone(), schema_epoch);
                 }
                 built
             }
         };
 
         collect_step_perms(&step, &mut required_perms);
+        visible_names.push(cte.name.as_str());
         visible_meta.push(CteScopeMeta {
             name: cte.name.clone(),
             output_cols: step.output_cols.clone(),
@@ -320,7 +224,48 @@ pub(super) fn plan_with_dml<C: CatalogProvider>(
         steps.push(step);
     }
 
-    let outer_idx = steps.len() as u16;
+    Ok(CompiledWcteSteps {
+        steps,
+        visible_meta,
+        visible_plans,
+        required_perms,
+        micro_cache_hits,
+    })
+}
+
+pub(super) fn plan_write_cte_pipeline<C: CatalogProvider>(
+    catalog: &C,
+    q: &QueryStmt,
+    micro_cache: Option<&mut MicroPlanCache>,
+) -> Result<PhysicalPlan> {
+    let mut compiled = compile_wcte_steps(catalog, &q.ctes, 0, micro_cache)?;
+    let final_plan = plan_query_body(catalog, q, &compiled.visible_plans, &compiled.visible_meta)?;
+    collect_plan_read_perms(&final_plan, &mut compiled.required_perms);
+    compiled.required_perms.sort_by_key(|(tid, _)| tid.0);
+
+    let output_cols = final_plan.output_cols().to_vec();
+    Ok(PhysicalPlan::WriteCtePipeline(WriteCtePipeline {
+        steps: compiled.steps,
+        final_query: WriteCteFinal {
+            plan: Box::new(final_plan),
+            output_cols: output_cols.clone(),
+        },
+        required_perms: compiled.required_perms,
+        output_cols,
+        micro_cache_hits: compiled.micro_cache_hits,
+        outer_dml: None,
+    }))
+}
+
+pub(super) fn plan_with_dml<C: CatalogProvider>(
+    catalog: &C,
+    ctes: &[CteDef],
+    target: &CteBody,
+    micro_cache: Option<&mut MicroPlanCache>,
+) -> Result<PhysicalPlan> {
+    let mut compiled = compile_wcte_steps(catalog, ctes, 1, micro_cache)?;
+
+    let outer_idx = compiled.steps.len() as u16;
     let outer_cte = CteDef {
         name: "__wcte_outer".into(),
         col_aliases: Vec::new(),
@@ -331,11 +276,11 @@ pub(super) fn plan_with_dml<C: CatalogProvider>(
         &outer_cte,
         outer_idx,
         0,
-        &visible_meta,
-        &visible_plans,
+        &compiled.visible_meta,
+        &compiled.visible_plans,
     )?;
-    collect_step_perms(&outer_step, &mut required_perms);
-    required_perms.sort_by_key(|(tid, _)| tid.0);
+    collect_step_perms(&outer_step, &mut compiled.required_perms);
+    compiled.required_perms.sort_by_key(|(tid, _)| tid.0);
 
     let output_cols = outer_step.output_cols.clone();
     let final_plan = if output_cols.is_empty() {
@@ -359,7 +304,7 @@ pub(super) fn plan_with_dml<C: CatalogProvider>(
             output_cols: output_cols.clone(),
         }
     };
-    steps.push(outer_step);
+    compiled.steps.push(outer_step);
 
     let outer_kind = match target {
         CteBody::Insert(_) => OuterDmlKind::Insert,
@@ -376,14 +321,14 @@ pub(super) fn plan_with_dml<C: CatalogProvider>(
     };
 
     Ok(PhysicalPlan::WriteCtePipeline(WriteCtePipeline {
-        steps,
+        steps: compiled.steps,
         final_query: WriteCteFinal {
             plan: Box::new(final_plan),
             output_cols: output_cols.clone(),
         },
-        required_perms,
+        required_perms: compiled.required_perms,
         output_cols,
-        micro_cache_hits,
+        micro_cache_hits: compiled.micro_cache_hits,
         outer_dml: Some(outer_kind),
     }))
 }
@@ -530,11 +475,7 @@ fn compile_insert_step<C: CatalogProvider>(
     let schema = catalog
         .table_by_name(&ins.table)
         .ok_or_else(|| ZenonError::NotFound(format!("table '{}' not found", ins.table)))?;
-    let ResolvedInsertCols {
-        col_indices,
-        explicit_len,
-        auto_cols,
-    } = resolve_insert_columns(schema, &ins.columns)?;
+    let resolved = resolve_insert_columns(schema, &ins.columns)?;
     let table_scope = Scope::from_table(schema, None);
     let on_conflict = bind_on_conflict(schema, &table_scope, &ins.on_conflict, visible_meta)?;
     let (returning, mut output_cols) = bind_returning(&ins.returning, &table_scope)?;
@@ -542,27 +483,7 @@ fn compile_insert_step<C: CatalogProvider>(
 
     match &ins.source {
         InsertSource::Values(raw_rows) => {
-            let empty_scope = Scope::default();
-            let mut rows = Vec::with_capacity(raw_rows.len());
-            for raw_row in raw_rows {
-                if raw_row.len() != explicit_len {
-                    return Err(ZenonError::InvalidSql(format!(
-                        "INSERT value count {} does not match column count {}",
-                        raw_row.len(),
-                        explicit_len
-                    )));
-                }
-                let mut b_row = Vec::with_capacity(col_indices.len());
-                for (i, expr) in raw_row.iter().enumerate() {
-                    let mut b = bind_expr_with_ctes(expr, &empty_scope, visible_meta)?;
-                    coerce_bound_for_type(&mut b, schema.cols[col_indices[i] as usize].col_type)?;
-                    b_row.push(b);
-                }
-                for &(_, kind) in &auto_cols {
-                    b_row.push(BoundExpr::AutoId(kind));
-                }
-                rows.push(b_row);
-            }
+            let rows = bind_insert_values(schema, raw_rows, &resolved, visible_meta)?;
             Ok(WriteCteStep {
                 cte_idx,
                 cte_name: cte.name.clone(),
@@ -570,7 +491,7 @@ fn compile_insert_step<C: CatalogProvider>(
                 micro_hash,
                 kind: WriteCteStepKind::InsertValues {
                     table_id: schema.id,
-                    col_indices,
+                    col_indices: resolved.col_indices,
                     rows,
                     on_conflict,
                     returning,
@@ -589,20 +510,23 @@ fn compile_insert_step<C: CatalogProvider>(
             {
                 let empty_scope = Scope::default();
                 let expanded = expand_select_items(&subq.projection, &empty_scope)?;
-                if expanded.len() != explicit_len {
+                if expanded.len() != resolved.explicit_len {
                     return Err(ZenonError::InvalidSql(format!(
                         "INSERT SELECT column count {} does not match target column count {}",
                         expanded.len(),
-                        explicit_len
+                        resolved.explicit_len
                     )));
                 }
-                let mut row_exprs = Vec::with_capacity(col_indices.len());
+                let mut row_exprs = Vec::with_capacity(resolved.col_indices.len());
                 for (i, (expr, _)) in expanded.iter().enumerate() {
                     let mut b = bind_expr_with_ctes(expr, &empty_scope, visible_meta)?;
-                    coerce_bound_for_type(&mut b, schema.cols[col_indices[i] as usize].col_type)?;
+                    coerce_bound_for_type(
+                        &mut b,
+                        schema.cols[resolved.col_indices[i] as usize].col_type,
+                    )?;
                     row_exprs.push(b);
                 }
-                for &(_, kind) in &auto_cols {
+                for &(_, kind) in &resolved.auto_cols {
                     row_exprs.push(BoundExpr::AutoId(kind));
                 }
                 let filter = match &residual_filter_ast {
@@ -616,7 +540,7 @@ fn compile_insert_step<C: CatalogProvider>(
                     micro_hash,
                     kind: WriteCteStepKind::InsertSelectConst {
                         table_id: schema.id,
-                        col_indices,
+                        col_indices: resolved.col_indices,
                         row_exprs,
                         filter,
                         on_conflict,
@@ -641,17 +565,20 @@ fn compile_insert_step<C: CatalogProvider>(
                 let qual = from_ref.alias.as_deref().unwrap_or(&from_ref.name);
                 let src_scope = Scope::from_outputs(&visible_meta[src_idx].output_cols, qual);
                 let expanded = expand_select_items(&subq.projection, &src_scope)?;
-                if expanded.len() != explicit_len {
+                if expanded.len() != resolved.explicit_len {
                     return Err(ZenonError::InvalidSql(format!(
                         "INSERT SELECT column count {} does not match target column count {}",
                         expanded.len(),
-                        explicit_len
+                        resolved.explicit_len
                     )));
                 }
-                let mut select_exprs = Vec::with_capacity(explicit_len);
+                let mut select_exprs = Vec::with_capacity(resolved.explicit_len);
                 for (i, (expr, _)) in expanded.iter().enumerate() {
                     let mut b = bind_expr_with_ctes(expr, &src_scope, visible_meta)?;
-                    coerce_bound_for_type(&mut b, schema.cols[col_indices[i] as usize].col_type)?;
+                    coerce_bound_for_type(
+                        &mut b,
+                        schema.cols[resolved.col_indices[i] as usize].col_type,
+                    )?;
                     select_exprs.push(b);
                 }
                 let filter = match &residual_filter_ast {
@@ -671,10 +598,10 @@ fn compile_insert_step<C: CatalogProvider>(
                     kind: WriteCteStepKind::InsertFromCte {
                         table_id: schema.id,
                         src_cte_idx: src_idx as u16,
-                        col_indices: col_indices[..explicit_len].to_vec(),
+                        col_indices: resolved.col_indices[..resolved.explicit_len].to_vec(),
                         select_exprs,
                         filter,
-                        auto_cols,
+                        auto_cols: resolved.auto_cols,
                         on_conflict,
                         returning,
                     },
@@ -686,11 +613,11 @@ fn compile_insert_step<C: CatalogProvider>(
             stripped_q.filter = residual_filter_ast;
             let input_plan =
                 plan_query_with_ctes(catalog, &stripped_q, visible_plans, visible_meta)?;
-            if input_plan.output_cols().len() != explicit_len {
+            if input_plan.output_cols().len() != resolved.explicit_len {
                 return Err(ZenonError::InvalidSql(format!(
                     "INSERT SELECT column count {} does not match target column count {}",
                     input_plan.output_cols().len(),
-                    explicit_len
+                    resolved.explicit_len
                 )));
             }
             Ok(WriteCteStep {
@@ -700,8 +627,8 @@ fn compile_insert_step<C: CatalogProvider>(
                 micro_hash,
                 kind: WriteCteStepKind::InsertFromQuery {
                     table_id: schema.id,
-                    col_indices: col_indices[..explicit_len].to_vec(),
-                    auto_cols,
+                    col_indices: resolved.col_indices[..resolved.explicit_len].to_vec(),
+                    auto_cols: resolved.auto_cols,
                     input: Box::new(input_plan),
                     on_conflict,
                     returning,
@@ -759,10 +686,10 @@ fn compile_update_step<C: CatalogProvider>(
         Some(f) => Some(bind_expr_with_ctes(f, &scope, visible_meta)?),
         None => None,
     };
-    let pk_lookup = if from_cte_idx.is_none() {
-        extract_exact_pk_lookup(schema, filter.as_ref())
+    let access = if from_cte_idx.is_none() {
+        plan_dml_access(schema, filter.as_ref())
     } else {
-        None
+        plan_dml_from_cte_access(schema, filter.as_ref())
     };
     let (returning, mut output_cols) = bind_returning(&upd.returning, &scope)?;
     apply_col_aliases(&cte.name, &cte.col_aliases, &mut output_cols)?;
@@ -785,7 +712,7 @@ fn compile_update_step<C: CatalogProvider>(
             from_cte_idx,
             assignments,
             filter,
-            pk_lookup,
+            access,
             returning,
         },
         output_cols,
@@ -810,7 +737,7 @@ fn compile_delete_step<C: CatalogProvider>(
         Some(f) => Some(bind_expr_with_ctes(f, &scope, visible_meta)?),
         None => None,
     };
-    let pk_lookup = extract_exact_pk_lookup(schema, filter.as_ref());
+    let access = plan_dml_access(schema, filter.as_ref());
     let (returning, mut output_cols) = bind_returning(&del.returning, &scope)?;
     apply_col_aliases(&cte.name, &cte.col_aliases, &mut output_cols)?;
 
@@ -822,7 +749,7 @@ fn compile_delete_step<C: CatalogProvider>(
         kind: WriteCteStepKind::Delete {
             table_id: schema.id,
             filter,
-            pk_lookup,
+            access,
             returning,
         },
         output_cols,

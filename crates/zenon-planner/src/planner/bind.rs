@@ -1,7 +1,8 @@
-use zenon_core::{ColType, IndexKind, Result, TableSchema, ZenonError};
+use zenon_core::{ColType, Result, RowLockPolicy, TableSchema, ZenonError};
 
-use crate::ast::{AggFuncAst, BinOpAst, CteBody, Expr, QueryStmt, SelectItem};
-use crate::flat_ir::FlatPlanArena;
+use crate::ast::{
+    AggFuncAst, BinOpAst, CteBody, Expr, JoinClause, JoinType, QueryStmt, SelectItem, TableRef,
+};
 use crate::ir::{
     BoundExpr, CtePlan, JoinBuildSide, JoinSink, OutputCol, PhysicalPlan, PreAggSpec, SortKey,
     ZonePredicate,
@@ -11,8 +12,9 @@ use super::CatalogProvider;
 use super::expr::{
     CteScopeMeta, Scope, bind_expr_with_ctes, col_indices_used, combine_conjuncts,
     contains_agg_ast, default_col_name, expand_select_items, extract_zone_predicate, is_colocated,
-    match_key_columns, rewrite_agg_expr, shift_cols, split_conjuncts,
+    match_key_columns, match_pk_multi_columns, rewrite_agg_expr, shift_cols, split_conjuncts,
 };
+use super::index_match::select_best_ordered_index;
 use super::optimize;
 use super::wcte::{MicroPlanCache, plan_write_cte_pipeline, query_uses_wcte_pipeline};
 
@@ -22,6 +24,17 @@ pub(super) fn plan_base_table_access(
     projection: Vec<BoundExpr>,
     output_cols: Vec<OutputCol>,
 ) -> PhysicalPlan {
+    plan_base_table_access_ordered(schema, filter, projection, output_cols, &[], false).0
+}
+
+fn plan_base_table_access_ordered(
+    schema: &TableSchema,
+    filter: Option<BoundExpr>,
+    projection: Vec<BoundExpr>,
+    output_cols: Vec<OutputCol>,
+    order_by: &[(u16, bool, Option<bool>)],
+    has_limit: bool,
+) -> (PhysicalPlan, bool) {
     let mut conjuncts = Vec::new();
     if let Some(f) = filter {
         split_conjuncts(f, &mut conjuncts);
@@ -34,13 +47,40 @@ pub(super) fn plan_base_table_access(
             .filter(|(i, _)| !used.contains(i))
             .map(|(_, e)| e.clone())
             .collect();
-        return PhysicalPlan::PkPointLookup {
-            table_id: schema.id,
-            key_exprs,
-            residual_filter: combine_conjuncts(residual),
-            projection,
-            output_cols,
-        };
+        return (
+            PhysicalPlan::PkPointLookup {
+                table_id: schema.id,
+                key_exprs,
+                residual_filter: combine_conjuncts(residual),
+                projection,
+                col_mask: u64::MAX,
+                output_cols,
+            },
+            !order_by.is_empty(),
+        );
+    }
+
+    if let Some((prefix_exprs, in_exprs, used)) =
+        match_pk_multi_columns(&schema.layout.pk_cols, &conjuncts)
+    {
+        let residual: Vec<BoundExpr> = conjuncts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !used.contains(i))
+            .map(|(_, e)| e.clone())
+            .collect();
+        return (
+            PhysicalPlan::PkMultiLookup {
+                table_id: schema.id,
+                prefix_exprs,
+                in_exprs,
+                residual_filter: combine_conjuncts(residual),
+                projection,
+                col_mask: u64::MAX,
+                output_cols,
+            },
+            false,
+        );
     }
 
     let bucket_prune = if !schema.pure_range {
@@ -49,54 +89,51 @@ pub(super) fn plan_base_table_access(
         None
     };
 
-    let mut best_idx: Option<(usize, Vec<BoundExpr>, Vec<usize>, u8)> = None;
-    for (i, idx_def) in schema.indexes.iter().enumerate() {
-        if let Some((key_exprs, used)) = match_key_columns(&idx_def.cols, &conjuncts) {
-            let score = match (idx_def.kind, bucket_prune.is_some(), idx_def.unique) {
-                (IndexKind::Local, true, true) => 4,
-                (IndexKind::Local, true, false) => 3,
-                (_, _, true) => 2,
-                _ => 1,
-            };
-            if best_idx.as_ref().is_none_or(|b| score > b.3) {
-                best_idx = Some((i, key_exprs, used, score));
-            }
-        }
-    }
-
-    if let Some((idx_pos, key_exprs, used, _)) = best_idx {
-        let idx_def = &schema.indexes[idx_pos];
+    if let Some(matched) =
+        select_best_ordered_index(schema, &conjuncts, order_by, has_limit, bucket_prune.is_some())
+    {
+        let idx_def = &schema.indexes[matched.idx_pos];
         let residual: Vec<BoundExpr> = conjuncts
             .iter()
             .enumerate()
-            .filter(|(i, _)| !used.contains(i))
+            .filter(|(i, _)| !matched.used.contains(i))
             .map(|(_, e)| e.clone())
             .collect();
-        return PhysicalPlan::IndexLookup {
-            table_id: schema.id,
-            index_id: idx_def.id,
-            is_local: idx_def.kind == IndexKind::Local,
-            bucket_prune,
-            key_exprs,
-            residual_filter: combine_conjuncts(residual),
-            projection,
-            output_cols,
-        };
+        return (
+            PhysicalPlan::IndexLookup {
+                table_id: schema.id,
+                index_id: idx_def.id,
+                is_local: idx_def.kind == zenon_core::IndexKind::Local,
+                bucket_prune,
+                key_exprs: matched.key_exprs,
+                range: matched.range,
+                reverse: matched.reverse,
+                limit_hint: None,
+                residual_filter: combine_conjuncts(residual),
+                projection,
+                col_mask: u64::MAX,
+                output_cols,
+            },
+            matched.order_satisfied,
+        );
     }
 
     let zone_predicates: Vec<ZonePredicate> = conjuncts
         .iter()
         .filter_map(extract_zone_predicate)
         .collect();
-    PhysicalPlan::ParallelTableScan {
-        table_id: schema.id,
-        bucket_prune,
-        zone_predicates,
-        filter: combine_conjuncts(conjuncts),
-        projection,
-        needed_cols: None,
-        output_cols,
-    }
+    (
+        PhysicalPlan::ParallelTableScan {
+            table_id: schema.id,
+            bucket_prune,
+            zone_predicates,
+            filter: combine_conjuncts(conjuncts),
+            projection,
+            needed_cols: None,
+            output_cols,
+        },
+        false,
+    )
 }
 
 fn try_pre_aggregate_shortcut(
@@ -281,19 +318,353 @@ pub(super) fn plan_query_with_ctes<C: CatalogProvider>(
     plan_query_body(catalog, q, visible_ctes, visible_meta)
 }
 
-fn plan_query_body<C: CatalogProvider>(
+pub(super) fn plan_query_body<C: CatalogProvider>(
     catalog: &C,
     q: &QueryStmt,
     visible_ctes: &[CtePlan],
     visible_meta: &[CteScopeMeta],
 ) -> Result<PhysicalPlan> {
     let mut plan = bind_query_body(catalog, q, visible_ctes, visible_meta)?;
-    optimize::optimize_logical(&mut plan);
-    let mut arena = FlatPlanArena::from_physical(&plan);
-    arena.orient_joins_by_cost(catalog);
-    arena.propagate_sinks();
-    arena.prune_scan_columns();
-    Ok(arena.into_physical())
+    optimize::optimize_logical(catalog, &mut plan);
+    optimize::orient_joins_by_cost(catalog, &mut plan);
+    optimize::assign_join_sinks(&mut plan, JoinSink::StreamChunks, None);
+    optimize::prune_scan_columns(&mut plan, None);
+    Ok(plan)
+}
+
+enum ResolvedFrom<'a> {
+    Shortcut(PhysicalPlan),
+    Source {
+        scope: Scope,
+        plan: PhysicalPlan,
+        schema: Option<&'a TableSchema>,
+        order_satisfied: bool,
+    },
+}
+
+fn resolve_cte_scan(
+    table_ref: &TableRef,
+    visible_ctes: &[CtePlan],
+) -> Option<(Scope, PhysicalPlan)> {
+    let cte_idx = visible_ctes
+        .iter()
+        .rposition(|c| c.name.eq_ignore_ascii_case(&table_ref.name))?;
+    let cte = &visible_ctes[cte_idx];
+    let qual = table_ref.alias.as_deref().unwrap_or(&table_ref.name);
+    let sc = Scope::from_outputs(&cte.output_cols, qual);
+    let (proj, out) = sc.identity_projection();
+    Some((
+        sc,
+        PhysicalPlan::CteScan {
+            cte_idx: cte_idx as u16,
+            filter: None,
+            projection: proj,
+            output_cols: out,
+        },
+    ))
+}
+
+fn resolve_table_ref<'a, C: CatalogProvider>(
+    catalog: &'a C,
+    table_ref: &TableRef,
+    visible_ctes: &[CtePlan],
+) -> Result<(Scope, PhysicalPlan, Option<&'a TableSchema>)> {
+    if let Some((sc, plan)) = resolve_cte_scan(table_ref, visible_ctes) {
+        return Ok((sc, plan, None));
+    }
+    let schema = catalog
+        .table_by_name(&table_ref.name)
+        .ok_or_else(|| ZenonError::NotFound(format!("table '{}' not found", table_ref.name)))?;
+    let sc = Scope::from_table(schema, table_ref.alias.as_deref());
+    let (proj, out) = Scope::raw_table_projection(schema);
+    Ok((
+        sc,
+        plan_base_table_access(schema, None, proj, out),
+        Some(schema),
+    ))
+}
+
+fn resolve_from_source<'a, C: CatalogProvider>(
+    catalog: &'a C,
+    from_ref: &TableRef,
+    q: &QueryStmt,
+    visible_ctes: &[CtePlan],
+    visible_meta: &[CteScopeMeta],
+) -> Result<ResolvedFrom<'a>> {
+    if let Some((scope, plan)) = resolve_cte_scan(from_ref, visible_ctes) {
+        return Ok(ResolvedFrom::Source {
+            scope,
+            plan,
+            schema: None,
+            order_satisfied: false,
+        });
+    }
+    let schema = catalog
+        .table_by_name(&from_ref.name)
+        .ok_or_else(|| ZenonError::NotFound(format!("table '{}' not found", from_ref.name)))?;
+    let sc = Scope::from_table(schema, from_ref.alias.as_deref());
+    if q.row_lock.is_none()
+        && let Some(mut shortcut) = try_pre_aggregate_shortcut(schema, &sc, q)?
+    {
+        if q.limit.is_some() || q.offset.is_some() {
+            shortcut = PhysicalPlan::Limit {
+                input: Box::new(shortcut),
+                limit: q.limit,
+                offset: q.offset.unwrap_or(0),
+            };
+        }
+        return Ok(ResolvedFrom::Shortcut(shortcut));
+    }
+    let (proj, out) = Scope::raw_table_projection(schema);
+    let (plan, order_satisfied) = if q.joins.is_empty() {
+        let bound_filter = match &q.filter {
+            Some(f) => Some(bind_expr_with_ctes(f, &sc, visible_meta)?),
+            None => None,
+        };
+        let is_simple_order = q.group_by.is_empty()
+            && !q.distinct
+            && q.having.is_none()
+            && !q.projection.iter().any(|item| match item {
+                SelectItem::Expr { expr, .. } => contains_agg_ast(expr),
+                _ => false,
+            });
+        let mut order_cols = Vec::new();
+        if is_simple_order && !q.order_by.is_empty() {
+            let mut all_simple = true;
+            for ob in &q.order_by {
+                if let Ok(BoundExpr::Col { idx, .. }) =
+                    bind_expr_with_ctes(&ob.expr, &sc, visible_meta)
+                {
+                    order_cols.push((idx, ob.desc, ob.nulls_first));
+                } else {
+                    all_simple = false;
+                    break;
+                }
+            }
+            if !all_simple {
+                order_cols.clear();
+            }
+        }
+        plan_base_table_access_ordered(
+            schema,
+            bound_filter,
+            proj,
+            out,
+            &order_cols,
+            q.limit.is_some(),
+        )
+    } else {
+        (plan_base_table_access(schema, None, proj, out), false)
+    };
+    Ok(ResolvedFrom::Source {
+        scope: sc,
+        plan,
+        schema: Some(schema),
+        order_satisfied,
+    })
+}
+
+fn bind_join_clause<C: CatalogProvider>(
+    catalog: &C,
+    join: &JoinClause,
+    mut left_plan: PhysicalPlan,
+    left_scope: Scope,
+    left_base_schema: Option<&TableSchema>,
+    visible_ctes: &[CtePlan],
+    visible_meta: &[CteScopeMeta],
+) -> Result<(PhysicalPlan, Scope)> {
+    let left_width = left_scope.row_width;
+    let (right_scope, mut right_plan, right_schema) =
+        resolve_table_ref(catalog, &join.table, visible_ctes)?;
+
+    let mut combined_scope = left_scope;
+    combined_scope.extend(&right_scope);
+
+    let bound_on = bind_expr_with_ctes(&join.on, &combined_scope, visible_meta)?;
+    let mut on_conjuncts = Vec::new();
+    split_conjuncts(bound_on, &mut on_conjuncts);
+
+    let mut left_keys = Vec::new();
+    let mut right_keys = Vec::new();
+    let mut residual_on = Vec::new();
+    let mut left_on_push = Vec::new();
+    let mut right_on_push = Vec::new();
+    let can_push_left_on = join.join_type == JoinType::Inner;
+    let can_push_right_on = matches!(join.join_type, JoinType::Inner | JoinType::Left);
+
+    for c in on_conjuncts {
+        if let BoundExpr::Binary {
+            op: BinOpAst::Eq,
+            ref left,
+            ref right,
+        } = c
+        {
+            let mut l_cols = Vec::new();
+            let mut r_cols = Vec::new();
+            col_indices_used(left, &mut l_cols);
+            col_indices_used(right, &mut r_cols);
+            let l_all_left = !l_cols.is_empty() && l_cols.iter().all(|&i| i < left_width);
+            let r_all_right = !r_cols.is_empty() && r_cols.iter().all(|&i| i >= left_width);
+            let l_all_right = !l_cols.is_empty() && l_cols.iter().all(|&i| i >= left_width);
+            let r_all_left = !r_cols.is_empty() && r_cols.iter().all(|&i| i < left_width);
+            if l_all_left && r_all_right {
+                left_keys.push((**left).clone());
+                right_keys.push(shift_cols(right, left_width));
+                continue;
+            }
+            if l_all_right && r_all_left {
+                left_keys.push((**right).clone());
+                right_keys.push(shift_cols(left, left_width));
+                continue;
+            }
+        }
+        let mut cols = Vec::new();
+        col_indices_used(&c, &mut cols);
+        if !cols.is_empty() {
+            if can_push_left_on && cols.iter().all(|&i| i < left_width) {
+                left_on_push.push(c);
+                continue;
+            }
+            if can_push_right_on && cols.iter().all(|&i| i >= left_width) {
+                right_on_push.push(shift_cols(&c, left_width));
+                continue;
+            }
+        }
+        residual_on.push(c);
+    }
+
+    if let Some(lp) = combine_conjuncts(left_on_push) {
+        optimize::attach_filter_to_child(&mut left_plan, lp);
+    }
+    if let Some(rp) = combine_conjuncts(right_on_push) {
+        optimize::attach_filter_to_child(&mut right_plan, rp);
+    }
+
+    let mut join_out = left_plan.output_cols().to_vec();
+    join_out.extend_from_slice(right_plan.output_cols());
+    let on_filter = combine_conjuncts(residual_on);
+    let colocated = is_colocated(left_base_schema, right_schema, &left_keys, &right_keys);
+
+    let joined = if colocated {
+        PhysicalPlan::CoLocatedJoin {
+            left: Box::new(left_plan),
+            right: Box::new(right_plan),
+            join_type: join.join_type,
+            left_keys,
+            right_keys,
+            on_filter,
+            build_side: JoinBuildSide::Right,
+            sink: JoinSink::OrderedMaterialize,
+            output_swapped: false,
+            limit_hint: None,
+            output_cols: join_out,
+        }
+    } else {
+        PhysicalPlan::HashJoin {
+            left: Box::new(left_plan),
+            right: Box::new(right_plan),
+            join_type: join.join_type,
+            left_keys,
+            right_keys,
+            on_filter,
+            build_side: JoinBuildSide::Right,
+            sink: JoinSink::OrderedMaterialize,
+            output_swapped: false,
+            limit_hint: None,
+            output_cols: join_out,
+        }
+    };
+    Ok((joined, combined_scope))
+}
+
+fn fold_projection_into_leaf(
+    base_plan: PhysicalPlan,
+    proj_exprs: Vec<BoundExpr>,
+    out_cols: Vec<OutputCol>,
+    can_fold: bool,
+    leaf_limit_hint: Option<usize>,
+) -> PhysicalPlan {
+    if !can_fold {
+        return PhysicalPlan::Project {
+            input: Box::new(base_plan),
+            exprs: proj_exprs,
+            output_cols: out_cols,
+        };
+    }
+    match base_plan {
+        PhysicalPlan::PkPointLookup {
+            table_id,
+            key_exprs,
+            residual_filter,
+            ..
+        } => PhysicalPlan::PkPointLookup {
+            table_id,
+            key_exprs,
+            residual_filter,
+            projection: proj_exprs,
+            col_mask: u64::MAX,
+            output_cols: out_cols,
+        },
+        PhysicalPlan::PkMultiLookup {
+            table_id,
+            prefix_exprs,
+            in_exprs,
+            residual_filter,
+            ..
+        } => PhysicalPlan::PkMultiLookup {
+            table_id,
+            prefix_exprs,
+            in_exprs,
+            residual_filter,
+            projection: proj_exprs,
+            col_mask: u64::MAX,
+            output_cols: out_cols,
+        },
+        PhysicalPlan::IndexLookup {
+            table_id,
+            index_id,
+            is_local,
+            bucket_prune,
+            key_exprs,
+            range,
+            reverse,
+            residual_filter,
+            ..
+        } => PhysicalPlan::IndexLookup {
+            table_id,
+            index_id,
+            is_local,
+            bucket_prune,
+            key_exprs,
+            range,
+            reverse,
+            limit_hint: leaf_limit_hint,
+            residual_filter,
+            projection: proj_exprs,
+            col_mask: u64::MAX,
+            output_cols: out_cols,
+        },
+        PhysicalPlan::ParallelTableScan {
+            table_id,
+            bucket_prune,
+            zone_predicates,
+            filter,
+            ..
+        } => PhysicalPlan::ParallelTableScan {
+            table_id,
+            bucket_prune,
+            zone_predicates,
+            filter,
+            projection: proj_exprs,
+            needed_cols: None,
+            output_cols: out_cols,
+        },
+        other => PhysicalPlan::Project {
+            input: Box::new(other),
+            exprs: proj_exprs,
+            output_cols: out_cols,
+        },
+    }
 }
 
 fn bind_query_body<C: CatalogProvider>(
@@ -342,167 +713,33 @@ fn bind_query_body<C: CatalogProvider>(
         return Ok(plan);
     };
 
-    let (mut scope, mut base_plan, mut left_base_schema): (
-        Scope,
-        PhysicalPlan,
-        Option<&TableSchema>,
-    ) = if let Some(cte_idx) = visible_ctes
-        .iter()
-        .rposition(|c| c.name.eq_ignore_ascii_case(&from_ref.name))
-    {
-        let cte = &visible_ctes[cte_idx];
-        let qual = from_ref.alias.as_deref().unwrap_or(&from_ref.name);
-        let sc = Scope::from_outputs(&cte.output_cols, qual);
-        let (proj, out) = sc.identity_projection();
-        let scan = PhysicalPlan::CteScan {
-            cte_idx: cte_idx as u16,
-            filter: None,
-            projection: proj,
-            output_cols: out,
+    let (mut scope, mut base_plan, mut left_base_schema, mut order_satisfied_by_scan) =
+        match resolve_from_source(catalog, from_ref, q, visible_ctes, visible_meta)? {
+            ResolvedFrom::Shortcut(plan) => return Ok(plan),
+            ResolvedFrom::Source {
+                scope,
+                plan,
+                schema,
+                order_satisfied,
+            } => (scope, plan, schema, order_satisfied),
         };
-        (sc, scan, None)
-    } else {
-        let schema = catalog
-            .table_by_name(&from_ref.name)
-            .ok_or_else(|| ZenonError::NotFound(format!("table '{}' not found", from_ref.name)))?;
-        let sc = Scope::from_table(schema, from_ref.alias.as_deref());
-        if q.row_lock.is_none()
-            && let Some(shortcut) = try_pre_aggregate_shortcut(schema, &sc, q)?
-        {
-            let mut p = shortcut;
-            if q.limit.is_some() || q.offset.is_some() {
-                p = PhysicalPlan::Limit {
-                    input: Box::new(p),
-                    limit: q.limit,
-                    offset: q.offset.unwrap_or(0),
-                };
-            }
-            return Ok(p);
-        }
-        let (proj, out) = sc.identity_projection();
-        let scan = if q.joins.is_empty() {
-            let bound_filter = match &q.filter {
-                Some(f) => Some(bind_expr_with_ctes(f, &sc, visible_meta)?),
-                None => None,
-            };
-            plan_base_table_access(schema, bound_filter, proj, out)
-        } else {
-            plan_base_table_access(schema, None, proj, out)
-        };
-        (sc, scan, Some(schema))
-    };
 
     let pushed_filter_into_scan = q.joins.is_empty() && left_base_schema.is_some();
 
     for join in &q.joins {
-        let left_width = scope.cols.len() as u16;
-        let (right_scope, right_plan, right_schema): (Scope, PhysicalPlan, Option<&TableSchema>) =
-            if let Some(cte_idx) = visible_ctes
-                .iter()
-                .rposition(|c| c.name.eq_ignore_ascii_case(&join.table.name))
-            {
-                let cte = &visible_ctes[cte_idx];
-                let qual = join.table.alias.as_deref().unwrap_or(&join.table.name);
-                let sc = Scope::from_outputs(&cte.output_cols, qual);
-                let (proj, out) = sc.identity_projection();
-                (
-                    sc,
-                    PhysicalPlan::CteScan {
-                        cte_idx: cte_idx as u16,
-                        filter: None,
-                        projection: proj,
-                        output_cols: out,
-                    },
-                    None,
-                )
-            } else {
-                let schema = catalog.table_by_name(&join.table.name).ok_or_else(|| {
-                    ZenonError::NotFound(format!("table '{}' not found", join.table.name))
-                })?;
-                let sc = Scope::from_table(schema, join.table.alias.as_deref());
-                let (proj, out) = sc.identity_projection();
-                (
-                    sc,
-                    plan_base_table_access(schema, None, proj, out),
-                    Some(schema),
-                )
-            };
-
-        let mut combined_scope = scope.clone();
-        combined_scope.extend(&right_scope);
-
-        let bound_on = bind_expr_with_ctes(&join.on, &combined_scope, visible_meta)?;
-        let mut on_conjuncts = Vec::new();
-        split_conjuncts(bound_on, &mut on_conjuncts);
-
-        let mut left_keys = Vec::new();
-        let mut right_keys = Vec::new();
-        let mut residual_on = Vec::new();
-
-        for c in on_conjuncts {
-            if let BoundExpr::Binary {
-                op: BinOpAst::Eq,
-                ref left,
-                ref right,
-            } = c
-            {
-                let mut l_cols = Vec::new();
-                let mut r_cols = Vec::new();
-                col_indices_used(left, &mut l_cols);
-                col_indices_used(right, &mut r_cols);
-                let l_all_left = !l_cols.is_empty() && l_cols.iter().all(|&i| i < left_width);
-                let r_all_right = !r_cols.is_empty() && r_cols.iter().all(|&i| i >= left_width);
-                let l_all_right = !l_cols.is_empty() && l_cols.iter().all(|&i| i >= left_width);
-                let r_all_left = !r_cols.is_empty() && r_cols.iter().all(|&i| i < left_width);
-                if l_all_left && r_all_right {
-                    left_keys.push((**left).clone());
-                    right_keys.push(shift_cols(right, left_width));
-                    continue;
-                }
-                if l_all_right && r_all_left {
-                    left_keys.push((**right).clone());
-                    right_keys.push(shift_cols(left, left_width));
-                    continue;
-                }
-            }
-            residual_on.push(c);
-        }
-
-        let (_, join_out) = combined_scope.identity_projection();
-        let on_filter = combine_conjuncts(residual_on);
-        let colocated = is_colocated(left_base_schema, right_schema, &left_keys, &right_keys);
-
-        base_plan = if colocated {
-            PhysicalPlan::CoLocatedJoin {
-                left: Box::new(base_plan),
-                right: Box::new(right_plan),
-                join_type: join.join_type,
-                left_keys,
-                right_keys,
-                on_filter,
-                build_side: JoinBuildSide::Right,
-                sink: JoinSink::OrderedMaterialize,
-                output_swapped: false,
-                limit_hint: None,
-                output_cols: join_out,
-            }
-        } else {
-            PhysicalPlan::HashJoin {
-                left: Box::new(base_plan),
-                right: Box::new(right_plan),
-                join_type: join.join_type,
-                left_keys,
-                right_keys,
-                on_filter,
-                build_side: JoinBuildSide::Right,
-                sink: JoinSink::OrderedMaterialize,
-                output_swapped: false,
-                limit_hint: None,
-                output_cols: join_out,
-            }
-        };
+        let (joined, combined_scope) = bind_join_clause(
+            catalog,
+            join,
+            base_plan,
+            scope,
+            left_base_schema,
+            visible_ctes,
+            visible_meta,
+        )?;
+        base_plan = joined;
         scope = combined_scope;
         left_base_schema = None;
+        order_satisfied_by_scan = false;
     }
 
     if !pushed_filter_into_scan && let Some(f) = &q.filter {
@@ -601,67 +838,17 @@ fn bind_query_body<C: CatalogProvider>(
                 });
             }
         }
-        let can_fold_into_leaf = q.order_by.is_empty();
-        if can_fold_into_leaf {
-            match base_plan {
-                PhysicalPlan::PkPointLookup {
-                    table_id,
-                    key_exprs,
-                    residual_filter,
-                    ..
-                } => PhysicalPlan::PkPointLookup {
-                    table_id,
-                    key_exprs,
-                    residual_filter,
-                    projection: proj_exprs,
-                    output_cols: out_cols,
-                },
-                PhysicalPlan::IndexLookup {
-                    table_id,
-                    index_id,
-                    is_local,
-                    bucket_prune,
-                    key_exprs,
-                    residual_filter,
-                    ..
-                } => PhysicalPlan::IndexLookup {
-                    table_id,
-                    index_id,
-                    is_local,
-                    bucket_prune,
-                    key_exprs,
-                    residual_filter,
-                    projection: proj_exprs,
-                    output_cols: out_cols,
-                },
-                PhysicalPlan::ParallelTableScan {
-                    table_id,
-                    bucket_prune,
-                    zone_predicates,
-                    filter,
-                    ..
-                } => PhysicalPlan::ParallelTableScan {
-                    table_id,
-                    bucket_prune,
-                    zone_predicates,
-                    filter,
-                    projection: proj_exprs,
-                    needed_cols: None,
-                    output_cols: out_cols,
-                },
-                other => PhysicalPlan::Project {
-                    input: Box::new(other),
-                    exprs: proj_exprs,
-                    output_cols: out_cols,
-                },
-            }
+        let can_push_limit_hint = !q.distinct
+            && (q.order_by.is_empty() || order_satisfied_by_scan)
+            && q.row_lock
+                .is_none_or(|rl| rl.policy != RowLockPolicy::SkipLocked);
+        let leaf_limit_hint = if can_push_limit_hint {
+            q.limit.map(|l| l.saturating_add(q.offset.unwrap_or(0)))
         } else {
-            PhysicalPlan::Project {
-                input: Box::new(base_plan),
-                exprs: proj_exprs,
-                output_cols: out_cols,
-            }
-        }
+            None
+        };
+        let can_fold = q.order_by.is_empty() || order_satisfied_by_scan;
+        fold_projection_into_leaf(base_plan, proj_exprs, out_cols, can_fold, leaf_limit_hint)
     };
 
     if q.distinct {
@@ -670,7 +857,7 @@ fn bind_query_body<C: CatalogProvider>(
         };
     }
 
-    if !q.order_by.is_empty() {
+    if !q.order_by.is_empty() && !order_satisfied_by_scan {
         let out_scope = Scope::from_outputs(plan.output_cols(), "");
         let mut keys = Vec::with_capacity(q.order_by.len());
         let mut all_in_output = true;

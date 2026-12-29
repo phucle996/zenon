@@ -4,8 +4,9 @@ use zenon_core::{
 };
 
 use crate::ast::JoinType;
+use crate::fingerprint::sql_fingerprint_hash;
 use crate::ir::{
-    BoundExpr, JoinSink, PhysicalPlan, WriteCteStepKind, ZoneOp, sql_fingerprint_hash,
+    BoundExpr, JoinSink, PhysicalPlan, WriteCteStepKind, ZoneOp,
 };
 use crate::pipeline::{BatchPipelinePlan, compile_batch_pipeline};
 use crate::planner::{CatalogProvider, plan_sql};
@@ -152,6 +153,7 @@ pub fn primary_table_id(plan: &PhysicalPlan) -> Option<TableId> {
     match plan {
         PhysicalPlan::PreAggregateShortcut { table_id, .. }
         | PhysicalPlan::PkPointLookup { table_id, .. }
+        | PhysicalPlan::PkMultiLookup { table_id, .. }
         | PhysicalPlan::IndexLookup { table_id, .. }
         | PhysicalPlan::ParallelTableScan { table_id, .. }
         | PhysicalPlan::DmlInsert { table_id, .. }
@@ -268,14 +270,10 @@ fn classify_tx_kind(plan: &PhysicalPlan, schema: Option<&TableSchema>) -> TxPlan
             }
         }
         PhysicalPlan::DmlUpdate {
-            table_id,
-            pk_lookup,
-            ..
+            table_id, access, ..
         }
         | PhysicalPlan::DmlDelete {
-            table_id,
-            pk_lookup,
-            ..
+            table_id, access, ..
         } => {
             let global_indexes = global_index_ids(schema);
             if !global_indexes.is_empty() {
@@ -284,7 +282,7 @@ fn classify_tx_kind(plan: &PhysicalPlan, schema: Option<&TableSchema>) -> TxPlan
                     global_indexes,
                 };
             }
-            let Some(pk_exprs) = pk_lookup.as_deref() else {
+            let crate::ir::DmlAccessPath::PkPoint(pk_exprs) = access else {
                 return TxPlanKind::ParallelCommits2Pc {
                     tables: vec![*table_id],
                     global_indexes,
@@ -326,6 +324,7 @@ fn plan_can_stream(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::Values { .. }
         | PhysicalPlan::PreAggregateShortcut { .. }
         | PhysicalPlan::PkPointLookup { .. }
+        | PhysicalPlan::PkMultiLookup { .. }
         | PhysicalPlan::IndexLookup { .. }
         | PhysicalPlan::ParallelTableScan { .. }
         | PhysicalPlan::CteScan { .. }
@@ -385,21 +384,31 @@ fn emit_plan_ops(plan: &PhysicalPlan, tx_kind: &TxPlanKind, ops: &mut Vec<OpCode
         PhysicalPlan::DmlUpdate {
             table_id,
             filter,
-            pk_lookup,
+            access,
             returning,
             ..
         } => {
             ops.push(OpCode::BeginImplicitTx);
-            if pk_lookup.is_some() {
-                ops.push(OpCode::PkPointLookup {
-                    table_id: *table_id,
-                });
-            } else {
-                ops.push(OpCode::ScanTable {
-                    table_id: *table_id,
-                });
-                if filter.is_some() {
-                    ops.push(OpCode::FilterExpr);
+            match access {
+                crate::ir::DmlAccessPath::PkPoint(_) | crate::ir::DmlAccessPath::PkMulti(_) => {
+                    ops.push(OpCode::PkPointLookup {
+                        table_id: *table_id,
+                    });
+                }
+                crate::ir::DmlAccessPath::Index(idx) => {
+                    ops.push(OpCode::IndexLookup {
+                        table_id: *table_id,
+                        index_id: idx.index_id,
+                        is_local: idx.is_local,
+                    });
+                }
+                crate::ir::DmlAccessPath::FullScan => {
+                    ops.push(OpCode::ScanTable {
+                        table_id: *table_id,
+                    });
+                    if filter.is_some() {
+                        ops.push(OpCode::FilterExpr);
+                    }
                 }
             }
             ops.push(OpCode::DmlWrite {
@@ -419,21 +428,31 @@ fn emit_plan_ops(plan: &PhysicalPlan, tx_kind: &TxPlanKind, ops: &mut Vec<OpCode
         PhysicalPlan::DmlDelete {
             table_id,
             filter,
-            pk_lookup,
+            access,
             returning,
             ..
         } => {
             ops.push(OpCode::BeginImplicitTx);
-            if pk_lookup.is_some() {
-                ops.push(OpCode::PkPointLookup {
-                    table_id: *table_id,
-                });
-            } else {
-                ops.push(OpCode::ScanTable {
-                    table_id: *table_id,
-                });
-                if filter.is_some() {
-                    ops.push(OpCode::FilterExpr);
+            match access {
+                crate::ir::DmlAccessPath::PkPoint(_) | crate::ir::DmlAccessPath::PkMulti(_) => {
+                    ops.push(OpCode::PkPointLookup {
+                        table_id: *table_id,
+                    });
+                }
+                crate::ir::DmlAccessPath::Index(idx) => {
+                    ops.push(OpCode::IndexLookup {
+                        table_id: *table_id,
+                        index_id: idx.index_id,
+                        is_local: idx.is_local,
+                    });
+                }
+                crate::ir::DmlAccessPath::FullScan => {
+                    ops.push(OpCode::ScanTable {
+                        table_id: *table_id,
+                    });
+                    if filter.is_some() {
+                        ops.push(OpCode::FilterExpr);
+                    }
                 }
             }
             ops.push(OpCode::DmlWrite {
@@ -523,6 +542,12 @@ fn emit_query_ops(plan: &PhysicalPlan, ops: &mut Vec<OpCode>) {
             });
         }
         PhysicalPlan::PkPointLookup {
+            table_id,
+            residual_filter,
+            projection,
+            ..
+        }
+        | PhysicalPlan::PkMultiLookup {
             table_id,
             residual_filter,
             projection,
