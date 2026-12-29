@@ -18,7 +18,13 @@ impl ZenonResult {
         let mut id_col_slots = vec![None; inner.columns.len()];
         let mut id_col_count = 0usize;
         for (ci, col) in inner.columns.iter().enumerate() {
-            if matches!(col.col_type, WireColType::Uuid | WireColType::Ulid) {
+            if matches!(
+                col.col_type,
+                WireColType::Uuid
+                    | WireColType::Ulid
+                    | WireColType::Decimal64
+                    | WireColType::Decimal128
+            ) {
                 id_col_slots[ci] = Some(id_col_count);
                 id_col_count += 1;
             }
@@ -32,6 +38,15 @@ impl ZenonResult {
                         let s = match row.get(ci) {
                             Some(WireValue::Uuid(b)) => format_uuid_string(b),
                             Some(WireValue::Ulid(b)) => format_ulid_string(b),
+                            Some(WireValue::Decimal64 { val, scale }) => {
+                                zenon_core::format_decimal64(*val, *scale)
+                            }
+                            Some(WireValue::Decimal128 { raw, scale }) => {
+                                zenon_core::format_decimal128(
+                                    zenon_core::dec128_to_i128(*raw),
+                                    *scale,
+                                )
+                            }
                             _ => String::new(),
                         };
                         formatted_ids.push(s);
@@ -331,7 +346,13 @@ pub unsafe extern "C" fn zenon_result_get_bytes(
         // SAFETY: `res` was verified non-null above.
         let r = unsafe { &*res };
         if let Some(cell) = r.inner.rows.get(row_idx).and_then(|row| row.get(col_idx))
-            && matches!(cell, WireValue::Uuid(_) | WireValue::Ulid(_))
+            && matches!(
+                cell,
+                WireValue::Uuid(_)
+                    | WireValue::Ulid(_)
+                    | WireValue::Decimal64 { .. }
+                    | WireValue::Decimal128 { .. }
+            )
             && let Some(Some(slot)) = r.id_col_slots.get(col_idx)
         {
             let formatted = &r.formatted_ids[row_idx * r.id_col_count + slot];

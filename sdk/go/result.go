@@ -1,14 +1,20 @@
 package zenon
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
 )
+
+type Scanner interface {
+	Scan(src any) error
+}
 
 var ErrNoRows = errors.New("zenon: no rows in result set")
 
@@ -38,9 +44,64 @@ type rawChunkSpan struct {
 }
 
 type cell struct {
-	lo  uint64
-	hi  uint64
-	tag ColType
+	lo    uint64
+	hi    uint64
+	tag   ColType
+	scale uint8
+}
+
+func formatDecimalDigits(digits string, scale uint8, neg bool) string {
+	s := int(scale)
+	if s == 0 {
+		if neg && digits != "0" {
+			return "-" + digits
+		}
+		return digits
+	}
+	var b strings.Builder
+	if neg && digits != "0" {
+		b.WriteByte('-')
+	}
+	if len(digits) <= s {
+		b.WriteString("0.")
+		for range s - len(digits) {
+			b.WriteByte('0')
+		}
+		b.WriteString(digits)
+	} else {
+		split := len(digits) - s
+		b.WriteString(digits[:split])
+		b.WriteByte('.')
+		b.WriteString(digits[split:])
+	}
+	return b.String()
+}
+
+func formatDecimal64(val int64, scale uint8) string {
+	neg := val < 0
+	var abs uint64
+	if neg {
+		abs = uint64(-val)
+	} else {
+		abs = uint64(val)
+	}
+	return formatDecimalDigits(strconv.FormatUint(abs, 10), scale, neg)
+}
+
+func formatDecimal128(lo, hi uint64, scale uint8) string {
+	neg := (hi & (1 << 63)) != 0
+	uLo, uHi := lo, hi
+	if neg {
+		uLo = ^uLo + 1
+		uHi = ^uHi
+		if uLo == 0 {
+			uHi++
+		}
+	}
+	v := new(big.Int).SetUint64(uHi)
+	v.Lsh(v, 64)
+	v.Or(v, new(big.Int).SetUint64(uLo))
+	return formatDecimalDigits(v.String(), scale, neg)
 }
 
 type Result struct {
@@ -257,6 +318,10 @@ func (r *Result) GetString(row, col int) (string, error) {
 		return formatUUID(cellID(c)), nil
 	case ColULID:
 		return formatULID(cellID(c)), nil
+	case ColDecimal64:
+		return formatDecimal64(int64(c.lo), c.scale), nil
+	case ColDecimal128:
+		return formatDecimal128(c.lo, c.hi, c.scale), nil
 	default:
 		return "", &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("column %d is not string", col)}
 	}
@@ -347,6 +412,10 @@ func (r *Result) ScanRow(row int, dest ...any) error {
 				*out = formatUUID(cellID(cell))
 			case ColULID:
 				*out = formatULID(cellID(cell))
+			case ColDecimal64:
+				*out = formatDecimal64(int64(cell.lo), cell.scale)
+			case ColDecimal128:
+				*out = formatDecimal128(cell.lo, cell.hi, cell.scale)
 			default:
 				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for *string", c)}
 			}
@@ -425,8 +494,8 @@ func (r *Result) ScanRow(row int, dest ...any) error {
 			} else {
 				return &Error{Status: StatusInvalidArg, Message: fmt.Sprintf("col %d type mismatch for **time.Time", c)}
 			}
-		case sql.Scanner:
-			if err := out.Scan(r.sqlValue(cell)); err != nil {
+		case Scanner:
+			if err := out.Scan(r.scanValue(cell)); err != nil {
 				return err
 			}
 		default:
@@ -436,7 +505,7 @@ func (r *Result) ScanRow(row int, dest ...any) error {
 	return nil
 }
 
-func (r *Result) sqlValue(c *cell) any {
+func (r *Result) scanValue(c *cell) any {
 	switch c.tag {
 	case ColNull:
 		return nil
@@ -459,6 +528,10 @@ func (r *Result) sqlValue(c *cell) any {
 		return formatUUID(cellID(c))
 	case ColULID:
 		return formatULID(cellID(c))
+	case ColDecimal64:
+		return formatDecimal64(int64(c.lo), c.scale)
+	case ColDecimal128:
+		return formatDecimal128(c.lo, c.hi, c.scale)
 	default:
 		return nil
 	}

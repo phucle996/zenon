@@ -99,6 +99,18 @@ fn push_json_value(val: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(&tmp);
             out.push(b'"');
         }
+        Value::Decimal64 { val, scale } => {
+            let s = zenon_core::format_decimal64(*val, *scale);
+            out.push(b'"');
+            out.extend_from_slice(s.as_bytes());
+            out.push(b'"');
+        }
+        Value::Decimal128 { raw, scale } => {
+            let s = zenon_core::format_decimal128(zenon_core::dec128_to_i128(*raw), *scale);
+            out.push(b'"');
+            out.extend_from_slice(s.as_bytes());
+            out.push(b'"');
+        }
     }
 }
 

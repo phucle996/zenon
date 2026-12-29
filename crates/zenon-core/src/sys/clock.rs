@@ -1,83 +1,52 @@
 use crate::Clock;
 
+#[inline(always)]
+fn clock_gettime_raw(clk_id: libc::clockid_t) -> (u64, u64) {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is valid writable `libc::timespec` storage.
+    unsafe {
+        libc::clock_gettime(clk_id, &mut ts);
+    }
+    (ts.tv_sec.max(0) as u64, ts.tv_nsec.max(0) as u64)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CoreClock;
 
 impl CoreClock {
     #[inline]
     pub fn coarse_ns() -> u64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is valid writable `libc::timespec` storage.
-        unsafe {
-            libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts);
-        }
-        (ts.tv_sec.max(0) as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec.max(0) as u64)
+        let (sec, nsec) = clock_gettime_raw(libc::CLOCK_MONOTONIC_COARSE);
+        sec.saturating_mul(1_000_000_000)
+            .saturating_add(nsec)
             .max(1)
     }
 
     #[inline]
     pub fn now_ns() -> u64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is valid writable `libc::timespec` storage.
-        unsafe {
-            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-        }
-        (ts.tv_sec.max(0) as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec.max(0) as u64)
+        let (sec, nsec) = clock_gettime_raw(libc::CLOCK_MONOTONIC);
+        sec.saturating_mul(1_000_000_000).saturating_add(nsec)
     }
 
     #[inline]
     pub fn wall_ms() -> u64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is valid writable `libc::timespec` storage.
-        unsafe {
-            libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts);
-        }
-        (ts.tv_sec.max(0) as u64)
-            .saturating_mul(1_000)
-            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000)
+        let (sec, nsec) = clock_gettime_raw(libc::CLOCK_REALTIME_COARSE);
+        sec.saturating_mul(1_000).saturating_add(nsec / 1_000_000)
     }
 
     #[inline]
     pub fn wall_us() -> u64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is valid writable `libc::timespec` storage.
-        unsafe {
-            libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts);
-        }
-        (ts.tv_sec.max(0) as u64)
-            .saturating_mul(1_000_000)
-            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000)
+        let (sec, nsec) = clock_gettime_raw(libc::CLOCK_REALTIME_COARSE);
+        sec.saturating_mul(1_000_000).saturating_add(nsec / 1_000)
     }
 
     #[inline]
     pub fn wall_ns() -> u64 {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is valid writable `libc::timespec` storage.
-        unsafe {
-            libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts);
-        }
-        (ts.tv_sec.max(0) as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec.max(0) as u64)
+        let (sec, nsec) = clock_gettime_raw(libc::CLOCK_REALTIME_COARSE);
+        sec.saturating_mul(1_000_000_000).saturating_add(nsec)
     }
 
     #[inline]
@@ -107,16 +76,6 @@ impl Clock for CoreClock {
     }
 }
 
-#[inline(never)]
-pub fn core_clock_coarse_ns_asm() -> u64 {
-    CoreClock::coarse_ns()
-}
-
-#[inline(never)]
-pub fn core_clock_rdtscp_asm() -> u64 {
-    CoreClock::rdtscp_raw()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,7 +83,7 @@ mod tests {
     #[test]
     fn core_clock_monotonicity() {
         let c1 = CoreClock::coarse_ns();
-        let c2 = core_clock_coarse_ns_asm();
+        let c2 = CoreClock::coarse_ns();
         assert!(c1 >= 1 && c2 >= c1);
 
         let n1 = CoreClock::now_ns();
@@ -146,11 +105,11 @@ mod tests {
         assert!(wn2 / 1_000 >= wu1);
 
         let r1 = CoreClock::rdtscp_raw();
-        let r2 = core_clock_rdtscp_asm();
+        let r2 = CoreClock::rdtscp_raw();
         assert!(r1 > 0 && r2 >= r1);
 
         let clk = CoreClock;
-        assert!(Clock::now_ns(&clk) >= n1);
-        assert!(Clock::wall_unix_us(&clk) >= wu1);
+        assert!(clk.now_ns() >= n1);
+        assert!(clk.wall_unix_us() >= wu1);
     }
 }

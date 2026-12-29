@@ -393,7 +393,7 @@ pub const fn keyword_str(kw: KeywordId) -> &'static str {
     KEYWORD_STR_LUT[kw as usize]
 }
 
-#[inline(never)]
+#[inline]
 pub fn lookup_keyword_lut_asm(raw: &[u8]) -> Option<KeywordId> {
     let len = raw.len();
     if !(2..=MAX_KEYWORD_LEN).contains(&len) {
@@ -430,7 +430,7 @@ pub const fn fast_hash_u64(x: u64) -> u64 {
     splitmix64_mix(x)
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn fast_hash_u64_asm(x: u64) -> u64 {
     fast_hash_u64(x)
 }
@@ -440,7 +440,7 @@ pub const fn fast_range(hash: u64, buckets: u64) -> u64 {
     (((hash as u128).wrapping_mul(buckets as u128)) >> 64) as u64
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn fast_range_asm(hash: u64, buckets: u64) -> u64 {
     fast_range(hash, buckets)
 }
@@ -469,7 +469,7 @@ pub fn fast_hash_bytes(data: &[u8]) -> u64 {
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 pub fn fast_hash_bytes_asm(data: &[u8]) -> u64 {
     fast_hash_bytes(data)
 }

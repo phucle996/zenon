@@ -20,6 +20,11 @@ pub enum ZenonError {
     Timeout(String),
     LockNotAvailable(String),
     DeadlockDetected(String),
+    NumericOverflow(String),
+    DivisionByZero(String),
+    CheckViolation(String),
+    QueryCanceled(String),
+    OutOfMemory(String),
 }
 
 impl fmt::Display for ZenonError {
@@ -41,6 +46,11 @@ impl fmt::Display for ZenonError {
             Self::Timeout(m) => write!(f, "timeout: {m}"),
             Self::LockNotAvailable(m) => write!(f, "lock not available: {m}"),
             Self::DeadlockDetected(m) => write!(f, "deadlock detected: {m}"),
+            Self::NumericOverflow(m) => write!(f, "numeric value out of range: {m}"),
+            Self::DivisionByZero(m) => write!(f, "division by zero: {m}"),
+            Self::CheckViolation(m) => write!(f, "check constraint violation: {m}"),
+            Self::QueryCanceled(m) => write!(f, "query canceled: {m}"),
+            Self::OutOfMemory(m) => write!(f, "out of memory: {m}"),
         }
     }
 }

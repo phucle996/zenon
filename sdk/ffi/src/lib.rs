@@ -147,8 +147,14 @@ pub(crate) fn fail(status: ZenonStatus, msg: &str) -> ZenonStatus {
 pub(crate) fn map_error(err: &ZenonError) -> ZenonStatus {
     set_last_error(&err.to_string());
     match err {
-        ZenonError::InvalidArg(_) | ZenonError::InvalidSql(_) => ZenonStatus::InvalidArg,
-        ZenonError::Io(_) | ZenonError::Timeout(_) => ZenonStatus::Io,
+        ZenonError::InvalidArg(_)
+        | ZenonError::InvalidSql(_)
+        | ZenonError::NumericOverflow(_)
+        | ZenonError::DivisionByZero(_)
+        | ZenonError::CheckViolation(_) => ZenonStatus::InvalidArg,
+        ZenonError::Io(_) | ZenonError::Timeout(_) | ZenonError::QueryCanceled(_) => {
+            ZenonStatus::Io
+        }
         ZenonError::AuthFailed(msg) => {
             if msg.contains("42501") || msg.to_ascii_lowercase().contains("permission") {
                 ZenonStatus::PermissionDenied
@@ -165,6 +171,7 @@ pub(crate) fn map_error(err: &ZenonError) -> ZenonStatus {
         | ZenonError::LockNotAvailable(_)
         | ZenonError::DeadlockDetected(_)
         | ZenonError::QuotaExceeded(_)
+        | ZenonError::OutOfMemory(_)
         | ZenonError::Full(_) => ZenonStatus::Internal,
     }
 }

@@ -97,8 +97,37 @@ impl QueryResult {
             WireValue::Text(s) => Ok(Some(Cow::Borrowed(s.as_str()))),
             WireValue::Uuid(b) => Ok(Some(Cow::Owned(format_uuid_string(b)))),
             WireValue::Ulid(b) => Ok(Some(Cow::Owned(format_ulid_string(b)))),
+            WireValue::Decimal64 { val, scale } => {
+                Ok(Some(Cow::Owned(zenon_core::format_decimal64(*val, *scale))))
+            }
+            WireValue::Decimal128 { raw, scale } => Ok(Some(Cow::Owned(
+                zenon_core::format_decimal128(zenon_core::dec128_to_i128(*raw), *scale),
+            ))),
             other => Err(ZenonError::InvalidArg(format!(
-                "column {col} is not text/uuid/ulid: {other:?}"
+                "column {col} is not text/uuid/ulid/decimal: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn get_decimal64(&self, row: usize, col: usize) -> Result<Option<(i64, u8)>> {
+        match self.cell(row, col)? {
+            WireValue::Null => Ok(None),
+            WireValue::Decimal64 { val, scale } => Ok(Some((*val, *scale))),
+            other => Err(ZenonError::InvalidArg(format!(
+                "column {col} is not decimal64: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn get_decimal128(&self, row: usize, col: usize) -> Result<Option<(i128, u8)>> {
+        match self.cell(row, col)? {
+            WireValue::Null => Ok(None),
+            WireValue::Decimal128 { raw, scale } => {
+                Ok(Some((zenon_core::dec128_to_i128(*raw), *scale)))
+            }
+            WireValue::Decimal64 { val, scale } => Ok(Some((*val as i128, *scale))),
+            other => Err(ZenonError::InvalidArg(format!(
+                "column {col} is not decimal128: {other:?}"
             ))),
         }
     }

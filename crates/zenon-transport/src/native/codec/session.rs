@@ -278,11 +278,20 @@ pub struct ErrorRespPayload {
 }
 
 impl ErrorRespPayload {
+    pub fn encode_borrowed(
+        sqlstate: [u8; 5],
+        code: u16,
+        message: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        out.reserve(9 + message.len());
+        out.extend_from_slice(&sqlstate);
+        out.extend_from_slice(&code.to_le_bytes());
+        encode_u16_str(message, "error.message", out)
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-        out.reserve(9 + self.message.len());
-        out.extend_from_slice(&self.sqlstate);
-        out.extend_from_slice(&self.code.to_le_bytes());
-        encode_u16_str(&self.message, "error.message", out)
+        Self::encode_borrowed(self.sqlstate, self.code, &self.message, out)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -314,11 +323,20 @@ pub struct OkAckPayload {
 }
 
 impl OkAckPayload {
+    pub fn encode_borrowed(
+        rows_affected: u64,
+        tx_id: u64,
+        tag: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        out.reserve(18 + tag.len());
+        out.extend_from_slice(&rows_affected.to_le_bytes());
+        out.extend_from_slice(&tx_id.to_le_bytes());
+        encode_u16_str(tag, "ok_ack.tag", out)
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-        out.reserve(18 + self.tag.len());
-        out.extend_from_slice(&self.rows_affected.to_le_bytes());
-        out.extend_from_slice(&self.tx_id.to_le_bytes());
-        encode_u16_str(&self.tag, "ok_ack.tag", out)
+        Self::encode_borrowed(self.rows_affected, self.tx_id, &self.tag, out)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {

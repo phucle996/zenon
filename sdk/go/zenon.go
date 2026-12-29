@@ -73,8 +73,10 @@ const (
 	ColText      ColType = 4
 	ColBytes     ColType = 5
 	ColTimestamp ColType = 6
-	ColUUID      ColType = 7
-	ColULID      ColType = 8
+	ColUUID       ColType = 7
+	ColULID       ColType = 8
+	ColDecimal64  ColType = 9
+	ColDecimal128 ColType = 10
 )
 
 type Error struct {

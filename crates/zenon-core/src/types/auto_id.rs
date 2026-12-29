@@ -254,16 +254,17 @@ impl Uuid7Gen {
     }
 }
 
-#[inline(never)]
-pub fn format_uuid_36_asm(bytes: &[u8; 16], out: &mut [u8; 36]) {
-    const POS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+const UUID_HEX_OFFSETS: [usize; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
+
+#[inline]
+pub fn format_uuid_36(bytes: &[u8; 16], out: &mut [u8; 36]) {
     out[8] = b'-';
     out[13] = b'-';
     out[18] = b'-';
     out[23] = b'-';
     let mut i = 0usize;
     while i < 16 {
-        let p = POS[i];
+        let p = UUID_HEX_OFFSETS[i];
         let b = bytes[i];
         out[p] = HEX_LOWER[(b >> 4) as usize];
         out[p + 1] = HEX_LOWER[(b & 0x0F) as usize];
@@ -271,9 +272,14 @@ pub fn format_uuid_36_asm(bytes: &[u8; 16], out: &mut [u8; 36]) {
     }
 }
 
+#[inline]
+pub fn format_uuid_36_asm(bytes: &[u8; 16], out: &mut [u8; 36]) {
+    format_uuid_36(bytes, out);
+}
+
 pub fn format_uuid_string(bytes: &[u8; 16]) -> String {
     let mut buf = [0u8; 36];
-    format_uuid_36_asm(bytes, &mut buf);
+    format_uuid_36(bytes, &mut buf);
     // SAFETY: `HEX_LOWER` and `b'-'` are strictly valid UTF-8 ASCII bytes.
     unsafe { String::from_utf8_unchecked(buf.to_vec()) }
 }
@@ -286,9 +292,7 @@ pub fn parse_uuid_str(s: &str) -> Option<[u8; 16]> {
             if raw[8] != b'-' || raw[13] != b'-' || raw[18] != b'-' || raw[23] != b'-' {
                 return None;
             }
-            const OFFSETS: [usize; 16] =
-                [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34];
-            for (dst, &pos) in out.iter_mut().zip(OFFSETS.iter()) {
+            for (dst, &pos) in out.iter_mut().zip(UUID_HEX_OFFSETS.iter()) {
                 let hi = HEX_DEC[raw[pos] as usize];
                 let lo = HEX_DEC[raw[pos + 1] as usize];
                 if (hi | lo) == 0xFF {

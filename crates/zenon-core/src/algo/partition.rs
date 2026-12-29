@@ -21,14 +21,24 @@ impl BatchPartitionPlan {
     pub fn build(total_items: usize, num_workers: usize) -> Self {
         let mut slices = [BatchSlice::default(); MAX_BATCH_WORKERS];
         let active_workers = total_items.min(num_workers.min(MAX_BATCH_WORKERS));
+        if active_workers == 0 {
+            return Self {
+                slices,
+                active_workers: 0,
+            };
+        }
+        let base = total_items / active_workers;
+        let rem = total_items % active_workers;
+        let mut start = 0usize;
         let mut worker_idx = 0usize;
         while worker_idx < active_workers {
-            let (start, len) = compute_batch_slice_asm(total_items, active_workers, worker_idx);
+            let len = base + usize::from(worker_idx < rem);
             slices[worker_idx] = BatchSlice {
                 worker_idx: worker_idx as u16,
                 start,
                 len,
             };
+            start += len;
             worker_idx += 1;
         }
         Self {
@@ -52,15 +62,8 @@ pub const fn route_core_by_key(table_id: u32, key_hash: u64, num_cores: u64) -> 
     fast_range(mixed, num_cores)
 }
 
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub fn route_core_by_key_asm(table_id: u32, key_hash: u64, num_cores: u64) -> u64 {
-    route_core_by_key(table_id, key_hash, num_cores)
-}
-
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub fn route_core_by_bytes_asm(table_id: u32, key_bytes: &[u8], num_cores: u64) -> u64 {
+#[inline(always)]
+pub fn route_core_by_bytes(table_id: u32, key_bytes: &[u8], num_cores: u64) -> u64 {
     if num_cores <= 1 {
         return 0;
     }
@@ -68,9 +71,8 @@ pub fn route_core_by_bytes_asm(table_id: u32, key_bytes: &[u8], num_cores: u64) 
     route_core_by_key(table_id, key_hash, num_cores)
 }
 
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub fn compute_batch_slice_asm(
+#[inline(always)]
+pub fn compute_batch_slice(
     total_items: usize,
     num_workers: usize,
     worker_idx: usize,
@@ -83,6 +85,25 @@ pub fn compute_batch_slice_asm(
     let len = base + usize::from(worker_idx < rem);
     let start = worker_idx * base + worker_idx.min(rem);
     (start, len)
+}
+
+#[inline(always)]
+pub fn route_core_by_key_asm(table_id: u32, key_hash: u64, num_cores: u64) -> u64 {
+    route_core_by_key(table_id, key_hash, num_cores)
+}
+
+#[inline(always)]
+pub fn route_core_by_bytes_asm(table_id: u32, key_bytes: &[u8], num_cores: u64) -> u64 {
+    route_core_by_bytes(table_id, key_bytes, num_cores)
+}
+
+#[inline(always)]
+pub fn compute_batch_slice_asm(
+    total_items: usize,
+    num_workers: usize,
+    worker_idx: usize,
+) -> (usize, usize) {
+    compute_batch_slice(total_items, num_workers, worker_idx)
 }
 
 #[cfg(test)]

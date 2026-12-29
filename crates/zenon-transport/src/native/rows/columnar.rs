@@ -1,20 +1,26 @@
-use zenon_core::{Result, ZenonError};
+use zenon_core::{ColType, Result, Value, ZenonError};
 
 use super::{
-    WireColDesc, WireColType, WireValue, decode_col_descs, decode_typed_value,
-    decode_znw1_chunk_meta_asm, encode_col_descs, parse_chunk_meta,
+    WireColDesc, WireColType, WireValue, col_type_to_wire, decode_col_descs_slice,
+    decode_typed_value, encode_core_value, encode_typed_value, err_corruption, err_invalid_arg,
+    parse_chunk_meta, take_slice, write_col_desc,
 };
 
-pub fn encode_columnar_chunk(
-    cols: &[WireColDesc],
-    rows: &[Vec<WireValue>],
+const ZERO_PAD: [u8; 17] = [0u8; 17];
+
+fn encode_columnar_chunk_generic<C, V>(
+    cols: &[C],
+    col_meta: impl Fn(&C) -> (&str, WireColType),
+    rows: &[Vec<V>],
+    is_null: impl Fn(&V) -> bool,
+    encode_val: impl Fn(WireColType, &V, &mut Vec<u8>) -> Result<()>,
     include_schema: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let col_count = u16::try_from(cols.len())
-        .map_err(|_| ZenonError::InvalidArg("column count exceeds u16::MAX".into()))?;
-    let row_count = u32::try_from(rows.len())
-        .map_err(|_| ZenonError::InvalidArg("row count exceeds u32::MAX".into()))?;
+    let col_count =
+        u16::try_from(cols.len()).map_err(|_| err_invalid_arg("column count exceeds u16::MAX"))?;
+    let row_count =
+        u32::try_from(rows.len()).map_err(|_| err_invalid_arg("row count exceeds u32::MAX"))?;
 
     for row in rows {
         if row.len() != cols.len() {
@@ -30,150 +36,130 @@ pub fn encode_columnar_chunk(
     out.extend_from_slice(&row_count.to_le_bytes());
     out.push(u8::from(include_schema));
     if include_schema {
-        encode_col_descs(cols, out)?;
+        for col in cols {
+            let (name, col_type) = col_meta(col);
+            write_col_desc(name, col_type, out)?;
+        }
     }
 
     let bitmap_len = rows.len().div_ceil(8);
     for (c, col) in cols.iter().enumerate() {
-        let bm_start = out.len();
-        out.resize(bm_start + bitmap_len, 0);
-        for (r, row) in rows.iter().enumerate() {
-            if matches!(row[c], WireValue::Null) {
-                out[bm_start + (r >> 3)] |= 1u8 << (r & 7);
+        out.reserve(bitmap_len);
+        for chunk in rows.chunks(8) {
+            let mut mask = 0u8;
+            for (bit, row) in chunk.iter().enumerate() {
+                if let Some(cell) = row.get(c)
+                    && is_null(cell)
+                {
+                    mask |= 1u8 << bit;
+                }
             }
+            out.push(mask);
         }
 
-        match col.col_type {
+        let (_, wire_ty) = col_meta(col);
+        match wire_ty {
             WireColType::Null => {
                 for row in rows {
-                    if !matches!(row[c], WireValue::Null) {
-                        return Err(ZenonError::InvalidArg(
-                            "non-null value in WireColType::Null column".into(),
-                        ));
+                    if let Some(cell) = row.get(c)
+                        && !is_null(cell)
+                    {
+                        return Err(err_invalid_arg("non-null value in WireColType::Null column"));
                     }
                 }
             }
-            WireColType::Bool => {
-                out.reserve(rows.len());
+            WireColType::Text | WireColType::Bytes => {
                 for row in rows {
-                    match row[c] {
-                        WireValue::Null => out.push(0),
-                        WireValue::Bool(v) => out.push(u8::from(v)),
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Bool column".into(),
-                            ));
-                        }
+                    if let Some(cell) = row.get(c)
+                        && !is_null(cell)
+                    {
+                        encode_val(wire_ty, cell, out)?;
                     }
                 }
             }
-            WireColType::Int64 => {
-                out.reserve(rows.len() * 8);
+            _ => {
+                let fixed = wire_ty.fixed_wire_size();
+                let pad = ZERO_PAD.get(..fixed).unwrap_or(&ZERO_PAD);
+                out.reserve(rows.len().saturating_mul(fixed));
                 for row in rows {
-                    match row[c] {
-                        WireValue::Null => out.extend_from_slice(&0i64.to_le_bytes()),
-                        WireValue::Int64(v) => out.extend_from_slice(&v.to_le_bytes()),
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Int64 column".into(),
-                            ));
-                        }
+                    let Some(cell) = row.get(c) else {
+                        return Err(err_invalid_arg("row width does not match schema width"));
+                    };
+                    if is_null(cell) {
+                        out.extend_from_slice(pad);
+                    } else {
+                        encode_val(wire_ty, cell, out)?;
                     }
                 }
             }
-            WireColType::Float64 => {
-                out.reserve(rows.len() * 8);
-                for row in rows {
-                    match row[c] {
-                        WireValue::Null => out.extend_from_slice(&0u64.to_le_bytes()),
-                        WireValue::Float64(v) => out.extend_from_slice(&v.to_bits().to_le_bytes()),
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Float64 column".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-            WireColType::Timestamp => {
-                out.reserve(rows.len() * 8);
-                for row in rows {
-                    match row[c] {
-                        WireValue::Null => out.extend_from_slice(&0i64.to_le_bytes()),
-                        WireValue::Timestamp(v) => out.extend_from_slice(&v.to_le_bytes()),
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Timestamp column".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-            WireColType::Uuid => {
-                out.reserve(rows.len() * 16);
-                for row in rows {
-                    match row[c] {
-                        WireValue::Null => out.extend_from_slice(&[0u8; 16]),
-                        WireValue::Uuid(u) => out.extend_from_slice(&u),
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Uuid column".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-            WireColType::Ulid => {
-                out.reserve(rows.len() * 16);
-                for row in rows {
-                    match row[c] {
-                        WireValue::Null => out.extend_from_slice(&[0u8; 16]),
-                        WireValue::Ulid(u) => out.extend_from_slice(&u),
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Ulid column".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-            WireColType::Text => {
-                for row in rows {
-                    match &row[c] {
-                        WireValue::Null => {}
-                        WireValue::Text(s) => {
-                            let len = u32::try_from(s.len()).map_err(|_| {
-                                ZenonError::InvalidArg("text value exceeds u32::MAX".into())
-                            })?;
-                            out.extend_from_slice(&len.to_le_bytes());
-                            out.extend_from_slice(s.as_bytes());
-                        }
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Text column".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-            WireColType::Bytes => {
-                for row in rows {
-                    match &row[c] {
-                        WireValue::Null => {}
-                        WireValue::Bytes(b) => {
-                            let len = u32::try_from(b.len()).map_err(|_| {
-                                ZenonError::InvalidArg("bytes value exceeds u32::MAX".into())
-                            })?;
-                            out.extend_from_slice(&len.to_le_bytes());
-                            out.extend_from_slice(b);
-                        }
-                        _ => {
-                            return Err(ZenonError::InvalidArg(
-                                "wire value mismatch for Bytes column".into(),
-                            ));
-                        }
-                    }
-                }
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_columnar_chunk(
+    cols: &[WireColDesc],
+    rows: &[Vec<WireValue>],
+    include_schema: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    encode_columnar_chunk_generic(
+        cols,
+        |c| (c.name.as_str(), c.col_type),
+        rows,
+        |v| matches!(v, WireValue::Null),
+        encode_typed_value,
+        include_schema,
+        out,
+    )
+}
+
+pub fn encode_columnar_chunk_values<C>(
+    cols: &[C],
+    col_meta: impl Fn(&C) -> (&str, ColType),
+    rows: &[Vec<Value>],
+    include_schema: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    encode_columnar_chunk_generic(
+        cols,
+        |c| {
+            let (name, ty) = col_meta(c);
+            (name, col_type_to_wire(ty))
+        },
+        rows,
+        |v| matches!(v, Value::Null),
+        encode_core_value,
+        include_schema,
+        out,
+    )
+}
+
+#[inline]
+fn decode_fixed_column<const N: usize>(
+    rest: &mut &[u8],
+    bitmap: &[u8],
+    rows: &mut [Vec<WireValue>],
+    overflow_msg: &'static str,
+    trunc_msg: &'static str,
+    decode_elem: impl Fn([u8; N]) -> WireValue,
+) -> Result<()> {
+    let byte_len = rows
+        .len()
+        .checked_mul(N)
+        .ok_or_else(|| err_corruption(overflow_msg))?;
+    let data = take_slice(rest, byte_len, trunc_msg)?;
+    let (elems, _) = data.as_chunks::<N>();
+    for ((&mask, row_chunk), elem_chunk) in bitmap
+        .iter()
+        .zip(rows.chunks_mut(8))
+        .zip(elems.chunks(8))
+    {
+        for ((bit, row), &elem) in row_chunk.iter_mut().enumerate().zip(elem_chunk.iter()) {
+            if (mask & (1u8 << bit)) != 0 {
+                row.push(WireValue::Null);
+            } else {
+                row.push(decode_elem(elem));
             }
         }
     }
@@ -184,20 +170,21 @@ pub fn decode_columnar_chunk(
     payload: &[u8],
     schema_hint: Option<&[WireColDesc]>,
 ) -> Result<(Vec<WireColDesc>, Vec<Vec<WireValue>>)> {
-    let (col_count, row_count, include_schema) = decode_znw1_chunk_meta_asm(payload)
-        .ok_or_else(|| ZenonError::Corruption("truncated or invalid znw1 chunk header".into()))?;
+    let (col_count, row_count, include_schema) = parse_chunk_meta(payload)
+        .ok_or_else(|| err_corruption("truncated or invalid znw1 chunk header"))?;
+    let Some((_, mut rest)) = payload.split_at_checked(7) else {
+        return Err(err_corruption("truncated or invalid znw1 chunk header"));
+    };
     let col_count = col_count as usize;
     let row_count = row_count as usize;
-    let mut cursor = 7usize;
 
     let cols = if include_schema {
-        decode_col_descs(payload, &mut cursor, col_count)?
+        decode_col_descs_slice(&mut rest, col_count)?
     } else if col_count == 0 {
         Vec::new()
     } else {
-        let hint = schema_hint.ok_or_else(|| {
-            ZenonError::InvalidArg("schema_hint required for schemaless chunk".into())
-        })?;
+        let hint = schema_hint
+            .ok_or_else(|| err_invalid_arg("schema_hint required for schemaless chunk"))?;
         if hint.len() != col_count {
             return Err(ZenonError::InvalidArg(format!(
                 "schema_hint width {} does not match chunk width {col_count}",
@@ -210,16 +197,12 @@ pub fn decode_columnar_chunk(
     let bitmap_len = row_count.div_ceil(8);
     let min_bytes = col_count
         .checked_mul(bitmap_len)
-        .ok_or_else(|| ZenonError::Corruption("columnar chunk size overflow".into()))?;
-    if payload.len() - cursor < min_bytes {
-        return Err(ZenonError::Corruption(
-            "truncated columnar chunk data".into(),
-        ));
+        .ok_or_else(|| err_corruption("columnar chunk size overflow"))?;
+    if rest.len() < min_bytes {
+        return Err(err_corruption("truncated columnar chunk data"));
     }
     if col_count == 0 && row_count > 0 {
-        return Err(ZenonError::Corruption(
-            "non-zero rows with zero columns".into(),
-        ));
+        return Err(err_corruption("non-zero rows with zero columns"));
     }
 
     let mut rows: Vec<Vec<WireValue>> = (0..row_count)
@@ -227,13 +210,7 @@ pub fn decode_columnar_chunk(
         .collect();
 
     for col in &cols {
-        if cursor + bitmap_len > payload.len() {
-            return Err(ZenonError::Corruption(
-                "truncated columnar null bitmap".into(),
-            ));
-        }
-        let bitmap = &payload[cursor..cursor + bitmap_len];
-        cursor += bitmap_len;
+        let bitmap = take_slice(&mut rest, bitmap_len, "truncated columnar null bitmap")?;
 
         match col.col_type {
             WireColType::Null => {
@@ -242,163 +219,113 @@ pub fn decode_columnar_chunk(
                 }
             }
             WireColType::Bool => {
-                if cursor + row_count > payload.len() {
-                    return Err(ZenonError::Corruption(
-                        "truncated columnar bool values".into(),
-                    ));
-                }
-                let data = &payload[cursor..cursor + row_count];
-                cursor += row_count;
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        match data[r] {
-                            0 => row.push(WireValue::Bool(false)),
-                            1 => row.push(WireValue::Bool(true)),
-                            b => {
-                                return Err(ZenonError::Corruption(format!(
-                                    "invalid columnar bool byte: {b}"
-                                )));
+                let data = take_slice(&mut rest, row_count, "truncated columnar bool values")?;
+                for ((&mask, row_chunk), data_chunk) in bitmap
+                    .iter()
+                    .zip(rows.chunks_mut(8))
+                    .zip(data.chunks(8))
+                {
+                    for ((bit, row), &b) in row_chunk.iter_mut().enumerate().zip(data_chunk.iter())
+                    {
+                        if (mask & (1u8 << bit)) != 0 {
+                            row.push(WireValue::Null);
+                        } else {
+                            match b {
+                                0 => row.push(WireValue::Bool(false)),
+                                1 => row.push(WireValue::Bool(true)),
+                                _ => {
+                                    return Err(ZenonError::Corruption(format!(
+                                        "invalid columnar bool byte: {b}"
+                                    )));
+                                }
                             }
                         }
                     }
                 }
             }
-            WireColType::Int64 => {
-                let byte_len = row_count
-                    .checked_mul(8)
-                    .ok_or_else(|| ZenonError::Corruption("columnar i64 length overflow".into()))?;
-                if cursor + byte_len > payload.len() {
-                    return Err(ZenonError::Corruption(
-                        "truncated columnar i64 values".into(),
-                    ));
-                }
-                let data = &payload[cursor..cursor + byte_len];
-                cursor += byte_len;
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        let off = r * 8;
-                        let v = i64::from_le_bytes(data[off..off + 8].try_into().unwrap());
-                        row.push(WireValue::Int64(v));
-                    }
-                }
-            }
-            WireColType::Float64 => {
-                let byte_len = row_count
-                    .checked_mul(8)
-                    .ok_or_else(|| ZenonError::Corruption("columnar f64 length overflow".into()))?;
-                if cursor + byte_len > payload.len() {
-                    return Err(ZenonError::Corruption(
-                        "truncated columnar f64 values".into(),
-                    ));
-                }
-                let data = &payload[cursor..cursor + byte_len];
-                cursor += byte_len;
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        let off = r * 8;
-                        let bits = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
-                        row.push(WireValue::Float64(f64::from_bits(bits)));
-                    }
-                }
-            }
-            WireColType::Timestamp => {
-                let byte_len = row_count
-                    .checked_mul(8)
-                    .ok_or_else(|| ZenonError::Corruption("columnar ts length overflow".into()))?;
-                if cursor + byte_len > payload.len() {
-                    return Err(ZenonError::Corruption(
-                        "truncated columnar timestamp values".into(),
-                    ));
-                }
-                let data = &payload[cursor..cursor + byte_len];
-                cursor += byte_len;
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        let off = r * 8;
-                        let v = i64::from_le_bytes(data[off..off + 8].try_into().unwrap());
-                        row.push(WireValue::Timestamp(v));
-                    }
-                }
-            }
-            WireColType::Uuid => {
-                let byte_len = row_count.checked_mul(16).ok_or_else(|| {
-                    ZenonError::Corruption("columnar uuid length overflow".into())
-                })?;
-                if cursor + byte_len > payload.len() {
-                    return Err(ZenonError::Corruption(
-                        "truncated columnar uuid values".into(),
-                    ));
-                }
-                let data = &payload[cursor..cursor + byte_len];
-                cursor += byte_len;
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        let off = r * 16;
-                        let u: [u8; 16] = data[off..off + 16].try_into().unwrap();
-                        row.push(WireValue::Uuid(u));
-                    }
-                }
-            }
-            WireColType::Ulid => {
-                let byte_len = row_count.checked_mul(16).ok_or_else(|| {
-                    ZenonError::Corruption("columnar ulid length overflow".into())
-                })?;
-                if cursor + byte_len > payload.len() {
-                    return Err(ZenonError::Corruption(
-                        "truncated columnar ulid values".into(),
-                    ));
-                }
-                let data = &payload[cursor..cursor + byte_len];
-                cursor += byte_len;
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        let off = r * 16;
-                        let u: [u8; 16] = data[off..off + 16].try_into().unwrap();
-                        row.push(WireValue::Ulid(u));
-                    }
-                }
-            }
-            WireColType::Text => {
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        row.push(decode_typed_value(WireColType::Text, payload, &mut cursor)?);
-                    }
-                }
-            }
-            WireColType::Bytes => {
-                for (r, row) in rows.iter_mut().enumerate() {
-                    if (bitmap[r >> 3] & (1u8 << (r & 7))) != 0 {
-                        row.push(WireValue::Null);
-                    } else {
-                        row.push(decode_typed_value(
-                            WireColType::Bytes,
-                            payload,
-                            &mut cursor,
-                        )?);
+            WireColType::Int64 => decode_fixed_column::<8>(
+                &mut rest,
+                bitmap,
+                &mut rows,
+                "columnar i64 length overflow",
+                "truncated columnar i64 values",
+                |b| WireValue::Int64(i64::from_le_bytes(b)),
+            )?,
+            WireColType::Float64 => decode_fixed_column::<8>(
+                &mut rest,
+                bitmap,
+                &mut rows,
+                "columnar f64 length overflow",
+                "truncated columnar f64 values",
+                |b| WireValue::Float64(f64::from_bits(u64::from_le_bytes(b))),
+            )?,
+            WireColType::Timestamp => decode_fixed_column::<8>(
+                &mut rest,
+                bitmap,
+                &mut rows,
+                "columnar ts length overflow",
+                "truncated columnar timestamp values",
+                |b| WireValue::Timestamp(i64::from_le_bytes(b)),
+            )?,
+            WireColType::Uuid => decode_fixed_column::<16>(
+                &mut rest,
+                bitmap,
+                &mut rows,
+                "columnar uuid length overflow",
+                "truncated columnar uuid values",
+                WireValue::Uuid,
+            )?,
+            WireColType::Ulid => decode_fixed_column::<16>(
+                &mut rest,
+                bitmap,
+                &mut rows,
+                "columnar ulid length overflow",
+                "truncated columnar ulid values",
+                WireValue::Ulid,
+            )?,
+            WireColType::Decimal64 => decode_fixed_column::<9>(
+                &mut rest,
+                bitmap,
+                &mut rows,
+                "columnar decimal64 length overflow",
+                "truncated columnar decimal64 values",
+                |b| {
+                    let val = i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                    WireValue::Decimal64 { val, scale: b[8] }
+                },
+            )?,
+            WireColType::Decimal128 => decode_fixed_column::<17>(
+                &mut rest,
+                bitmap,
+                &mut rows,
+                "columnar decimal128 length overflow",
+                "truncated columnar decimal128 values",
+                |b| {
+                    let raw = [
+                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
+                        b[12], b[13], b[14], b[15],
+                    ];
+                    WireValue::Decimal128 { raw, scale: b[16] }
+                },
+            )?,
+            WireColType::Text | WireColType::Bytes => {
+                for (&mask, row_chunk) in bitmap.iter().zip(rows.chunks_mut(8)) {
+                    for (bit, row) in row_chunk.iter_mut().enumerate() {
+                        if (mask & (1u8 << bit)) != 0 {
+                            row.push(WireValue::Null);
+                        } else {
+                            row.push(decode_typed_value(col.col_type, &mut rest)?);
+                        }
                     }
                 }
             }
         }
     }
 
-    if cursor != payload.len() {
+    if !rest.is_empty() {
         return Err(ZenonError::Corruption(format!(
             "trailing bytes in columnar chunk: {} unread",
-            payload.len() - cursor
+            rest.len()
         )));
     }
     Ok((cols, rows))

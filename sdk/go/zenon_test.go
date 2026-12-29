@@ -3,7 +3,6 @@ package zenon
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -567,13 +566,13 @@ func TestLiveE2E(t *testing.T) {
 		t.Fatalf("expected ErrNoRows, got %v", err)
 	}
 	var nullScore *float64
-	var nullLabel sql.NullString
+	var nullLabel *string
 	if err := pool.QueryRow(context.Background(), "SELECT score, label FROM sdk_go_items WHERE label = $1", "nullable").
 		Scan(&nullScore, &nullLabel); err != nil {
 		t.Fatalf("QueryRow nullable: %v", err)
 	}
-	if nullScore != nil || !nullLabel.Valid || nullLabel.String != "nullable" {
-		t.Fatalf("nullable scan got (%v, %+v)", nullScore, nullLabel)
+	if nullScore != nil || nullLabel == nil || *nullLabel != "nullable" {
+		t.Fatalf("nullable scan got (%v, %v)", nullScore, nullLabel)
 	}
 
 	capPool, err := Open(Config{

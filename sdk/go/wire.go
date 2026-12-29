@@ -358,7 +358,7 @@ func decodeColDescsInto(buf []byte, cur *int, count int, intern map[string]strin
 			name = string(rawName)
 		}
 		ct := ColType(buf[*cur])
-		if ct > ColULID {
+		if ct > ColDecimal128 {
 			return nil, &Error{Status: StatusCorruption, Message: fmt.Sprintf("invalid col type %d", ct)}
 		}
 		*cur++
@@ -626,6 +626,39 @@ func decodeChunkInto(chunkBase int, payload []byte, isColumnar bool, intern map[
 						res.cells[idx] = cell{tag: ct, lo: lo, hi: hi}
 					}
 				}
+			case ColDecimal64:
+				blen := rowCount * 9
+				if cur+blen > len(payload) {
+					return &Error{Status: StatusCorruption, Message: "truncated columnar decimal64"}
+				}
+				data := payload[cur : cur+blen]
+				cur += blen
+				for r := range rowCount {
+					idx := (baseRow+r)*colCount + c
+					if (bm[r>>3] & (1 << (r & 7))) != 0 {
+						res.cells[idx] = cell{tag: ColNull}
+					} else {
+						v := binary.LittleEndian.Uint64(data[r*9 : r*9+8])
+						res.cells[idx] = cell{tag: ColDecimal64, lo: v, scale: data[r*9+8]}
+					}
+				}
+			case ColDecimal128:
+				blen := rowCount * 17
+				if cur+blen > len(payload) {
+					return &Error{Status: StatusCorruption, Message: "truncated columnar decimal128"}
+				}
+				data := payload[cur : cur+blen]
+				cur += blen
+				for r := range rowCount {
+					idx := (baseRow+r)*colCount + c
+					if (bm[r>>3] & (1 << (r & 7))) != 0 {
+						res.cells[idx] = cell{tag: ColNull}
+					} else {
+						lo := binary.LittleEndian.Uint64(data[r*17 : r*17+8])
+						hi := binary.LittleEndian.Uint64(data[r*17+8 : r*17+16])
+						res.cells[idx] = cell{tag: ColDecimal128, lo: lo, hi: hi, scale: data[r*17+16]}
+					}
+				}
 			case ColText, ColBytes:
 				for r := range rowCount {
 					idx := (baseRow+r)*colCount + c
@@ -716,6 +749,23 @@ func decodeRowCell(ct ColType, chunkBase int, payload []byte, cur *int) (cell, e
 		lo, hi := packID(payload[*cur : *cur+16])
 		*cur += 16
 		return cell{tag: ct, lo: lo, hi: hi}, nil
+	case ColDecimal64:
+		if *cur+9 > len(payload) {
+			return cell{}, &Error{Status: StatusCorruption, Message: "truncated decimal64"}
+		}
+		v := binary.LittleEndian.Uint64(payload[*cur : *cur+8])
+		sc := payload[*cur+8]
+		*cur += 9
+		return cell{tag: ColDecimal64, lo: v, scale: sc}, nil
+	case ColDecimal128:
+		if *cur+17 > len(payload) {
+			return cell{}, &Error{Status: StatusCorruption, Message: "truncated decimal128"}
+		}
+		lo := binary.LittleEndian.Uint64(payload[*cur : *cur+8])
+		hi := binary.LittleEndian.Uint64(payload[*cur+8 : *cur+16])
+		sc := payload[*cur+16]
+		*cur += 17
+		return cell{tag: ColDecimal128, lo: lo, hi: hi, scale: sc}, nil
 	case ColText, ColBytes:
 		return decodeVarCell(ct, chunkBase, payload, cur)
 	default:

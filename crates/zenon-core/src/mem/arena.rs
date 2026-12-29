@@ -77,55 +77,14 @@ impl Drop for AlignedBuf {
     }
 }
 
-pub struct ScratchArena {
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl ScratchArena {
-    pub fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: vec![0u8; cap.max(4096)],
-            pos: 0,
-        }
-    }
-
-    #[inline(always)]
-    pub fn reset(&mut self) {
-        self.pos = 0;
-    }
-
-    #[inline(always)]
-    pub fn alloc_slice(&mut self, len: usize, align: usize) -> Option<&mut [u8]> {
-        let start = align_up(self.pos, align.max(1));
-        let end = start.checked_add(len)?;
-        if end > self.buf.len() {
-            return None;
-        }
-        self.pos = end;
-        Some(&mut self.buf[start..end])
-    }
-
-    #[inline(always)]
-    pub fn used(&self) -> usize {
-        self.pos
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn aligned_and_arena() {
+    fn aligned_buf_alignment() {
         let buf = AlignedBuf::new_zeroed(4096, SECTOR_SIZE);
         assert_eq!(buf.as_ptr() as usize % SECTOR_SIZE, 0);
         assert_eq!(buf.len(), 4096);
-
-        let mut arena = ScratchArena::with_capacity(4096);
-        let s = arena.alloc_slice(128, 64).unwrap();
-        assert_eq!(s.len(), 128);
-        arena.reset();
-        assert_eq!(arena.used(), 0);
     }
 }

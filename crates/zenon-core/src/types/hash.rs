@@ -172,26 +172,6 @@ pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-#[inline(never)]
-pub fn wyhash_u64_asm(v: u64) -> u64 {
-    wyhash_u64(v)
-}
-
-#[inline(never)]
-pub fn wyhash_bytes_asm(data: &[u8]) -> u64 {
-    wyhash_bytes(data)
-}
-
-#[inline(never)]
-pub fn fast_range_u16_asm(hash: u64, count: u16) -> u16 {
-    fast_range_u16(hash, count)
-}
-
-#[inline(never)]
-pub fn shard_to_lane_asm(lut: &ShardLaneLut, shard_idx: u16) -> usize {
-    lut.lane_for_shard(shard_idx)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,10 +239,10 @@ mod tests {
         ];
         for &(s, expected) in vectors {
             assert_eq!(wyhash_bytes(s), expected);
-            assert_eq!(wyhash_bytes_asm(s), expected);
+            assert_eq!(wyhash_bytes(s), expected);
         }
-        assert_eq!(wyhash_u64(0), wyhash_u64_asm(0));
-        assert_eq!(wyhash_u64(42), wyhash_u64_asm(42));
-        assert_eq!(wyhash_u64(u64::MAX), wyhash_u64_asm(u64::MAX));
+        assert_eq!(wyhash_u64(0), wyhash_u64(0));
+        assert_eq!(wyhash_u64(42), wyhash_u64(42));
+        assert_eq!(wyhash_u64(u64::MAX), wyhash_u64(u64::MAX));
     }
 }

@@ -16,7 +16,9 @@ pub use header::{
     encode_znw1_frame, encode_znw1_header_asm,
 };
 pub use rows::{
-    WireColDesc, WireColType, WireValue, decode_columnar_chunk, decode_params, decode_row_chunk,
-    decode_znw1_chunk_meta_asm, decode_znw1_i64_col_sum_asm, encode_columnar_chunk,
-    encode_columnar_i64_slice, encode_params, encode_row_chunk,
+    WireColDesc, WireColType, WireValue, col_type_to_wire, core_value_var_encoded_bytes,
+    decode_columnar_chunk, decode_exec_prepared_header, decode_exec_prepared_params_into,
+    decode_params, decode_row_chunk, decode_znw1_chunk_meta_asm, decode_znw1_i64_col_sum_asm,
+    encode_col_descs_from_types, encode_columnar_chunk, encode_columnar_chunk_values,
+    encode_columnar_i64_slice, encode_params, encode_row_chunk, encode_row_chunk_values,
 };

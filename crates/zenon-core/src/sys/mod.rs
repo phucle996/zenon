@@ -1,9 +1,13 @@
 pub mod clock;
+pub mod direct_io;
 pub mod lanes;
 pub mod probe;
 pub mod storage_env;
 
-pub use clock::{CoreClock, core_clock_coarse_ns_asm, core_clock_rdtscp_asm};
+pub use clock::CoreClock;
+pub use direct_io::{
+    fdatasync_fd, file_len_fd, fsync_dir, open_and_prealloc_fd, pread_all_fd, pwrite_all_fd,
+};
 pub use lanes::{
     CoreTopologyPlan, DEFAULT_LOGISTICS_RING_CAP, FrontlineLaneHandle, LaneBinding,
     LogisticsLaneInbox, LogisticsTask, build_core_topology, build_lane_bindings,
