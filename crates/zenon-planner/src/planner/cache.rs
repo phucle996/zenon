@@ -415,6 +415,7 @@ pub fn plan_sql_cached_arc<C: CatalogProvider>(
     let plan = plan_statement_with_micro_cache(catalog, &stmt, &mut cache.micro_cache)?;
     let output_cols = plan.output_cols().to_vec();
     let batch_pipeline = compile_batch_pipeline(&plan);
+    let jit_filter = crate::jit::compile_plan_filter_jit(&plan);
     let mut referenced_tables = Vec::new();
     collect_referenced_tables(&plan, &mut referenced_tables);
     let stats_epoch = compute_tables_stats_epoch(catalog, &referenced_tables);
@@ -423,6 +424,7 @@ pub fn plan_sql_cached_arc<C: CatalogProvider>(
         plan,
         output_cols,
         batch_pipeline,
+        jit_filter,
     });
     if !matches!(
         compiled.plan,

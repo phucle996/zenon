@@ -103,6 +103,7 @@ pub struct CompiledProgram {
     pub tx_kind: TxPlanKind,
     pub plan: PhysicalPlan,
     pub batch_pipeline: Option<BatchPipelinePlan>,
+    pub jit_filter: Option<std::sync::Arc<crate::jit::CompiledFilterJit>>,
     pub ops: Vec<OpCode>,
     pub output_cols: Vec<(String, ColType)>,
     pub is_read_only: bool,
@@ -135,6 +136,7 @@ pub fn compile_plan(
     let mut ops = Vec::with_capacity(8);
     emit_plan_ops(&plan, &tx_kind, &mut ops);
     let batch_pipeline = compile_batch_pipeline(&plan);
+    let jit_filter = crate::jit::compile_plan_filter_jit(&plan);
 
     CompiledProgram {
         fingerprint,
@@ -142,6 +144,7 @@ pub fn compile_plan(
         tx_kind,
         plan,
         batch_pipeline,
+        jit_filter,
         ops,
         output_cols,
         is_read_only,

@@ -750,6 +750,7 @@ pub struct CompiledPlan {
     pub plan: PhysicalPlan,
     pub output_cols: Vec<OutputCol>,
     pub batch_pipeline: Option<crate::pipeline::BatchPipelinePlan>,
+    pub jit_filter: Option<std::sync::Arc<crate::jit::CompiledFilterJit>>,
 }
 
 pub use crate::planner::PlanCache;
