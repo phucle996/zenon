@@ -1,6 +1,6 @@
 # Zenon — System Architecture Blueprint
 
-Architectural blueprint for **Zenon** (`zenond`), a standalone Linux-kernel-native **OLTP & heavy-query relational database** written from scratch in Rust (Edition 2024 / Rust 1.98). Zenon communicates exclusively over **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`) backed by a standalone polyglot SDK (`sdk/` `v0.3.0`, 8 languages), organized across **16 engine crates** plus the independent `/sdk` workspace.
+Architectural blueprint for **Zenon** (`zenond`), a standalone Linux-kernel-native **Transactional Data River** (OLTP & analytical relational database + transactional outbox/inbox & locking + native CDC streaming) written from scratch in Rust (Edition 2024 / Rust 1.98). Zenon communicates exclusively over **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`) backed by a standalone polyglot SDK (`sdk/` `v0.3.0`, 8 languages), organized across **20 engine crates** plus the independent `/sdk` workspace.
 
 > [!IMPORTANT]
 > **Ecosystem Boundaries & Hardware-Probed Kernel-Native Philosophy:**
@@ -83,7 +83,7 @@ flowchart TD
 
 | Subsystem | Design Decision | Rationale & Invariants |
 | :--- | :--- | :--- |
-| **Crate Boundaries** | 16 bounded engine crates in root `Cargo.toml` + independent `/sdk` workspace (`v0.3.0`) | Keeps `zenon-core` pure (`libc` + `serde`), isolates I/O engines in owning crates, and keeps `/sdk` free of `velda` dependencies. |
+| **Crate Boundaries** | 20 bounded engine crates in root `Cargo.toml` + independent `/sdk` workspace (`v0.3.0`) | Keeps `zenon-core` pure (`libc` + `serde`), isolates I/O engines in owning crates, and keeps `/sdk` free of `velda` dependencies. |
 | **Hardware Probe & Kernel I/O** | One-shot `bootstrap_probe()` SOT (`zenon-core/src/sys/probe/`) selecting `SelectedBlockIoPath` + `SelectedSockIoPath` and auto-probing 100% online CPUs (no manual `cores` knob) | Enables `io_uring` (`SINGLE_ISSUER \| DEFER_TASKRUN \| COOP_TASKRUN`, `O_DIRECT`, fixed files/buffers, `RWF_DSYNC`, `SEND_ZC`) where supported, while cleanly downgrading to `LinuxPosixEnv` on older kernels without hot-path branches. |
 | **Wire Protocol & SDK** | Exclusive **Zenon Native Binary Wire v1 (`ZNW1`)** (`ALPN = "zenon-native/1"`, 32B header, 64-stream mux, Row Binary + `FLAG_COLUMNAR`) + `/sdk` `v0.3.0` (`libzenon.so`, 29 C-ABI symbols, 8 languages) | Eliminates PGv3 parsing/framing overhead. Commands and typed binary parameters never share a string buffer, making SQL injection structurally impossible. |
 | **Storage Engine** | Disk-backed Hot-Row B-Tree + 64-bit Undo MVCC + Cold-Sealed-PAX (`ZPX1`, `Fixed16` for 16B IDs) + `PaxDiskStore` dual-buffer atomic `manifest_a/b.bin` (`ZMN1`) | In-place OLTP updates with zero `VACUUM` or 32-bit XID wraparound; immutable Cold-PAX unlocks O(1) `PreAggregates`, `ZoneMap`, `BloomFilter64`, instant `65 ms` KVM boot, and hardlink CoW snapshots. |
@@ -116,7 +116,7 @@ flowchart TD
 
 ---
 
-## 4. Crate Ownership Map (16 Engine Crates + Standalone `/sdk`)
+## 4. Crate Ownership Map (20 Engine Crates + Standalone `/sdk`)
 
 | Layer | Crate | Core Ownership |
 | :--- | :--- | :--- |
@@ -130,12 +130,15 @@ flowchart TD
 | **Transport & Pool** | `zenon-transport` | `native/` (`ZNW1` 32B wire, `FLAG_COLUMNAR`), `sock/` (`SO_REUSEPORT` + `SockZcEngine` `SEND_ZC`), `rdma/`, `xdp/`, `uds/` (`0600` + `SO_PEERCRED` + `ZCTL`). |
 | | [`zenon-pool`](../crates/zenon-pool/README.md) | 2-tier connection pool (`cluster/` & `ingress/`, zero `PoolMode`/`SessionLease`): 24B `ZenonPoolKey`, L1d `ConnBitmask` (bit 0 reserved for cluster), `CoreLoadBalancer`, `PageAlignedSlab`, `MuxBitmap`, 15s zombie idle timeout. |
 | **Storage & WAL** | `zenon-wal` | `LinuxIoUringEnv` & `LinuxPosixEnv`, Zero-Unlink Ring WAL (`ring/`), `PartitionedWalCluster`, `CoreWal` (`wal/`), batch/record codecs (`format/`). |
-| | `zenon-storage` | Buffer Pool, Hot-Row B-Tree, 64-bit Undo MVCC, Tablet split/coalesce/repack, Cold-PAX (`Fixed16`), `PaxDiskStore` (`ZPX1`/`ZMN1`), `NamespaceRegistry` (`ZNS1`), local CoW snapshots. |
+| | [`zenon-storage`](../crates/zenon-storage/README.md) | Buffer Pool, `HugeSlab`, Hot-Row B-Tree, 64-bit Undo MVCC, Tablet split/coalesce/repack, Cold-PAX (`Fixed16`, `ZoneMap`, `PreAggregates`, `BloomFilter64`), `PaxDiskStore` (`ZPX1`/`ZMN1`), `NamespaceRegistry` (`ZNS1`), local CoW snapshots. |
 | | [`zenon-backup`](../crates/zenon-backup/README.md) | Streaming Folder-of-Chunks (`chunk_XXXXXX.zbc` + atomic `manifest.zbm`, O(workers × chunk) RAM) driven by `BackupPlanner` + `FuelScheduler`, independent `OnceLock` S3 TLS + SigV4, `ZBP1` v2 `cron_schedule` + Shadow Cron, in-RAM PITR. |
+| | [`zenon-box`](../crates/zenon-box/README.md) | Zero-`HashMap` WAL-first Transactional Outbox/Inbox engine: mandatory `RETENTION` with balanced 2–32 time-window SSD segments, bounded per-NS/box RAM with zero-loss flush-and-evict, 64 KiB dual-bitmap `tzcnt` slabs, 16B flat dedup + resident 64-bit Bloom, SoA `ClaimTable`, 2-level hex fanout batch `unlink` + `fsync_dir`. |
+| **Streaming / CDC** | `zenon-stream` | Native WAL-tapped CDC (`CommitTap`), `WATCH` & `LISTEN/NOTIFY` push engines, and one-way outbound sinks (Kafka Produce v3 / RecordBatch v2, NATS PUB, HTTP Webhook). |
 | **Replication** | `zenon-topology` | `Standalone`/`Quorum`/`LocalAsync`, pure `MultiRaftCore`, Pre-Vote, Hot-Standby, Quiescent Raft, Coalesced Heartbeats, Leader Lease Reads, Meta-Raft Tablet `0`, `PlacementDriver`, `PeerIoRing` mTLS mesh. |
 | **Execution** | [`zenon-planner`](../crates/zenon-planner/README.md) | 3-stage compiler (`sql/` → `plan/` → `jit/`): 119-keyword LUT lexer/parser, unified `CompiledPlan` + `BackupPlan` (zero `scatter`/`program`/`zenon-topology`), `BatchPipelinePlan`, `PlanCache`, `WriteCtePipeline`, ISA-gated W^X native Micro-JIT (`x86_64` + `aarch64`). |
 | | [`zenon-worker`](../crates/zenon-worker/README.md) | Per-core cooperative `FuelScheduler` (64B struct + 64B `FuelTaskSlot`, 1-bit priority + anti-starve, local `prefetcht0` L1d / `prefetcht2` L3), JIT-accelerated vectorized scan & partitioned fuel execution, `WorkerPool` (`WorkerTask`), `IsolatedWorkerArena`, 64-bit HLC/MVCC/2PC, AVX2 SIMD. |
-| **Server & Sim** | `zenon-server` | `zenond` composition root (`engine/`, `ingress/native.rs`, `sql/`, `control/`, `logistics.rs`). |
+| | `zenon-engine` | Unified transactional engine core wiring `TableStore`/`PaxDiskStore`, CoW B+Tree ordered & partial indexes, `BoxStore`, `LockManager`, `TxManager`, `IdempotencyCache`, `ReadSnapshot`, and Raft replication state machine. |
+| **Server & Sim** | `zenon-server` | `zenond` composition root (`runtime/`, `ingress/native.rs`, `cluster/`, `control/`, `logistics.rs`). |
 | | `zenon-sim` | Test-only `SimulatedEnv`, `SimulatedCluster`, 14 domain DST & fuzz suites, differential oracle, `zenon_bench`, `wal_poc_bench`. |
 | **Client SDK** | `sdk/` (`v0.3.0`) | Independent workspace (zero `velda` deps): `sdk/rust` (`zenon-client`), `sdk/ffi` (`libzenon.so`, 29 C-ABI symbols + `zenon.h`), and bindings for C11, C++20, Go 1.27, Python 3.14, Node.js 24/TS, Java 21 LTS, Zig 0.17.1. |
 
