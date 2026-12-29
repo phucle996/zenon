@@ -8,9 +8,10 @@ use arc_swap::ArcSwap;
 use hashbrown::HashSet;
 use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
 use zenon_core::{
-    CoreClock, CoreId, FrontlineLaneHandle, LogisticsTask, Lsn, Result, SelectedBlockIoPath,
-    SpscRing, StorageEnv, TableId, ZenonError, bootstrap_probe, pin_thread_to_core,
+    CoreClock, CoreId, Lsn, Result, SelectedBlockIoPath, SpscRing, StorageEnv, TableId, ZenonError,
+    bootstrap_probe, pin_thread_to_core,
 };
+use crate::runtime::lanes::{FrontlineLaneHandle, LogisticsTask};
 use zenon_identity::IdentityEngine;
 use zenon_pool::ZenonPoolManager;
 use zenon_topology::{TopologyMode, TopologyWatch};

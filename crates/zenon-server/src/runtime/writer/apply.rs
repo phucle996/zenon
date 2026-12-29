@@ -3,9 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use hashbrown::HashSet;
-use zenon_core::{
-    CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError, wyhash_bytes,
-};
+use zenon_core::{CoreClock, Lsn, NamespaceId, StorageEnv, TableId, ZenonError, wyhash_bytes};
+use crate::runtime::lanes::LogisticsTask;
 use zenon_engine::{
     DeferredExecOutcome, PendingRowChange, ReplicatedEntry, ZenonEngine, decode_replicated_entry,
 };

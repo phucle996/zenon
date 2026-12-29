@@ -586,7 +586,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
 #[cfg(test)]
 mod tests {
-    use zenon_core::BoxOpKind;
+    use zenon_box::BoxOpKind;
 
     use super::*;
 

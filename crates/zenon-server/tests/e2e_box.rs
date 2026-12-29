@@ -55,10 +55,12 @@ fn box_rules_cte() {
     c.query("CREATE TABLE audit (id BIGINT PRIMARY KEY, body BYTES)")
         .unwrap();
 
-    c.query("CREATE BOX events_box MODE QUEUE DEDUP").unwrap();
-    c.query("CREATE BOX inbox_box MODE QUEUE TTL '1h' DEDUP")
+    assert!(c.query("CREATE BOX bad_box").is_err());
+    c.query("CREATE BOX events_box RETENTION '24h' DEDUP")
         .unwrap();
-    c.query("CREATE BOX cte_box MODE QUEUE").unwrap();
+    c.query("CREATE BOX inbox_box RETENTION '1h' DEDUP")
+        .unwrap();
+    c.query("CREATE BOX cte_box RETENTION '24h'").unwrap();
 
     c.query(
         "CREATE BOX RULE r_orders WHEN TABLE orders ON INSERT, UPDATE PUSH INTO events_box KEY id",
@@ -192,7 +194,9 @@ fn box_watch_redelivery() {
     let (server, addr) = start_box_server(dir.clone());
 
     let mut producer = connect_sdk(addr, "", "producer-0");
-    producer.query("CREATE BOX jobs_box MODE QUEUE").unwrap();
+    producer
+        .query("CREATE BOX jobs_box RETENTION '1h'")
+        .unwrap();
 
     let mut w1 = connect_sdk(addr, "", "worker-1");
     let mut w2 = connect_sdk(addr, "", "worker-2");
@@ -274,8 +278,9 @@ fn box_wal_durability() {
 
         let mut ca = connect_sdk(addr, "ns_a", "prod-a");
         let mut cb = connect_sdk(addr, "ns_b", "prod-b");
-        ca.query("CREATE BOX durable_box MODE QUEUE DEDUP").unwrap();
-        cb.query("CREATE BOX durable_box MODE QUEUE").unwrap();
+        ca.query("CREATE BOX durable_box RETENTION '3d' DEDUP")
+            .unwrap();
+        cb.query("CREATE BOX durable_box RETENTION '3d'").unwrap();
 
         let s1 = ca.box_push("durable_box", b"k1", b"\x01\x02").unwrap();
         let s2 = ca.box_push("durable_box", b"k2", b"\x03\x04").unwrap();

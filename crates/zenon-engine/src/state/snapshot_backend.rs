@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use zenon_core::{
-    BucketId, ColType, NamespaceId, PreAggregates, Result, TableId, TableSchema, VECTOR_BATCH_SIZE,
-    Value, ZenonError, decode_split_key_cols_into, encode_row_cols_key_into, fast_range_u16,
+    BucketId, ColType, NamespaceId, Result, TableId, TableSchema, VECTOR_BATCH_SIZE, Value,
+    ZenonError, decode_split_key_cols_into, encode_row_cols_key_into, fast_range_u16,
     hash_partition_bucket, wyhash_bytes,
 };
 use zenon_planner::{CatalogProvider, DdlPlan, TxControlPlan};
-use zenon_storage::PAX_PAGE_ROWS;
+use zenon_storage::{PAX_PAGE_ROWS, PreAggregates};
 use zenon_worker::{
     EvaluatedZonePred, IndexRangeScanReq, InsertOutcome, QueryBackend, TxExecResult, VectorBatch,
 };

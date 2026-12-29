@@ -9,6 +9,19 @@ use zenon_wal::WalChangeRecord;
 const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
 pub const KAFKA_RECORD_BATCH_MAGIC_V2: u8 = 2;
 
+#[inline(always)]
+fn prefetch_cdc_l1(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint on x86_64.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ptr;
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CdcRecordMeta<'a> {
     pub namespace: &'a str,
@@ -266,9 +279,9 @@ pub fn encode_record_batch_v2(
     for (idx, &(ev, meta)) in items.iter().enumerate() {
         if let Some(&(next_ev, _)) = items.get(idx + 2) {
             let ptr = (next_ev as *const WalChangeRecord).cast::<u8>();
-            zenon_core::prefetch_read_l1(ptr);
+            prefetch_cdc_l1(ptr);
             // SAFETY: `size_of::<WalChangeRecord>() >= 128`, so offset 64 is in-bounds of `next_ev`.
-            zenon_core::prefetch_read_l1(unsafe { ptr.add(64) });
+            prefetch_cdc_l1(unsafe { ptr.add(64) });
         }
         encode_wal_change_json_into(ev, meta, body_scratch);
         let ts_delta = ((ev.hlc_ts / 1_000_000) as i64).saturating_sub(first_ts_ms);

@@ -1,6 +1,6 @@
-use zenon_core::{
-    AutoIdKind, BoxMode, ColType, DEFAULT_BOX_LEASE_MS, DEFAULT_BOX_MAX_BYTES, Result, ZenonError,
-};
+use zenon_core::{AutoIdKind, ColType, Result, ZenonError};
+
+const DEFAULT_SQL_BOX_LEASE_MS: u64 = 30_000;
 
 use super::ast::*;
 use super::{Keyword, Parser, TokenKind, parse_agg_func};
@@ -870,40 +870,37 @@ impl Parser {
             false
         };
         let name = self.expect_ident()?;
-        let mut mode = BoxMode::Queue;
-        let mut ttl_ms = 0u64;
-        let mut max_bytes = DEFAULT_BOX_MAX_BYTES;
+        let mut retention_ms = 0u64;
+        let mut max_ram_bytes: Option<u64> = None;
         let mut dedup = false;
 
         loop {
-            if self.consume_ident_ci("mode") {
-                if self.consume_ident_ci("queue") {
-                    mode = BoxMode::Queue;
-                } else if self.consume_ident_ci("ring") {
-                    mode = BoxMode::Ring;
-                } else if self.consume_ident_ci("ttl") {
-                    mode = BoxMode::Ttl;
-                } else {
+            if self.consume_ident_ci("retention") {
+                retention_ms = self.parse_duration_ms()?;
+            } else if self.consume_ident_ci("max_ram_bytes") {
+                let bytes = self.expect_u64()?;
+                if bytes == 0 {
                     return Err(ZenonError::InvalidSql(
-                        "CREATE BOX MODE requires QUEUE, RING, or TTL".into(),
+                        "CREATE BOX MAX_RAM_BYTES must be > 0".into(),
                     ));
                 }
-            } else if self.consume_ident_ci("ttl") {
-                ttl_ms = self.parse_duration_ms()?;
-            } else if self.consume_ident_ci("max_bytes") {
-                max_bytes = self.expect_u64()?;
+                max_ram_bytes = Some(bytes);
             } else if self.consume_ident_ci("dedup") {
                 dedup = true;
             } else {
                 break;
             }
         }
+        if retention_ms == 0 {
+            return Err(ZenonError::InvalidSql(
+                "CREATE BOX requires mandatory RETENTION > 0".into(),
+            ));
+        }
         Ok(Statement::CreateBox(CreateBoxStmt {
             name,
             if_not_exists,
-            mode,
-            ttl_ms,
-            max_bytes,
+            retention_ms,
+            max_ram_bytes,
             dedup,
         }))
     }
@@ -1051,7 +1048,7 @@ impl Parser {
         if self.consume_ident_ci("claim") {
             let box_name = self.expect_ident()?;
             let mut limit = 1usize;
-            let mut lease_ms = DEFAULT_BOX_LEASE_MS;
+            let mut lease_ms = DEFAULT_SQL_BOX_LEASE_MS;
             loop {
                 if self.consume_kw(Keyword::Limit) {
                     limit = self.expect_usize()?;
@@ -1131,7 +1128,7 @@ impl Parser {
         if self.consume_ident_ci("claim") {
             let box_name = self.expect_ident()?;
             let mut limit = 1usize;
-            let mut lease_ms = DEFAULT_BOX_LEASE_MS;
+            let mut lease_ms = DEFAULT_SQL_BOX_LEASE_MS;
             loop {
                 if self.consume_kw(Keyword::Limit) {
                     limit = self.expect_usize()?;

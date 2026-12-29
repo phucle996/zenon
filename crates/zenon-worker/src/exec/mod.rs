@@ -9,14 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 
 use zenon_core::{
-    BucketId, CoreClock, IndexId, PreAggregates, Result, RowLockMode, RowLockPolicy, TableId,
-    TableSchema, Value, ZenonError, encode_key_into,
+    BucketId, CoreClock, IndexId, Result, RowLockMode, RowLockPolicy, TableId, TableSchema, Value,
+    ZenonError, encode_key_into,
 };
 use zenon_observability::{AnalyzeMode, PmuSession};
 use zenon_planner::{
     CatalogProvider, CompiledFilterJit, CompiledPlan, DdlPlan, OutputCol, PhysicalPlan,
     TxControlPlan, compile_batch_pipeline, format_explain,
 };
+use zenon_storage::PreAggregates;
 
 pub use eval::{coerce_value, eval_expr};
 pub use scan::{BatchCursor, EvaluatedZonePred};

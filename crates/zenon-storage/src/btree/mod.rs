@@ -1,11 +1,12 @@
 mod arena;
 mod node;
 mod simd;
+mod undo;
 
 use zenon_core::{Result, RowMetaFlags, TX_ID_NONE, TxId, ZenonError};
 
-use crate::page::PAGE_PAYLOAD_MAX;
-use crate::undo::{RowVersionMeta, Snapshot, UNDO_PTR_NONE, UndoLog};
+use crate::buffer::PAGE_PAYLOAD_MAX;
+pub use undo::{RowVersionMeta, Snapshot, UNDO_PTR_NONE, UndoLog, UndoRecord};
 
 use arena::{ByteArena, ByteSpan};
 use node::{InternalNode, LeafNode, NODE_CAP, NODE_NONE, NodeIdx};
@@ -13,6 +14,19 @@ use node::{InternalNode, LeafNode, NODE_CAP, NODE_NONE, NodeIdx};
 const ENTRY_OVERHEAD_BYTES: usize = 48;
 const MAX_TREE_HEIGHT: usize = 24;
 const LEAF_GROW_THRESHOLD: usize = 256;
+
+#[inline(always)]
+fn prefetch_btree_l1<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint on x86_64.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ptr;
+    }
+}
 const TREE_COMPACT_MIN_LEAVES: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,9 +813,9 @@ impl HotBTree {
             let child_pos = internal.route_child(&self.arena, key);
             cur = internal.children[child_pos];
             if depth + 1 < height {
-                zenon_core::prefetch_read_l1(self.internals.as_ptr().wrapping_add(cur as usize));
+                prefetch_btree_l1(self.internals.as_ptr().wrapping_add(cur as usize));
             } else {
-                zenon_core::prefetch_read_l1(self.leaves.as_ptr().wrapping_add(cur as usize));
+                prefetch_btree_l1(self.leaves.as_ptr().wrapping_add(cur as usize));
             }
         }
         cur
@@ -1194,9 +1208,7 @@ impl<'a> Iterator for HotBTreeScanIter<'a, '_> {
             if self.slot < len {
                 let s = self.slot;
                 if s == 0 && leaf.next != NODE_NONE {
-                    zenon_core::prefetch_read_l1(
-                        self.tree.leaves.as_ptr().wrapping_add(leaf.next as usize),
-                    );
+                    prefetch_btree_l1(self.tree.leaves.as_ptr().wrapping_add(leaf.next as usize));
                 }
                 let key = self.tree.arena.get(leaf.keys[s]);
                 if let Some(end) = self.end_key

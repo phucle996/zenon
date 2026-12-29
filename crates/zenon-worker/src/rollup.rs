@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
-use zenon_core::{PreAggregates, TableId, Value, encode_key_into};
+use zenon_core::{TableId, Value, encode_key_into};
+use zenon_storage::PreAggregates;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollupDef {

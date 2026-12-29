@@ -18,12 +18,14 @@ use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use zenon_box::BoxStore;
 use zenon_core::{
-    BoxId, BucketId, ColType, Lsn, NamespaceId, PreAggregates, ProducerId, Result, StorageEnv,
-    TableId, TxId, Value, ZenonError,
+    BoxId, BucketId, ColType, Lsn, NamespaceId, ProducerId, Result, StorageEnv, TableId, TxId,
+    Value, ZenonError,
 };
 use zenon_lock::{LockManager, LockReleaseReport, LockWakeup, WaiterId};
 use zenon_planner::{CatalogProvider, OutputCol, PlanCache};
-use zenon_storage::{NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, TableStore};
+use zenon_storage::{
+    NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, PreAggregates, TableStore,
+};
 use zenon_wal::{PartitionedWalCluster, WalChangeOp, WalRingBroker};
 use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 

@@ -85,7 +85,8 @@ fn multiraft_sharding_failover() {
 
     pool.query("CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, amount INT)")
         .unwrap();
-    pool.query("CREATE BOX order_events MODE QUEUE").unwrap();
+    pool.query("CREATE BOX order_events RETENTION '3d'")
+        .unwrap();
     assert!(wait_until(Duration::from_secs(3), || {
         pool.fetch_metadata().is_ok_and(|meta2| {
             meta2

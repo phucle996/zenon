@@ -8,11 +8,12 @@ use std::path::PathBuf;
 
 use hashbrown::{HashMap, HashSet};
 use zenon_core::{
-    BucketId, IndexDef, IndexId, IndexKind, Lsn, PreAggregates, RaftTerm, Result, StorageEnv,
-    TableId, TableSchema, TabletId, TxId, Value, ZenonError,
+    BucketId, IndexDef, IndexId, IndexKind, Lsn, RaftTerm, Result, StorageEnv, TableId,
+    TableSchema, TabletId, TxId, Value, ZenonError,
 };
 use zenon_storage::{
-    CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES, HotBTree, Snapshot, TableStore, UndoLog,
+    CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES, HotBTree, PreAggregates, Snapshot, TableStore,
+    UndoLog,
 };
 use zenon_wal::{CoreWal, WalConfig, WalRecord};
 

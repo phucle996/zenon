@@ -1097,7 +1097,7 @@ fn parse_auto_ids() {
 
 #[test]
 fn vocab_lut_lexer() {
-    use zenon_core::vocab::KeywordId;
+    use crate::sql::vocab::KeywordId;
 
     assert_eq!(lookup_keyword("select"), Some(KeywordId::Select));
     assert_eq!(lookup_keyword("RETURNING"), Some(KeywordId::Returning));

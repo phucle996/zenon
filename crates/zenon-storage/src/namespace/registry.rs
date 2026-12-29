@@ -8,7 +8,7 @@ use zenon_core::{Result, ZenonError, crc32c};
 
 use super::{REGISTRY_DIR_NAME, namespace_dir};
 use zenon_core::wyhash_bytes as hash_bytes_u64;
-use crate::pax_store::fsync_dir;
+use zenon_core::fsync_dir;
 
 pub const SYSTEM_NS_ID: u32 = 0;
 pub const DEFAULT_NS_ID: u32 = 1;

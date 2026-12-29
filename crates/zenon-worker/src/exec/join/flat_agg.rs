@@ -1,4 +1,4 @@
-use zenon_core::{ColType, Result, Value, vocab::fast_hash_u64};
+use zenon_core::{ColType, Result, Value, fast_hash_u64};
 use zenon_planner::{BoundExpr, FlatAggOp, FlatGroupAggSpec};
 
 use super::flat_table::{FlatCol, FlatTableBuffer};

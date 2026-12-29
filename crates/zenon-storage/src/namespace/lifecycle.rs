@@ -6,8 +6,7 @@ use zenon_core::{Lsn, Result, TableId, ZenonError};
 
 use super::namespace_dir;
 use super::registry::{NamespaceRegistry, NamespaceState, SYSTEM_NS_ID, check_quota_ram_asm};
-use crate::pax::ColdPaxTablet;
-use crate::pax_store::PaxDiskStore;
+use crate::pax::{ColdPaxTablet, PaxDiskStore};
 
 pub struct ActiveNamespaceSlot {
     pub ns_id: u32,

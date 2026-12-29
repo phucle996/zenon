@@ -2,9 +2,8 @@ use std::fs;
 
 use hashbrown::HashMap;
 
-use zenon_core::{
-    Lsn, NamespaceId, Result, StorageEnv, TableId, TabletId, ZenonError, crc32c, wal_box_tablet_id,
-};
+use zenon_box::wal_box_tablet_id;
+use zenon_core::{Lsn, NamespaceId, Result, StorageEnv, TableId, TabletId, ZenonError, crc32c};
 use zenon_storage::{ColdPaxTablet, CowSnapshotManifest, SYSTEM_NS_ID, Tablet};
 use zenon_worker::MaintenanceReport;
 

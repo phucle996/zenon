@@ -314,7 +314,7 @@ fn box_savepoint_fence() {
     let mut c1 = sdk_conn(addr, "ns_one", "zenon", "", "p-one");
     c1.query("CREATE TABLE orders (id BIGINT PRIMARY KEY, amt BIGINT)")
         .unwrap();
-    c1.query("CREATE BOX ev_box MODE QUEUE DEDUP").unwrap();
+    c1.query("CREATE BOX ev_box RETENTION '24h' DEDUP").unwrap();
     c1.query("CREATE BOX RULE r_ord WHEN TABLE orders ON INSERT PUSH INTO ev_box KEY id")
         .unwrap();
 
@@ -423,7 +423,7 @@ fn raft_failover_sync() {
         .unwrap();
     pool.query("CREATE INDEX idx_active ON ledger (acct, amt) WHERE st > 0")
         .unwrap();
-    pool.query("CREATE BOX ledger_box MODE QUEUE DEDUP")
+    pool.query("CREATE BOX ledger_box RETENTION '24h' DEDUP")
         .unwrap();
     pool.query("CREATE BOX RULE r_led WHEN TABLE ledger ON INSERT PUSH INTO ledger_box KEY id")
         .unwrap();

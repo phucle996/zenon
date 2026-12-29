@@ -1,7 +1,7 @@
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
-use crate::{Result, SECTOR_SIZE, ZenonError, align_up};
+use zenon_core::{Result, SECTOR_SIZE, ZenonError, align_up};
 
 const HUGE_PAGE_2M: usize = 2 * 1024 * 1024;
 
@@ -128,6 +128,7 @@ impl Drop for HugeSlab {
 mod tests {
     use super::*;
 
+    /// Proves HugeSlab allocates at least requested bytes with readable/writable 2MB-backed memory.
     #[test]
     fn huge_slab_alloc() {
         let mut slab = HugeSlab::allocate(64 * 1024).unwrap();

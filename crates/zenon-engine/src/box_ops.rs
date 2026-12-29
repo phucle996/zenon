@@ -1,12 +1,12 @@
 use zenon_box::{
-    BoxPushInput, BoxRecordOwned, BoxWalPush, decode_wal_box_ack, decode_wal_box_push,
-    encode_wal_box_ack, encode_wal_box_push, validate_rule_no_cycle,
+    BoxClaimReq, BoxOpKind, BoxPushInput, BoxRecordOwned, BoxRuleAction, BoxRuleDef,
+    BoxRuleTrigger, BoxSchema, BoxWalPush, DEFAULT_BOX_LEASE_MS, DEFAULT_BOX_MAX_RAM_BYTES,
+    decode_wal_box_ack, decode_wal_box_push, encode_wal_box_ack, encode_wal_box_push,
+    validate_rule_no_cycle, wal_box_tablet_id,
 };
 use zenon_core::{
-    BoxId, BoxOpKind, BoxRuleAction, BoxRuleDef, BoxRuleId, BoxRuleTrigger, BoxSchema, ColType,
-    CoreClock, DEFAULT_BOX_LEASE_MS, Lsn, NamespaceId, ProducerId, RaftTerm, Result, StorageEnv,
-    TableId, TableSchema, TxId, Value, ZenonError, decode_tuple, encode_tuple_into,
-    wal_box_tablet_id,
+    BoxId, BoxRuleId, ColType, CoreClock, Lsn, NamespaceId, ProducerId, RaftTerm, Result,
+    StorageEnv, TableId, TableSchema, TxId, Value, ZenonError, decode_tuple, encode_tuple_into,
 };
 use zenon_planner::{
     BoxOpPlan, BoxRuleActionAst, BoxRuleTriggerAst, CreateBoxRuleStmt, CreateBoxStmt, OutputCol,
@@ -88,12 +88,15 @@ impl<E: StorageEnv> ZenonEngine<E> {
             ));
         }
         self.box_store.claim(
-            box_id,
-            producer,
-            limit,
-            lease_ms,
-            CoreClock::coarse_ns(),
-            CoreClock::wall_ms(),
+            BoxClaimReq {
+                box_id,
+                owner: producer,
+                limit,
+                lease_ms,
+                now_ns: CoreClock::coarse_ns(),
+                now_ms: CoreClock::wall_ms(),
+            },
+            Some(&self.data_dir),
         )
     }
 
@@ -430,7 +433,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .ok_or_else(|| ZenonError::NotFound(format!("box {} not found", box_id.0)))?
             .dedup;
         if dedup && !key.is_empty() {
-            if self.box_store.check_dedup(box_id, key, now_ms)? {
+            if self
+                .box_store
+                .check_dedup(box_id, key, now_ms, Some(&self.data_dir))?
+            {
                 return Ok(None);
             }
             if let Some(staged) = self.tx_box_ops.get(&tx_id)
@@ -527,12 +533,15 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .ok_or_else(|| ZenonError::NotFound(format!("box '{box_name}' not found")))?;
         let producer = self.effective_producer(ns_id);
         let recs = self.box_store.claim(
-            box_id,
-            producer,
-            limit,
-            DEFAULT_BOX_LEASE_MS,
-            CoreClock::coarse_ns(),
-            CoreClock::wall_ms(),
+            BoxClaimReq {
+                box_id,
+                owner: producer,
+                limit,
+                lease_ms: DEFAULT_BOX_LEASE_MS,
+                now_ns: CoreClock::coarse_ns(),
+                now_ms: CoreClock::wall_ms(),
+            },
+            Some(&self.data_dir),
         )?;
         let staged = self.tx_box_ops.entry(tx_id).or_default();
         for r in &recs {
@@ -553,12 +562,15 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .ok_or_else(|| ZenonError::NotFound(format!("box '{box_name}' not found")))?;
         let producer = self.effective_producer(ns_id);
         self.box_store.claim(
-            box_id,
-            producer,
-            limit,
-            lease_ms,
-            CoreClock::coarse_ns(),
-            CoreClock::wall_ms(),
+            BoxClaimReq {
+                box_id,
+                owner: producer,
+                limit,
+                lease_ms,
+                now_ns: CoreClock::coarse_ns(),
+                now_ms: CoreClock::wall_ms(),
+            },
+            Some(&self.data_dir),
         )
     }
 
@@ -634,12 +646,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
             id: box_id,
             ns_id,
             name: stmt.name.clone(),
-            mode: stmt.mode,
-            ttl_ms: stmt.ttl_ms,
-            max_bytes: stmt.max_bytes,
+            retention_ms: stmt.retention_ms,
+            max_ram_bytes: stmt.max_ram_bytes.unwrap_or(DEFAULT_BOX_MAX_RAM_BYTES),
             dedup: stmt.dedup,
         };
-        self.box_store.create_box(schema.clone());
+        self.box_store.create_box(schema.clone())?;
         self.catalog.insert_box(schema);
         self.catalog.epoch = self.catalog.epoch.saturating_add(1);
         self.persist_catalog()?;
@@ -689,12 +700,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 vec![
                     Value::Int64(i64::from(b.id.0)),
                     Value::Text(b.name.clone()),
-                    Value::Text(b.mode.as_str().into()),
                     Value::Bool(b.dedup),
-                    Value::Int64(b.ttl_ms as i64),
+                    Value::Int64(b.retention_ms as i64),
                     Value::Int64(st.live_records as i64),
                     Value::Int64(st.claimed_records as i64),
                     Value::Int64(st.slab_count as i64),
+                    Value::Int64(st.resident_bytes as i64),
                     Value::Int64(st.total_bytes as i64),
                 ]
             })
@@ -711,15 +722,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     col_type: ColType::Text,
                 },
                 OutputCol {
-                    name: "mode".into(),
-                    col_type: ColType::Text,
-                },
-                OutputCol {
                     name: "dedup".into(),
                     col_type: ColType::Bool,
                 },
                 OutputCol {
-                    name: "ttl_ms".into(),
+                    name: "retention_ms".into(),
                     col_type: ColType::Int64,
                 },
                 OutputCol {
@@ -735,7 +742,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     col_type: ColType::Int64,
                 },
                 OutputCol {
-                    name: "bytes".into(),
+                    name: "ram_bytes".into(),
+                    col_type: ColType::Int64,
+                },
+                OutputCol {
+                    name: "total_bytes".into(),
                     col_type: ColType::Int64,
                 },
             ],
@@ -1014,7 +1025,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 let box_id = self
                     .box_id_by_name(ns_id, box_name)
                     .ok_or_else(|| ZenonError::NotFound(format!("box '{box_name}' not found")))?;
-                let recs = self.box_store.peek(box_id, *limit, CoreClock::wall_ms())?;
+                let recs = self.box_store.peek(
+                    box_id,
+                    *limit,
+                    CoreClock::wall_ms(),
+                    Some(&self.data_dir),
+                )?;
                 if *as_json {
                     return Ok(DeferredExecOutcome::clean(
                         self.format_box_records_json(&recs),

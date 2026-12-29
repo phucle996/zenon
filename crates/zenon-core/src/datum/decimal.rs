@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use super::error::{Result, ZenonError};
+use crate::error::{Result, ZenonError};
 
 pub const MAX_DEC64_SCALE: u8 = 18;
 pub const MAX_DEC128_SCALE: u8 = 38;

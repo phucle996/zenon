@@ -10,9 +10,10 @@ use std::thread;
 use arc_swap::ArcSwap;
 use zenon_backup::RedactedBackupProfile;
 use zenon_core::{
-    BootstrapHardwareProfile, CoreClock, CoreId, FrontlineLaneHandle, LogisticsTask, Result,
-    SpscRing, Value, ZenonError, configure_frontline_thread,
+    BootstrapHardwareProfile, CoreClock, CoreId, Result, SpscRing, Value, ZenonError,
+    configure_frontline_thread,
 };
+use crate::runtime::lanes::{FrontlineLaneHandle, LogisticsTask};
 use zenon_engine::{ReadGate, ReadSnapshot, WorkerReadMetrics};
 use zenon_identity::{AuthRateLimiter, IdentityEngine};
 use zenon_observability::{LogProducer, ObservabilityRuntime};

@@ -1,34 +1,14 @@
 use serde::{Deserialize, Serialize};
+use zenon_core::{BoxId, BoxRuleId, NamespaceId, TableId, TabletId, shard_for_u64};
 
-use super::ids::{BoxId, BoxRuleId, NamespaceId, TableId};
-
-pub const DEFAULT_BOX_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_BOX_MAX_RAM_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_NS_BOX_RAM_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_BOX_LEASE_MS: u64 = 30_000;
 pub const BOX_WAL_TABLET_TAG: u64 = 0x4000_0000_0000_0000;
 
 #[inline(always)]
-pub const fn wal_box_tablet_id(box_id: BoxId) -> super::ids::TabletId {
-    super::ids::TabletId(BOX_WAL_TABLET_TAG | (box_id.0 as u64))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum BoxMode {
-    #[default]
-    Queue = 0,
-    Ring = 1,
-    Ttl = 2,
-}
-
-impl BoxMode {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queue => "QUEUE",
-            Self::Ring => "RING",
-            Self::Ttl => "TTL",
-        }
-    }
+pub const fn wal_box_tablet_id(box_id: BoxId) -> TabletId {
+    TabletId(BOX_WAL_TABLET_TAG | (box_id.0 as u64))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -69,16 +49,15 @@ pub struct BoxSchema {
     pub id: BoxId,
     pub ns_id: NamespaceId,
     pub name: String,
-    pub mode: BoxMode,
-    pub ttl_ms: u64,
-    pub max_bytes: u64,
+    pub retention_ms: u64,
+    pub max_ram_bytes: u64,
     pub dedup: bool,
 }
 
 impl BoxSchema {
     #[inline(always)]
     pub const fn home_shard(&self, ns_shards: u16) -> u16 {
-        crate::shard_for_u64(((self.ns_id.0 as u64) << 32) | (self.id.0 as u64), ns_shards)
+        shard_for_u64(((self.ns_id.0 as u64) << 32) | (self.id.0 as u64), ns_shards)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zenon_core::{Result, ZenonError, fast_hash_bytes_asm, vocab::fast_hash_u64};
+use zenon_core::{Result, ZenonError, fast_hash_bytes_asm, fast_hash_u64};
 
 use super::flat_table::{EMPTY_ROW_IDX, FlatTableBuffer};
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use zenon_core::{BucketId, Lsn, Result, TX_ID_NONE, TabletId, TxId, ZenonError, encode_key_into};
 
 use crate::pax::{ColdDeltaOverlay, ColdPaxTablet, HotSealRow, PAX_PAGE_ROWS};
-use crate::undo::RowVersionMeta;
+use crate::btree::RowVersionMeta;
 
 use super::{COALESCE_FILL_THRESHOLD, RangeEntry, TableStore, Tablet};
 
@@ -223,7 +223,7 @@ impl TableStore {
         }
 
         let bucket_count = self.buckets.len().max(1);
-        let mut by_bucket: Vec<Vec<ColdPaxTablet>> = vec![Vec::new(); bucket_count];
+        let mut tagged: Vec<(usize, ColdPaxTablet)> = Vec::with_capacity(cold_tablets.len());
         let mut part_buf = Vec::with_capacity(32);
         let mut part_vals = Vec::with_capacity(self.schema.layout.partition_cols.len());
 
@@ -254,20 +254,19 @@ impl TableStore {
             } else {
                 0usize
             };
-            by_bucket[b_idx.min(bucket_count - 1)].push(cold);
+            tagged.push((b_idx.min(bucket_count - 1), cold));
         }
 
-        let mut installed = Vec::new();
-        for (b_idx, mut bucket_tablets) in by_bucket.into_iter().enumerate() {
-            if bucket_tablets.is_empty() {
-                continue;
-            }
-            bucket_tablets.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        tagged.sort_by(|(ba, a), (bb, b)| ba.cmp(bb).then_with(|| a.min_key.cmp(&b.min_key)));
+
+        let mut installed = Vec::with_capacity(tagged.len());
+        let mut iter = tagged.into_iter().peekable();
+        while let Some(&(b_idx, _)) = iter.peek() {
             for old_range in &self.buckets[b_idx].ranges {
                 self.tablets.remove(&old_range.tablet_id);
             }
-            let mut new_ranges = Vec::with_capacity(bucket_tablets.len());
-            for cold in bucket_tablets {
+            let mut new_ranges = Vec::new();
+            while let Some((cur_b, cold)) = iter.next_if(|(b, _)| *b == b_idx) {
                 let tid = cold.tablet_id;
                 let min_key = cold.min_key.clone();
                 let max_key = cold.max_key.clone();
@@ -275,7 +274,7 @@ impl TableStore {
                 let mut tablet = Tablet::new(
                     tid,
                     self.schema.id,
-                    BucketId(b_idx as u16),
+                    BucketId(cur_b as u16),
                     min_key.clone(),
                     max_key.clone(),
                     self.default_max_pages,

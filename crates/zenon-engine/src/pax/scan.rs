@@ -1,8 +1,6 @@
-use zenon_core::{
-    ColType, NamespaceId, PreAggregates, Result, TableSchema, TabletId, Value, encode_key_into,
-};
+use zenon_core::{ColType, NamespaceId, Result, TableSchema, TabletId, Value, encode_key_into};
 use zenon_planner::{CatalogProvider, OutputCol, ZoneOp};
-use zenon_storage::{ColdPaxPage, PaxColumn, TableStore};
+use zenon_storage::{ColdPaxPage, PaxColumn, PreAggregates, TableStore};
 use zenon_worker::{
     ColumnVector, EvaluatedZonePred, ExecResult, NullMask, RollupDef, VectorBatch,
     simd_filter_between_i64, simd_filter_eq_i64, simd_filter_ge_i64, simd_filter_gt_i64,

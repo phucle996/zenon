@@ -281,6 +281,7 @@ const fn splitmix64(mut x: u64) -> u64 {
 mod tests {
     use super::*;
 
+    /// Proves Cold-PAX ZoneMap pruning bounds and 64-byte BloomFilter64 zero-false-negative contract.
     #[test]
     fn stats_and_bloom() {
         let mut zm = ZoneMap::default();

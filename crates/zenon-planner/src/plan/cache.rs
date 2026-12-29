@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use ahash::RandomState;
 use hashbrown::HashMap;
-use zenon_core::vocab::{fast_hash_bytes, keyword_str};
-use zenon_core::{Result, TableId, wyhash_bytes};
+use zenon_core::{Result, TableId, fast_hash_bytes, wyhash_bytes};
+
+use crate::sql::vocab::keyword_str;
 
 use crate::sql::{Token, TokenKind, parse_tokens, tokenize};
 use super::CatalogProvider;

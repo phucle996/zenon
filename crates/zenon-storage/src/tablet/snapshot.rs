@@ -3,11 +3,10 @@ use std::sync::Arc;
 use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    BucketId, Lsn, PreAggregates, RaftTerm, Result, TableId, TableSchema, TabletId, TxId,
-    ZenonError,
+    BucketId, Lsn, RaftTerm, Result, TableId, TableSchema, TabletId, TxId, ZenonError,
 };
 
-use crate::pax::{ColdDeltaOverlay, ColdPaxTablet};
+use crate::pax::{ColdDeltaOverlay, ColdPaxTablet, PreAggregates};
 use crate::tablet::{BucketRangeTable, RangeEntry, TableStore, Tablet};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,7 +165,7 @@ impl CowSnapshotManifest {
 
 mod serde_pre_agg_vec {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use zenon_core::PreAggregates;
+    use crate::pax::PreAggregates;
 
     #[derive(Serialize, Deserialize)]
     struct JsonPreAgg {

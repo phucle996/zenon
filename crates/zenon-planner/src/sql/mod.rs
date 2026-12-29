@@ -1,16 +1,16 @@
 pub mod ast;
 mod ddl;
 mod query;
+pub mod vocab;
 
 use ast::*;
-use zenon_core::vocab::keyword_str;
-
-use zenon_core::vocab::{
-    KW_CLASS_AGG, KW_CLASS_AUTO_ID, KW_CLASS_TYPE, KeywordId, keyword_class, lookup_keyword_lut_asm,
+use vocab::{
+    KW_CLASS_AGG, KW_CLASS_AUTO_ID, KW_CLASS_TYPE, KeywordId, keyword_class, keyword_str,
+    lookup_keyword_lut_asm,
 };
 use zenon_core::{Result, ZenonError};
 
-pub use zenon_core::vocab::KeywordId as Keyword;
+pub use vocab::KeywordId as Keyword;
 
 const CONTEXTUAL_KEYWORD_MASK: u8 = KW_CLASS_TYPE | KW_CLASS_AUTO_ID | KW_CLASS_AGG;
 

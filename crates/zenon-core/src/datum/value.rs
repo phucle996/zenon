@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::auto_id::{encode_ulid_26_asm, format_ulid_string, format_uuid_36, format_uuid_string};
 use super::decimal::{dec_cmp, dec128_to_i128, format_decimal64, format_decimal128, i128_to_dec128};
-use super::schema::ColType;
+use crate::record::schema::ColType;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Value {

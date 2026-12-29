@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use zenon_core::{RowMetaFlags, TX_ID_NONE, TxId};
 
-use crate::undo::RowVersionMeta;
+use super::undo::RowVersionMeta;
 
 use super::arena::{ByteArena, ByteSpan};
 use zenon_core::pack_be_u64_prefix;

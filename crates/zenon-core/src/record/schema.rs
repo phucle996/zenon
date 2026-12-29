@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use super::auto_id::AutoIdKind;
-use super::error::{Result, ZenonError};
-use super::ids::{DbId, IndexId, TableId, TenantId};
-use super::value::Value;
+use crate::datum::auto_id::AutoIdKind;
+use crate::datum::value::Value;
+use crate::error::{Result, ZenonError};
+use crate::ids::{DbId, IndexId, TableId, TenantId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColType {

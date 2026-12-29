@@ -3,18 +3,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zenon_core::vocab::{
-    KEYWORD_BUCKET_LUT, KEYWORD_CLASS_LUT, KEYWORD_COUNT, KEYWORD_ENTRIES, KEYWORD_STR_LUT,
-    KW_CLASS_ADMIN, KW_CLASS_AGG, KW_CLASS_AUTO_ID, KW_CLASS_CLAUSE, KW_CLASS_DDL, KW_CLASS_DML,
-    KW_CLASS_TX, KW_CLASS_TYPE, KeywordId, VOCAB_LUT_LEN, fast_hash_bytes_asm, fast_hash_u64_asm,
-    fast_range_asm, keyword_class, keyword_str, lookup_keyword_lut_asm,
-};
 use zenon_core::{
     AutoIdKind, ColDef, ColType, DbId, NamespaceId, SECTOR_SIZE, TableId, TableSchema, Value,
-    ZenonError,
+    ZenonError, fast_hash_bytes_asm, fast_hash_u64_asm, fast_range_asm,
 };
 use zenon_engine::ZenonEngine;
 use zenon_identity::{ActorContext, IdentityEngine, PermMask, check_perm_fast};
+use zenon_planner::vocab::{
+    KEYWORD_BUCKET_LUT, KEYWORD_CLASS_LUT, KEYWORD_COUNT, KEYWORD_ENTRIES, KEYWORD_STR_LUT,
+    KW_CLASS_ADMIN, KW_CLASS_AGG, KW_CLASS_AUTO_ID, KW_CLASS_CLAUSE, KW_CLASS_DDL, KW_CLASS_DML,
+    KW_CLASS_TX, KW_CLASS_TYPE, KeywordId, VOCAB_LUT_LEN, keyword_class, keyword_str,
+    lookup_keyword_lut_asm,
+};
 use zenon_planner::{
     BoundExpr, CatalogProvider, MicroPlanCache, PhysicalPlan, Statement, WriteCteStepKind,
     compute_micro_query_hash, parse_sql, plan_statement_with_micro_cache, required_permissions,

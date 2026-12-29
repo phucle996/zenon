@@ -12,7 +12,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use hashbrown::HashMap;
-use zenon_core::{ColType, CoreClock, NamespaceId, Result, TxId, ZenonError, prefetch_read_l1};
+use zenon_core::{ColType, CoreClock, NamespaceId, Result, TxId, ZenonError};
+
+#[inline(always)]
+fn prefetch_read_l1<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint on x86_64.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr.cast::<i8>());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ptr;
+    }
+}
 use zenon_identity::{ScramServer, SessionIdentityCache, UserId};
 use zenon_planner::Statement;
 use zenon_pool::{ConnBitmask, HARD_MAX_CONNS_PER_CORE};

@@ -9,7 +9,7 @@ use zenon_core::{Result, ZenonError};
 use super::lifecycle::{ActiveNamespaceSlot, NamespaceLifecycleManager};
 use super::namespace_dir;
 use super::registry::NamespaceState;
-use crate::pax_store::{
+use crate::pax::disk_store::{
     PaxDiskStore, decode_manifest, encode_manifest, fsync_dir, manifest_slot_path,
     parse_pax_file_id, pax_file_path,
 };

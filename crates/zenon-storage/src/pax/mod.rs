@@ -1,14 +1,21 @@
 mod codec;
+pub(crate) mod disk_store;
 mod seal;
+mod stats;
 
 use serde::{Deserialize, Serialize};
 use zenon_core::{
-    BloomFilter64, ColType, PageId, PreAggregates, Result, TX_ID_NONE, TableSchema, TabletId, TxId,
-    VECTOR_BATCH_SIZE, Value, ZenonError, ZoneMap, encode_tuple_into,
+    ColType, PageId, Result, TX_ID_NONE, TableSchema, TabletId, TxId, VECTOR_BATCH_SIZE, Value,
+    ZenonError, encode_tuple_into,
 };
 
-use crate::btree::HotBTree;
-use crate::undo::RowVersionMeta;
+use crate::btree::{HotBTree, RowVersionMeta};
+pub use disk_store::{
+    MANIFEST_MAGIC, MANIFEST_VERSION, PAX_FILE_MAGIC, PAX_FILE_VERSION, PaxDiskStore, PaxManifest,
+    PaxManifestEntry, decode_cold_pax_tablet, decode_manifest, encode_cold_pax_tablet,
+    encode_manifest,
+};
+pub use stats::{BloomFilter64, PreAggregates, ZoneMap};
 
 pub(crate) use codec::{
     read_bloom, read_pre_agg, read_zone_map, write_bloom, write_pre_agg, write_zone_map,
@@ -116,7 +123,9 @@ impl PaxColumn {
             | Self::Fixed16 { nulls, .. }
             | Self::Bytes { nulls, .. } => nulls,
         };
-        (nulls[row_idx >> 6] & (1u64 << (row_idx & 63))) != 0
+        nulls
+            .get(row_idx >> 6)
+            .is_some_and(|&w| (w & (1u64 << (row_idx & 63))) != 0)
     }
 
     pub fn push_value(&mut self, row_idx: usize, val: &Value) -> Result<()> {

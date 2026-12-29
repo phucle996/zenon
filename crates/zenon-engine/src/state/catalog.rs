@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
+use zenon_box::{BoxRuleAction, BoxRuleDef, BoxRuleTrigger, BoxSchema};
 use zenon_core::{
-    BoxId, BoxRuleDef, BoxRuleTrigger, BoxSchema, ColDef, DbId, IndexDef, IndexId, IndexKind,
-    NamespaceId, Result, StorageEnv, TableId, TableSchema, ZenonError,
+    BoxId, ColDef, DbId, IndexDef, IndexId, IndexKind, NamespaceId, Result, StorageEnv, TableId,
+    TableSchema, ZenonError,
 };
 use zenon_planner::{CatalogProvider, DdlPlan, PartitionSpec};
 use zenon_worker::RollupDef;
@@ -96,7 +97,7 @@ impl Catalog {
             .remove(&(removed.ns_id, removed.name.to_ascii_lowercase()));
         self.box_rules.retain(|r| {
             !matches!(r.trigger, BoxRuleTrigger::BoxPush { box_id: b } if b == box_id)
-                && !matches!(r.action, zenon_core::BoxRuleAction::PushIntoBox { box_id: b, .. } if b == box_id)
+                && !matches!(r.action, BoxRuleAction::PushIntoBox { box_id: b, .. } if b == box_id)
         });
         self.epoch += 1;
         Some(removed)
@@ -105,7 +106,7 @@ impl Catalog {
     pub(crate) fn remove_rules_for_table(&mut self, table_id: TableId) {
         self.box_rules.retain(|r| {
             !matches!(r.trigger, BoxRuleTrigger::TableWrite { table_id: t, .. } if t == table_id)
-                && !matches!(r.action, zenon_core::BoxRuleAction::ApplyIntoTable { table_id: t, .. } if t == table_id)
+                && !matches!(r.action, BoxRuleAction::ApplyIntoTable { table_id: t, .. } if t == table_id)
         });
     }
 

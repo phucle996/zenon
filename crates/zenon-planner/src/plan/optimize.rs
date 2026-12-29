@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use zenon_core::{
     ColType, IndexDef, IndexKind, IndexPredAtom, IndexPredOp, TableId, TableSchema, Value,
-    vocab::fast_hash_u64,
+    fast_hash_u64,
 };
 
 use crate::sql::ast::{BinOpAst, JoinType, UnaryOpAst};

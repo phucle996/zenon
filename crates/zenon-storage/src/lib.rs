@@ -1,42 +1,33 @@
 mod btree;
-mod buffer_pool;
+mod buffer;
 mod namespace;
-mod page;
 mod pax;
-mod pax_store;
-mod snapshot;
 mod tablet;
-mod undo;
 
-pub use btree::HotBTree;
-pub use buffer_pool::{BufferPool, FrameMeta};
+pub use btree::{HotBTree, RowVersionMeta, Snapshot, UNDO_PTR_NONE, UndoLog, UndoRecord};
+pub use buffer::{
+    BufferPool, FrameMeta, HugeSlab, PAGE_FLAG_ALL_VISIBLE, PAGE_HEADER_SIZE, PAGE_MAGIC,
+    PAGE_PAYLOAD_MAX, PAGE_VERSION, PageHeader, PageKind, seal_checksum, verify_checksum,
+};
 pub use namespace::{
     ActiveNamespaceSlot, DEFAULT_NS_ID, LocalSnapshotInfo, NS_REGISTRY_MAGIC, NS_REGISTRY_VERSION,
     NamespaceLifecycleManager, NamespaceMeta, NamespaceQuota, NamespaceRegistry, NamespaceState,
     SYSTEM_NS_ID, check_quota_ram_asm, decode_registry_bin, encode_registry_bin, namespace_dir,
     namespace_fanout_bucket_asm,
 };
-pub use page::{
-    PAGE_FLAG_ALL_VISIBLE, PAGE_HEADER_SIZE, PAGE_MAGIC, PAGE_PAYLOAD_MAX, PAGE_VERSION,
-    PageHeader, PageKind, seal_checksum, verify_checksum,
-};
 pub use pax::{
-    ColdDeltaOverlay, ColdPaxPage, ColdPaxTablet, HotSealRow, LOCAL_REPACK_DEAD_THRESHOLD,
-    PAX_PAGE_ROWS, PaxColumn,
-};
-pub use pax_store::{
-    MANIFEST_MAGIC, MANIFEST_VERSION, PAX_FILE_MAGIC, PAX_FILE_VERSION, PaxDiskStore, PaxManifest,
-    PaxManifestEntry, decode_cold_pax_tablet, decode_manifest, encode_cold_pax_tablet,
+    BloomFilter64, ColdDeltaOverlay, ColdPaxPage, ColdPaxTablet, HotSealRow,
+    LOCAL_REPACK_DEAD_THRESHOLD, MANIFEST_MAGIC, MANIFEST_VERSION, PAX_FILE_MAGIC,
+    PAX_FILE_VERSION, PAX_PAGE_ROWS, PaxColumn, PaxDiskStore, PaxManifest, PaxManifestEntry,
+    PreAggregates, ZoneMap, decode_cold_pax_tablet, decode_manifest, encode_cold_pax_tablet,
     encode_manifest,
 };
-pub use snapshot::{CowSnapshotManifest, TableSnapshotEntry, TabletSnapshotEntry};
 pub use tablet::{
-    BucketRangeTable, COALESCE_FILL_THRESHOLD, DEFAULT_MAX_TABLET_PAGES, DecodedWalDelete,
-    DecodedWalPut, PRE_SPLIT_FILL_THRESHOLD, RangeEntry, TableStore, Tablet,
-    decode_wal_delete_payload, decode_wal_put_payload, encode_wal_delete_payload,
-    encode_wal_put_payload,
+    BucketRangeTable, COALESCE_FILL_THRESHOLD, CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES,
+    DecodedWalDelete, DecodedWalPut, PRE_SPLIT_FILL_THRESHOLD, RangeEntry, TableSnapshotEntry,
+    TableStore, Tablet, TabletSnapshotEntry, decode_wal_delete_payload, decode_wal_put_payload,
+    encode_wal_delete_payload, encode_wal_put_payload,
 };
-pub use undo::{RowVersionMeta, Snapshot, UNDO_PTR_NONE, UndoLog, UndoRecord};
 
 #[cfg(test)]
 mod tests;

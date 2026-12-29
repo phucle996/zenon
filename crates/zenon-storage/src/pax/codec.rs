@@ -1,9 +1,7 @@
-use zenon_core::{
-    BloomFilter64, Lsn, PAGE_SIZE, PageId, PreAggregates, Result, TabletId, TxId, ZenonError,
-    ZoneMap,
-};
+use zenon_core::{Lsn, PAGE_SIZE, PageId, Result, TabletId, TxId, ZenonError};
 
-use crate::page::{
+use super::stats::{BloomFilter64, PreAggregates, ZoneMap};
+use crate::buffer::{
     PAGE_FLAG_ALL_VISIBLE, PAGE_HEADER_SIZE, PAGE_PAYLOAD_MAX, PageHeader, PageKind, seal_checksum,
     verify_checksum,
 };

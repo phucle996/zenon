@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use super::hash::fnv1a_64;
-use super::{NamespaceId, Result, TxId, ZenonError};
+use crate::algo::hash::fnv1a_64;
+use crate::{NamespaceId, Result, TxId, ZenonError};
 
 pub const MAX_PRODUCER_ID_LEN: usize = 32;
 

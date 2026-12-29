@@ -10,9 +10,11 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use zenon_backup::BackupProfileRegistry;
 use zenon_core::{
-    BootstrapHardwareProfile, CoreClock, DEFAULT_LOGISTICS_RING_CAP, KernelCapabilities, Lsn,
-    NamespaceId, Result, ShardLaneLut, SpscRing, TabletId, ZenonError, build_core_topology,
-    create_lane_pair, probe::bootstrap_probe,
+    BootstrapHardwareProfile, CoreClock, KernelCapabilities, Lsn, NamespaceId, Result,
+    ShardLaneLut, SpscRing, TabletId, ZenonError, probe::bootstrap_probe,
+};
+use crate::runtime::lanes::{
+    DEFAULT_LOGISTICS_RING_CAP, build_core_topology, create_lane_pair,
 };
 use zenon_identity::IdentityEngine;
 use zenon_observability::{

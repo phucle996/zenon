@@ -1,4 +1,4 @@
-use zenon_core::{AutoIdKind, BoxMode, ColType, RowLockClause};
+use zenon_core::{AutoIdKind, ColType, RowLockClause};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -119,9 +119,8 @@ pub enum Statement {
 pub struct CreateBoxStmt {
     pub name: String,
     pub if_not_exists: bool,
-    pub mode: BoxMode,
-    pub ttl_ms: u64,
-    pub max_bytes: u64,
+    pub retention_ms: u64,
+    pub max_ram_bytes: Option<u64>,
     pub dedup: bool,
 }
 

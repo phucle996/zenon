@@ -1,10 +1,13 @@
-use hashbrown::HashMap;
-use zenon_core::{BoxOpKind, TableId, fast_hash_bytes_asm};
+use zenon_core::{TableId, fast_hash_bytes_asm};
+
+use crate::dedup::SlabDedupTable;
+use crate::schema::BoxOpKind;
 
 pub const BOX_SLAB_TARGET_BYTES: usize = 64 * 1024;
 pub const BOX_RECORD_HEADER_SIZE: usize = 32;
 
 const _: () = assert!(std::mem::size_of::<BoxRecordHeader>() == BOX_RECORD_HEADER_SIZE);
+const _: () = assert!(std::mem::align_of::<BoxRecordHeader>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,51 +31,164 @@ pub struct BoxRecordOwned {
     pub payload: Vec<u8>,
 }
 
+#[inline(always)]
+pub const fn retention_window_ms(retention_ms: u64) -> u64 {
+    if retention_ms < 60_000 {
+        let w = retention_ms >> 1;
+        if w == 0 { 1 } else { w }
+    } else if retention_ms < 3_600_000 {
+        retention_ms >> 2
+    } else if retention_ms < 86_400_000 {
+        retention_ms >> 3
+    } else if retention_ms < 604_800_000 {
+        retention_ms >> 4
+    } else {
+        retention_ms >> 5
+    }
+}
+
 pub(crate) struct BoxSlab {
     pub(crate) data: Vec<u8>,
     pub(crate) offsets: Vec<u32>,
     pub(crate) acked_bits: Vec<u64>,
-    pub(crate) live_count: u32,
+    pub(crate) claimed_bits: Vec<u64>,
+    pub(crate) dedup: Option<SlabDedupTable>,
     pub(crate) first_seq: u64,
     pub(crate) last_seq: u64,
-    pub(crate) max_created_ms: u64,
-    pub(crate) dedup: Option<HashMap<u64, Vec<u32>>>,
-    pub(crate) disk_seg_seq: Option<u64>,
+    pub(crate) time_bucket: u64,
+    pub(crate) window_end_ms: u64,
+    pub(crate) expires_ms: u64,
+    pub(crate) disk_seg: Option<(u64, u64)>,
+    pub(crate) record_count: u32,
+    pub(crate) data_bytes: u32,
+    pub(crate) live_count: u32,
+    pub(crate) unclaimed_live: u32,
     pub(crate) dirty: bool,
+    pub(crate) evicted: bool,
 }
 
 impl BoxSlab {
-    pub(crate) fn new(dedup_enabled: bool, capacity: usize) -> Self {
+    pub(crate) fn new(
+        dedup_enabled: bool,
+        capacity: usize,
+        time_bucket: u64,
+        window_end_ms: u64,
+        retention_ms: u64,
+    ) -> Self {
         Self {
             data: Vec::with_capacity(capacity.max(BOX_SLAB_TARGET_BYTES)),
             offsets: Vec::with_capacity(256),
             acked_bits: Vec::with_capacity(4),
-            live_count: 0,
-            first_seq: 0,
-            last_seq: 0,
-            max_created_ms: 0,
+            claimed_bits: Vec::with_capacity(4),
             dedup: if dedup_enabled {
-                Some(HashMap::new())
+                Some(SlabDedupTable::new())
             } else {
                 None
             },
-            disk_seg_seq: None,
+            first_seq: 0,
+            last_seq: 0,
+            time_bucket,
+            window_end_ms,
+            expires_ms: window_end_ms.saturating_add(retention_ms),
+            disk_seg: None,
+            record_count: 0,
+            data_bytes: 0,
+            live_count: 0,
+            unclaimed_live: 0,
             dirty: false,
+            evicted: false,
         }
     }
 
-    #[inline]
-    pub(crate) fn can_fit(&self, key_len: usize, payload_len: usize) -> bool {
+    #[inline(always)]
+    pub(crate) fn can_fit(&self, key_len: usize, payload_len: usize, created_ms: u64) -> bool {
+        if self.evicted {
+            return false;
+        }
+        if self.record_count == 0 {
+            return true;
+        }
+        if created_ms >= self.window_end_ms {
+            return false;
+        }
         let rec_len = BOX_RECORD_HEADER_SIZE + key_len + payload_len;
-        self.offsets.is_empty() || self.data.len() + rec_len <= BOX_SLAB_TARGET_BYTES
+        self.data.len() + rec_len <= BOX_SLAB_TARGET_BYTES
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn record_count(&self) -> usize {
-        self.offsets.len()
+        self.record_count as usize
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        if self.evicted {
+            return 0;
+        }
+        let dedup_bytes = self.dedup.as_ref().map_or(0, SlabDedupTable::resident_bytes);
+        (self.data.len() as u64)
+            .saturating_add((self.offsets.len() * std::mem::size_of::<u32>()) as u64)
+            .saturating_add(dedup_bytes)
+    }
+
+    #[inline(always)]
+    pub(crate) fn may_contain_dedup_bloom(&self, hash: u64) -> bool {
+        self.dedup
+            .as_ref()
+            .is_some_and(|d| d.may_contain_bloom(hash))
+    }
+
+    pub(crate) fn evict_body(&mut self) -> u64 {
+        if self.evicted {
+            return 0;
+        }
+        let freed = self.resident_bytes();
+        self.data = Vec::new();
+        self.offsets = Vec::new();
+        if let Some(d) = self.dedup.as_mut() {
+            d.clear_slots_keep_bloom();
+        }
+        self.evicted = true;
+        freed
+    }
+
+    pub(crate) fn reload_body(&mut self, data: Vec<u8>, dedup_enabled: bool) -> u64 {
+        self.data = data;
+        self.offsets.clear();
+        let mut dedup = if dedup_enabled {
+            Some(SlabDedupTable::new())
+        } else {
+            None
+        };
+        let mut cursor = 0usize;
+        while cursor + BOX_RECORD_HEADER_SIZE <= self.data.len() {
+            let Some(hdr) = read_hdr_le(&self.data[cursor..cursor + BOX_RECORD_HEADER_SIZE]) else {
+                break;
+            };
+            let key_start = cursor + BOX_RECORD_HEADER_SIZE;
+            let key_end = key_start + hdr.key_len as usize;
+            let end = key_end + hdr.payload_len as usize;
+            if end > self.data.len() {
+                break;
+            }
+            let slot = self.offsets.len();
+            self.offsets.push(cursor as u32);
+            if let Some(d) = dedup.as_mut()
+                && hdr.key_len > 0
+            {
+                let h = fast_hash_bytes_asm(&self.data[key_start..key_end]);
+                d.insert(h, slot as u32);
+            }
+            cursor = end;
+        }
+        self.record_count = self.offsets.len() as u32;
+        self.data_bytes = self.data.len() as u32;
+        self.dedup = dedup;
+        self.evicted = false;
+        self.resident_bytes()
+    }
+
+    #[inline(always)]
     pub(crate) fn is_acked(&self, slot: usize) -> bool {
         let word = slot >> 6;
         let bit = slot & 63;
@@ -81,19 +197,59 @@ impl BoxSlab {
             .is_some_and(|&w| (w & (1u64 << bit)) != 0)
     }
 
+    #[inline(always)]
+    pub(crate) fn mark_claimed_word(&mut self, word: usize, bit: usize) {
+        let mask = 1u64 << bit;
+        if let Some(c) = self.claimed_bits.get_mut(word)
+            && (*c & mask) == 0
+        {
+            *c |= mask;
+            self.unclaimed_live = self.unclaimed_live.saturating_sub(1);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_claimed(&mut self, slot: usize) -> bool {
+        let word = slot >> 6;
+        let bit = slot & 63;
+        let mask = 1u64 << bit;
+        let Some(c) = self.claimed_bits.get_mut(word) else {
+            return false;
+        };
+        if (*c & mask) == 0 {
+            return false;
+        }
+        *c &= !mask;
+        let acked = self.acked_bits.get(word).is_some_and(|&a| (a & mask) != 0);
+        if !acked {
+            self.unclaimed_live += 1;
+        }
+        true
+    }
+
     #[inline]
     pub(crate) fn mark_acked(&mut self, slot: usize) -> bool {
         let word = slot >> 6;
         let bit = slot & 63;
-        if word >= self.acked_bits.len() {
-            return false;
-        }
         let mask = 1u64 << bit;
-        if (self.acked_bits[word] & mask) != 0 {
+        let Some(a) = self.acked_bits.get_mut(word) else {
+            return false;
+        };
+        if (*a & mask) != 0 {
             return false;
         }
-        self.acked_bits[word] |= mask;
+        *a |= mask;
         self.live_count = self.live_count.saturating_sub(1);
+        let was_claimed = if let Some(c) = self.claimed_bits.get_mut(word) {
+            let had = (*c & mask) != 0;
+            *c &= !mask;
+            had
+        } else {
+            false
+        };
+        if !was_claimed {
+            self.unclaimed_live = self.unclaimed_live.saturating_sub(1);
+        }
         self.dirty = true;
         true
     }
@@ -125,13 +281,16 @@ impl BoxSlab {
         let word = slot >> 6;
         if word >= self.acked_bits.len() {
             self.acked_bits.push(0);
+            self.claimed_bits.push(0);
         }
         if self.first_seq == 0 {
             self.first_seq = seq;
         }
         self.last_seq = seq;
-        self.max_created_ms = self.max_created_ms.max(created_ms);
+        self.record_count = self.offsets.len() as u32;
+        self.data_bytes = self.data.len() as u32;
         self.live_count += 1;
+        self.unclaimed_live += 1;
         self.dirty = true;
 
         if self.dedup.is_some() && !key.is_empty() {
@@ -143,7 +302,7 @@ impl BoxSlab {
     fn insert_dedup(&mut self, key: &[u8], slot: u32) {
         if let Some(dedup) = self.dedup.as_mut() {
             let h = fast_hash_bytes_asm(key);
-            dedup.entry(h).or_default().push(slot);
+            dedup.insert(h, slot);
         }
     }
 
@@ -184,6 +343,12 @@ impl BoxSlab {
         if self.offsets.is_empty() || seq < self.first_seq || seq > self.last_seq {
             return None;
         }
+        let guess = (seq - self.first_seq) as usize;
+        if let Some(s) = self.read_seq(guess)
+            && s == seq
+        {
+            return Some(guess);
+        }
         self.offsets
             .binary_search_by_key(&seq, |&off| {
                 let o = off as usize;
@@ -199,39 +364,32 @@ impl BoxSlab {
         let Some(dedup) = self.dedup.as_ref() else {
             return false;
         };
-        let Some(slots) = dedup.get(&key_hash) else {
-            return false;
-        };
-        for &slot in slots {
+        dedup.probe_matches(key_hash, |slot| {
             let Some(&off) = self.offsets.get(slot as usize) else {
-                continue;
+                return false;
             };
             let o = off as usize;
             let Some(len_bytes) = self.data.get(o + 24..o + 26) else {
-                continue;
+                return false;
             };
             let key_len = u16::from_le_bytes([len_bytes[0], len_bytes[1]]) as usize;
             if key_len != key.len() {
-                continue;
+                return false;
             }
             let key_start = o + BOX_RECORD_HEADER_SIZE;
-            if self.data.get(key_start..key_start + key_len) == Some(key) {
-                return true;
-            }
-        }
-        false
+            self.data.get(key_start..key_start + key_len) == Some(key)
+        })
     }
 
     pub(crate) fn rebuild_indexes(&mut self, dedup_enabled: bool) {
         self.offsets.clear();
-        let mut dedup: Option<HashMap<u64, Vec<u32>>> = if dedup_enabled {
-            Some(HashMap::new())
+        let mut dedup = if dedup_enabled {
+            Some(SlabDedupTable::new())
         } else {
             None
         };
         self.first_seq = 0;
         self.last_seq = 0;
-        self.max_created_ms = 0;
         let mut cursor = 0usize;
         while cursor + BOX_RECORD_HEADER_SIZE <= self.data.len() {
             let Some(hdr) = read_hdr_le(&self.data[cursor..cursor + BOX_RECORD_HEADER_SIZE]) else {
@@ -249,19 +407,23 @@ impl BoxSlab {
                 self.first_seq = hdr.seq;
             }
             self.last_seq = hdr.seq;
-            self.max_created_ms = self.max_created_ms.max(hdr.created_ms);
             if let Some(d) = dedup.as_mut()
                 && hdr.key_len > 0
             {
                 let h = fast_hash_bytes_asm(&self.data[key_start..key_end]);
-                d.entry(h).or_default().push(slot as u32);
+                d.insert(h, slot as u32);
             }
             cursor = end;
         }
+        self.record_count = self.offsets.len() as u32;
+        self.data_bytes = self.data.len() as u32;
         let words_needed = self.offsets.len().div_ceil(64);
         if self.acked_bits.len() < words_needed {
             self.acked_bits.resize(words_needed, 0);
         }
+        self.claimed_bits.clear();
+        self.claimed_bits.resize(self.acked_bits.len(), 0);
+
         let mut live = 0u32;
         for slot in 0..self.offsets.len() {
             if !self.is_acked(slot) {
@@ -269,7 +431,9 @@ impl BoxSlab {
             }
         }
         self.live_count = live;
+        self.unclaimed_live = live;
         self.dedup = dedup;
+        self.evicted = false;
     }
 }
 

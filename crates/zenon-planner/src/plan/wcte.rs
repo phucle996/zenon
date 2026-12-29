@@ -1,6 +1,7 @@
-use zenon_core::vocab::{KeywordId, fast_hash_bytes};
-use zenon_core::{ColType, Result, TableId, Value, ZenonError};
+use zenon_core::{ColType, Result, TableId, Value, ZenonError, fast_hash_bytes};
 use zenon_identity::PermMask;
+
+use crate::sql::vocab::KeywordId;
 
 use crate::sql::ast::{
     BinOpAst, CteBody, CteDef, DeleteStmt, Expr, InsertSource, InsertStmt, LiteralAst,

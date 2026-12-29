@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::os::fd::RawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{AlignedBuf, Result, SECTOR_SIZE, ZenonError};
 
@@ -214,4 +214,19 @@ pub fn fsync_dir(dir: &Path) -> Result<()> {
     // SAFETY: fd was opened above and is uniquely owned here.
     unsafe { libc::close(fd) };
     res
+}
+
+pub const NAMESPACES_DIR_NAME: &str = "namespaces";
+
+#[inline(always)]
+pub const fn namespace_fanout_bucket_asm(ns_id: u32) -> (u8, u8) {
+    (((ns_id >> 8) & 0xff) as u8, (ns_id & 0xff) as u8)
+}
+
+#[inline]
+pub fn namespace_dir(base_dir: &Path, ns_id: u32) -> PathBuf {
+    let (hi, lo) = namespace_fanout_bucket_asm(ns_id);
+    base_dir.join(format!(
+        "{NAMESPACES_DIR_NAME}/{hi:02x}/{lo:02x}/ns_{ns_id:08x}"
+    ))
 }

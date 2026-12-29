@@ -554,7 +554,6 @@ dependencies = [
 name = "zenon-box"
 version = "0.1.0"
 dependencies = [
- "hashbrown",
  "serde",
  "zenon-core",
 ]

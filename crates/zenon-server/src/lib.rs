@@ -6,6 +6,10 @@ pub(crate) mod sql;
 pub mod topology_runtime;
 
 pub use config::{AuthMode, ServerConfig};
+pub use runtime::lanes::{
+    CoreTopologyPlan, DEFAULT_LOGISTICS_RING_CAP, FrontlineLaneHandle, LaneBinding,
+    LogisticsLaneInbox, LogisticsTask, build_core_topology, build_lane_bindings, create_lane_pair,
+};
 pub use runtime::server::{self, AdminStats, PoolStatsSnapshot, ZenonServer};
 pub use topology_runtime::{DATA_TABLET_ID, PeerSpec, parse_peer_specs, parse_topology_mode};
 pub use zenon_engine::{

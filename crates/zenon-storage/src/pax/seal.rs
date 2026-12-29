@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use zenon_core::{
-    BloomFilter64, PageId, PreAggregates, Result, TableSchema, TabletId, TxId, Value, ZenonError,
-    ZoneMap, decode_tuple, wyhash_bytes,
+    PageId, Result, TableSchema, TabletId, TxId, Value, ZenonError, decode_tuple, wyhash_bytes,
 };
 
-use crate::undo::RowVersionMeta;
+use crate::btree::RowVersionMeta;
+use super::stats::{BloomFilter64, PreAggregates, ZoneMap};
 
 use super::{ColdDeltaOverlay, ColdPaxPage, ColdPaxTablet, HotSealRow, PAX_PAGE_ROWS, PaxColumn};
 

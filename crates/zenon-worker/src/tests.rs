@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use hashbrown::HashMap;
 use zenon_core::{
-    BucketId, Clock, ColDef, ColType, CoreId, DbId, IndexDef, IndexId, IndexKind, Lsn,
-    PreAggregates, RaftTerm, Result, Rng, SECTOR_SIZE, TableId, TableSchema, TabletId, TenantId,
-    TxId, VECTOR_BATCH_SIZE, Value, ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
+    BucketId, Clock, ColDef, ColType, CoreId, DbId, IndexDef, IndexId, IndexKind, Lsn, RaftTerm,
+    Result, Rng, SECTOR_SIZE, TableId, TableSchema, TabletId, TenantId, TxId, VECTOR_BATCH_SIZE,
+    Value, ZenonError, encode_key_into, hash_partition_bucket,
 };
 use zenon_planner::{CatalogProvider, DdlPlan, PartitionSpec, TxControlPlan, compile_sql, plan_sql};
 use zenon_sim::SimulatedEnv;
+use zenon_storage::{PreAggregates, ZoneMap};
 use zenon_wal::{WalConfig, WalRecord, WalRecordKind};
 
 use crate::coordinator::encode_wal_intent_payload;

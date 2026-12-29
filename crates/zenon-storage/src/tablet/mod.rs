@@ -1,3 +1,4 @@
+mod snapshot;
 mod split;
 mod wal_ops;
 
@@ -10,9 +11,10 @@ use zenon_core::{
     hash_partition_bucket,
 };
 
-use crate::btree::{HotBTree, VisibleLookup};
+use crate::btree::{HotBTree, RowVersionMeta, Snapshot, UndoLog, VisibleLookup};
 use crate::pax::{ColdDeltaOverlay, ColdPaxTablet, PAX_PAGE_ROWS};
-use crate::undo::{RowVersionMeta, Snapshot, UndoLog};
+
+pub use snapshot::{CowSnapshotManifest, TableSnapshotEntry, TabletSnapshotEntry};
 
 pub use wal_ops::{
     DecodedWalDelete, DecodedWalPut, decode_wal_delete_payload, decode_wal_put_payload,

@@ -1,7 +1,7 @@
 use hashbrown::HashMap;
-use zenon_core::{
-    HugeSlab, LSN_NONE, Lsn, PAGE_ID_NONE, PAGE_SIZE, PageId, Result, TabletId, ZenonError,
-};
+use zenon_core::{LSN_NONE, Lsn, PAGE_ID_NONE, PAGE_SIZE, PageId, Result, TabletId, ZenonError};
+
+use crate::HugeSlab;
 
 const RUNWAY_LOW_WATERMARK: f64 = 0.10;
 

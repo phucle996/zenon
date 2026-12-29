@@ -1,7 +1,7 @@
-use super::decimal::dec128_to_i128;
-use super::error::{Result, ZenonError};
-use super::schema::{ColType, TableSchema};
-use super::value::Value;
+use crate::datum::decimal::{dec128_to_i128, rescale_i64, rescale_i128};
+use crate::datum::value::Value;
+use crate::error::{Result, ZenonError};
+use super::schema::{ColDef, ColType, TableSchema};
 
 #[inline(always)]
 fn read_array<const N: usize>(raw: &[u8], pos: usize) -> Result<[u8; N]> {
@@ -70,15 +70,15 @@ pub fn encode_tuple_into(schema: &TableSchema, row: &[Value], out: &mut Vec<u8>)
                     out[pos..pos + 16].copy_from_slice(u);
                 }
                 (ColType::Decimal64(s), Value::Decimal64 { val, scale }) => {
-                    let v = super::decimal::rescale_i64(*val, *scale, s)?;
+                    let v = rescale_i64(*val, *scale, s)?;
                     out[pos..pos + 8].copy_from_slice(&v.to_le_bytes());
                 }
                 (ColType::Decimal128(s), Value::Decimal128 { raw, scale }) => {
-                    let v = super::decimal::rescale_i128(dec128_to_i128(*raw), *scale, s)?;
+                    let v = rescale_i128(dec128_to_i128(*raw), *scale, s)?;
                     out[pos..pos + 16].copy_from_slice(&v.to_le_bytes());
                 }
                 (ColType::Decimal128(s), Value::Decimal64 { val, scale }) => {
-                    let v = super::decimal::rescale_i128(*val as i128, *scale, s)?;
+                    let v = rescale_i128(*val as i128, *scale, s)?;
                     out[pos..pos + 16].copy_from_slice(&v.to_le_bytes());
                 }
                 _ => {
@@ -115,7 +115,7 @@ pub fn encode_tuple_into(schema: &TableSchema, row: &[Value], out: &mut Vec<u8>)
 fn decode_var_col(
     raw: &[u8],
     fixed_len: usize,
-    col: &super::schema::ColDef,
+    col: &ColDef,
 ) -> Result<Value> {
     let dir_pos = fixed_len + (col.var_slot as usize) * 4;
     let rel_off = u32::from_le_bytes(read_array::<4>(raw, dir_pos)?) as usize;
@@ -148,7 +148,7 @@ fn decode_col_value(
     raw: &[u8],
     fixed_len: usize,
     idx: usize,
-    col: &super::schema::ColDef,
+    col: &ColDef,
 ) -> Result<Value> {
     let null_byte = raw
         .get(idx >> 3)
@@ -270,13 +270,13 @@ pub fn decode_tuple(schema: &TableSchema, raw: &[u8]) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::auto_id::AutoIdKind;
-    use crate::types::ids::{DbId, TableId, TenantId};
-    use crate::types::key_codec::{
+    use crate::datum::auto_id::AutoIdKind;
+    use crate::ids::{DbId, TableId, TenantId};
+    use crate::record::key_codec::{
         IndexRangeBound, encode_index_key_into, encode_index_range_bounds, encode_key_into,
         encode_like_prefix_bounds,
     };
-    use crate::types::schema::{
+    use crate::record::schema::{
         ColDef, IndexPredAtom, IndexPredOp, PartitionSpec, eval_index_predicate,
     };
 

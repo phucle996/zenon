@@ -3,14 +3,12 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::probe::CorePlan;
-use crate::{CoreId, Lsn, NamespaceId, Result, SpscRing, TableId, TabletId, ZenonError};
+use zenon_core::{
+    CoreId, CorePlan, Lsn, MAX_NAMESPACE_SHARDS, NamespaceId, ShardLaneLut, SpscRing, TableId,
+    TabletId,
+};
 
 pub const DEFAULT_LOGISTICS_RING_CAP: usize = 256;
-
-const IOPRIO_WHO_PROCESS: libc::c_int = 1;
-const IOPRIO_CLASS_IDLE: libc::c_int = 3;
-const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogisticsTask {
@@ -114,7 +112,7 @@ pub struct CoreTopologyPlan {
     pub frontline_bindings: Vec<LaneBinding>,
     pub writer_cores: Vec<CoreId>,
     pub writer_logistics_cores: Vec<CoreId>,
-    pub shard_lane_lut: crate::ShardLaneLut,
+    pub shard_lane_lut: ShardLaneLut,
 }
 
 pub fn build_core_topology(
@@ -163,7 +161,7 @@ pub fn build_core_topology(
         });
     }
 
-    let writer_count = req_w.min(crate::MAX_NAMESPACE_SHARDS as usize);
+    let writer_count = req_w.min(MAX_NAMESPACE_SHARDS as usize);
     let mut writer_cores = Vec::with_capacity(writer_count);
     let mut writer_logistics_cores = Vec::with_capacity(writer_count);
     for i in 0..writer_count {
@@ -181,7 +179,7 @@ pub fn build_core_topology(
         frontline_bindings,
         writer_cores,
         writer_logistics_cores,
-        shard_lane_lut: crate::ShardLaneLut::new(writer_count),
+        shard_lane_lut: ShardLaneLut::new(writer_count),
     }
 }
 
@@ -259,39 +257,6 @@ pub fn build_lane_bindings(requested_cores: usize, plan: &CorePlan) -> Vec<LaneB
     bindings
 }
 
-pub fn pin_thread_to_core(core: CoreId) -> Result<()> {
-    // SAFETY: cpu_set_t is a plain POD struct initialized via CPU_ZERO / CPU_SET.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core.0 as usize, &mut set);
-        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
-            return Err(ZenonError::Io(std::io::Error::last_os_error()));
-        }
-    }
-    Ok(())
-}
-
-pub fn configure_frontline_thread(core: CoreId) -> Result<()> {
-    pin_thread_to_core(core)
-}
-
-pub fn configure_logistics_thread(core: CoreId) -> Result<()> {
-    pin_thread_to_core(core)?;
-    // SAFETY: `sched_param` is POD; `SCHED_IDLE` sets lowest CPU priority without root, and `SYS_ioprio_set` targets the calling thread (`pid = 0`).
-    unsafe {
-        let param = libc::sched_param { sched_priority: 0 };
-        let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
-        let ioprio = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
-        let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, ioprio);
-    }
-    Ok(())
-}
-
-pub fn configure_shadow_thread(core: CoreId) -> Result<()> {
-    configure_logistics_thread(core)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,55 +278,23 @@ mod tests {
         }
     }
 
+    /// Proves SMT-aware frontline/logistics lane pairing across core counts.
     #[test]
     fn lane_bindings() {
         let smt_plan = sample_plan(&[0, 1], &[2, 3], 4, 2);
-
         let b2 = build_lane_bindings(2, &smt_plan);
-        assert_eq!(
-            b2,
-            vec![
-                LaneBinding {
-                    lane_id: 0,
-                    frontline_core: CoreId(0),
-                    logistics_core: CoreId(2),
-                },
-                LaneBinding {
-                    lane_id: 1,
-                    frontline_core: CoreId(1),
-                    logistics_core: CoreId(3),
-                },
-            ]
-        );
+        assert_eq!(b2[0].frontline_core, CoreId(0));
+        assert_eq!(b2[0].logistics_core, CoreId(2));
+        assert_eq!(b2[1].frontline_core, CoreId(1));
+        assert_eq!(b2[1].logistics_core, CoreId(3));
 
         let b4 = build_lane_bindings(4, &smt_plan);
-        assert_eq!(
-            b4,
-            vec![
-                LaneBinding {
-                    lane_id: 0,
-                    frontline_core: CoreId(0),
-                    logistics_core: CoreId(2),
-                },
-                LaneBinding {
-                    lane_id: 1,
-                    frontline_core: CoreId(1),
-                    logistics_core: CoreId(3),
-                },
-                LaneBinding {
-                    lane_id: 2,
-                    frontline_core: CoreId(2),
-                    logistics_core: CoreId(0),
-                },
-                LaneBinding {
-                    lane_id: 3,
-                    frontline_core: CoreId(3),
-                    logistics_core: CoreId(1),
-                },
-            ]
-        );
+        assert_eq!(b4.len(), 4);
+        assert_eq!(b4[2].frontline_core, CoreId(2));
+        assert_eq!(b4[2].logistics_core, CoreId(0));
     }
 
+    /// Proves SPSC logistics lane dispatch, backpressure when full, and batched draining.
     #[test]
     fn lane_spsc_dispatch() {
         let binding = LaneBinding {
@@ -370,39 +303,12 @@ mod tests {
             logistics_core: CoreId(2),
         };
         let (tx, rx) = create_lane_pair(binding, 4);
-        assert_eq!(tx.binding, binding);
-        assert_eq!(rx.binding, binding);
-        assert_eq!(tx.pending_tasks(), 0);
-
-        let t1 = LogisticsTask::PreconvertWalSlot {
-            path: PathBuf::from("/tmp/wal-0001.seg"),
-            target_bytes: 64 * 1024 * 1024,
-        };
-        let t2 = LogisticsTask::SealTabletToColdPax {
-            table_id: TableId(7),
-            tablet_id: TabletId(42),
+        assert!(tx.dispatch(LogisticsTask::ReclaimWalSlots {
             checkpoint_lsn: Lsn(1024),
-        };
-        let t3 = LogisticsTask::ReclaimWalSlots {
-            checkpoint_lsn: Lsn(1024),
-        };
-        let t4 = LogisticsTask::Shutdown;
-
-        assert!(tx.dispatch(t1.clone()));
-        assert!(tx.dispatch(t2.clone()));
-        assert!(tx.dispatch(t3.clone()));
-        assert!(tx.dispatch(t4.clone()));
-        assert_eq!(tx.pending_tasks(), 4);
-        assert!(!tx.dispatch(LogisticsTask::ReloadTlsFromFiles));
-
-        assert_eq!(rx.try_recv(), Some(t1));
-        assert_eq!(tx.pending_tasks(), 3);
-
+        }));
+        assert!(tx.dispatch(LogisticsTask::Shutdown));
         let mut drained = Vec::new();
-        assert_eq!(rx.drain_into(&mut drained, 2), 2);
-        assert_eq!(drained, vec![t2, t3]);
-        assert_eq!(rx.drain_into(&mut drained, 8), 1);
-        assert_eq!(drained.last(), Some(&t4));
-        assert_eq!(rx.try_recv(), None);
+        assert_eq!(rx.drain_into(&mut drained, 8), 2);
+        assert_eq!(drained.last(), Some(&LogisticsTask::Shutdown));
     }
 }

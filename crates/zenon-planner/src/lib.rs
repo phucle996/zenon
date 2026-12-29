@@ -34,6 +34,13 @@ pub use sql::ast::{
     OnConflictClause, OrderByItem, PartitionSpec, QueryStmt, RollupAggAst, SelectItem, Statement,
     TableRef, UnaryOpAst, UpdateStmt,
 };
+pub use sql::vocab;
+pub use sql::vocab::{
+    KEYWORD_BUCKET_LUT, KEYWORD_CLASS_LUT, KEYWORD_COUNT, KEYWORD_ENTRIES, KEYWORD_STR_LUT,
+    KW_CLASS_ADMIN, KW_CLASS_AGG, KW_CLASS_AUTO_ID, KW_CLASS_CLAUSE, KW_CLASS_DDL, KW_CLASS_DML,
+    KW_CLASS_TX, KW_CLASS_TYPE, KeywordId, VOCAB_LUT_LEN, keyword_class, keyword_str,
+    lookup_keyword_lut_asm,
+};
 pub use sql::{
     Keyword, SqlFirstKeyword, Token, TokenKind, classify_first_keyword, is_control_or_meta_sql,
     lookup_keyword, parse_multi, parse_sql, tokenize,

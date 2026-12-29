@@ -1,15 +1,16 @@
 use std::cmp::Ordering;
 
 use zenon_core::{
-    BloomFilter64, BucketId, IndexId, IndexRangeBound, Result, SubTaskDesc, SubTaskKind,
-    TARGET_CORE_ANY, TASK_FLAG_READ_ONLY, TableId, TableSchema, VECTOR_BATCH_SIZE, Value,
-    ZenonError, ZoneMap, encode_index_key_into, encode_index_range_bounds, encode_key_into,
-    encode_like_prefix_bounds, hash_partition_bucket,
+    BucketId, IndexId, IndexRangeBound, Result, SubTaskDesc, SubTaskKind, TARGET_CORE_ANY,
+    TASK_FLAG_READ_ONLY, TableId, TableSchema, VECTOR_BATCH_SIZE, Value, ZenonError,
+    encode_index_key_into, encode_index_range_bounds, encode_key_into, encode_like_prefix_bounds,
+    hash_partition_bucket,
 };
 use zenon_planner::{
     BinOpAst, BoundExpr, CompiledFilterJit, IndexRangePlan, MAX_JIT_COLS, MAX_JIT_PARAMS, ZoneOp,
     ZonePredicate,
 };
+use zenon_storage::{BloomFilter64, ZoneMap};
 
 use crate::batch::{ColumnVector, VectorBatch};
 use crate::scheduler::{FuelScheduler, FuelStepOutcome};

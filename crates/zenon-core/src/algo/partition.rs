@@ -1,4 +1,4 @@
-use crate::types::vocab::{fast_hash_bytes, fast_hash_u64, fast_range};
+use crate::algo::hash::{fast_hash_bytes, fast_hash_u64, fast_range};
 
 pub const MAX_BATCH_WORKERS: usize = 64;
 

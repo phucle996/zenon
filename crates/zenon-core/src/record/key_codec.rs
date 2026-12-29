@@ -1,8 +1,8 @@
-use super::decimal::{dec128_to_i128, i128_to_dec128};
-use super::error::{Result, ZenonError};
-use super::ids::BucketId;
+use crate::datum::decimal::{dec128_to_i128, i128_to_dec128};
+use crate::datum::value::Value;
+use crate::error::{Result, ZenonError};
+use crate::ids::BucketId;
 use super::schema::{ColType, TableSchema};
-use super::value::Value;
 
 #[inline]
 pub fn hash_partition_bucket(key_bytes: &[u8], bucket_count: u16) -> BucketId {
@@ -568,8 +568,8 @@ pub fn decode_split_key_cols_into(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ids::{DbId, TableId, TenantId};
-    use crate::types::schema::{ColDef, PartitionSpec};
+    use crate::ids::{DbId, TableId, TenantId};
+    use crate::record::schema::{ColDef, PartitionSpec};
 
     #[test]
     fn split_key_decode_roundtrip() {

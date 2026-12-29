@@ -271,7 +271,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         }
         for b in persisted.boxes {
             if !self.catalog.boxes.contains_key(&b.id) {
-                self.box_store.create_box(b.clone());
+                self.box_store.create_box(b.clone())?;
                 self.catalog.insert_box(b);
             }
         }

@@ -12,10 +12,8 @@ use std::thread;
 
 use arc_swap::ArcSwap;
 use zenon_backup::{BackupProfileRegistry, RedactedBackupProfile};
-use zenon_core::{
-    FrontlineLaneHandle, Lsn, NamespaceId, RaftTerm, Result, SpscRing, TableId, TabletId, TxId,
-    Value,
-};
+use zenon_core::{Lsn, NamespaceId, RaftTerm, Result, SpscRing, TableId, TabletId, TxId, Value};
+use crate::runtime::lanes::FrontlineLaneHandle;
 use zenon_identity::{ActorContext, IdentityEngine};
 use zenon_lock::WaiterId;
 use zenon_planner::Statement;
