@@ -1,3 +1,8 @@
+pub mod lease;
+
+pub use lease::{PeerStreamLease, TxLease};
+pub(crate) use lease::TenantPermit;
+
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
@@ -6,7 +11,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use zenon_core::AlignedBuf;
 
-use crate::key::ZenonPoolKey;
+use crate::cluster::ZenonPoolKey;
 use crate::resource::PoolableResource;
 use crate::slab::{PageAlignedSlab, SLAB_PAGE_SIZE};
 

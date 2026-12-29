@@ -1,20 +1,20 @@
-pub mod key;
-pub mod lane;
-pub mod lease;
-pub mod manager;
-pub mod mux;
+pub mod bitmask;
+pub mod cluster;
+pub mod ingress;
 pub mod resource;
 pub mod slab;
 
-pub use key::{PoolMode, TargetRole, ZenonPoolKey};
-pub use lane::{
-    CoreLane, CorePool, LaneMetrics, LaneMetricsSnapshot, MAX_CONNS_PER_BUCKET,
-    current_thread_lane, set_current_thread_lane,
+pub use bitmask::{
+    CLUSTER_SLOT_IDX, ConnBitmask, CoreLoadBalancer, DEFAULT_CONN_IDLE_TIMEOUT_MS,
+    DEFAULT_MAX_CONNS_PER_CORE, HARD_MAX_CONNS_PER_CORE,
 };
-pub use lease::{PeerStreamLease, SessionLease, TxLease};
-pub use manager::{PoolConfig, PoolStats, TopologyDrainReport, ZenonPoolManager};
-pub use mux::{
+pub use cluster::{
     MAX_MUX_CONNS_PER_KEY, MAX_STREAMS_PER_CONN, MultiplexedPool, MuxBitmap, MuxSlotGuard,
+    PoolConfig, PoolStats, TargetRole, TopologyDrainReport, ZenonPoolKey, ZenonPoolManager,
+};
+pub use ingress::{
+    CoreLane, CorePool, LaneMetrics, LaneMetricsSnapshot, MAX_CONNS_PER_BUCKET, PeerStreamLease,
+    TxLease, current_thread_lane, set_current_thread_lane,
 };
 pub use resource::PoolableResource;
 pub use slab::{PageAlignedSlab, SLAB_PAGE_SIZE};
@@ -25,7 +25,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    use zenon_core::{BucketId, CoreId, TableId, TabletId, ZenonError};
+    use zenon_core::{BucketId, CoreId, NamespaceId, TableId, TabletId, ZenonError};
     use zenon_topology::{
         FailureDomain, NodeId, NodeInfo, ReplicaDesc, ReplicaRole, TabletTopology, TopologyEpoch,
         TopologyMode, TopologySnapshot, TopologyWatch,
@@ -106,20 +106,56 @@ mod tests {
         }
     }
 
+    /// Verifies L1d ConnBitmask reserves bit 0 for cluster conn, allocates multi-u64 ingress slots from bit 1, and CoreLoadBalancer enforces per-core balance.
+    #[test]
+    fn bitmask_cluster_bit0_and_balance() {
+        let mut bm = ConnBitmask::new(130);
+        assert_eq!(bm.word_count(), 3);
+        bm.set_cluster_active(true);
+        assert!(bm.is_cluster_active());
+        assert!(bm.is_active(CLUSTER_SLOT_IDX));
+        assert!(!bm.free_ingress_slot(CLUSTER_SLOT_IDX));
+
+        let mut allocated = Vec::new();
+        while let Some(slot) = bm.alloc_ingress_slot() {
+            assert_ne!(slot, CLUSTER_SLOT_IDX);
+            allocated.push(slot);
+        }
+        assert_eq!(allocated.len(), 129);
+        assert_eq!(allocated[0], 1);
+        assert_eq!(allocated[128], 129);
+
+        assert!(bm.free_ingress_slot(64));
+        assert_eq!(bm.alloc_ingress_slot(), Some(64));
+
+        let mut seen = Vec::new();
+        bm.for_each_ingress_active(|s| seen.push(s));
+        assert_eq!(seen.len(), 129);
+        assert!(!seen.contains(&0));
+
+        let lb = CoreLoadBalancer::new(4, DEFAULT_MAX_CONNS_PER_CORE);
+        lb.set_core_active(0, 40);
+        lb.set_core_active(1, 5);
+        lb.set_core_active(2, 12);
+        lb.set_core_active(3, 18);
+        assert_eq!(lb.select_least_loaded_lane(), 1);
+        assert!(!lb.core_within_balance_budget(0, 40));
+        assert!(lb.core_within_balance_budget(1, 5));
+    }
+
+    /// Verifies 24B ZenonPoolKey layout (without PoolMode/db_id) and 4 KiB PageAlignedSlab growth.
     #[test]
     fn key_layout_and_slab_alignment() {
         assert_eq!(size_of::<ZenonPoolKey>(), 24);
         assert_eq!(align_of::<ZenonPoolKey>(), 8);
-        assert_eq!(PoolMode::Transaction as u8, 0);
-        assert_eq!(PoolMode::Session as u8, 1);
-        assert_eq!(PoolMode::Statement as u8, 2);
         assert_eq!(TargetRole::Leader as u8, 0);
         assert_eq!(TargetRole::Voter as u8, 1);
         assert_eq!(TargetRole::Learner as u8, 2);
 
-        let key = ZenonPoolKey::new(7, 2, TargetRole::Leader, PoolMode::Transaction, 10, 20, 3);
+        let key = ZenonPoolKey::new(7, 2, TargetRole::Leader, 10, 20, 3);
         assert_eq!(key.target_role(), Some(TargetRole::Leader));
-        assert_eq!(key.mode(), Some(PoolMode::Transaction));
+        assert_eq!(key.ns_id(), NamespaceId(10));
+        assert_eq!(key.identity_epoch, 20);
         assert_eq!(key.with_epoch(9).topology_epoch, 9);
 
         let mut slab = PageAlignedSlab::<ZenonPoolKey>::with_pages(1);
@@ -130,15 +166,7 @@ mod tests {
         assert_eq!(init_cap, 4096 / 24);
 
         for i in 0..=init_cap {
-            slab.push(ZenonPoolKey::new(
-                i as u32,
-                0,
-                TargetRole::Voter,
-                PoolMode::Session,
-                1,
-                1,
-                1,
-            ));
+            slab.push(ZenonPoolKey::new(i as u32, 0, TargetRole::Voter, 1, 1, 1));
         }
         assert_eq!(slab.page_count(), 2);
         assert_eq!((slab.as_ptr() as usize) % SLAB_PAGE_SIZE, 0);
@@ -149,16 +177,20 @@ mod tests {
         assert_eq!(slab.as_slice()[0].node_id, init_cap as u32);
     }
 
+    /// Verifies per-core tzcnt slot acquire, 15s idle sweep, and node goaway draining.
     #[test]
     fn core_lane_tzcnt_acquire_and_shadow_sweep() {
         set_current_thread_lane(3);
         assert_eq!(current_thread_lane(), 3);
 
         let pool = CorePool::<ZenonPoolKey, MockConn>::new(4, 8);
-        let key = ZenonPoolKey::new(1, 0, TargetRole::Leader, PoolMode::Transaction, 1, 1, 1);
+        let key = ZenonPoolKey::new(1, 0, TargetRole::Leader, 1, 1, 1);
 
         assert_eq!(pool.prewarm_deficit(3, &key, 4), 4);
-        assert!(pool.try_acquire(3, &key, 1_000, 5_000, 60_000).is_none());
+        assert!(
+            pool.try_acquire(3, &key, 1_000, DEFAULT_CONN_IDLE_TIMEOUT_MS, 60_000)
+                .is_none()
+        );
         assert_eq!(pool.lane(3).metrics_snapshot().misses, 1);
 
         let (c1, closed1, _) = MockConn::new(101, 1_000);
@@ -169,13 +201,15 @@ mod tests {
         assert!(pool.release_to_lane(3, key, c3));
         assert_eq!(pool.prewarm_deficit(3, &key, 4), 1);
 
-        let got = pool.try_acquire(3, &key, 2_000, 5_000, 60_000).unwrap();
+        let got = pool
+            .try_acquire(3, &key, 5_000, DEFAULT_CONN_IDLE_TIMEOUT_MS, 60_000)
+            .unwrap();
         assert_eq!(got.id, 101);
-        assert_eq!(got.last_used_at_ms(), 2_000);
+        assert_eq!(got.last_used_at_ms(), 5_000);
         assert_eq!(pool.lane(3).metrics_snapshot().hits, 1);
         assert!(pool.release_to_lane(3, key, got));
 
-        let evicted = pool.sweep_idle(3, 6_500, 5_000, 60_000);
+        let evicted = pool.sweep_idle(3, 17_000, DEFAULT_CONN_IDLE_TIMEOUT_MS, 60_000);
         assert_eq!(evicted, 2);
         assert!(closed2.load(Ordering::Acquire));
         assert!(closed3.load(Ordering::Acquire));
@@ -188,10 +222,11 @@ mod tests {
         assert_eq!(pool.prewarm_deficit(3, &key, 4), 0);
     }
 
+    /// Verifies dirty/poisoned TxLease and PeerStreamLease never return contaminated conns to pool.
     #[test]
     fn dirty_tx_drop_guard_never_leaks_poisoned_conn() {
         let pool = Arc::new(CorePool::<ZenonPoolKey, MockConn>::new(2, 4));
-        let key = ZenonPoolKey::new(2, 0, TargetRole::Leader, PoolMode::Transaction, 5, 1, 1);
+        let key = ZenonPoolKey::new(2, 0, TargetRole::Leader, 5, 1, 1);
 
         let (c_dirty, closed_dirty, close_cnt_dirty) = MockConn::new(1, 1_000);
         {
@@ -212,20 +247,14 @@ mod tests {
         }
         assert!(!closed_clean.load(Ordering::Acquire));
         assert_eq!(pool.idle_for_key(0, &key), 1);
-        let reused = pool.try_acquire(0, &key, 1_300, 5_000, 60_000).unwrap();
+        let reused = pool
+            .try_acquire(0, &key, 1_300, DEFAULT_CONN_IDLE_TIMEOUT_MS, 60_000)
+            .unwrap();
         assert_eq!(reused.id, 2);
         assert_eq!(reused.last_used_at_ms(), 1_300);
 
-        let (c_sess, closed_sess, _) = MockConn::new(3, 1_000);
-        c_sess.reset_ok.store(false, Ordering::Release);
-        {
-            let _lease = SessionLease::new(c_sess, key, 0, Arc::clone(&pool), 1_400);
-        }
-        assert!(closed_sess.load(Ordering::Acquire));
-        assert_eq!(pool.idle_for_key(0, &key), 0);
-        assert_eq!(pool.lane(0).metrics_snapshot().poisoned_drops, 2);
-
         let mgr = ZenonPoolManager::<MockConn>::new(2, PoolConfig::default());
+        assert_eq!(mgr.config().idle_timeout_ms, DEFAULT_CONN_IDLE_TIMEOUT_MS);
         let (c_peer, closed_peer, _) = MockConn::new(4, 1_000);
         mgr.register_peer_conn(0, key, c_peer, 1_000).unwrap();
         {
@@ -238,6 +267,7 @@ mod tests {
         assert_eq!(mgr.stats().poisoned_drops, 1);
     }
 
+    /// Verifies lock-free 64-stream MuxBitmap allocation, release, and goaway drain.
     #[test]
     fn mux_bitmap_lock_free_stream_acquire_and_goaway() {
         assert_eq!(offset_of!(MuxBitmap, stream_free_masks), 64);
@@ -245,7 +275,7 @@ mod tests {
         assert_eq!(align_of::<MuxBitmap>(), 64);
 
         let mux = MultiplexedPool::<ZenonPoolKey, MockConn>::new(2);
-        let key = ZenonPoolKey::new(3, 0, TargetRole::Voter, PoolMode::Transaction, 1, 1, 1);
+        let key = ZenonPoolKey::new(3, 0, TargetRole::Voter, 1, 1, 1);
         let (conn, closed, _) = MockConn::new(77, 1_000);
         let idx = mux.register_conn(0, key, conn, 2, 1_000).unwrap();
         assert_eq!(idx, 0);
@@ -278,13 +308,14 @@ mod tests {
         assert_eq!(mux.total_connections(), 0);
     }
 
+    /// Verifies TopologyWatch failover drains stale leader conns and enforces per-namespace quota.
     #[test]
-    fn topology_watch_failover_proactive_drain_and_tenant_quota() {
+    fn topology_watch_failover_proactive_drain_and_ns_quota() {
         let cfg = PoolConfig {
             max_idle_per_key: 8,
-            idle_timeout_ms: 10_000,
+            idle_timeout_ms: DEFAULT_CONN_IDLE_TIMEOUT_MS,
             max_lifetime_ms: 60_000,
-            max_conns_per_tenant: 2,
+            max_conns_per_namespace: 2,
             max_streams_per_conn: 4,
             prewarm_per_lane: 3,
         };
@@ -331,8 +362,8 @@ mod tests {
         assert!(r1.epoch_advanced);
         assert_eq!(r1.new_epoch, TopologyEpoch(1));
 
-        let k_leader1 = ZenonPoolKey::new(1, 0, TargetRole::Leader, PoolMode::Transaction, 9, 1, 1);
-        let k_voter3 = ZenonPoolKey::new(3, 0, TargetRole::Voter, PoolMode::Transaction, 9, 1, 1);
+        let k_leader1 = ZenonPoolKey::new(1, 0, TargetRole::Leader, 9, 1, 1);
+        let k_voter3 = ZenonPoolKey::new(3, 0, TargetRole::Voter, 9, 1, 1);
         let (c_l1, closed_l1, _) = MockConn::new(11, 1_000);
         let (c_v3, closed_v3, _) = MockConn::new(33, 1_000);
         let (c_mux1, closed_mux1, _) = MockConn::new(44, 1_000);
@@ -344,14 +375,14 @@ mod tests {
         let l_a = mgr.acquire_tx(0, &k_voter3, 1_100).unwrap().unwrap();
         let (c_extra, _, _) = MockConn::new(55, 1_100);
         let l_b = mgr.wrap_tx(0, k_voter3, c_extra, 1_100).unwrap();
-        assert_eq!(mgr.active_conns_for_tenant(9), 2);
+        assert_eq!(mgr.active_conns_for_namespace(NamespaceId(9)), 2);
         assert!(matches!(
             mgr.acquire_tx(0, &k_leader1, 1_100),
             Err(ZenonError::QuotaExceeded(_))
         ));
         drop(l_a);
         drop(l_b);
-        assert_eq!(mgr.active_conns_for_tenant(9), 0);
+        assert_eq!(mgr.active_conns_for_namespace(NamespaceId(9)), 0);
 
         let mut t2 = t1;
         t2.leader = Some(NodeId(2));
@@ -381,15 +412,16 @@ mod tests {
         assert!(mgr.acquire_tx(0, &k_leader1, 1_200).unwrap().is_none());
         assert!(mgr.acquire_tx(0, &k_voter3, 1_200).unwrap().is_some());
 
-        let k_leader2 = ZenonPoolKey::new(2, 0, TargetRole::Leader, PoolMode::Transaction, 9, 1, 2);
+        let k_leader2 = ZenonPoolKey::new(2, 0, TargetRole::Leader, 9, 1, 2);
         assert_eq!(mgr.prewarm_deficit(0, &k_leader2), 3);
     }
 
+    /// Verifies identity epoch advance poisons idle conns for the affected namespace or globally.
     #[test]
     fn identity_epoch_poison_evicts_idle_conns() {
         let mgr = ZenonPoolManager::<MockConn>::new(2, PoolConfig::default());
-        let k_t1 = ZenonPoolKey::new(1, 0, TargetRole::Leader, PoolMode::Transaction, 10, 1, 1);
-        let k_t2 = ZenonPoolKey::new(1, 0, TargetRole::Leader, PoolMode::Transaction, 20, 1, 1);
+        let k_t1 = ZenonPoolKey::new(1, 0, TargetRole::Leader, 10, 1, 1);
+        let k_t2 = ZenonPoolKey::new(1, 0, TargetRole::Leader, 20, 1, 1);
 
         let (c1a, closed_1a, _) = MockConn::new(1, 1_000);
         let (c1b, closed_1b, _) = MockConn::new(2, 1_000);

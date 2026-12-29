@@ -1,21 +1,127 @@
+pub mod mux;
+
+use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use zenon_core::{NamespaceId, Result, ZenonError};
 use zenon_topology::{ReplicaRole, TopologyEpoch, TopologyWatch};
 
-use crate::key::{TargetRole, ZenonPoolKey};
-use crate::lane::CorePool;
-use crate::lease::{PeerStreamLease, SessionLease, TenantPermit, TxLease};
-use crate::mux::{MAX_STREAMS_PER_CONN, MultiplexedPool};
+use crate::bitmask::{CoreLoadBalancer, DEFAULT_CONN_IDLE_TIMEOUT_MS, DEFAULT_MAX_CONNS_PER_CORE};
+use crate::ingress::{CorePool, PeerStreamLease, TenantPermit, TxLease};
 use crate::resource::PoolableResource;
+
+pub use mux::{
+    MAX_MUX_CONNS_PER_KEY, MAX_STREAMS_PER_CONN, MultiplexedPool, MuxBitmap, MuxSlotGuard,
+};
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetRole {
+    Leader = 0,
+    Voter = 1,
+    Learner = 2,
+}
+
+impl TargetRole {
+    #[inline(always)]
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::Leader),
+            1 => Some(Self::Voter),
+            2 => Some(Self::Learner),
+            _ => None,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Eq)]
+pub struct ZenonPoolKey {
+    pub node_id: u32,
+    pub ns_id: u32,
+    pub identity_epoch: u32,
+    pub core_id: u16,
+    pub role: u8,
+    _pad: u8,
+    pub topology_epoch: u64,
+}
+
+const _: () = assert!(size_of::<ZenonPoolKey>() == 24);
+const _: () = assert!(align_of::<ZenonPoolKey>() == 8);
+
+impl ZenonPoolKey {
+    #[inline(always)]
+    const fn words(&self) -> [u64; 3] {
+        let w0 = (self.node_id as u64) | ((self.ns_id as u64) << 32);
+        let w1 = (self.identity_epoch as u64)
+            | ((self.core_id as u64) << 32)
+            | ((self.role as u64) << 48);
+        [w0, w1, self.topology_epoch]
+    }
+
+    #[inline(always)]
+    pub const fn new(
+        node_id: u32,
+        core_id: u16,
+        role: TargetRole,
+        ns_id: u32,
+        identity_epoch: u32,
+        topology_epoch: u64,
+    ) -> Self {
+        Self {
+            node_id,
+            ns_id,
+            identity_epoch,
+            core_id,
+            role: role as u8,
+            _pad: 0,
+            topology_epoch,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_epoch(mut self, topology_epoch: u64) -> Self {
+        self.topology_epoch = topology_epoch;
+        self
+    }
+
+    #[inline(always)]
+    pub const fn target_role(&self) -> Option<TargetRole> {
+        TargetRole::from_u8(self.role)
+    }
+
+    #[inline(always)]
+    pub const fn ns_id(&self) -> NamespaceId {
+        NamespaceId(self.ns_id)
+    }
+}
+
+impl PartialEq for ZenonPoolKey {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        let a = self.words();
+        let b = other.words();
+        ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2])) == 0
+    }
+}
+
+impl std::hash::Hash for ZenonPoolKey {
+    #[inline(always)]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let w = self.words();
+        state.write_u64(w[0]);
+        state.write_u64(w[1]);
+        state.write_u64(w[2]);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolConfig {
     pub max_idle_per_key: usize,
     pub idle_timeout_ms: u64,
     pub max_lifetime_ms: u64,
-    pub max_conns_per_tenant: usize,
+    pub max_conns_per_namespace: usize,
     pub max_streams_per_conn: u32,
     pub prewarm_per_lane: usize,
 }
@@ -24,9 +130,9 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             max_idle_per_key: 32,
-            idle_timeout_ms: 60_000,
+            idle_timeout_ms: DEFAULT_CONN_IDLE_TIMEOUT_MS,
             max_lifetime_ms: 300_000,
-            max_conns_per_tenant: 1024,
+            max_conns_per_namespace: DEFAULT_MAX_CONNS_PER_CORE,
             max_streams_per_conn: MAX_STREAMS_PER_CONN,
             prewarm_per_lane: 4,
         }
@@ -57,43 +163,43 @@ pub struct PoolStats {
     pub mux_active_streams: u32,
 }
 
-struct TenantQuotaTable {
+struct NamespaceQuotaTable {
     entries: RwLock<Vec<(u32, Arc<AtomicU32>)>>,
 }
 
-impl TenantQuotaTable {
+impl NamespaceQuotaTable {
     fn new() -> Self {
         Self {
             entries: RwLock::new(Vec::new()),
         }
     }
 
-    fn counter_for(&self, tenant_id: u32) -> Arc<AtomicU32> {
+    fn counter_for(&self, ns_id: u32) -> Arc<AtomicU32> {
         {
             let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-            if let Ok(idx) = guard.binary_search_by_key(&tenant_id, |(id, _)| *id) {
+            if let Ok(idx) = guard.binary_search_by_key(&ns_id, |(id, _)| *id) {
                 return Arc::clone(&guard[idx].1);
             }
         }
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        match guard.binary_search_by_key(&tenant_id, |(id, _)| *id) {
+        match guard.binary_search_by_key(&ns_id, |(id, _)| *id) {
             Ok(idx) => Arc::clone(&guard[idx].1),
             Err(idx) => {
                 let counter = Arc::new(AtomicU32::new(0));
-                guard.insert(idx, (tenant_id, Arc::clone(&counter)));
+                guard.insert(idx, (ns_id, Arc::clone(&counter)));
                 counter
             }
         }
     }
 
-    fn try_acquire(&self, tenant_id: u32, limit: usize) -> Result<TenantPermit> {
+    fn try_acquire(&self, ns_id: u32, limit: usize) -> Result<TenantPermit> {
         let cap = limit.min(u32::MAX as usize) as u32;
-        let counter = self.counter_for(tenant_id);
+        let counter = self.counter_for(ns_id);
         let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= cap {
                 return Err(ZenonError::QuotaExceeded(format!(
-                    "tenant {tenant_id} active connection limit {limit} reached"
+                    "namespace {ns_id} active connection limit {limit} reached"
                 )));
             }
             match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
@@ -103,9 +209,9 @@ impl TenantQuotaTable {
         }
     }
 
-    fn active_for(&self, tenant_id: u32) -> usize {
+    fn active_for(&self, ns_id: u32) -> usize {
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        match guard.binary_search_by_key(&tenant_id, |(id, _)| *id) {
+        match guard.binary_search_by_key(&ns_id, |(id, _)| *id) {
             Ok(idx) => guard[idx].1.load(Ordering::Acquire) as usize,
             Err(_) => 0,
         }
@@ -115,8 +221,9 @@ impl TenantQuotaTable {
 pub struct ZenonPoolManager<R: PoolableResource> {
     core: Arc<CorePool<ZenonPoolKey, R>>,
     mux: Arc<MultiplexedPool<ZenonPoolKey, R>>,
+    balancer: CoreLoadBalancer,
     config: PoolConfig,
-    tenants: TenantQuotaTable,
+    namespaces: NamespaceQuotaTable,
     last_epoch: AtomicU64,
     identity_epoch: AtomicU64,
 }
@@ -126,8 +233,9 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
         Self {
             core: Arc::new(CorePool::new(lane_count, config.max_idle_per_key)),
             mux: Arc::new(MultiplexedPool::new(lane_count)),
+            balancer: CoreLoadBalancer::new(lane_count, config.max_conns_per_namespace),
             config,
-            tenants: TenantQuotaTable::new(),
+            namespaces: NamespaceQuotaTable::new(),
             last_epoch: AtomicU64::new(0),
             identity_epoch: AtomicU64::new(0),
         }
@@ -141,6 +249,16 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
     #[inline(always)]
     pub fn mux(&self) -> &Arc<MultiplexedPool<ZenonPoolKey, R>> {
         &self.mux
+    }
+
+    #[inline(always)]
+    pub fn balancer(&self) -> &CoreLoadBalancer {
+        &self.balancer
+    }
+
+    #[inline(always)]
+    pub fn select_lane(&self) -> usize {
+        self.balancer.select_least_loaded_lane()
     }
 
     #[inline(always)]
@@ -158,33 +276,24 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
         self.identity_epoch.load(Ordering::Acquire)
     }
 
-    pub fn poison_tenant(&self, tenant_id: u32) -> usize {
-        self.core.poison_matching(|k| k.tenant_id == tenant_id)
-    }
-
     pub fn poison_namespace(&self, ns_id: NamespaceId) -> usize {
-        self.poison_tenant(ns_id.0)
+        self.core.poison_matching(|k| k.ns_id == ns_id.0)
     }
 
-    pub fn on_identity_epoch_change(&self, new_epoch: u64, affected_tenant: Option<u32>) -> usize {
+    pub fn on_identity_epoch_change(&self, new_epoch: u64, affected_ns: Option<u32>) -> usize {
         let prev = self.identity_epoch.fetch_max(new_epoch, Ordering::AcqRel);
         if new_epoch <= prev {
             return 0;
         }
-        match affected_tenant {
-            Some(tenant_id) => self.poison_tenant(tenant_id),
+        match affected_ns {
+            Some(ns_id) => self.poison_namespace(NamespaceId(ns_id)),
             None => self.core.poison_matching(|_| true),
         }
     }
 
     #[inline]
-    pub fn active_conns_for_tenant(&self, tenant_id: u32) -> usize {
-        self.tenants.active_for(tenant_id)
-    }
-
-    #[inline]
     pub fn active_conns_for_namespace(&self, ns_id: NamespaceId) -> usize {
-        self.active_conns_for_tenant(ns_id.0)
+        self.namespaces.active_for(ns_id.0)
     }
 
     pub fn acquire_tx(
@@ -194,8 +303,8 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
         now_ms: u64,
     ) -> Result<Option<TxLease<R>>> {
         let permit = self
-            .tenants
-            .try_acquire(key.tenant_id, self.config.max_conns_per_tenant)?;
+            .namespaces
+            .try_acquire(key.ns_id, self.config.max_conns_per_namespace)?;
         let Some(resource) = self.core.try_acquire(
             lane,
             key,
@@ -223,8 +332,8 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
         now_ms: u64,
     ) -> Result<TxLease<R>> {
         let permit = match self
-            .tenants
-            .try_acquire(key.tenant_id, self.config.max_conns_per_tenant)
+            .namespaces
+            .try_acquire(key.ns_id, self.config.max_conns_per_namespace)
         {
             Ok(p) => p,
             Err(e) => {
@@ -234,62 +343,6 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
         };
         self.core.ensure_bucket(lane, key);
         Ok(TxLease::with_permit(
-            resource,
-            key,
-            lane,
-            Arc::clone(&self.core),
-            now_ms,
-            Some(permit),
-        ))
-    }
-
-    pub fn acquire_session(
-        &self,
-        lane: usize,
-        key: &ZenonPoolKey,
-        now_ms: u64,
-    ) -> Result<Option<SessionLease<R>>> {
-        let permit = self
-            .tenants
-            .try_acquire(key.tenant_id, self.config.max_conns_per_tenant)?;
-        let Some(resource) = self.core.try_acquire(
-            lane,
-            key,
-            now_ms,
-            self.config.idle_timeout_ms,
-            self.config.max_lifetime_ms,
-        ) else {
-            return Ok(None);
-        };
-        Ok(Some(SessionLease::with_permit(
-            resource,
-            *key,
-            lane,
-            Arc::clone(&self.core),
-            now_ms,
-            Some(permit),
-        )))
-    }
-
-    pub fn wrap_session(
-        &self,
-        lane: usize,
-        key: ZenonPoolKey,
-        mut resource: R,
-        now_ms: u64,
-    ) -> Result<SessionLease<R>> {
-        let permit = match self
-            .tenants
-            .try_acquire(key.tenant_id, self.config.max_conns_per_tenant)
-        {
-            Ok(p) => p,
-            Err(e) => {
-                resource.close();
-                return Err(e);
-            }
-        };
-        self.core.ensure_bucket(lane, key);
-        Ok(SessionLease::with_permit(
             resource,
             key,
             lane,
@@ -329,8 +382,8 @@ impl<R: PoolableResource> ZenonPoolManager<R> {
         key: &ZenonPoolKey,
     ) -> Result<Option<PeerStreamLease<R>>> {
         let permit = self
-            .tenants
-            .try_acquire(key.tenant_id, self.config.max_conns_per_tenant)?;
+            .namespaces
+            .try_acquire(key.ns_id, self.config.max_conns_per_namespace)?;
         let Some(guard) = self.mux.try_acquire_stream(lane, key) else {
             return Ok(None);
         };
