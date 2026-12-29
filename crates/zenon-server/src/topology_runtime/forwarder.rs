@@ -37,7 +37,7 @@ pub(crate) struct ForwardReq {
     pub(crate) worker_id: usize,
     pub(crate) handle: ConnHandle,
     pub(crate) producer: ProducerId,
-    pub(crate) sql: String,
+    pub(crate) sql: Arc<str>,
     pub(crate) params: Vec<Value>,
     pub(crate) meta: ReplyMeta,
     pub(crate) preferred_leader: Option<(NodeId, SocketAddr)>,
@@ -551,6 +551,14 @@ fn value_to_wire(val: &Value) -> WireValue {
         Value::Uuid(u) => WireValue::Uuid(*u),
         Value::Ulid(u) => WireValue::Ulid(*u),
         Value::Jsonb(j) => WireValue::Bytes(j.clone()),
+        Value::Decimal64 { val, scale } => WireValue::Decimal64 {
+            val: *val,
+            scale: *scale,
+        },
+        Value::Decimal128 { raw, scale } => WireValue::Decimal128 {
+            raw: *raw,
+            scale: *scale,
+        },
     }
 }
 
@@ -565,6 +573,8 @@ fn wire_to_value(val: WireValue) -> Value {
         WireValue::Timestamp(t) => Value::Timestamp(t),
         WireValue::Uuid(u) => Value::Uuid(u),
         WireValue::Ulid(u) => Value::Ulid(u),
+        WireValue::Decimal64 { val, scale } => Value::Decimal64 { val, scale },
+        WireValue::Decimal128 { raw, scale } => Value::Decimal128 { raw, scale },
     }
 }
 
@@ -578,6 +588,8 @@ fn wire_col_type_to_core(t: WireColType) -> ColType {
         WireColType::Timestamp => ColType::Timestamp,
         WireColType::Uuid => ColType::Uuid,
         WireColType::Ulid => ColType::Ulid,
+        WireColType::Decimal64 => ColType::Decimal64(2),
+        WireColType::Decimal128 => ColType::Decimal128(6),
     }
 }
 
@@ -681,9 +693,13 @@ fn error_from_sqlstate(code: &str, msg: String) -> ZenonError {
         "40001" => ZenonError::TxConflict(msg),
         "42P01" => ZenonError::NotFound(msg),
         "28P01" | "42501" => ZenonError::AuthFailed(msg),
-        "57014" => ZenonError::Timeout(msg),
+        "57014" => ZenonError::QueryCanceled(msg),
+        "53200" => ZenonError::OutOfMemory(msg),
         "55P03" => ZenonError::LockNotAvailable(msg),
         "40P01" => ZenonError::DeadlockDetected(msg),
+        "22003" => ZenonError::NumericOverflow(msg),
+        "22012" => ZenonError::DivisionByZero(msg),
+        "23514" => ZenonError::CheckViolation(msg),
         _ => ZenonError::InvalidSql(msg),
     }
 }

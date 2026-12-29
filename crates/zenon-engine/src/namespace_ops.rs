@@ -63,7 +63,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 self.catalog
                     .by_name
                     .remove(&(target_ns, removed.name.to_ascii_lowercase()));
-                for idx in removed.indexes {
+                for idx in &removed.indexes {
                     self.catalog
                         .index_by_name
                         .remove(&(target_ns, idx.name.to_ascii_lowercase()));
@@ -71,6 +71,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             }
             self.catalog.rollups.retain(|r| r.table_id != tid);
         }
+        self.lock_mgr.drop_namespace(target_ns);
         self.hibernated_ns.remove(&meta.ns_id);
         self.pax_table_id_maps.remove(&meta.ns_id);
         self.ns_ram_bytes.remove(&meta.ns_id);
@@ -207,6 +208,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let was_hibernated = self.hibernated_ns.contains(&ns_id.0);
         if was_active && !was_hibernated {
             let _ = self.ns_mgr.activate_lazy(ns_id.0, now_ms)?;
+            self.lock_mgr.activate_namespace(ns_id);
             return Ok(false);
         }
 
@@ -221,7 +223,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .by_id
             .values()
             .filter(|s| s.tenant_id == ns_id)
-            .cloned()
+            .map(|s| s.as_ref().clone())
             .collect();
         ns_schemas.sort_by_key(|s| s.id);
 
@@ -276,6 +278,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
 
         self.hibernated_ns.remove(&ns_id.0);
+        self.lock_mgr.activate_namespace(ns_id);
         self.ns_ram_bytes.insert(ns_id.0, restored_ram);
         self.ns_mgr.record_ram_usage(ns_id.0, restored_ram);
         if was_hibernated {
@@ -360,7 +363,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .by_id
             .values()
             .filter(|s| s.tenant_id == target_ns)
-            .cloned()
+            .map(|s| s.as_ref().clone())
             .collect();
         tables.sort_by_key(|s| s.id);
         let tids: HashSet<TableId> = tables.iter().map(|s| s.id).collect();
@@ -394,6 +397,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
         if ns_id.is_system() {
             return Err(ZenonError::InvalidArg(
                 "cannot hibernate system namespace".into(),
+            ));
+        }
+        if self.lock_mgr.namespace_has_locks(ns_id) {
+            return Err(ZenonError::LockNotAvailable(
+                "cannot hibernate namespace with active locks".into(),
             ));
         }
         let now_ms = CoreClock::wall_ms();
@@ -438,6 +446,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             }
             self.remove_table_bigserial_counters(tid);
         }
+        self.lock_mgr.hibernate_namespace(ns_id);
         self.hibernated_ns.insert(ns_id.0);
         self.ns_ram_bytes.insert(ns_id.0, 0);
         self.pax_table_id_maps.remove(&ns_id.0);

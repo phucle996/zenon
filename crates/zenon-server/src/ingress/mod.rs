@@ -13,13 +13,14 @@ use zenon_core::{
     BootstrapHardwareProfile, CoreClock, CoreId, FrontlineLaneHandle, LogisticsTask, Result,
     SpscRing, Value, ZenonError, configure_frontline_thread,
 };
+use zenon_engine::{ReadGate, ReadSnapshot, WorkerReadMetrics};
 use zenon_identity::{AuthRateLimiter, IdentityEngine};
 use zenon_observability::{LogProducer, ObservabilityRuntime};
 use zenon_planner::PlanCache;
 use zenon_pool::{ZenonPoolManager, set_current_thread_lane};
 use zenon_tls::TlsHandshakeLimiter;
 use zenon_topology::{TopologyMode, TopologyWatch};
-use zenon_transport::SockListener;
+use zenon_transport::{NativeOp, SockListener};
 use zenon_worker::{CHUNK_SLOT_BYTES, IsolatedWorkerArena};
 
 use crate::config::ServerConfig;
@@ -28,13 +29,13 @@ use crate::runtime::snapshot_bus::{SnapshotPublisher, WorkerSnapshotCache};
 use crate::runtime::stream_hub::{StreamHub, StreamPushMsg};
 use crate::runtime::writer::{WriteReply, WriteReq, WriterWake};
 use crate::topology_runtime::{LocalRaftView, NativeForwardConn};
-use zenon_engine::{ReadGate, ReadSnapshot, WorkerReadMetrics};
 
 use epoll::{EPOLL_TAG_LISTEN, EPOLL_TAG_REPLY, WorkerEpoll, decode_conn_tag};
 use native::{
-    NativeConnSlab, accept_pending_native, close_native_connection, deliver_stream_push,
-    drive_native_connection, handle_native_writer_reply, process_native_frames,
-    push_topology_hints_all,
+    CONN_FLAG_AWAITING_WRITER, CONN_FLAG_CLOSING, CONN_FLAG_URING_MODE, CONN_FLAG_URING_POLL,
+    CONN_FLAG_URING_RECV, CONN_FLAG_URING_SEND, NativeConn, NativeConnSlab, accept_pending_native,
+    close_native_connection, deliver_stream_push, drive_native_connection,
+    handle_native_writer_reply, process_native_frames, push_topology_hints_all,
 };
 use uring::{
     URING_OP_LISTEN, URING_OP_POLL, URING_OP_RECV, URING_OP_REPLY, URING_OP_SEND, WorkerIoUring,
@@ -133,447 +134,352 @@ pub(crate) struct FrontlineWorkerArgs {
     pub(crate) sighup_flag: Option<&'static AtomicBool>,
 }
 
+struct WorkerShared {
+    worker_id: usize,
+    listener: SockListener,
+    bound_addr: SocketAddr,
+    cfg: ServerConfig,
+    hardware: &'static BootstrapHardwareProfile,
+    topology_watch: TopologyWatch,
+    wal_preconverted_slots: Arc<AtomicU64>,
+    pitr_archived_segments: Arc<AtomicU64>,
+    pitr_archive_gaps: Arc<AtomicU64>,
+    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
+    shutdown: Arc<AtomicBool>,
+    read_snapshot: Arc<SnapshotPublisher>,
+    raft_view: Arc<LocalRaftView>,
+    identity: Arc<IdentityEngine>,
+    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
+    to_writer: Arc<SpscRing<WriteReq>>,
+    reply_ring: Arc<SpscRing<WriteReply>>,
+    reply_efd: Arc<EventFd>,
+    writer_wake: Arc<WriterWake>,
+    metrics: Arc<WorkerReadMetrics>,
+    observability: Arc<ObservabilityRuntime>,
+    stream_hub: Arc<StreamHub>,
+    log_tx: LogProducer,
+    logistics_tx: FrontlineLaneHandle,
+    logistics_wake: Arc<EventFd>,
+    sighup_flag: Option<&'static AtomicBool>,
+}
+
+struct WorkerCtxState {
+    snap_cache: WorkerSnapshotCache,
+    plan_cache: PlanCache,
+    rate_limiter: AuthRateLimiter,
+    tls_limiter: TlsHandshakeLimiter,
+    params_scratch: Vec<Value>,
+}
+
+struct WorkerIoBufs {
+    arena: IsolatedWorkerArena,
+    slab: NativeConnSlab,
+    active_handles: Vec<ConnHandle>,
+    payload_scratch: Vec<u8>,
+    frame_copy_scratch: Vec<u8>,
+    stream_push_scratch: Vec<StreamPushMsg>,
+    last_hint_topo_epoch: u64,
+    last_hint_id_epoch: u64,
+    last_pool_sweep_ns: u64,
+    pool_sweep_interval_ns: u64,
+}
+
+impl WorkerShared {
+    #[inline]
+    fn make_ctx<'a>(
+        &'a self,
+        state: &'a mut WorkerCtxState,
+        epoll: Option<&'a WorkerEpoll>,
+    ) -> WorkerCtx<'a> {
+        state.snap_cache.sync(&self.read_snapshot);
+        WorkerCtx {
+            worker_id: self.worker_id,
+            cfg: &self.cfg,
+            bound_addr: self.bound_addr,
+            hardware: self.hardware,
+            topology_watch: &self.topology_watch,
+            wal_preconverted_slots: &self.wal_preconverted_slots,
+            pitr_archived_segments: &self.pitr_archived_segments,
+            pitr_archive_gaps: &self.pitr_archive_gaps,
+            backup_profiles_redacted: &self.backup_profiles_redacted,
+            read_snapshot: &self.read_snapshot,
+            snap_cache: &mut state.snap_cache,
+            raft_view: &self.raft_view,
+            identity: &self.identity,
+            rate_limiter: &mut state.rate_limiter,
+            tls_limiter: &mut state.tls_limiter,
+            forward_pool: &self.forward_pool,
+            metrics: &self.metrics,
+            observability: &self.observability,
+            stream_hub: &self.stream_hub,
+            log_tx: &self.log_tx,
+            to_writer: &self.to_writer,
+            epoll,
+            plan_cache: &mut state.plan_cache,
+            params_scratch: &mut state.params_scratch,
+            pushed_to_writer: false,
+        }
+    }
+
+    #[inline(always)]
+    fn has_pending_work(&self) -> bool {
+        !self.reply_ring.is_empty() || self.stream_hub.has_pending_for_worker(self.worker_id)
+    }
+
+    #[inline]
+    fn poll_housekeeping(&self, io: &mut WorkerIoBufs) {
+        if let Some(flag) = self.sighup_flag
+            && flag.swap(false, Ordering::AcqRel)
+            && self
+                .logistics_tx
+                .dispatch(LogisticsTask::ReloadTlsFromFiles)
+        {
+            self.logistics_wake.signal();
+        }
+        let now_coarse_ns = CoreClock::coarse_ns();
+        if now_coarse_ns.saturating_sub(io.last_pool_sweep_ns) >= io.pool_sweep_interval_ns {
+            io.last_pool_sweep_ns = now_coarse_ns;
+            if self.logistics_tx.dispatch(LogisticsTask::PrewarmPoolLane {
+                lane_id: self.worker_id as u16,
+            }) {
+                self.logistics_wake.signal();
+            }
+        }
+    }
+}
+
+fn drain_replies_and_pushes(
+    shared: &WorkerShared,
+    io: &mut WorkerIoBufs,
+    epoll: Option<&WorkerEpoll>,
+    ctx: &mut WorkerCtx<'_>,
+    mut on_conn: impl FnMut(ConnHandle, bool, &mut NativeConnSlab),
+) {
+    shared.reply_efd.drain();
+    while let Some(reply) = shared.reply_ring.try_pop() {
+        let h = reply.handle;
+        let frame_slot = io.arena.slot_mut(0).expect("native frame slot 0");
+        let close = handle_native_writer_reply(
+            reply,
+            &mut io.slab,
+            frame_slot,
+            &mut io.payload_scratch,
+            &mut io.frame_copy_scratch,
+            ctx,
+        );
+        on_conn(h, close, &mut io.slab);
+    }
+
+    io.stream_push_scratch.clear();
+    shared
+        .stream_hub
+        .drain_worker_pushes(shared.worker_id, &mut io.stream_push_scratch);
+    let push_len = io.stream_push_scratch.len();
+    for idx in 0..push_len {
+        if idx + 1 < push_len {
+            io.slab.prefetch_conn_l1(io.stream_push_scratch[idx + 1].handle);
+        }
+        let push = std::mem::replace(
+            &mut io.stream_push_scratch[idx],
+            StreamPushMsg {
+                handle: ConnHandle {
+                    index: 0,
+                    generation: 0,
+                },
+                stream_id: 0,
+                ns_id: 0,
+                bucket_id: 0,
+                tx_id: 0,
+                op: NativeOp::Ping,
+                flags: 0,
+                payload: Vec::new(),
+            },
+        );
+        let h = push.handle;
+        let frame_slot = io.arena.slot_mut(0).expect("native push slot 0");
+        let close = deliver_stream_push(push, &mut io.slab, epoll, frame_slot);
+        on_conn(h, close, &mut io.slab);
+    }
+    io.stream_push_scratch.clear();
+}
+
+fn accept_connections(
+    shared: &WorkerShared,
+    io: &mut WorkerIoBufs,
+    ctx: &mut WorkerCtx<'_>,
+    mut on_accept: impl FnMut(ConnHandle, &mut NativeConnSlab),
+) {
+    let accepted = accept_pending_native(&shared.listener, &mut io.slab, &mut io.active_handles, ctx);
+    for h in accepted {
+        on_accept(h, &mut io.slab);
+    }
+    shared
+        .metrics
+        .active_connections
+        .store(io.slab.active_count(), Ordering::Relaxed);
+}
+
+fn maybe_push_topology_hints(
+    shared: &WorkerShared,
+    io: &mut WorkerIoBufs,
+    ctx: &WorkerCtx<'_>,
+    mut on_conn: impl FnMut(ConnHandle, bool, &mut NativeConnSlab),
+) {
+    if io.active_handles.is_empty() {
+        return;
+    }
+    let cur_topo_epoch = shared.topology_watch.current().epoch.0;
+    let cur_id_epoch = shared.identity.epoch();
+    if cur_topo_epoch == io.last_hint_topo_epoch && cur_id_epoch == io.last_hint_id_epoch {
+        return;
+    }
+    io.last_hint_topo_epoch = cur_topo_epoch;
+    io.last_hint_id_epoch = cur_id_epoch;
+    let frame_slot = io.arena.slot_mut(0).expect("native hint slot 0");
+    let hint_closed = push_topology_hints_all(
+        &mut io.slab,
+        &io.active_handles,
+        frame_slot,
+        &mut io.payload_scratch,
+        ctx,
+    );
+    for h in hint_closed {
+        on_conn(h, true, &mut io.slab);
+    }
+    for &h in &io.active_handles {
+        on_conn(h, false, &mut io.slab);
+    }
+}
+
+fn close_conn_batch(
+    shared: &WorkerShared,
+    io: &mut WorkerIoBufs,
+    handles: &[ConnHandle],
+    epoll: Option<&WorkerEpoll>,
+    mut pre_close: impl FnMut(ConnHandle, &NativeConn) -> bool,
+) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut sent_abort = false;
+    for &h in handles {
+        if let Some(conn) = io.slab.get(h)
+            && !pre_close(h, conn)
+        {
+            continue;
+        }
+        if close_native_connection(
+            shared.worker_id,
+            h,
+            &mut io.slab,
+            epoll,
+            &shared.to_writer,
+            &shared.stream_hub,
+        ) {
+            sent_abort = true;
+        }
+        if let Some(pos) = io.active_handles.iter().position(|&x| x == h) {
+            io.active_handles.swap_remove(pos);
+        }
+    }
+    if sent_abort {
+        shared.writer_wake.notify();
+    }
+    shared
+        .metrics
+        .active_connections
+        .store(io.slab.active_count(), Ordering::Relaxed);
+}
+
+fn shutdown_worker(
+    shared: &WorkerShared,
+    io: &mut WorkerIoBufs,
+    epoll: Option<&WorkerEpoll>,
+) {
+    let mut sent_abort = false;
+    for h in io.active_handles.drain(..) {
+        if close_native_connection(
+            shared.worker_id,
+            h,
+            &mut io.slab,
+            epoll,
+            &shared.to_writer,
+            &shared.stream_hub,
+        ) {
+            sent_abort = true;
+        }
+    }
+    if sent_abort {
+        shared.writer_wake.notify();
+    }
+    shared.metrics.active_connections.store(0, Ordering::Relaxed);
+    let _ = shared.logistics_tx.dispatch(LogisticsTask::Shutdown);
+    shared.logistics_wake.signal();
+}
+
 pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
-    let FrontlineWorkerArgs {
-        worker_id,
-        core,
-        listener,
-        bound_addr,
-        mut worker_arena,
-        cfg,
-        hardware,
-        topology_watch,
-        wal_preconverted_slots,
-        pitr_archived_segments,
-        pitr_archive_gaps,
-        backup_profiles_redacted,
-        shutdown,
-        read_snapshot,
-        raft_view,
-        identity,
-        forward_pool,
-        to_writer,
-        reply_ring,
-        reply_efd,
-        writer_wake,
-        metrics,
-        observability,
-        stream_hub,
-        log_tx,
-        logistics_tx,
-        logistics_wake,
-        sighup_flag,
-    } = args;
-    let _ = configure_frontline_thread(core);
-    set_current_thread_lane(worker_id);
-    let pool_sweep_interval_ns = cfg.shadow_interval.as_nanos().max(1) as u64;
-    let mut last_pool_sweep_ns = CoreClock::coarse_ns();
+    let _ = configure_frontline_thread(args.core);
+    set_current_thread_lane(args.worker_id);
 
-    let max_conns = cfg.max_slab_conns.max(16);
-    let mut native_slab = NativeConnSlab::new(worker_id, max_conns);
-    let mut native_active_handles: Vec<ConnHandle> = Vec::with_capacity(64);
-    let mut native_payload_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
-    let mut native_frame_copy_scratch: Vec<u8> = Vec::with_capacity(CHUNK_SLOT_BYTES);
-    let mut params_scratch: Vec<Value> = Vec::with_capacity(8);
-    let mut stream_push_scratch: Vec<StreamPushMsg> = Vec::with_capacity(32);
-    let mut epoll_events = [libc::epoll_event { events: 0, u64: 0 }; 256];
-    let mut plan_cache = PlanCache::new(WORKER_PLAN_CACHE_CAP);
-    let mut snap_cache = WorkerSnapshotCache::new(&read_snapshot);
-    let mut rate_limiter = AuthRateLimiter::new();
-    let mut tls_limiter = TlsHandshakeLimiter::new();
-    let mut last_hint_topo_epoch = topology_watch.current().epoch.0;
-    let mut last_hint_id_epoch = identity.epoch();
+    let max_conns = args.cfg.max_slab_conns.max(16);
+    let pool_sweep_interval_ns = args.cfg.shadow_interval.as_nanos().max(1) as u64;
+    let last_hint_topo_epoch = args.topology_watch.current().epoch.0;
+    let last_hint_id_epoch = args.identity.epoch();
 
-    let reply_fd = reply_efd.as_raw_fd();
-    let listen_fd = listener.as_raw_fd();
+    let mut ctx_state = WorkerCtxState {
+        snap_cache: WorkerSnapshotCache::new(&args.read_snapshot),
+        plan_cache: PlanCache::new(WORKER_PLAN_CACHE_CAP),
+        rate_limiter: AuthRateLimiter::new(),
+        tls_limiter: TlsHandshakeLimiter::new(),
+        params_scratch: Vec::with_capacity(8),
+    };
+    let mut io = WorkerIoBufs {
+        arena: args.worker_arena,
+        slab: NativeConnSlab::new(args.worker_id, max_conns),
+        active_handles: Vec::with_capacity(64),
+        payload_scratch: Vec::with_capacity(CHUNK_SLOT_BYTES),
+        frame_copy_scratch: Vec::with_capacity(CHUNK_SLOT_BYTES),
+        stream_push_scratch: Vec::with_capacity(32),
+        last_hint_topo_epoch,
+        last_hint_id_epoch,
+        last_pool_sweep_ns: CoreClock::coarse_ns(),
+        pool_sweep_interval_ns,
+    };
+    let shared = WorkerShared {
+        worker_id: args.worker_id,
+        listener: args.listener,
+        bound_addr: args.bound_addr,
+        cfg: args.cfg,
+        hardware: args.hardware,
+        topology_watch: args.topology_watch,
+        wal_preconverted_slots: args.wal_preconverted_slots,
+        pitr_archived_segments: args.pitr_archived_segments,
+        pitr_archive_gaps: args.pitr_archive_gaps,
+        backup_profiles_redacted: args.backup_profiles_redacted,
+        shutdown: args.shutdown,
+        read_snapshot: args.read_snapshot,
+        raft_view: args.raft_view,
+        identity: args.identity,
+        forward_pool: args.forward_pool,
+        to_writer: args.to_writer,
+        reply_ring: args.reply_ring,
+        reply_efd: args.reply_efd,
+        writer_wake: args.writer_wake,
+        metrics: args.metrics,
+        observability: args.observability,
+        stream_hub: args.stream_hub,
+        log_tx: args.log_tx,
+        logistics_tx: args.logistics_tx,
+        logistics_wake: args.logistics_wake,
+        sighup_flag: args.sighup_flag,
+    };
 
-    if let Some(mut ring) = WorkerIoUring::try_new(max_conns, reply_fd, listen_fd) {
-        let mut cqes = [(0u64, 0i32, 0u32); 256];
-        let mut ready_to_destroy: Vec<ConnHandle> = Vec::with_capacity(16);
+    let reply_fd = shared.reply_efd.as_raw_fd();
+    let listen_fd = shared.listener.as_raw_fd();
 
-        loop {
-            if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-
-            let has_pending_work =
-                !reply_ring.is_empty() || stream_hub.has_pending_for_worker(worker_id);
-            let want = usize::from(!has_pending_work);
-            match ring.submit_and_wait(want, POLL_TIMEOUT_MS) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-            if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            if let Some(flag) = sighup_flag
-                && flag.swap(false, Ordering::AcqRel)
-                && logistics_tx.dispatch(LogisticsTask::ReloadTlsFromFiles)
-            {
-                logistics_wake.signal();
-            }
-            let now_coarse_ns = CoreClock::coarse_ns();
-            if now_coarse_ns.saturating_sub(last_pool_sweep_ns) >= pool_sweep_interval_ns {
-                last_pool_sweep_ns = now_coarse_ns;
-                if logistics_tx.dispatch(LogisticsTask::PrewarmPoolLane {
-                    lane_id: worker_id as u16,
-                }) {
-                    logistics_wake.signal();
-                }
-            }
-
-            let cqe_count = ring.drain_cqes(&mut cqes);
-            ready_to_destroy.clear();
-            snap_cache.sync(&read_snapshot);
-            let mut ctx = WorkerCtx {
-                worker_id,
-                cfg: &cfg,
-                bound_addr,
-                hardware,
-                topology_watch: &topology_watch,
-                wal_preconverted_slots: &wal_preconverted_slots,
-                pitr_archived_segments: &pitr_archived_segments,
-                pitr_archive_gaps: &pitr_archive_gaps,
-                backup_profiles_redacted: &backup_profiles_redacted,
-                read_snapshot: &read_snapshot,
-                snap_cache: &mut snap_cache,
-                raft_view: &raft_view,
-                identity: &identity,
-                rate_limiter: &mut rate_limiter,
-                tls_limiter: &mut tls_limiter,
-                forward_pool: &forward_pool,
-                metrics: &metrics,
-                observability: &observability,
-                stream_hub: &stream_hub,
-                log_tx: &log_tx,
-                to_writer: &to_writer,
-                epoll: None,
-                plan_cache: &mut plan_cache,
-                params_scratch: &mut params_scratch,
-                pushed_to_writer: false,
-            };
-
-            let mut reply_ready = has_pending_work;
-            let mut listen_ready = false;
-
-            for &(user_data, res, flags) in &cqes[..cqe_count] {
-                let (op, handle) = decode_uring_tag(user_data);
-                match op {
-                    URING_OP_REPLY => {
-                        reply_ready = true;
-                        if !WorkerIoUring::cqe_has_more(flags) {
-                            ring.arm_reply_poll(reply_fd);
-                        }
-                    }
-                    URING_OP_LISTEN => {
-                        listen_ready = true;
-                        if !WorkerIoUring::cqe_has_more(flags) {
-                            ring.arm_listen_poll(listen_fd);
-                        }
-                    }
-                    URING_OP_RECV => {
-                        let Some(conn) = native_slab.get_mut(handle) else {
-                            continue;
-                        };
-                        conn.set_uring_recv_armed(false);
-                        if conn.is_closing() {
-                            if !conn.uring_any_inflight() {
-                                ready_to_destroy.push(handle);
-                            }
-                            continue;
-                        }
-                        if res > 0 {
-                            conn.commit_uring_recv(res as usize);
-                            let mut close_now = false;
-                            if !conn.is_awaiting_writer() {
-                                let frame_slot =
-                                    worker_arena.slot_mut(0).expect("native frame slot 0");
-                                if process_native_frames(
-                                    handle,
-                                    conn,
-                                    frame_slot,
-                                    &mut native_payload_scratch,
-                                    &mut native_frame_copy_scratch,
-                                    &mut ctx,
-                                ) {
-                                    conn.set_closing(true);
-                                    close_now = true;
-                                }
-                            }
-                            if close_now || conn.is_closing() {
-                                begin_close_uring(
-                                    handle,
-                                    &mut native_slab,
-                                    &mut ring,
-                                    &mut ready_to_destroy,
-                                );
-                            } else {
-                                arm_conn_uring(handle, &mut native_slab, &mut ring);
-                            }
-                        } else if res == -libc::EAGAIN || res == -libc::EINTR {
-                            arm_conn_uring(handle, &mut native_slab, &mut ring);
-                        } else {
-                            if res == 0 && !conn.unread().is_empty() && !conn.is_awaiting_writer() {
-                                let frame_slot =
-                                    worker_arena.slot_mut(0).expect("native frame slot 0");
-                                let _ = process_native_frames(
-                                    handle,
-                                    conn,
-                                    frame_slot,
-                                    &mut native_payload_scratch,
-                                    &mut native_frame_copy_scratch,
-                                    &mut ctx,
-                                );
-                            }
-                            conn.set_closing(true);
-                            begin_close_uring(
-                                handle,
-                                &mut native_slab,
-                                &mut ring,
-                                &mut ready_to_destroy,
-                            );
-                        }
-                    }
-                    URING_OP_SEND => {
-                        let Some(conn) = native_slab.get_mut(handle) else {
-                            continue;
-                        };
-                        conn.set_uring_send_armed(false);
-                        if res > 0 {
-                            conn.commit_uring_send(res as usize);
-                            if let Some((ptr, len)) = conn.pending_uring_send_slice() {
-                                conn.set_uring_send_armed(true);
-                                ring.submit_send_fixed(handle, ptr, len);
-                            } else if conn.is_closing() && !conn.is_awaiting_writer() {
-                                begin_close_uring(
-                                    handle,
-                                    &mut native_slab,
-                                    &mut ring,
-                                    &mut ready_to_destroy,
-                                );
-                            }
-                        } else if res == -libc::EAGAIN || res == -libc::EINTR {
-                            if let Some((ptr, len)) = conn.pending_uring_send_slice() {
-                                conn.set_uring_send_armed(true);
-                                ring.submit_send_fixed(handle, ptr, len);
-                            }
-                        } else {
-                            conn.clear_pending_writes();
-                            conn.set_closing(true);
-                            begin_close_uring(
-                                handle,
-                                &mut native_slab,
-                                &mut ring,
-                                &mut ready_to_destroy,
-                            );
-                        }
-                    }
-                    URING_OP_POLL => {
-                        let Some(conn) = native_slab.get_mut(handle) else {
-                            continue;
-                        };
-                        conn.set_uring_poll_armed(false);
-                        if conn.is_closing() {
-                            if !conn.uring_any_inflight() {
-                                ready_to_destroy.push(handle);
-                            }
-                            continue;
-                        }
-                        let revents = if res < 0 {
-                            libc::EPOLLERR as u32
-                        } else {
-                            res as u32
-                        };
-                        let close_now = drive_native_connection(
-                            handle,
-                            revents,
-                            &mut native_slab,
-                            &mut worker_arena,
-                            &mut native_payload_scratch,
-                            &mut native_frame_copy_scratch,
-                            &mut ctx,
-                        );
-                        if close_now {
-                            begin_close_uring(
-                                handle,
-                                &mut native_slab,
-                                &mut ring,
-                                &mut ready_to_destroy,
-                            );
-                        } else {
-                            if let Some(conn) = native_slab.get_mut(handle)
-                                && !conn.is_uring_mode()
-                                && conn.can_use_uring_rw()
-                                && ring.register_conn_fd(handle.index, conn.io.as_raw_fd())
-                            {
-                                conn.set_uring_mode(true);
-                            }
-                            arm_conn_uring(handle, &mut native_slab, &mut ring);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if reply_ready || !reply_ring.is_empty() || stream_hub.has_pending_for_worker(worker_id)
-            {
-                reply_efd.drain();
-                while let Some(reply) = reply_ring.try_pop() {
-                    let h = reply.handle;
-                    let frame_slot = worker_arena.slot_mut(0).expect("native frame slot 0");
-                    if handle_native_writer_reply(
-                        reply,
-                        &mut native_slab,
-                        frame_slot,
-                        &mut native_payload_scratch,
-                        &mut native_frame_copy_scratch,
-                        &mut ctx,
-                    ) {
-                        begin_close_uring(h, &mut native_slab, &mut ring, &mut ready_to_destroy);
-                    } else {
-                        arm_conn_uring(h, &mut native_slab, &mut ring);
-                    }
-                }
-                stream_push_scratch.clear();
-                stream_hub.drain_worker_pushes(worker_id, &mut stream_push_scratch);
-                let push_len = stream_push_scratch.len();
-                for idx in 0..push_len {
-                    if idx + 1 < push_len {
-                        native_slab.prefetch_conn_l1(stream_push_scratch[idx + 1].handle);
-                    }
-                    let push = std::mem::replace(
-                        &mut stream_push_scratch[idx],
-                        StreamPushMsg {
-                            handle: ConnHandle {
-                                index: 0,
-                                generation: 0,
-                            },
-                            stream_id: 0,
-                            ns_id: 0,
-                            bucket_id: 0,
-                            tx_id: 0,
-                            op: zenon_transport::NativeOp::Ping,
-                            flags: 0,
-                            payload: Vec::new(),
-                        },
-                    );
-                    let h = push.handle;
-                    let frame_slot = worker_arena.slot_mut(0).expect("native push slot 0");
-                    if deliver_stream_push(push, &mut native_slab, None, frame_slot) {
-                        begin_close_uring(h, &mut native_slab, &mut ring, &mut ready_to_destroy);
-                    } else {
-                        arm_conn_uring(h, &mut native_slab, &mut ring);
-                    }
-                }
-                stream_push_scratch.clear();
-            }
-
-            if listen_ready {
-                let accepted = accept_pending_native(
-                    &listener,
-                    &mut native_slab,
-                    &mut native_active_handles,
-                    &mut ctx,
-                );
-                for h in accepted {
-                    if let Some(conn) = native_slab.get_mut(h)
-                        && conn.can_use_uring_rw()
-                        && ring.register_conn_fd(h.index, conn.io.as_raw_fd())
-                    {
-                        conn.set_uring_mode(true);
-                    }
-                    arm_conn_uring(h, &mut native_slab, &mut ring);
-                }
-                metrics
-                    .active_connections
-                    .store(native_slab.active_count(), Ordering::Relaxed);
-            }
-
-            if !native_active_handles.is_empty() {
-                let cur_topo_epoch = topology_watch.current().epoch.0;
-                let cur_id_epoch = identity.epoch();
-                if cur_topo_epoch != last_hint_topo_epoch || cur_id_epoch != last_hint_id_epoch {
-                    last_hint_topo_epoch = cur_topo_epoch;
-                    last_hint_id_epoch = cur_id_epoch;
-                    let frame_slot = worker_arena.slot_mut(0).expect("native hint slot 0");
-                    let hint_closed = push_topology_hints_all(
-                        &mut native_slab,
-                        &native_active_handles,
-                        frame_slot,
-                        &mut native_payload_scratch,
-                        &ctx,
-                    );
-                    for h in hint_closed {
-                        begin_close_uring(h, &mut native_slab, &mut ring, &mut ready_to_destroy);
-                    }
-                    for &h in &native_active_handles {
-                        arm_conn_uring(h, &mut native_slab, &mut ring);
-                    }
-                }
-            }
-
-            if ctx.pushed_to_writer {
-                writer_wake.notify();
-            }
-
-            if !ready_to_destroy.is_empty() {
-                let mut sent_abort = false;
-                for &h in &ready_to_destroy {
-                    if let Some(conn) = native_slab.get(h) {
-                        if conn.uring_any_inflight() {
-                            continue;
-                        }
-                        if conn.is_uring_mode() {
-                            ring.unregister_conn_fd(h.index);
-                        }
-                    }
-                    if close_native_connection(
-                        worker_id,
-                        h,
-                        &mut native_slab,
-                        None,
-                        &to_writer,
-                        &stream_hub,
-                    ) {
-                        sent_abort = true;
-                    }
-                    if let Some(pos) = native_active_handles.iter().position(|&x| x == h) {
-                        native_active_handles.swap_remove(pos);
-                    }
-                }
-                if sent_abort {
-                    writer_wake.notify();
-                }
-                metrics
-                    .active_connections
-                    .store(native_slab.active_count(), Ordering::Relaxed);
-            }
-        }
-
-        // SAFETY: drop io_uring fd before freeing native_slab buffers so kernel cancels all in-flight I/O first.
-        ring.submit_now();
-        drop(ring);
-
-        let mut sent_abort = false;
-        for h in native_active_handles {
-            if close_native_connection(
-                worker_id,
-                h,
-                &mut native_slab,
-                None,
-                &to_writer,
-                &stream_hub,
-            ) {
-                sent_abort = true;
-            }
-        }
-        if sent_abort {
-            writer_wake.notify();
-        }
-        metrics.active_connections.store(0, Ordering::Relaxed);
-        let _ = logistics_tx.dispatch(LogisticsTask::Shutdown);
-        logistics_wake.signal();
+    if let Some(ring) = WorkerIoUring::try_new(max_conns, reply_fd, listen_fd) {
+        run_uring_loop(&shared, &mut ctx_state, &mut io, ring, reply_fd, listen_fd);
+        shutdown_worker(&shared, &mut io, None);
         return;
     }
 
@@ -589,73 +495,303 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     {
         return;
     }
+    run_epoll_loop(&shared, &mut ctx_state, &mut io, &worker_epoll);
+    shutdown_worker(&shared, &mut io, Some(&worker_epoll));
+}
 
-    let mut native_to_close: Vec<ConnHandle> = Vec::with_capacity(16);
+fn run_uring_loop(
+    shared: &WorkerShared,
+    ctx_state: &mut WorkerCtxState,
+    io: &mut WorkerIoBufs,
+    mut ring: WorkerIoUring,
+    reply_fd: i32,
+    listen_fd: i32,
+) {
+    let mut cqes = [(0u64, 0i32, 0u32); 256];
+    let mut ready_to_destroy: Vec<ConnHandle> = Vec::with_capacity(16);
 
     loop {
-        if shutdown.load(Ordering::Acquire) {
+        if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
 
-        let has_pending_work =
-            !reply_ring.is_empty() || stream_hub.has_pending_for_worker(worker_id);
+        let has_pending_work = shared.has_pending_work();
+        let want = usize::from(!has_pending_work);
+        match ring.submit_and_wait(want, POLL_TIMEOUT_MS) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        shared.poll_housekeeping(io);
+
+        let cqe_count = ring.drain_cqes(&mut cqes);
+        ready_to_destroy.clear();
+        let mut ctx = shared.make_ctx(ctx_state, None);
+        let mut reply_ready = has_pending_work;
+        let mut listen_ready = false;
+
+        for &(user_data, res, flags) in &cqes[..cqe_count] {
+            let (op, handle) = decode_uring_tag(user_data);
+            match op {
+                URING_OP_REPLY => {
+                    reply_ready = true;
+                    if !WorkerIoUring::cqe_has_more(flags) {
+                        ring.arm_reply_poll(reply_fd);
+                    }
+                }
+                URING_OP_LISTEN => {
+                    listen_ready = true;
+                    if !WorkerIoUring::cqe_has_more(flags) {
+                        ring.arm_listen_poll(listen_fd);
+                    }
+                }
+                URING_OP_RECV => {
+                    handle_uring_recv(
+                        handle,
+                        res,
+                        io,
+                        &mut ring,
+                        &mut ready_to_destroy,
+                        &mut ctx,
+                    );
+                }
+                URING_OP_SEND => {
+                    handle_uring_send(handle, res, &mut io.slab, &mut ring, &mut ready_to_destroy);
+                }
+                URING_OP_POLL => {
+                    handle_uring_poll(
+                        handle,
+                        res,
+                        io,
+                        &mut ring,
+                        &mut ready_to_destroy,
+                        &mut ctx,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if reply_ready || shared.has_pending_work() {
+            drain_replies_and_pushes(shared, io, None, &mut ctx, |h, close, slab| {
+                if close {
+                    begin_close_uring(h, slab, &mut ring, &mut ready_to_destroy);
+                } else {
+                    arm_conn_uring(h, slab, &mut ring);
+                }
+            });
+        }
+
+        if listen_ready {
+            accept_connections(shared, io, &mut ctx, |h, slab| {
+                if let Some(conn) = slab.get_mut(h)
+                    && conn.can_use_uring_rw()
+                    && ring.register_conn_fd(h.index, conn.io.as_raw_fd())
+                {
+                    conn.set_flag(CONN_FLAG_URING_MODE, true);
+                }
+                arm_conn_uring(h, slab, &mut ring);
+            });
+        }
+
+        maybe_push_topology_hints(shared, io, &ctx, |h, close, slab| {
+            if close {
+                begin_close_uring(h, slab, &mut ring, &mut ready_to_destroy);
+            } else {
+                arm_conn_uring(h, slab, &mut ring);
+            }
+        });
+
+        if ctx.pushed_to_writer {
+            shared.writer_wake.notify();
+        }
+
+        close_conn_batch(shared, io, &ready_to_destroy, None, |h, conn| {
+            if conn.uring_any_inflight() {
+                return false;
+            }
+            if conn.has_flag(CONN_FLAG_URING_MODE) {
+                ring.unregister_conn_fd(h.index);
+            }
+            true
+        });
+    }
+
+    // SAFETY: drop io_uring fd before freeing native_slab buffers so kernel cancels all in-flight I/O first.
+    ring.submit_now();
+    drop(ring);
+}
+
+fn handle_uring_recv(
+    handle: ConnHandle,
+    res: i32,
+    io: &mut WorkerIoBufs,
+    ring: &mut WorkerIoUring,
+    ready_to_destroy: &mut Vec<ConnHandle>,
+    ctx: &mut WorkerCtx<'_>,
+) {
+    let Some(conn) = io.slab.get_mut(handle) else {
+        return;
+    };
+    conn.set_flag(CONN_FLAG_URING_RECV, false);
+    if conn.has_flag(CONN_FLAG_CLOSING) {
+        if !conn.uring_any_inflight() {
+            ready_to_destroy.push(handle);
+        }
+        return;
+    }
+    if res > 0 {
+        conn.commit_uring_recv(res as usize);
+        let mut close_now = false;
+        if !conn.has_flag(CONN_FLAG_AWAITING_WRITER) {
+            let frame_slot = io.arena.slot_mut(0).expect("native frame slot 0");
+            if process_native_frames(
+                handle,
+                conn,
+                frame_slot,
+                &mut io.payload_scratch,
+                &mut io.frame_copy_scratch,
+                ctx,
+            ) {
+                conn.set_flag(CONN_FLAG_CLOSING, true);
+                close_now = true;
+            }
+        }
+        if close_now || conn.has_flag(CONN_FLAG_CLOSING) {
+            begin_close_uring(handle, &mut io.slab, ring, ready_to_destroy);
+        } else {
+            arm_conn_uring(handle, &mut io.slab, ring);
+        }
+    } else if res == -libc::EAGAIN || res == -libc::EINTR {
+        arm_conn_uring(handle, &mut io.slab, ring);
+    } else {
+        if res == 0 && !conn.unread().is_empty() && !conn.has_flag(CONN_FLAG_AWAITING_WRITER) {
+            let frame_slot = io.arena.slot_mut(0).expect("native frame slot 0");
+            let _ = process_native_frames(
+                handle,
+                conn,
+                frame_slot,
+                &mut io.payload_scratch,
+                &mut io.frame_copy_scratch,
+                ctx,
+            );
+        }
+        conn.set_flag(CONN_FLAG_CLOSING, true);
+        begin_close_uring(handle, &mut io.slab, ring, ready_to_destroy);
+    }
+}
+
+fn handle_uring_send(
+    handle: ConnHandle,
+    res: i32,
+    slab: &mut NativeConnSlab,
+    ring: &mut WorkerIoUring,
+    ready_to_destroy: &mut Vec<ConnHandle>,
+) {
+    let Some(conn) = slab.get_mut(handle) else {
+        return;
+    };
+    conn.set_flag(CONN_FLAG_URING_SEND, false);
+    if res > 0 {
+        conn.commit_uring_send(res as usize);
+        if let Some((ptr, len)) = conn.pending_uring_send_slice() {
+            conn.set_flag(CONN_FLAG_URING_SEND, true);
+            ring.submit_send_fixed(handle, ptr, len);
+        } else if conn.has_flag(CONN_FLAG_CLOSING) && !conn.has_flag(CONN_FLAG_AWAITING_WRITER) {
+            begin_close_uring(handle, slab, ring, ready_to_destroy);
+        }
+    } else if res == -libc::EAGAIN || res == -libc::EINTR {
+        if let Some((ptr, len)) = conn.pending_uring_send_slice() {
+            conn.set_flag(CONN_FLAG_URING_SEND, true);
+            ring.submit_send_fixed(handle, ptr, len);
+        }
+    } else {
+        conn.clear_pending_writes();
+        conn.set_flag(CONN_FLAG_CLOSING, true);
+        begin_close_uring(handle, slab, ring, ready_to_destroy);
+    }
+}
+
+fn handle_uring_poll(
+    handle: ConnHandle,
+    res: i32,
+    io: &mut WorkerIoBufs,
+    ring: &mut WorkerIoUring,
+    ready_to_destroy: &mut Vec<ConnHandle>,
+    ctx: &mut WorkerCtx<'_>,
+) {
+    let Some(conn) = io.slab.get_mut(handle) else {
+        return;
+    };
+    conn.set_flag(CONN_FLAG_URING_POLL, false);
+    if conn.has_flag(CONN_FLAG_CLOSING) {
+        if !conn.uring_any_inflight() {
+            ready_to_destroy.push(handle);
+        }
+        return;
+    }
+    let revents = if res < 0 {
+        libc::EPOLLERR as u32
+    } else {
+        res as u32
+    };
+    let close_now = drive_native_connection(
+        handle,
+        revents,
+        &mut io.slab,
+        &mut io.arena,
+        &mut io.payload_scratch,
+        &mut io.frame_copy_scratch,
+        ctx,
+    );
+    if close_now {
+        begin_close_uring(handle, &mut io.slab, ring, ready_to_destroy);
+    } else {
+        if let Some(conn) = io.slab.get_mut(handle)
+            && !conn.has_flag(CONN_FLAG_URING_MODE)
+            && conn.can_use_uring_rw()
+            && ring.register_conn_fd(handle.index, conn.io.as_raw_fd())
+        {
+            conn.set_flag(CONN_FLAG_URING_MODE, true);
+        }
+        arm_conn_uring(handle, &mut io.slab, ring);
+    }
+}
+
+fn run_epoll_loop(
+    shared: &WorkerShared,
+    ctx_state: &mut WorkerCtxState,
+    io: &mut WorkerIoBufs,
+    worker_epoll: &WorkerEpoll,
+) {
+    let mut epoll_events = [libc::epoll_event { events: 0, u64: 0 }; 256];
+    let mut native_to_close: Vec<ConnHandle> = Vec::with_capacity(16);
+
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        let has_pending_work = shared.has_pending_work();
         let timeout_ms = if has_pending_work { 0 } else { POLL_TIMEOUT_MS };
         let ready = match worker_epoll.wait(&mut epoll_events, timeout_ms) {
             Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        if shutdown.load(Ordering::Acquire) {
+        if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
-        if let Some(flag) = sighup_flag
-            && flag.swap(false, Ordering::AcqRel)
-            && logistics_tx.dispatch(LogisticsTask::ReloadTlsFromFiles)
-        {
-            logistics_wake.signal();
-        }
-        let now_coarse_ns = CoreClock::coarse_ns();
-        if now_coarse_ns.saturating_sub(last_pool_sweep_ns) >= pool_sweep_interval_ns {
-            last_pool_sweep_ns = now_coarse_ns;
-            if logistics_tx.dispatch(LogisticsTask::PrewarmPoolLane {
-                lane_id: worker_id as u16,
-            }) {
-                logistics_wake.signal();
-            }
-        }
+        shared.poll_housekeeping(io);
 
         native_to_close.clear();
-        snap_cache.sync(&read_snapshot);
-        let mut ctx = WorkerCtx {
-            worker_id,
-            cfg: &cfg,
-            bound_addr,
-            hardware,
-            topology_watch: &topology_watch,
-            wal_preconverted_slots: &wal_preconverted_slots,
-            pitr_archived_segments: &pitr_archived_segments,
-            pitr_archive_gaps: &pitr_archive_gaps,
-            backup_profiles_redacted: &backup_profiles_redacted,
-            read_snapshot: &read_snapshot,
-            snap_cache: &mut snap_cache,
-            raft_view: &raft_view,
-            identity: &identity,
-            rate_limiter: &mut rate_limiter,
-            tls_limiter: &mut tls_limiter,
-            forward_pool: &forward_pool,
-            metrics: &metrics,
-            observability: &observability,
-            stream_hub: &stream_hub,
-            log_tx: &log_tx,
-            to_writer: &to_writer,
-            epoll: Some(&worker_epoll),
-            plan_cache: &mut plan_cache,
-            params_scratch: &mut params_scratch,
-            pushed_to_writer: false,
-        };
-
+        let mut ctx = shared.make_ctx(ctx_state, Some(worker_epoll));
         let mut reply_ready = has_pending_work;
         let mut listen_ready = false;
+
         for ev in &epoll_events[..ready] {
             match ev.u64 {
                 EPOLL_TAG_REPLY => reply_ready = true,
@@ -665,10 +801,10 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
                     let close_now = drive_native_connection(
                         handle,
                         ev.events,
-                        &mut native_slab,
-                        &mut worker_arena,
-                        &mut native_payload_scratch,
-                        &mut native_frame_copy_scratch,
+                        &mut io.slab,
+                        &mut io.arena,
+                        &mut io.payload_scratch,
+                        &mut io.frame_copy_scratch,
                         &mut ctx,
                     );
                     if close_now {
@@ -678,154 +814,51 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
             }
         }
 
-        if reply_ready || !reply_ring.is_empty() || stream_hub.has_pending_for_worker(worker_id) {
-            reply_efd.drain();
-            while let Some(reply) = reply_ring.try_pop() {
-                let h = reply.handle;
-                let frame_slot = worker_arena.slot_mut(0).expect("native frame slot 0");
-                if handle_native_writer_reply(
-                    reply,
-                    &mut native_slab,
-                    frame_slot,
-                    &mut native_payload_scratch,
-                    &mut native_frame_copy_scratch,
-                    &mut ctx,
-                ) {
+        if reply_ready || shared.has_pending_work() {
+            drain_replies_and_pushes(shared, io, Some(worker_epoll), &mut ctx, |h, close, _| {
+                if close {
                     native_to_close.push(h);
                 }
-            }
-            stream_push_scratch.clear();
-            stream_hub.drain_worker_pushes(worker_id, &mut stream_push_scratch);
-            let push_len = stream_push_scratch.len();
-            for idx in 0..push_len {
-                if idx + 1 < push_len {
-                    native_slab.prefetch_conn_l1(stream_push_scratch[idx + 1].handle);
-                }
-                let push = std::mem::replace(
-                    &mut stream_push_scratch[idx],
-                    StreamPushMsg {
-                        handle: ConnHandle {
-                            index: 0,
-                            generation: 0,
-                        },
-                        stream_id: 0,
-                        ns_id: 0,
-                        bucket_id: 0,
-                        tx_id: 0,
-                        op: zenon_transport::NativeOp::Ping,
-                        flags: 0,
-                        payload: Vec::new(),
-                    },
-                );
-                let h = push.handle;
-                let frame_slot = worker_arena.slot_mut(0).expect("native push slot 0");
-                if deliver_stream_push(push, &mut native_slab, Some(&worker_epoll), frame_slot) {
-                    native_to_close.push(h);
-                }
-            }
-            stream_push_scratch.clear();
+            });
         }
 
         if listen_ready {
-            let _ = accept_pending_native(
-                &listener,
-                &mut native_slab,
-                &mut native_active_handles,
-                &mut ctx,
-            );
-            metrics
-                .active_connections
-                .store(native_slab.active_count(), Ordering::Relaxed);
+            accept_connections(shared, io, &mut ctx, |_, _| {});
         }
 
-        if !native_active_handles.is_empty() {
-            let cur_topo_epoch = topology_watch.current().epoch.0;
-            let cur_id_epoch = identity.epoch();
-            if cur_topo_epoch != last_hint_topo_epoch || cur_id_epoch != last_hint_id_epoch {
-                last_hint_topo_epoch = cur_topo_epoch;
-                last_hint_id_epoch = cur_id_epoch;
-                let frame_slot = worker_arena.slot_mut(0).expect("native hint slot 0");
-                let hint_closed = push_topology_hints_all(
-                    &mut native_slab,
-                    &native_active_handles,
-                    frame_slot,
-                    &mut native_payload_scratch,
-                    &ctx,
-                );
-                native_to_close.extend(hint_closed);
+        maybe_push_topology_hints(shared, io, &ctx, |h, close, _| {
+            if close {
+                native_to_close.push(h);
             }
-        }
+        });
 
         if ctx.pushed_to_writer {
-            writer_wake.notify();
+            shared.writer_wake.notify();
         }
 
-        if !native_to_close.is_empty() {
-            let mut sent_abort = false;
-            for &h in &native_to_close {
-                if close_native_connection(
-                    worker_id,
-                    h,
-                    &mut native_slab,
-                    Some(&worker_epoll),
-                    &to_writer,
-                    &stream_hub,
-                ) {
-                    sent_abort = true;
-                }
-                if let Some(pos) = native_active_handles.iter().position(|&x| x == h) {
-                    native_active_handles.swap_remove(pos);
-                }
-            }
-            if sent_abort {
-                writer_wake.notify();
-            }
-            metrics
-                .active_connections
-                .store(native_slab.active_count(), Ordering::Relaxed);
-        }
+        close_conn_batch(shared, io, &native_to_close, Some(worker_epoll), |_, _| true);
     }
-
-    let mut sent_abort = false;
-    for h in native_active_handles {
-        if close_native_connection(
-            worker_id,
-            h,
-            &mut native_slab,
-            Some(&worker_epoll),
-            &to_writer,
-            &stream_hub,
-        ) {
-            sent_abort = true;
-        }
-    }
-    if sent_abort {
-        writer_wake.notify();
-    }
-    metrics.active_connections.store(0, Ordering::Relaxed);
-    let _ = logistics_tx.dispatch(LogisticsTask::Shutdown);
-    logistics_wake.signal();
 }
 
 fn arm_conn_uring(handle: ConnHandle, native_slab: &mut NativeConnSlab, ring: &mut WorkerIoUring) {
     let Some(conn) = native_slab.get_mut(handle) else {
         return;
     };
-    if conn.is_uring_mode() {
-        if !conn.uring_send_armed()
+    if conn.has_flag(CONN_FLAG_URING_MODE) {
+        if !conn.has_flag(CONN_FLAG_URING_SEND)
             && let Some((ptr, len)) = conn.pending_uring_send_slice()
         {
-            conn.set_uring_send_armed(true);
+            conn.set_flag(CONN_FLAG_URING_SEND, true);
             ring.submit_send_fixed(handle, ptr, len);
         }
-        if !conn.is_closing() && !conn.uring_recv_armed() {
+        if !conn.has_flag(CONN_FLAG_CLOSING) && !conn.has_flag(CONN_FLAG_URING_RECV) {
             let (ptr, len) = conn.prepare_uring_recv_buf();
-            conn.set_uring_recv_armed(true);
+            conn.set_flag(CONN_FLAG_URING_RECV, true);
             ring.submit_recv_fixed(handle, ptr, len);
         }
         return;
     }
-    if !conn.is_closing() && !conn.uring_poll_armed() {
+    if !conn.has_flag(CONN_FLAG_CLOSING) && !conn.has_flag(CONN_FLAG_URING_POLL) {
         let mask = (libc::POLLIN
             | libc::POLLRDHUP
             | if conn.has_pending_write() {
@@ -833,7 +866,7 @@ fn arm_conn_uring(handle: ConnHandle, native_slab: &mut NativeConnSlab, ring: &m
             } else {
                 0
             }) as u32;
-        conn.set_uring_poll_armed(true);
+        conn.set_flag(CONN_FLAG_URING_POLL, true);
         ring.submit_poll_fd(handle, conn.io.as_raw_fd(), mask);
     }
 }
@@ -847,20 +880,20 @@ fn begin_close_uring(
     let Some(conn) = native_slab.get_mut(handle) else {
         return;
     };
-    conn.set_closing(true);
-    if conn.is_uring_mode()
-        && !conn.uring_send_armed()
-        && !conn.is_awaiting_writer()
+    conn.set_flag(CONN_FLAG_CLOSING, true);
+    if conn.has_flag(CONN_FLAG_URING_MODE)
+        && !conn.has_flag(CONN_FLAG_URING_SEND)
+        && !conn.has_flag(CONN_FLAG_AWAITING_WRITER)
         && let Some((ptr, len)) = conn.pending_uring_send_slice()
     {
-        conn.set_uring_send_armed(true);
+        conn.set_flag(CONN_FLAG_URING_SEND, true);
         ring.submit_send_fixed(handle, ptr, len);
     }
     if conn.uring_any_inflight() {
-        if conn.uring_recv_armed() {
+        if conn.has_flag(CONN_FLAG_URING_RECV) {
             ring.cancel_user_data(encode_uring_tag(URING_OP_RECV, handle));
         }
-        if conn.uring_poll_armed() {
+        if conn.has_flag(CONN_FLAG_URING_POLL) {
             ring.cancel_user_data(encode_uring_tag(URING_OP_POLL, handle));
         }
         return;

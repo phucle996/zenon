@@ -1,28 +1,68 @@
 mod batch;
+mod ddl;
+mod exec;
 mod meta;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 
 use hashbrown::HashSet;
-use zenon_core::{CoreClock, NamespaceId, SpscRing, StorageEnv, TableId, ZenonError};
+use zenon_core::{CoreClock, NamespaceId, Result, SpscRing, StorageEnv, TableId, TxId, ZenonError};
+use zenon_engine::ZenonEngine;
 use zenon_identity::{IdentityEngine, IdentityOp, decode_identity_op};
 use zenon_pool::ZenonPoolManager;
+use zenon_worker::ExecResult;
 
+use crate::ingress::ConnHandle;
 use crate::runtime::server::EventFd;
 use crate::runtime::stream_hub::StreamHub;
 use crate::sql::ddl_rbac::{identity_op_affected_tenant, rbac_ok_result};
 use crate::topology_runtime::{ClusterRuntime, ForwardReq, NativeForwardConn};
-use zenon_engine::ZenonEngine;
 
 use super::boxes::BoxWatchHub;
 use super::locks::LockWaiterTable;
 use super::{
-    PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, SnapshotSlot,
-    WorkerReplyBus, WriteReply, flush_worker_signals, push_reply_to_worker,
+    PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, ReplyMeta,
+    SnapshotSlot, WorkerReplyBus, WriteReply, flush_worker_signals, push_reply_to_worker,
 };
 
 pub(in crate::runtime::writer) use batch::submit_cluster_batch;
+
+#[inline]
+pub(super) fn send_simple_reply(
+    bus: &mut WorkerReplyBus<'_>,
+    worker_id: usize,
+    handle: ConnHandle,
+    meta: ReplyMeta,
+    result: Result<ExecResult>,
+) {
+    send_tx_reply(bus, worker_id, handle, meta, None, false, result);
+}
+
+#[inline]
+pub(super) fn send_tx_reply(
+    bus: &mut WorkerReplyBus<'_>,
+    worker_id: usize,
+    handle: ConnHandle,
+    meta: ReplyMeta,
+    conn_tx: Option<TxId>,
+    tx_still_pending: bool,
+    result: Result<ExecResult>,
+) {
+    push_reply_to_worker(
+        worker_id,
+        WriteReply {
+            handle,
+            meta,
+            conn_tx,
+            tx_still_pending,
+            result,
+        },
+        bus.out_rings,
+        bus.out_efds,
+        bus.notify_workers,
+    );
+}
 
 pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
     cl: &mut ClusterRuntime<E>,
@@ -31,9 +71,6 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
     pending_meta_proposals: &mut Vec<PendingMetaProposal>,
     reply_bus: &mut WorkerReplyBus<'_>,
 ) -> bool {
-    let out_rings = reply_bus.out_rings;
-    let out_efds = reply_bus.out_efds;
-    let notify_workers = &mut *reply_bus.notify_workers;
     let mut did_work = false;
     let now_ns = CoreClock::now_ns();
     if cl.poll_and_step(now_ns) {
@@ -72,22 +109,10 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
             {
                 let done = pending_meta_proposals.remove(pos);
                 let reply_res = apply_res.map(|_| rbac_ok_result(done.command_tag));
-                push_reply_to_worker(
-                    done.worker_id,
-                    WriteReply {
-                        handle: done.handle,
-                        meta: done.meta,
-                        conn_tx: None,
-                        tx_still_pending: false,
-                        result: reply_res,
-                    },
-                    out_rings,
-                    out_efds,
-                    notify_workers,
-                );
+                send_simple_reply(reply_bus, done.worker_id, done.handle, done.meta, reply_res);
             }
         }
-        flush_worker_signals(out_efds, notify_workers);
+        flush_worker_signals(reply_bus.out_efds, reply_bus.notify_workers);
     }
     if !pending_meta_proposals.is_empty() {
         let now_coarse_ns = CoreClock::coarse_ns();
@@ -96,20 +121,14 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
             if now_coarse_ns >= pending_meta_proposals[idx].deadline_ns {
                 let expired = pending_meta_proposals.remove(idx);
                 did_work = true;
-                push_reply_to_worker(
+                send_simple_reply(
+                    reply_bus,
                     expired.worker_id,
-                    WriteReply {
-                        handle: expired.handle,
-                        meta: expired.meta,
-                        conn_tx: None,
-                        tx_still_pending: false,
-                        result: Err(ZenonError::Timeout(
-                            "meta-raft identity proposal timed out".into(),
-                        )),
-                    },
-                    out_rings,
-                    out_efds,
-                    notify_workers,
+                    expired.handle,
+                    expired.meta,
+                    Err(ZenonError::Timeout(
+                        "meta-raft identity proposal timed out".into(),
+                    )),
                 );
                 continue;
             }
@@ -130,7 +149,7 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
             }
             idx += 1;
         }
-        flush_worker_signals(out_efds, notify_workers);
+        flush_worker_signals(reply_bus.out_efds, reply_bus.notify_workers);
     }
     did_work
 }
@@ -142,13 +161,13 @@ pub(super) struct ClusterBatchState<'a> {
     pub(super) pending_proposals: &'a mut VecDeque<PendingProposal>,
     pub(super) pending_meta_proposals: &'a mut Vec<PendingMetaProposal>,
     pub(super) pending_reads: &'a mut Vec<PendingRead>,
+    pub(super) dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
     pub(super) snap: &'a mut SnapshotSlot<'a>,
     pub(super) reply_bus: &'a mut WorkerReplyBus<'a>,
     pub(super) lock_waiters: &'a mut LockWaiterTable,
     pub(super) box_hub: &'a mut BoxWatchHub,
     pub(super) stream_hub: &'a StreamHub,
 }
-
 
 pub(super) fn complete_pending_reads<E: StorageEnv + Send>(
     cl: &mut ClusterRuntime<E>,
@@ -246,4 +265,3 @@ pub(super) fn fail_lost_leadership_proposals<E: StorageEnv>(
     }
     flush_worker_signals(out_efds, notify_workers);
 }
-

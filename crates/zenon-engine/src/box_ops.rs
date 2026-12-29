@@ -1315,6 +1315,10 @@ pub(crate) fn value_to_box_bytes(v: &Value) -> Vec<u8> {
         }
         Value::Uuid(u) => u.to_vec(),
         Value::Ulid(u) => u.to_vec(),
+        Value::Decimal64 { val, scale } => zenon_core::format_decimal64(*val, *scale).into_bytes(),
+        Value::Decimal128 { raw, scale } => {
+            zenon_core::format_decimal128(zenon_core::dec128_to_i128(*raw), *scale).into_bytes()
+        }
     }
 }
 
@@ -1333,6 +1337,12 @@ fn value_to_json(v: &Value) -> serde_json::Value {
             .unwrap_or_else(|_| serde_json::Value::String(format!("0x{}", hex_encode(b)))),
         Value::Uuid(u) => serde_json::Value::String(zenon_core::format_uuid_string(u)),
         Value::Ulid(u) => serde_json::Value::String(zenon_core::format_ulid_string(u)),
+        Value::Decimal64 { val, scale } => {
+            serde_json::Value::String(zenon_core::format_decimal64(*val, *scale))
+        }
+        Value::Decimal128 { raw, scale } => serde_json::Value::String(
+            zenon_core::format_decimal128(zenon_core::dec128_to_i128(*raw), *scale),
+        ),
     }
 }
 

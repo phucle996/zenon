@@ -1,7 +1,7 @@
 use hashbrown::HashMap;
 use zenon_core::{
-    Lsn, NamespaceId, Result, StorageEnv, TableId, TableSchema, Value, ZenonError, decode_tuple,
-    encode_key_into, encode_tuple_into,
+    Lsn, NamespaceId, Result, StorageEnv, TableId, ZenonError, decode_tuple,
+    derive_part_bytes_from_row, encode_tuple_into,
 };
 use zenon_storage::{DEFAULT_NS_ID, NamespaceQuota, PAX_PAGE_ROWS, SYSTEM_NS_ID};
 
@@ -17,21 +17,6 @@ struct EncodedSyncRow {
     part_bytes: Vec<u8>,
     pk_bytes: Vec<u8>,
     tuple_bytes: Vec<u8>,
-}
-
-fn derive_part_bytes(schema: &TableSchema, pk_bytes: &[u8], row: &[Value]) -> Vec<u8> {
-    if schema.layout.partition_cols == schema.layout.pk_cols {
-        return pk_bytes.to_vec();
-    }
-    let part_vals: Vec<Value> = schema
-        .layout
-        .partition_cols
-        .iter()
-        .map(|&c| row[c as usize].clone())
-        .collect();
-    let mut buf = Vec::with_capacity(pk_bytes.len());
-    encode_key_into(&part_vals, &mut buf);
-    buf
 }
 
 fn push_sync_row(out: &mut Vec<u8>, row: &EncodedSyncRow) {
@@ -145,18 +130,18 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             if tablet.delta.is_deleted(base + r) {
                                 continue;
                             }
-                            let pk_bytes = &page.pk_keys[r];
+                            let pk_bytes = page.pk_key(r);
                             if hot_map.contains_key(pk_bytes) {
                                 continue;
                             }
                             let row = page.decode_row(schema, r);
                             tuple_buf.clear();
                             encode_tuple_into(schema, &row, &mut tuple_buf)?;
-                            let part_bytes = derive_part_bytes(schema, pk_bytes, &row);
+                            let part_bytes = derive_part_bytes_from_row(schema, pk_bytes, &row);
                             cold_rows.push(EncodedSyncRow {
                                 table_id: tid,
                                 part_bytes,
-                                pk_bytes: pk_bytes.clone(),
+                                pk_bytes: pk_bytes.to_vec(),
                                 tuple_bytes: tuple_buf.clone(),
                             });
                         }
@@ -171,7 +156,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         pk_bytes.clone()
                     } else {
                         let row = decode_tuple(schema, &tuple_bytes)?;
-                        derive_part_bytes(schema, &pk_bytes, &row)
+                        derive_part_bytes_from_row(schema, &pk_bytes, &row)
                     };
                     hot_rows.push(EncodedSyncRow {
                         table_id: tid,
@@ -462,11 +447,11 @@ mod tests {
         let res = dst
             .execute_sql_statement(&mut None, "SELECT COUNT(*) FROM items", &[])
             .unwrap();
-        assert_eq!(res.rows[0][0], Value::Int64(31));
+        assert_eq!(res.rows[0][0], zenon_core::Value::Int64(31));
         let row31 = dst
             .execute_sql_statement(&mut None, "SELECT v FROM items WHERE id = 31", &[])
             .unwrap();
-        assert_eq!(row31.rows[0][0], Value::Text("delta-31".into()));
+        assert_eq!(row31.rows[0][0], zenon_core::Value::Text("delta-31".into()));
 
         let _ = src.close();
         let _ = dst.close();

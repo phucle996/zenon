@@ -36,12 +36,20 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let tids: Vec<TableId> = self.catalog.by_id.keys().copied().collect();
         let mut total = 0usize;
         for tid in tids {
-            let hot_rows: usize = self
+            let (hot_rows, dead_rows, cold_rows) = self
                 .tx_mgr
                 .table(tid)
-                .map(|s| s.tablets_iter().map(|t| t.hot.len()).sum())
-                .unwrap_or(0);
-            if hot_rows >= hot_row_threshold && hot_row_threshold > 0 {
+                .map(|s| {
+                    s.tablets_iter().fold((0usize, 0usize, 0usize), |(h, d, c), t| {
+                        let cold_r = t.cold.as_ref().map_or(0, |p| p.total_rows);
+                        (h + t.hot.len(), d + t.delta.dead_count(), c + cold_r)
+                    })
+                })
+                .unwrap_or((0, 0, 0));
+            let needs_hot_seal = hot_row_threshold > 0 && hot_rows >= hot_row_threshold;
+            let needs_dead_compaction =
+                dead_rows > 0 && cold_rows > 0 && dead_rows.saturating_mul(4) >= cold_rows;
+            if needs_hot_seal || needs_dead_compaction {
                 total += self.tx_mgr.seal_cold_tablets(tid)?;
             }
         }

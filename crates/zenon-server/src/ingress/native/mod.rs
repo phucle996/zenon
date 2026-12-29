@@ -9,6 +9,7 @@ use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{IpAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Result, TxId, ZenonError, prefetch_read_l1};
@@ -82,7 +83,7 @@ enum PreparedStmtKind {
 }
 
 struct PreparedNativeStmt {
-    sql: Rc<str>,
+    sql: Arc<str>,
     parsed: Option<Rc<Statement>>,
     param_oids: Vec<u32>,
     param_types: Vec<Option<ColType>>,
@@ -96,14 +97,15 @@ struct ActiveNativeTx {
     ns_id: NamespaceId,
 }
 
-const CONN_FLAG_AUTHENTICATED: u8 = 1 << 0;
-const CONN_FLAG_USE_CRC: u8 = 1 << 1;
-const CONN_FLAG_AWAITING_WRITER: u8 = 1 << 2;
-const CONN_FLAG_CLOSING: u8 = 1 << 3;
-const CONN_FLAG_HAS_BATCH: u8 = 1 << 4;
-const CONN_FLAG_URING_RECV: u8 = 1 << 5;
-const CONN_FLAG_URING_SEND: u8 = 1 << 6;
-const CONN_FLAG_URING_MODE: u8 = 1 << 7;
+pub(in crate::ingress) const CONN_FLAG_AUTHENTICATED: u32 = 1 << 0;
+pub(in crate::ingress) const CONN_FLAG_USE_CRC: u32 = 1 << 1;
+pub(in crate::ingress) const CONN_FLAG_AWAITING_WRITER: u32 = 1 << 2;
+pub(in crate::ingress) const CONN_FLAG_CLOSING: u32 = 1 << 3;
+pub(in crate::ingress) const CONN_FLAG_HAS_BATCH: u32 = 1 << 4;
+pub(in crate::ingress) const CONN_FLAG_URING_RECV: u32 = 1 << 5;
+pub(in crate::ingress) const CONN_FLAG_URING_SEND: u32 = 1 << 6;
+pub(in crate::ingress) const CONN_FLAG_URING_MODE: u32 = 1 << 7;
+pub(in crate::ingress) const CONN_FLAG_URING_POLL: u32 = 1 << 8;
 
 const POLL_META_PENDING_WRITE: u8 = 1 << 0;
 const POLL_META_AWAITING_WRITER: u8 = 1 << 1;
@@ -136,10 +138,10 @@ impl PollMeta {
         if conn.has_pending_write() {
             flags |= POLL_META_PENDING_WRITE;
         }
-        if conn.is_awaiting_writer() {
+        if conn.has_flag(CONN_FLAG_AWAITING_WRITER) {
             flags |= POLL_META_AWAITING_WRITER;
         }
-        if conn.is_closing() {
+        if conn.has_flag(CONN_FLAG_CLOSING) {
             flags |= POLL_META_CLOSING;
         }
         Self {
@@ -166,7 +168,6 @@ pub(super) struct NativeConnCold {
     session_vars: HashMap<String, String>,
     pending_batch: VecDeque<Vec<u8>>,
     pub(in crate::ingress) pending_write_tail: Vec<u8>,
-    pub(in crate::ingress) uring_poll_armed: bool,
 }
 
 #[repr(C, align(64))]
@@ -182,7 +183,7 @@ pub(in crate::ingress) struct NativeConn {
     last_identity_epoch: u64,
     pub(in crate::ingress) session_id: u64,
     cold: Box<NativeConnCold>,
-    flags: u8,
+    flags: u32,
     identity: SessionIdentityCache,
     prepared_stmts: Vec<PreparedNativeStmt>,
 }
@@ -192,130 +193,22 @@ const _: () = assert!(std::mem::size_of::<Option<NativeConn>>() == 192);
 
 impl NativeConn {
     #[inline(always)]
-    fn is_authenticated(&self) -> bool {
-        (self.flags & CONN_FLAG_AUTHENTICATED) != 0
+    pub(in crate::ingress) fn has_flag(&self, flag: u32) -> bool {
+        (self.flags & flag) != 0
     }
 
     #[inline(always)]
-    fn set_authenticated(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_AUTHENTICATED;
+    pub(in crate::ingress) fn set_flag(&mut self, flag: u32, on: bool) {
+        if on {
+            self.flags |= flag;
         } else {
-            self.flags &= !CONN_FLAG_AUTHENTICATED;
+            self.flags &= !flag;
         }
-    }
-
-    #[inline(always)]
-    fn use_crc(&self) -> bool {
-        (self.flags & CONN_FLAG_USE_CRC) != 0
-    }
-
-    #[inline(always)]
-    fn set_use_crc(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_USE_CRC;
-        } else {
-            self.flags &= !CONN_FLAG_USE_CRC;
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn is_awaiting_writer(&self) -> bool {
-        (self.flags & CONN_FLAG_AWAITING_WRITER) != 0
-    }
-
-    #[inline(always)]
-    fn set_awaiting_writer(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_AWAITING_WRITER;
-        } else {
-            self.flags &= !CONN_FLAG_AWAITING_WRITER;
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn is_closing(&self) -> bool {
-        (self.flags & CONN_FLAG_CLOSING) != 0
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn set_closing(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_CLOSING;
-        } else {
-            self.flags &= !CONN_FLAG_CLOSING;
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn has_pending_batch(&self) -> bool {
-        (self.flags & CONN_FLAG_HAS_BATCH) != 0
-    }
-
-    #[inline(always)]
-    fn set_has_pending_batch(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_HAS_BATCH;
-        } else {
-            self.flags &= !CONN_FLAG_HAS_BATCH;
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn uring_recv_armed(&self) -> bool {
-        (self.flags & CONN_FLAG_URING_RECV) != 0
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn set_uring_recv_armed(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_URING_RECV;
-        } else {
-            self.flags &= !CONN_FLAG_URING_RECV;
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn uring_send_armed(&self) -> bool {
-        (self.flags & CONN_FLAG_URING_SEND) != 0
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn set_uring_send_armed(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_URING_SEND;
-        } else {
-            self.flags &= !CONN_FLAG_URING_SEND;
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn is_uring_mode(&self) -> bool {
-        (self.flags & CONN_FLAG_URING_MODE) != 0
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn set_uring_mode(&mut self, v: bool) {
-        if v {
-            self.flags |= CONN_FLAG_URING_MODE;
-        } else {
-            self.flags &= !CONN_FLAG_URING_MODE;
-        }
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn uring_poll_armed(&self) -> bool {
-        self.cold.uring_poll_armed
-    }
-
-    #[inline(always)]
-    pub(in crate::ingress) fn set_uring_poll_armed(&mut self, v: bool) {
-        self.cold.uring_poll_armed = v;
     }
 
     #[inline(always)]
     pub(in crate::ingress) fn uring_any_inflight(&self) -> bool {
-        self.uring_recv_armed() || self.uring_send_armed() || self.cold.uring_poll_armed
+        (self.flags & (CONN_FLAG_URING_RECV | CONN_FLAG_URING_SEND | CONN_FLAG_URING_POLL)) != 0
     }
 
     #[inline(always)]
@@ -405,13 +298,13 @@ impl NativeConn {
     #[inline(always)]
     pub(in crate::ingress) fn has_pending_write(&self) -> bool {
         (self.write_pos as usize) < self.write_buf.len()
-            || (self.uring_send_armed() && !self.cold.pending_write_tail.is_empty())
+            || (self.has_flag(CONN_FLAG_URING_SEND) && !self.cold.pending_write_tail.is_empty())
             || self.io.wants_tls_write()
     }
 
     #[inline(always)]
     fn crc_flag(&self) -> u8 {
-        if self.use_crc() {
+        if self.has_flag(CONN_FLAG_USE_CRC) {
             NativeFlags::CRC32C
         } else {
             0
@@ -526,7 +419,6 @@ impl NativeConnSlab {
                 session_vars: HashMap::new(),
                 pending_batch: VecDeque::new(),
                 pending_write_tail: Vec::new(),
-                uring_poll_armed: false,
             }),
             flags,
             identity: SessionIdentityCache::root(init_id_epoch),
@@ -824,16 +716,16 @@ pub(in crate::ingress) fn push_topology_hints_all(
         let Some(conn) = native_slab.get_mut(h) else {
             continue;
         };
-        if !conn.is_authenticated() || conn.is_closing() {
+        if !conn.has_flag(CONN_FLAG_AUTHENTICATED) || conn.has_flag(CONN_FLAG_CLOSING) {
             continue;
         }
         if conn.last_topology_epoch == topo_epoch && conn.last_identity_epoch == id_epoch {
             continue;
         }
         if send_topology_hint(conn, &topo_snap, id_epoch, frame_slot, payload_scratch, ctx)
-            || (!conn.is_uring_mode() && flush_native_conn(conn).is_err())
+            || (!conn.has_flag(CONN_FLAG_URING_MODE) && flush_native_conn(conn).is_err())
         {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             closed.push(h);
         }
         native_slab.sync_epoll(h, ctx.epoll);
@@ -973,8 +865,8 @@ fn read_native_io(
 fn write_native_frame(conn: &mut NativeConn, frame: &[u8]) -> bool {
     match &conn.io {
         NativeConnIo::Plain(tcp) | NativeConnIo::Tls(TlsStream::Ktls(tcp)) => {
-            if conn.is_uring_mode() {
-                if conn.uring_send_armed() {
+            if conn.has_flag(CONN_FLAG_URING_MODE) {
+                if conn.has_flag(CONN_FLAG_URING_SEND) {
                     conn.cold.pending_write_tail.extend_from_slice(frame);
                 } else {
                     conn.write_buf.extend_from_slice(frame);

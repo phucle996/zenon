@@ -1,7 +1,8 @@
 use zenon_core::{ColType, NamespaceId, Result, TxId};
 use zenon_planner::{
-    BoundExpr, BoundOnConflict, BoxOpPlan, CatalogProvider, OutputCol, PhysicalPlan, PlanCache,
-    Statement, TxControlPlan, WriteCteStepKind, parse_sql, plan_sql_cached,
+    BoundExpr, BoundOnConflict, BoxOpPlan, CatalogProvider, DmlAccessPath, IndexRangePlan,
+    OutputCol, PhysicalPlan, PlanCache, Statement, TxControlPlan, WriteCteStepKind, parse_sql,
+    plan_sql_cached,
 };
 
 use super::state::read_snapshot::{NsSnapshotView, ReadSnapshot};
@@ -303,6 +304,73 @@ fn collect_expr_params(expr: &BoundExpr, out: &mut Vec<Option<ColType>>) {
     }
 }
 
+fn collect_index_range_params(range: Option<&IndexRangePlan>, out: &mut Vec<Option<ColType>>) {
+    let Some(r) = range else {
+        return;
+    };
+    if let Some(lo) = &r.lower {
+        collect_expr_params(&lo.expr, out);
+    }
+    if let Some(hi) = &r.upper {
+        collect_expr_params(&hi.expr, out);
+    }
+    for e in &r.in_list {
+        collect_expr_params(e, out);
+    }
+}
+
+fn collect_on_conflict_params(
+    on_conflict: Option<&BoundOnConflict>,
+    out: &mut Vec<Option<ColType>>,
+) {
+    if let Some(BoundOnConflict::DoUpdate {
+        assignments,
+        filter,
+        ..
+    }) = on_conflict
+    {
+        for (_, e) in assignments {
+            collect_expr_params(e, out);
+        }
+        if let Some(f) = filter {
+            collect_expr_params(f, out);
+        }
+    }
+}
+
+fn collect_dml_access_params(access: &DmlAccessPath, out: &mut Vec<Option<ColType>>) {
+    match access {
+        DmlAccessPath::FullScan => {}
+        DmlAccessPath::PkPoint(pks) => {
+            for e in pks {
+                collect_expr_params(e, out);
+            }
+        }
+        DmlAccessPath::PkMulti(multi) => {
+            for e in &multi.prefix_exprs {
+                collect_expr_params(e, out);
+            }
+            for e in &multi.in_exprs {
+                collect_expr_params(e, out);
+            }
+        }
+        DmlAccessPath::Index(idx) => {
+            if let Some(bp) = &idx.bucket_prune {
+                for e in bp {
+                    collect_expr_params(e, out);
+                }
+            }
+            for e in &idx.key_exprs {
+                collect_expr_params(e, out);
+            }
+            collect_index_range_params(idx.range.as_ref(), out);
+            if let Some(rf) = &idx.residual_filter {
+                collect_expr_params(rf, out);
+            }
+        }
+    }
+}
+
 fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
     match plan {
         PhysicalPlan::Values { rows, .. } => {
@@ -331,9 +399,30 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                 collect_expr_params(e, out);
             }
         }
+        PhysicalPlan::PkMultiLookup {
+            prefix_exprs,
+            in_exprs,
+            residual_filter,
+            projection,
+            ..
+        } => {
+            for e in prefix_exprs {
+                collect_expr_params(e, out);
+            }
+            for e in in_exprs {
+                collect_expr_params(e, out);
+            }
+            if let Some(f) = residual_filter {
+                collect_expr_params(f, out);
+            }
+            for e in projection {
+                collect_expr_params(e, out);
+            }
+        }
         PhysicalPlan::IndexLookup {
             bucket_prune,
             key_exprs,
+            range,
             residual_filter,
             projection,
             ..
@@ -346,6 +435,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
             for e in key_exprs {
                 collect_expr_params(e, out);
             }
+            collect_index_range_params(range.as_ref(), out);
             if let Some(f) = residual_filter {
                 collect_expr_params(f, out);
             }
@@ -478,11 +568,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                     collect_expr_params(e, out);
                 }
             }
-            if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
-                for (_, e) in assignments {
-                    collect_expr_params(e, out);
-                }
-            }
+            collect_on_conflict_params(on_conflict.as_ref(), out);
             for e in returning {
                 collect_expr_params(e, out);
             }
@@ -490,7 +576,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
         PhysicalPlan::DmlUpdate {
             assignments,
             filter,
-            pk_lookup,
+            access,
             returning,
             ..
         } => {
@@ -500,29 +586,21 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
             if let Some(f) = filter {
                 collect_expr_params(f, out);
             }
-            if let Some(pks) = pk_lookup {
-                for e in pks {
-                    collect_expr_params(e, out);
-                }
-            }
+            collect_dml_access_params(access, out);
             for e in returning {
                 collect_expr_params(e, out);
             }
         }
         PhysicalPlan::DmlDelete {
             filter,
-            pk_lookup,
+            access,
             returning,
             ..
         } => {
             if let Some(f) = filter {
                 collect_expr_params(f, out);
             }
-            if let Some(pks) = pk_lookup {
-                for e in pks {
-                    collect_expr_params(e, out);
-                }
-            }
+            collect_dml_access_params(access, out);
             for e in returning {
                 collect_expr_params(e, out);
             }
@@ -541,11 +619,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                                 collect_expr_params(e, out);
                             }
                         }
-                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
-                            for (_, e) in assignments {
-                                collect_expr_params(e, out);
-                            }
-                        }
+                        collect_on_conflict_params(on_conflict.as_ref(), out);
                         for e in returning {
                             collect_expr_params(e, out);
                         }
@@ -563,11 +637,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                         if let Some(f) = filter {
                             collect_expr_params(f, out);
                         }
-                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
-                            for (_, e) in assignments {
-                                collect_expr_params(e, out);
-                            }
-                        }
+                        collect_on_conflict_params(on_conflict.as_ref(), out);
                         for e in returning {
                             collect_expr_params(e, out);
                         }
@@ -585,11 +655,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                         if let Some(f) = filter {
                             collect_expr_params(f, out);
                         }
-                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
-                            for (_, e) in assignments {
-                                collect_expr_params(e, out);
-                            }
-                        }
+                        collect_on_conflict_params(on_conflict.as_ref(), out);
                         for e in returning {
                             collect_expr_params(e, out);
                         }
@@ -601,11 +667,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                         ..
                     } => {
                         collect_plan_params(input, out);
-                        if let Some(BoundOnConflict::DoUpdate { assignments }) = on_conflict {
-                            for (_, e) in assignments {
-                                collect_expr_params(e, out);
-                            }
-                        }
+                        collect_on_conflict_params(on_conflict.as_ref(), out);
                         for e in returning {
                             collect_expr_params(e, out);
                         }
@@ -613,7 +675,7 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                     WriteCteStepKind::Update {
                         assignments,
                         filter,
-                        pk_lookup,
+                        access,
                         returning,
                         ..
                     } => {
@@ -623,29 +685,21 @@ fn collect_plan_params(plan: &PhysicalPlan, out: &mut Vec<Option<ColType>>) {
                         if let Some(f) = filter {
                             collect_expr_params(f, out);
                         }
-                        if let Some(pks) = pk_lookup {
-                            for e in pks {
-                                collect_expr_params(e, out);
-                            }
-                        }
+                        collect_dml_access_params(access, out);
                         for e in returning {
                             collect_expr_params(e, out);
                         }
                     }
                     WriteCteStepKind::Delete {
                         filter,
-                        pk_lookup,
+                        access,
                         returning,
                         ..
                     } => {
                         if let Some(f) = filter {
                             collect_expr_params(f, out);
                         }
-                        if let Some(pks) = pk_lookup {
-                            for e in pks {
-                                collect_expr_params(e, out);
-                            }
-                        }
+                        collect_dml_access_params(access, out);
                         for e in returning {
                             collect_expr_params(e, out);
                         }

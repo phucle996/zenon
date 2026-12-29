@@ -809,84 +809,62 @@ impl ZenonServer {
         &self.wal_broker
     }
 
-    pub fn transfer_leader(&self, target: Option<NodeId>) -> Result<NodeId> {
+    fn call_writer_raw<T>(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<T>) -> EngineCmd,
+    ) -> Result<T> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.cmd_tx
-            .send(EngineCmd::TransferLeader { target, reply: tx })
+            .send(build(tx))
             .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
         self.writer_wake.notify_always();
         rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("transfer channel closed")))?
+            .map_err(|_| ZenonError::Io(std::io::Error::other("writer reply channel closed")))
+    }
+
+    fn call_writer<T>(
+        &self,
+        build: impl FnOnce(mpsc::SyncSender<Result<T>>) -> EngineCmd,
+    ) -> Result<T> {
+        self.call_writer_raw(build)?
+    }
+
+    pub fn transfer_leader(&self, target: Option<NodeId>) -> Result<NodeId> {
+        self.call_writer(|reply| EngineCmd::TransferLeader { target, reply })
     }
 
     pub fn stats(&self) -> Result<AdminStats> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::GetStats(tx))
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("stats channel closed")))
+        self.call_writer_raw(EngineCmd::GetStats)
     }
 
     pub fn seal_all(&self) -> Result<usize> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::SealAll(tx))
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("seal channel closed")))?
+        self.call_writer(EngineCmd::SealAll)
     }
 
     pub fn capture_snapshot(&self, name: impl Into<String>) -> Result<CowSnapshotManifest> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::CaptureSnapshot {
-                name: name.into(),
-                reply: tx,
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("snapshot channel closed")))?
+        self.call_writer(|reply| EngineCmd::CaptureSnapshot {
+            name: name.into(),
+            reply,
+        })
     }
 
     pub fn list_namespaces(&self) -> Result<Vec<NamespaceSnapshotEntry>> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::ListNamespaces(tx))
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("namespaces channel closed")))
+        self.call_writer_raw(EngineCmd::ListNamespaces)
     }
 
     pub fn set_namespace_quota(&self, ns_id: NamespaceId, quota: NamespaceQuota) -> Result<()> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::SetNamespaceQuota {
-                ns_id,
-                quota,
-                reply: tx,
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("quota channel closed")))?
+        self.call_writer(|reply| EngineCmd::SetNamespaceQuota {
+            ns_id,
+            quota,
+            reply,
+        })
     }
 
     pub fn hibernate_namespace(&self, ns_id: NamespaceId) -> Result<u64> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::HibernateNamespace {
-                ns_id,
-                reply: Some(tx),
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("hibernate channel closed")))?
+        self.call_writer(|reply| EngineCmd::HibernateNamespace {
+            ns_id,
+            reply: Some(reply),
+        })
     }
 
     pub fn snapshot_namespace_hardlink(
@@ -894,27 +872,15 @@ impl ZenonServer {
         ns_id: NamespaceId,
         name: impl Into<String>,
     ) -> Result<PathBuf> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::SnapshotNamespaceHardlink {
-                ns_id,
-                name: name.into(),
-                reply: tx,
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("ns snapshot channel closed")))?
+        self.call_writer(|reply| EngineCmd::SnapshotNamespaceHardlink {
+            ns_id,
+            name: name.into(),
+            reply,
+        })
     }
 
     pub fn list_namespace_snapshots(&self, ns_id: NamespaceId) -> Result<Vec<LocalSnapshotInfo>> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::ListNamespaceSnapshots { ns_id, reply: tx })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("list snapshots channel closed")))?
+        self.call_writer(|reply| EngineCmd::ListNamespaceSnapshots { ns_id, reply })
     }
 
     pub fn rollback_namespace_snapshot(
@@ -922,18 +888,11 @@ impl ZenonServer {
         ns_id: NamespaceId,
         name: impl Into<String>,
     ) -> Result<u64> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::RollbackNamespaceSnapshot {
-                ns_id,
-                name: name.into(),
-                reply: tx,
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv().map_err(|_| {
-            ZenonError::Io(std::io::Error::other("rollback snapshot channel closed"))
-        })?
+        self.call_writer(|reply| EngineCmd::RollbackNamespaceSnapshot {
+            ns_id,
+            name: name.into(),
+            reply,
+        })
     }
 
     pub fn clone_namespace_snapshot(
@@ -942,18 +901,12 @@ impl ZenonServer {
         snap_name: impl Into<String>,
         dst_ns_name: impl Into<String>,
     ) -> Result<NamespaceId> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::CloneNamespaceSnapshot {
-                src_ns_id,
-                snap_name: snap_name.into(),
-                dst_ns_name: dst_ns_name.into(),
-                reply: tx,
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("clone snapshot channel closed")))?
+        self.call_writer(|reply| EngineCmd::CloneNamespaceSnapshot {
+            src_ns_id,
+            snap_name: snap_name.into(),
+            dst_ns_name: dst_ns_name.into(),
+            reply,
+        })
     }
 
     pub fn drop_namespace_snapshot(
@@ -961,17 +914,11 @@ impl ZenonServer {
         ns_id: NamespaceId,
         name: impl Into<String>,
     ) -> Result<()> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::DropNamespaceSnapshot {
-                ns_id,
-                name: name.into(),
-                reply: tx,
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("drop snapshot channel closed")))?
+        self.call_writer(|reply| EngineCmd::DropNamespaceSnapshot {
+            ns_id,
+            name: name.into(),
+            reply,
+        })
     }
 
     pub fn start_live_sync(
@@ -983,31 +930,19 @@ impl ZenonServer {
         pax_bytes: Vec<u8>,
         hot_bytes: Vec<u8>,
     ) -> Result<u64> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::StartLiveSync {
-                ns_id,
-                tablet_id,
-                target,
-                base_lsn,
-                pax_bytes,
-                hot_bytes,
-                reply: tx,
-            })
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("live sync channel closed")))?
+        self.call_writer(|reply| EngineCmd::StartLiveSync {
+            ns_id,
+            tablet_id,
+            target,
+            base_lsn,
+            pax_bytes,
+            hot_bytes,
+            reply,
+        })
     }
 
     pub fn drain_completed_live_syncs(&self) -> Result<Vec<CompletedLiveSync>> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(EngineCmd::DrainLiveSyncs(tx))
-            .map_err(|_| ZenonError::Io(std::io::Error::other("server stopped")))?;
-        self.writer_wake.notify_always();
-        rx.recv()
-            .map_err(|_| ZenonError::Io(std::io::Error::other("live sync drain closed")))
+        self.call_writer_raw(EngineCmd::DrainLiveSyncs)
     }
 
     pub fn shutdown(mut self) {

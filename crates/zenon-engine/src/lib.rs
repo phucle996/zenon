@@ -1,11 +1,11 @@
 mod box_ops;
-pub mod dml;
+mod dml;
 mod local_read;
 mod lock_ops;
 mod namespace_ops;
 mod pax;
 mod prepare;
-pub mod state;
+mod state;
 
 use std::cell::Cell;
 use std::fs::{self, File};
@@ -21,13 +21,14 @@ use zenon_core::{
     BoxId, BucketId, ColType, Lsn, NamespaceId, PreAggregates, ProducerId, Result, StorageEnv,
     TableId, TxId, Value, ZenonError,
 };
-use zenon_lock::{LockManager, LockWakeup, WaiterId};
+use zenon_lock::{LockManager, LockReleaseReport, LockWakeup, WaiterId};
 use zenon_planner::{CatalogProvider, OutputCol, PlanCache};
 use zenon_storage::{NamespaceLifecycleManager, NamespaceQuota, PaxDiskStore, TableStore};
 use zenon_wal::{PartitionedWalCluster, WalChangeOp, WalRingBroker};
 use zenon_worker::{BatchCursor, ExecResult, TxManager, TxState, VectorBatch};
 
 pub use box_ops::BoxPushOutcome;
+pub use dml::{format_describe_table_result, format_show_tables_result};
 pub use local_read::{LocalReadCtx, try_execute_local};
 pub use lock_ops::ProducerLockAcquire;
 pub use prepare::prepare_statement_on_snapshot;
@@ -194,7 +195,7 @@ pub enum ReadGate {
 
 pub enum ZenonScanCursor {
     Eager(std::vec::IntoIter<VectorBatch>),
-    Lazy(Box<state::read_snapshot::LazyScanCursor>),
+    Lazy(Box<state::snapshot_backend::LazyScanCursor>),
 }
 
 impl BatchCursor for ZenonScanCursor {
@@ -270,6 +271,48 @@ impl SequenceLease {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct TxSavepointEntry {
+    pub(crate) name: String,
+    pub(crate) write_set: Option<zenon_worker::TxWriteSet>,
+    pub(crate) dirty_tables: HashSet<TableId>,
+    pub(crate) dirty_keys_len: usize,
+    pub(crate) row_changes_len: usize,
+    pub(crate) box_ops_len: usize,
+}
+
+#[inline]
+pub(crate) fn exec_limits_from_session(
+    session_vars: &HashMap<String, String>,
+) -> zenon_worker::ExecLimits {
+    let deadline_ns = session_vars
+        .get("statement_timeout")
+        .and_then(|s| s.trim().trim_end_matches("ms").trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map_or(0, |ms| {
+            zenon_core::CoreClock::coarse_ns().saturating_add(ms.saturating_mul(1_000_000))
+        });
+    let max_mem_bytes = if let Some(kb) = session_vars
+        .get("work_mem_kb")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+    {
+        kb.saturating_mul(1024)
+    } else if let Some(mb) = session_vars
+        .get("work_mem_mb")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+    {
+        mb.saturating_mul(1024 * 1024)
+    } else {
+        0
+    };
+    zenon_worker::ExecLimits {
+        deadline_ns,
+        max_mem_bytes,
+    }
+}
+
 pub struct ZenonEngine<E: StorageEnv> {
     tx_mgr: TxManager<E>,
     wal_cluster: Option<PartitionedWalCluster<E>>,
@@ -290,6 +333,7 @@ pub struct ZenonEngine<E: StorageEnv> {
     active_producer: Option<(NamespaceId, ProducerId)>,
     idempotency: IdempotencyCache,
     lock_mgr: LockManager,
+    lock_release_scratch: LockReleaseReport,
     box_store: BoxStore,
     tx_box_ops: HashMap<TxId, Vec<box_ops::PendingBoxOp>>,
     pending_box_ready: Vec<BoxId>,
@@ -298,13 +342,14 @@ pub struct ZenonEngine<E: StorageEnv> {
     tx_dirty_tables: HashMap<TxId, HashSet<TableId>>,
     tx_dirty_keys: HashMap<TxId, Vec<(TableId, Vec<u8>)>>,
     tx_row_changes: HashMap<TxId, Vec<PendingRowChange>>,
+    tx_savepoints: HashMap<TxId, Vec<TxSavepointEntry>>,
     tx_use_partitioned_wal: HashSet<TxId>,
     wal_broker: Option<Arc<WalRingBroker>>,
     session_vars: HashMap<String, String>,
+    active_exec_limits: zenon_worker::ExecLimits,
     queries_executed: u64,
     wal_sync_barriers: u64,
     partitioned_wal_commits: u64,
-    parallel_batch_scans: Cell<u64>,
     parallel_batch_writes: u64,
     pre_agg_hits: Cell<u64>,
     pages_pruned: Cell<u64>,
@@ -382,6 +427,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.tx_dirty_tables.remove(&tx_id);
         self.tx_dirty_keys.remove(&tx_id);
         self.tx_row_changes.remove(&tx_id);
+        self.tx_savepoints.remove(&tx_id);
         self.tx_use_partitioned_wal.remove(&tx_id);
         self.abort_tx_box_ops(tx_id);
         self.release_tx_locks(tx_id, &[]);
@@ -431,7 +477,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             micro_plan_cache_entries: micro.entries,
             wal_cores: self.wal_cores,
             partitioned_wal_commits: self.partitioned_wal_commits,
-            parallel_batch_scans: self.parallel_batch_scans.get(),
+            parallel_batch_scans: 0,
             parallel_batch_writes: self.parallel_batch_writes,
         }
     }
@@ -458,45 +504,36 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .is_some_and(|set| set.contains(&table_id))
     }
 
-    fn is_select_rollup(&self, ns_id: NamespaceId, sql: &str) -> bool {
-        if self.catalog.rollups.is_empty() {
-            return false;
-        }
-        let lower = collapse_ws_lower(sql);
-        let Some(rest) = lower.strip_prefix("select * from ") else {
-            return false;
-        };
-        if rest.contains(' ') || self.catalog.table_by_name_in_ns(ns_id, rest).is_some() {
-            return false;
-        }
-        let Some(rollup_store) = self.tx_mgr.rollup(rest) else {
-            return false;
-        };
-        self.catalog
-            .table_by_id(rollup_store.def().table_id)
-            .is_some_and(|s| s.tenant_id == ns_id)
-    }
-
-    fn try_select_rollup(&self, ns_id: NamespaceId, sql: &str) -> Option<Result<ExecResult>> {
+    fn find_select_rollup(
+        &self,
+        ns_id: NamespaceId,
+        sql: &str,
+    ) -> Option<(&zenon_core::TableSchema, &zenon_worker::RollupStore)> {
         if self.catalog.rollups.is_empty() {
             return None;
         }
         let lower = collapse_ws_lower(sql);
         let rest = lower.strip_prefix("select * from ")?;
-        if rest.contains(' ') {
-            return None;
-        }
-        if self.catalog.table_by_name_in_ns(ns_id, rest).is_some() {
+        if rest.contains(' ') || self.catalog.table_by_name_in_ns(ns_id, rest).is_some() {
             return None;
         }
         let rollup_store = self.tx_mgr.rollup(rest)?;
-        let def = rollup_store.def();
-        let table_schema = self.catalog.table_by_id(def.table_id)?;
-        if table_schema.tenant_id != ns_id {
-            return None;
-        }
+        let table_schema = self.catalog.table_by_id(rollup_store.def().table_id)?;
+        (table_schema.tenant_id == ns_id).then_some((table_schema, rollup_store))
+    }
+
+    fn is_select_rollup(&self, ns_id: NamespaceId, sql: &str) -> bool {
+        self.find_select_rollup(ns_id, sql).is_some()
+    }
+
+    fn try_select_rollup(&self, ns_id: NamespaceId, sql: &str) -> Option<Result<ExecResult>> {
+        let (table_schema, rollup_store) = self.find_select_rollup(ns_id, sql)?;
         let groups = rollup_store.query_all();
-        Some(Ok(format_rollup_result(table_schema, def, groups)))
+        Some(Ok(format_rollup_result(
+            table_schema,
+            rollup_store.def(),
+            groups,
+        )))
     }
 }
 
@@ -726,8 +763,12 @@ fn estimate_row_ram(row: &[Value]) -> u64 {
     for v in row {
         bytes = bytes.saturating_add(match v {
             Value::Null | Value::Bool(_) => 8,
-            Value::Int32(_) | Value::Int64(_) | Value::Float64(_) | Value::Timestamp(_) => 16,
-            Value::Uuid(_) | Value::Ulid(_) => 24,
+            Value::Int32(_)
+            | Value::Int64(_)
+            | Value::Float64(_)
+            | Value::Timestamp(_)
+            | Value::Decimal64 { .. } => 16,
+            Value::Uuid(_) | Value::Ulid(_) | Value::Decimal128 { .. } => 24,
             Value::Text(s) => 24 + s.len() as u64,
             Value::Bytes(b) | Value::Jsonb(b) => 24 + b.len() as u64,
         });

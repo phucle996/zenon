@@ -743,6 +743,10 @@ fn format_cell(v: &WireValue) -> String {
         }
         WireValue::Uuid(u) => format_uuid_string(u),
         WireValue::Ulid(u) => format_ulid_string(u),
+        WireValue::Decimal64 { val, scale } => zenon_core::format_decimal64(*val, *scale),
+        WireValue::Decimal128 { raw, scale } => {
+            zenon_core::format_decimal128(zenon_core::dec128_to_i128(*raw), *scale)
+        }
     }
 }
 

@@ -32,7 +32,7 @@ use zenon_engine::{EngineOpenOptions, WorkerReadMetrics, ZenonEngine};
 
 use super::apply::{
     ClusterApplyCtx, CmdCtx, StandaloneBatchBufs, apply_committed_cluster_entries,
-    apply_standalone_batch, handle_engine_cmd,
+    apply_standalone_batch, handle_engine_cmd, rebuild_and_publish,
 };
 use super::boxes::BoxWatchHub;
 use super::lanes::IntraLaneMesh;
@@ -317,29 +317,64 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         if let Some(cl) = cluster.as_mut() {
             if !batch.is_empty() {
                 did_work = true;
-                let mut snap = SnapshotSlot {
-                    current: &mut current_snap,
-                    published: &read_snapshot,
+                let local_wal_dirty = {
+                    let mut snap = SnapshotSlot {
+                        current: &mut current_snap,
+                        published: &read_snapshot,
+                    };
+                    let mut reply_bus = WorkerReplyBus {
+                        out_rings: &out_rings,
+                        out_efds: &out_efds,
+                        notify_workers: &mut notify_workers,
+                    };
+                    let mut state = ClusterBatchState {
+                        forward_tx: forward_tx.as_ref(),
+                        max_staleness_ns,
+                        in_flight_raft_keys: &mut in_flight_raft_keys,
+                        pending_proposals: &mut pending_proposals,
+                        pending_meta_proposals: &mut pending_meta_proposals,
+                        pending_reads: &mut pending_reads,
+                        dirty_keys: &mut batch_dirty_keys,
+                        snap: &mut snap,
+                        reply_bus: &mut reply_bus,
+                        lock_waiters: &mut lock_waiters,
+                        box_hub: &mut box_hub,
+                        stream_hub: &stream_hub,
+                    };
+                    submit_cluster_batch(cl, &mut engine, &svc, &mut batch, &mut state)
                 };
-                let mut reply_bus = WorkerReplyBus {
-                    out_rings: &out_rings,
-                    out_efds: &out_efds,
-                    notify_workers: &mut notify_workers,
-                };
-                let mut state = ClusterBatchState {
-                    forward_tx: forward_tx.as_ref(),
-                    max_staleness_ns,
-                    in_flight_raft_keys: &mut in_flight_raft_keys,
-                    pending_proposals: &mut pending_proposals,
-                    pending_meta_proposals: &mut pending_meta_proposals,
-                    pending_reads: &mut pending_reads,
-                    snap: &mut snap,
-                    reply_bus: &mut reply_bus,
-                    lock_waiters: &mut lock_waiters,
-                    box_hub: &mut box_hub,
-                    stream_hub: &stream_hub,
-                };
-                submit_cluster_batch(cl, &mut engine, &svc, &mut batch, &mut state);
+                if local_wal_dirty || !batch_dirty_keys.is_empty() {
+                    pending_replies.clear();
+                    batch_wal_changes.clear();
+                    let mut snap = SnapshotSlot {
+                        current: &mut current_snap,
+                        published: &read_snapshot,
+                    };
+                    let mut reply_bus = WorkerReplyBus {
+                        out_rings: &out_rings,
+                        out_efds: &out_efds,
+                        notify_workers: &mut notify_workers,
+                    };
+                    let mut flush_ctx = FlushCtx {
+                        wal_dirty: local_wal_dirty,
+                        sync_engine_wal: true,
+                        full_snapshot_rebuild: false,
+                        dirty_keys: &batch_dirty_keys,
+                        wal_changes: &mut batch_wal_changes,
+                        wal_broker: &wal_broker,
+                        wal_lsn_seq: &mut wal_lsn_seq,
+                        snap: &mut snap,
+                        logistics: LogisticsHandle {
+                            tx: &logistics_tx,
+                            wake: &logistics_wake,
+                        },
+                        last_preconvert_path: &mut last_preconvert_path,
+                        pending_replies: &mut pending_replies,
+                        reply_bus: &mut reply_bus,
+                    };
+                    flush_wal_and_publish(&mut engine, &mut flush_ctx);
+                    box_hub.dispatch_ready_boxes(&mut engine, &stream_hub);
+                }
             }
 
             let committed = cl.drain_committed_data();
@@ -395,8 +430,11 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
 
             if cl.drive_auto_heal(&mut engine, CoreClock::now_ns()) {
                 did_work = true;
-                current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(&current_snap));
+                let mut snap = SnapshotSlot {
+                    current: &mut current_snap,
+                    published: &read_snapshot,
+                };
+                rebuild_and_publish(&engine, &mut snap);
             }
 
             if !pending_reads.is_empty()
@@ -588,8 +626,6 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
     let wal_changes = &mut *ctx.wal_changes;
     let wal_broker = ctx.wal_broker;
     let wal_lsn_seq = &mut *ctx.wal_lsn_seq;
-    let current_snap = &mut *ctx.snap.current;
-    let read_snapshot = ctx.snap.published;
     let logistics_tx = ctx.logistics.tx;
     let logistics_wake = ctx.logistics.wake;
     let last_preconvert_path = &mut *ctx.last_preconvert_path;
@@ -629,12 +665,11 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
     }
 
     if full_snapshot_rebuild {
-        *current_snap = Arc::new(engine.build_read_snapshot());
-        read_snapshot.publish(Arc::clone(current_snap));
+        rebuild_and_publish(engine, ctx.snap);
     } else if !batch_dirty_keys.is_empty() {
-        *current_snap =
-            Arc::new(engine.apply_dirty_keys_to_snapshot(current_snap, batch_dirty_keys));
-        read_snapshot.publish(Arc::clone(current_snap));
+        *ctx.snap.current =
+            Arc::new(engine.apply_dirty_keys_to_snapshot(ctx.snap.current, batch_dirty_keys));
+        ctx.snap.published.publish(Arc::clone(ctx.snap.current));
     }
 
     if wal_committed_ok && !wal_changes.is_empty() {

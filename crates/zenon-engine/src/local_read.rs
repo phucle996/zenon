@@ -3,14 +3,18 @@ use std::sync::atomic::Ordering;
 use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Value, ZenonError};
 use zenon_observability::{LogLevel, LogProducer, ObservabilityRuntime};
-use zenon_planner::{OutputCol, PhysicalPlan, PlanCache, TxControlPlan, plan_sql_cached_arc};
+use zenon_planner::{
+    OutputCol, PhysicalPlan, PlanCache, SqlFirstKeyword, TxControlPlan, classify_first_keyword,
+    plan_sql_cached_arc,
+};
 use zenon_worker::{ExecResult, execute_compiled_plan};
 
 use super::box_ops::looks_like_box_ddl;
 use super::lock_ops::{sql_mentions_lock_builtin, sql_sets_lock_timeout};
 use super::pax::agg::try_exec_pax_hash_aggregate;
 use super::pax::scan::try_select_rollup_snapshot;
-use super::state::read_snapshot::{NsSnapshotView, ReadSnapshot, SnapshotBackend};
+use super::state::read_snapshot::{NsSnapshotView, ReadSnapshot};
+use super::state::snapshot_backend::SnapshotBackend;
 use super::{
     LocalTryResult, ReadGate, WorkerReadMetrics, default_session_var, strip_trailing_semis,
     try_lenient_set_map, try_probe_query_common,
@@ -62,23 +66,61 @@ pub fn try_execute_local(
         }));
     }
 
-    if let Some(probe_res) = try_probe_query_common(trimmed, None, snap.last_tx_id) {
-        metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
-        return LocalTryResult::Handled(Ok(probe_res));
-    }
-
-    if sql_mentions_lock_builtin(trimmed)
-        || sql_sets_lock_timeout(trimmed)
-        || looks_like_box_ddl(trimmed)
-    {
-        return LocalTryResult::NeedsWriter;
+    let first_kw = classify_first_keyword(trimmed);
+    match first_kw {
+        SqlFirstKeyword::Insert
+        | SqlFirstKeyword::Update
+        | SqlFirstKeyword::Delete
+        | SqlFirstKeyword::Begin
+        | SqlFirstKeyword::Commit
+        | SqlFirstKeyword::Rollback
+        | SqlFirstKeyword::Savepoint
+        | SqlFirstKeyword::Release
+        | SqlFirstKeyword::Create
+        | SqlFirstKeyword::Alter
+        | SqlFirstKeyword::Drop
+        | SqlFirstKeyword::Copy => return LocalTryResult::NeedsWriter,
+        SqlFirstKeyword::ControlOther => {
+            if let Some(probe_res) = try_probe_query_common(trimmed, None, snap.last_tx_id) {
+                metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+                return LocalTryResult::Handled(Ok(probe_res));
+            }
+            return LocalTryResult::NeedsWriter;
+        }
+        SqlFirstKeyword::Other => {
+            if let Some(probe_res) = try_probe_query_common(trimmed, None, snap.last_tx_id) {
+                metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+                return LocalTryResult::Handled(Ok(probe_res));
+            }
+        }
+        SqlFirstKeyword::Select => {
+            if let Some(probe_res) = try_probe_query_common(trimmed, None, snap.last_tx_id) {
+                metrics.queries_executed.fetch_add(1, Ordering::Relaxed);
+                return LocalTryResult::Handled(Ok(probe_res));
+            }
+            if (trimmed.as_bytes().contains(&b'(') || trimmed.len() >= 11)
+                && sql_mentions_lock_builtin(trimmed)
+            {
+                return LocalTryResult::NeedsWriter;
+            }
+        }
+        SqlFirstKeyword::Set if sql_sets_lock_timeout(trimmed) => {
+            return LocalTryResult::NeedsWriter;
+        }
+        SqlFirstKeyword::Show if looks_like_box_ddl(trimmed) => {
+            return LocalTryResult::NeedsWriter;
+        }
+        _ => {}
     }
 
     if !ns_id.is_system() && !snap.active_namespaces.contains(&ns_id.0) {
         return LocalTryResult::NeedsWriter;
     }
 
-    if let Some(rollup_res) = try_select_rollup_snapshot(snap, ns_id, trimmed) {
+    if first_kw == SqlFirstKeyword::Select
+        && !snap.rollups.is_empty()
+        && let Some(rollup_res) = try_select_rollup_snapshot(snap, ns_id, trimmed)
+    {
         if let Some(early) = check_read_gate(gate) {
             return early;
         }
@@ -154,7 +196,9 @@ pub fn try_execute_local(
     let shard = observability.metrics.shard(worker_id);
     shard.queries_total.fetch_add(1, Ordering::Relaxed);
     match &compiled.plan {
-        PhysicalPlan::PkPointLookup { .. } | PhysicalPlan::IndexLookup { .. } => {
+        PhysicalPlan::PkPointLookup { .. }
+        | PhysicalPlan::PkMultiLookup { .. }
+        | PhysicalPlan::IndexLookup { .. } => {
             shard.queries_point.fetch_add(1, Ordering::Relaxed);
         }
         PhysicalPlan::Explain {
@@ -206,6 +250,7 @@ pub fn try_execute_local(
         ns_id,
         snap,
         metrics,
+        exec_limits: super::exec_limits_from_session(session_vars),
     };
     let res = execute_compiled_plan(&mut backend, &compiled, params);
     let elapsed_us = CoreClock::now_ns().saturating_sub(t0_ns) / 1000;
@@ -253,23 +298,20 @@ pub(super) fn check_read_gate(gate: ReadGate) -> Option<LocalTryResult> {
 }
 
 pub(super) fn looks_like_write_sql(sql: &str) -> bool {
-    let first = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(';');
-    if first.eq_ignore_ascii_case("with") {
-        let lower = sql.to_ascii_lowercase();
-        return lower.contains("insert ") || lower.contains("update ") || lower.contains("delete ");
+    match classify_first_keyword(sql) {
+        SqlFirstKeyword::Insert
+        | SqlFirstKeyword::Update
+        | SqlFirstKeyword::Delete
+        | SqlFirstKeyword::Create
+        | SqlFirstKeyword::Drop
+        | SqlFirstKeyword::Alter
+        | SqlFirstKeyword::ControlOther => true,
+        SqlFirstKeyword::With => {
+            let lower = sql.to_ascii_lowercase();
+            lower.contains("insert ") || lower.contains("update ") || lower.contains("delete ")
+        }
+        _ => false,
     }
-    first.eq_ignore_ascii_case("insert")
-        || first.eq_ignore_ascii_case("update")
-        || first.eq_ignore_ascii_case("delete")
-        || first.eq_ignore_ascii_case("create")
-        || first.eq_ignore_ascii_case("drop")
-        || first.eq_ignore_ascii_case("alter")
-        || first.eq_ignore_ascii_case("grant")
-        || first.eq_ignore_ascii_case("revoke")
 }
 
 #[inline]
@@ -300,6 +342,7 @@ pub(super) fn is_read_only_plan(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::Values { .. }
         | PhysicalPlan::PreAggregateShortcut { .. }
         | PhysicalPlan::PkPointLookup { .. }
+        | PhysicalPlan::PkMultiLookup { .. }
         | PhysicalPlan::IndexLookup { .. }
         | PhysicalPlan::ParallelTableScan { .. }
         | PhysicalPlan::CteScan { .. } => true,

@@ -85,7 +85,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .by_id
             .values()
             .filter(|s| s.tenant_id == ns_id)
-            .cloned()
+            .map(|s| s.as_ref().clone())
             .collect();
         let existing_tids: HashSet<TableId> = existing_schemas.iter().map(|s| s.id).collect();
         let existing_rollups: Vec<RollupDef> = self
@@ -105,7 +105,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 self.catalog
                     .by_name
                     .remove(&(ns_id, removed.name.to_ascii_lowercase()));
-                for idx in removed.indexes {
+                for idx in &removed.indexes {
                     self.catalog
                         .index_by_name
                         .remove(&(ns_id, idx.name.to_ascii_lowercase()));
@@ -241,7 +241,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 .by_id
                 .values()
                 .filter(|s| s.tenant_id == src_ns_id)
-                .cloned()
+                .map(|s| s.as_ref().clone())
                 .collect();
             tables.sort_by_key(|s| s.id);
             let tids: HashSet<TableId> = tables.iter().map(|s| s.id).collect();
@@ -481,7 +481,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     self.catalog
                         .by_name
                         .remove(&(existing_ns, removed.name.to_ascii_lowercase()));
-                    for idx in removed.indexes {
+                    for idx in &removed.indexes {
                         self.catalog
                             .index_by_name
                             .remove(&(existing_ns, idx.name.to_ascii_lowercase()));

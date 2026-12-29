@@ -1,14 +1,15 @@
+use std::sync::Arc;
+
 use hashbrown::HashSet;
 use zenon_core::{
-    AutoIdKind, BoxOpKind, BucketId, ColType, CoreClock, IndexId, LockOwner, NamespaceId,
-    PreAggregates, Result, RowLockMode, RowLockPolicy, StorageEnv, TableId, TableSchema, TxId,
-    VECTOR_BATCH_SIZE, Value, ZenonError, decode_tuple, encode_key_into, encode_tuple_into,
-    hash_partition_bucket,
+    AutoIdKind, BoxOpKind, BucketId, ColType, CoreClock, LockOwner, NamespaceId, PreAggregates,
+    Result, RowLockMode, RowLockPolicy, StorageEnv, TableId, TableSchema, TxId, VECTOR_BATCH_SIZE,
+    Value, ZenonError, decode_tuple, encode_key_into, encode_tuple_into, hash_partition_bucket,
 };
-use zenon_lock::{LockAcquireOutcome, LockKey, LockRequest};
+use zenon_lock::{LockAcquireOutcome, RowLockReq};
 use zenon_planner::{
-    BoundExpr, CatalogProvider, CompiledPlan, DdlPlan, OutputCol, PhysicalPlan, Statement,
-    TxControlPlan, parse_sql, plan_sql_cached,
+    BoundExpr, CatalogProvider, CompiledPlan, DdlPlan, OutputCol, PhysicalPlan, SqlFirstKeyword,
+    Statement, TxControlPlan, classify_first_keyword, parse_sql, plan_sql_cached,
 };
 use zenon_storage::{PAX_PAGE_ROWS, Tablet};
 use zenon_worker::{
@@ -26,9 +27,19 @@ use super::pax::scan::{
 };
 use super::{
     DeferredExecOutcome, PendingRowChange, SqlClusterKind, ZenonEngine, ZenonScanCursor,
-    estimate_row_ram, strip_trailing_semis, try_lenient_set_map, try_probe_query_common,
+    default_session_var, estimate_row_ram, strip_trailing_semis, try_lenient_set_map,
+    try_probe_query_common,
 };
 use zenon_wal::WalChangeOp;
+
+#[inline]
+fn cdc_bucket_id(pk_bytes: &[u8]) -> BucketId {
+    if pk_bytes.is_empty() {
+        BucketId(0)
+    } else {
+        BucketId(hash_partition_bucket(pk_bytes, 16).0)
+    }
+}
 
 impl<E: StorageEnv> ZenonEngine<E> {
     pub fn flush_wal_group_commit(&mut self) -> Result<()> {
@@ -51,20 +62,35 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
     pub fn classify_sql(&mut self, ns_id: NamespaceId, sql: &str) -> SqlClusterKind {
         let trimmed = strip_trailing_semis(sql);
-        if trimmed.is_empty()
-            || try_probe_query_common(trimmed, None, self.tx_mgr.hlc().current()).is_some()
-            || self.is_select_rollup(ns_id, trimmed)
-        {
+        if trimmed.is_empty() {
             return SqlClusterKind::ReadOnly;
         }
-        if sql_mentions_lock_builtin(trimmed) {
-            return SqlClusterKind::Dml;
-        }
-        if looks_like_box_ddl(trimmed) {
-            return match parse_sql(trimmed) {
-                Ok(Statement::ShowBoxes | Statement::ShowBoxRules) => SqlClusterKind::ReadOnly,
-                _ => SqlClusterKind::Ddl,
-            };
+        let first_kw = classify_first_keyword(trimmed);
+        match first_kw {
+            SqlFirstKeyword::Begin => return SqlClusterKind::TxBegin,
+            SqlFirstKeyword::Commit => return SqlClusterKind::TxCommit,
+            SqlFirstKeyword::Savepoint | SqlFirstKeyword::Release => return SqlClusterKind::Dml,
+            SqlFirstKeyword::Select => {
+                if try_probe_query_common(trimmed, None, self.tx_mgr.hlc().current()).is_some()
+                    || (!self.catalog.rollups.is_empty() && self.is_select_rollup(ns_id, trimmed))
+                {
+                    return SqlClusterKind::ReadOnly;
+                }
+                if (trimmed.as_bytes().contains(&b'(') || trimmed.len() >= 11)
+                    && sql_mentions_lock_builtin(trimmed)
+                {
+                    return SqlClusterKind::Dml;
+                }
+            }
+            SqlFirstKeyword::Create | SqlFirstKeyword::Drop | SqlFirstKeyword::Show
+                if looks_like_box_ddl(trimmed) =>
+            {
+                return match parse_sql(trimmed) {
+                    Ok(Statement::ShowBoxes | Statement::ShowBoxRules) => SqlClusterKind::ReadOnly,
+                    _ => SqlClusterKind::Ddl,
+                };
+            }
+            _ => {}
         }
         let view = NsCatalogView {
             ns_id,
@@ -164,6 +190,7 @@ pub fn format_describe_table_result(schema: &TableSchema) -> ExecResult {
         .cols
         .iter()
         .enumerate()
+        .filter(|(_, col)| !col.dropped)
         .map(|(idx, col)| {
             let is_pk = schema.layout.pk_cols.contains(&(idx as u16));
             vec![
@@ -232,6 +259,15 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
     ) -> Result<ExecResult> {
         let outcome =
             self.execute_sql_statement_inner(NamespaceId::DEFAULT, conn_tx, sql, params, true)?;
+        if let Some(waiter_id) = outcome.blocked_waiter {
+            self.cancel_lock_waiter(waiter_id);
+            if let Some(auto_tx) = outcome.blocked_autocommit_tx {
+                self.abort_tx(auto_tx);
+            }
+            return Err(ZenonError::LockNotAvailable(
+                "row is locked by another transaction".into(),
+            ));
+        }
         Ok(outcome.result)
     }
 
@@ -269,7 +305,11 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
 
         self.queries_executed += 1;
 
-        if let Some(probe_res) =
+        let first_kw = classify_first_keyword(trimmed);
+        if matches!(
+            first_kw,
+            SqlFirstKeyword::Select | SqlFirstKeyword::ControlOther | SqlFirstKeyword::Other
+        ) && let Some(probe_res) =
             try_probe_query_common(trimmed, *conn_tx, self.tx_mgr.hlc().current())
         {
             return Ok(DeferredExecOutcome::clean(probe_res, false));
@@ -281,11 +321,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             false
         };
 
-        if trimmed
-            .as_bytes()
-            .get(..4)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"show") || p.eq_ignore_ascii_case(b"desc"))
-        {
+        if matches!(first_kw, SqlFirstKeyword::Show | SqlFirstKeyword::Describe) {
             match parse_sql(trimmed) {
                 Ok(Statement::ShowTables) => {
                     return Ok(DeferredExecOutcome::clean(
@@ -303,21 +339,31 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             }
         }
 
-        if let Some(lock_res) = self.try_exec_lock_sql(ns_id, conn_tx, trimmed, params) {
+        if matches!(first_kw, SqlFirstKeyword::Select | SqlFirstKeyword::Set)
+            && let Some(lock_res) = self.try_exec_lock_sql(ns_id, conn_tx, trimmed, params)
+        {
             return lock_res.map(|mut outcome| {
                 outcome.full_snapshot_rebuild |= reactivated;
                 outcome
             });
         }
 
-        if let Some(box_res) = self.try_exec_box_sql(ns_id, conn_tx, trimmed, params, sync_wal) {
+        if matches!(
+            first_kw,
+            SqlFirstKeyword::Create | SqlFirstKeyword::Drop | SqlFirstKeyword::Show
+        ) && let Some(box_res) =
+            self.try_exec_box_sql(ns_id, conn_tx, trimmed, params, sync_wal)
+        {
             return box_res.map(|mut outcome| {
                 outcome.full_snapshot_rebuild |= reactivated;
                 outcome
             });
         }
 
-        if let Some(rollup_res) = self.try_select_rollup(ns_id, trimmed) {
+        if first_kw == SqlFirstKeyword::Select
+            && !self.catalog.rollups.is_empty()
+            && let Some(rollup_res) = self.try_select_rollup(ns_id, trimmed)
+        {
             return Ok(DeferredExecOutcome::clean(rollup_res?, reactivated));
         }
 
@@ -374,6 +420,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     let mut dirty_keys = Vec::new();
                     let mut committed_changes = Vec::new();
                     if let Some(tx_id) = conn_tx.take() {
+                        self.tx_savepoints.remove(&tx_id);
                         self.tx_dirty_tables.remove(&tx_id);
                         dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
                         committed_changes = self.tx_row_changes.remove(&tx_id).unwrap_or_default();
@@ -416,6 +463,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                 }
                 TxControlPlan::Rollback => {
                     if let Some(tx_id) = conn_tx.take() {
+                        self.tx_savepoints.remove(&tx_id);
                         self.tx_dirty_tables.remove(&tx_id);
                         self.tx_dirty_keys.remove(&tx_id);
                         self.tx_row_changes.remove(&tx_id);
@@ -430,6 +478,98 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             rows: Vec::new(),
                             rows_affected: 0,
                             command_tag: "ROLLBACK".into(),
+                            batches_yielded: 0,
+                        },
+                        false,
+                    ))
+                }
+                TxControlPlan::Savepoint(name) => {
+                    let tx_id = (*conn_tx).ok_or_else(|| {
+                        ZenonError::InvalidSql(
+                            "SAVEPOINT can only be used in transaction blocks".into(),
+                        )
+                    })?;
+                    let entry = super::TxSavepointEntry {
+                        name: name.to_ascii_lowercase(),
+                        write_set: self.tx_mgr.tx_clone_write_set(tx_id),
+                        dirty_tables: self
+                            .tx_dirty_tables
+                            .get(&tx_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                        dirty_keys_len: self.tx_dirty_keys.get(&tx_id).map_or(0, Vec::len),
+                        row_changes_len: self.tx_row_changes.get(&tx_id).map_or(0, Vec::len),
+                        box_ops_len: self.tx_box_ops.get(&tx_id).map_or(0, Vec::len),
+                    };
+                    self.tx_savepoints.entry(tx_id).or_default().push(entry);
+                    Ok(DeferredExecOutcome::clean(
+                        ExecResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: "SAVEPOINT".into(),
+                            batches_yielded: 0,
+                        },
+                        false,
+                    ))
+                }
+                TxControlPlan::RollbackToSavepoint(name) => {
+                    let tx_id = (*conn_tx).ok_or_else(|| {
+                        ZenonError::InvalidSql(
+                            "ROLLBACK TO SAVEPOINT can only be used in transaction blocks".into(),
+                        )
+                    })?;
+                    let lower = name.to_ascii_lowercase();
+                    let stack = self.tx_savepoints.get_mut(&tx_id).ok_or_else(|| {
+                        ZenonError::InvalidSql(format!("savepoint '{name}' does not exist"))
+                    })?;
+                    let pos = stack.iter().rposition(|e| e.name == lower).ok_or_else(|| {
+                        ZenonError::InvalidSql(format!("savepoint '{name}' does not exist"))
+                    })?;
+                    stack.truncate(pos + 1);
+                    let snap = stack[pos].clone();
+                    self.tx_mgr.tx_restore_write_set(tx_id, snap.write_set);
+                    self.tx_dirty_tables.insert(tx_id, snap.dirty_tables);
+                    if let Some(dk) = self.tx_dirty_keys.get_mut(&tx_id) {
+                        dk.truncate(snap.dirty_keys_len);
+                    }
+                    if let Some(rc) = self.tx_row_changes.get_mut(&tx_id) {
+                        rc.truncate(snap.row_changes_len);
+                    }
+                    if let Some(bops) = self.tx_box_ops.get_mut(&tx_id) {
+                        bops.truncate(snap.box_ops_len);
+                    }
+                    Ok(DeferredExecOutcome::clean(
+                        ExecResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: "ROLLBACK".into(),
+                            batches_yielded: 0,
+                        },
+                        false,
+                    ))
+                }
+                TxControlPlan::ReleaseSavepoint(name) => {
+                    let tx_id = (*conn_tx).ok_or_else(|| {
+                        ZenonError::InvalidSql(
+                            "RELEASE SAVEPOINT can only be used in transaction blocks".into(),
+                        )
+                    })?;
+                    let lower = name.to_ascii_lowercase();
+                    let stack = self.tx_savepoints.get_mut(&tx_id).ok_or_else(|| {
+                        ZenonError::InvalidSql(format!("savepoint '{name}' does not exist"))
+                    })?;
+                    let pos = stack.iter().rposition(|e| e.name == lower).ok_or_else(|| {
+                        ZenonError::InvalidSql(format!("savepoint '{name}' does not exist"))
+                    })?;
+                    stack.truncate(pos);
+                    Ok(DeferredExecOutcome::clean(
+                        ExecResult {
+                            columns: Vec::new(),
+                            rows: Vec::new(),
+                            rows_affected: 0,
+                            command_tag: "RELEASE".into(),
                             batches_yielded: 0,
                         },
                         false,
@@ -463,6 +603,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     None => (self.tx_mgr.begin_tx(), true),
                 };
                 self.active_tx = Some(tx_id);
+                self.active_exec_limits = super::exec_limits_from_session(&self.session_vars);
                 self.pending_lock_waiter = None;
                 let exec_res = match &compiled.plan {
                     PhysicalPlan::DmlInsert {
@@ -485,6 +626,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     _ => execute_compiled_plan(self, compiled, params),
                 };
                 self.active_tx = None;
+                self.active_exec_limits = zenon_worker::ExecLimits::default();
                 let blocked_waiter = self.pending_lock_waiter.take();
 
                 if let Some(waiter_id) = blocked_waiter
@@ -550,9 +692,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                             })
                         }
                         Err(e) => {
-                            self.abort_tx_box_ops(tx_id);
-                            self.release_tx_locks(tx_id, &[]);
-                            let _ = self.tx_mgr.abort_tx(tx_id);
+                            self.abort_tx(tx_id);
                             Err(e)
                         }
                     }
@@ -568,13 +708,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                         }
                         Err(e) => {
                             if matches!(compiled.plan, PhysicalPlan::WriteCtePipeline(_)) {
-                                self.tx_dirty_tables.remove(&tx_id);
-                                self.tx_dirty_keys.remove(&tx_id);
-                                self.tx_row_changes.remove(&tx_id);
-                                self.tx_use_partitioned_wal.remove(&tx_id);
-                                self.abort_tx_box_ops(tx_id);
-                                self.release_tx_locks(tx_id, &[]);
-                                let _ = self.tx_mgr.abort_tx(tx_id);
+                                self.abort_tx(tx_id);
                                 *conn_tx = None;
                             }
                             Err(e)
@@ -597,9 +731,8 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         } = req;
         let schema = self
             .catalog
-            .table_by_id(table_id)
-            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?
-            .clone();
+            .table_arc(table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
 
         let bigserial_cols: Vec<u16> = schema
             .cols
@@ -633,7 +766,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             let mut total_ram = 0u64;
 
             for row_exprs in rows {
-                let mut full_row = vec![Value::Null; schema.cols.len()];
+                let mut full_row = schema.default_row();
                 for (&col_idx, expr) in col_indices.iter().zip(row_exprs.iter()) {
                     let v = match expr {
                         BoundExpr::AutoId(AutoIdKind::BigSerial) => {
@@ -644,14 +777,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
                     full_row[col_idx as usize] =
                         coerce_value(v, schema.cols[col_idx as usize].col_type)?;
                 }
-                for (col, val) in schema.cols.iter().zip(full_row.iter()) {
-                    if val.is_null() && !col.nullable {
-                        return Err(ZenonError::InvalidArg(format!(
-                            "null value in column '{}' violates NOT NULL constraint",
-                            col.name
-                        )));
-                    }
-                }
+                schema.validate_row(&full_row)?;
                 for (slot, &col_idx) in bigserial_cols.iter().enumerate() {
                     if let Value::Int64(v) = full_row[col_idx as usize]
                         && v > bigserial_max[slot]
@@ -855,6 +981,10 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         Some(pa)
     }
 
+    fn table_arc(&self, id: TableId) -> Option<Arc<TableSchema>> {
+        self.catalog.table_arc(id)
+    }
+
     fn pk_lookup(&self, table_id: TableId, pk_values: &[Value]) -> Result<Option<Vec<Value>>> {
         let tx_id = self
             .active_tx
@@ -862,19 +992,27 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         self.tx_mgr.tx_get(tx_id, table_id, pk_values)
     }
 
-    fn index_lookup(
+    fn index_range_scan_visit(
         &self,
-        table_id: TableId,
-        index_id: IndexId,
-        _is_local: bool,
-        _bucket: Option<BucketId>,
-        key_values: &[Value],
-    ) -> Result<Vec<Vec<Value>>> {
+        req: zenon_worker::IndexRangeScanReq<'_>,
+        visit: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<()> {
         let tx_id = self
             .active_tx
-            .ok_or_else(|| ZenonError::InvalidArg("no active tx for index_lookup".into()))?;
-        self.tx_mgr
-            .tx_lookup_index(tx_id, table_id, index_id, key_values)
+            .ok_or_else(|| ZenonError::InvalidArg("no active tx for index_range_scan".into()))?;
+        self.tx_mgr.tx_scan_index_range_visit(
+            tx_id,
+            zenon_worker::TxIndexRangeScan {
+                table_id: req.table_id,
+                index_id: req.index_id,
+                bucket_filter: req.bucket,
+                lower: req.lower,
+                upper: req.upper,
+                reverse: req.reverse,
+                limit: req.limit,
+            },
+            |row: Vec<Value>| visit(&row),
+        )
     }
 
     fn open_scan<'a>(
@@ -929,8 +1067,12 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                             continue;
                         }
                         let pruned = zone_preds.iter().any(|zp| {
-                            !zp.may_match(&page.zone_maps[zp.col_idx as usize])
-                                || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
+                            let ci = zp.col_idx as usize;
+                            page.zone_maps.get(ci).is_some_and(|zm| !zp.may_match(zm))
+                                || page
+                                    .bloom_filters
+                                    .get(ci)
+                                    .is_some_and(|bf| !zp.may_match_bloom(bf))
                         });
                         if pruned {
                             self.pages_pruned.set(self.pages_pruned.get() + 1);
@@ -959,11 +1101,14 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                         ) {
                             PageSelResult::Empty => continue,
                             PageSelResult::AllLive => {
-                                batches.push(pax_page_to_batch_direct(page, &col_types, None)?);
+                                batches.push(pax_page_to_batch_direct(
+                                    page, schema, &col_types, None,
+                                )?);
                             }
                             PageSelResult::Selected(sel) => {
                                 batches.push(pax_page_to_batch_direct(
                                     page,
+                                    schema,
                                     &col_types,
                                     Some(sel),
                                 )?);
@@ -1028,6 +1173,10 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         self.batches_yielded.set(self.batches_yielded.get() + 1);
     }
 
+    fn exec_limits(&self) -> zenon_worker::ExecLimits {
+        self.active_exec_limits
+    }
+
     fn next_bigserial(&mut self, table_id: TableId, col_idx: u16) -> Result<i64> {
         let lease = self
             .bigserial_counters
@@ -1042,9 +1191,8 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             .ok_or_else(|| ZenonError::InvalidArg("no active tx for insert_row".into()))?;
         let schema = self
             .catalog
-            .table_by_id(table_id)
-            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?
-            .clone();
+            .table_arc(table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
         let row_ram = estimate_row_ram(&row);
         self.check_ns_write_quota(schema.tenant_id, row_ram)?;
 
@@ -1059,6 +1207,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             return Ok(InsertOutcome::Conflict {
                 existing_pk: pk_vals,
                 existing_row,
+                conflict_cols: schema.layout.pk_cols.clone(),
             });
         }
 
@@ -1102,7 +1251,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             }
             Err(ZenonError::DuplicateKey(msg)) => {
                 for idx in &schema.indexes {
-                    if !idx.unique {
+                    if !idx.unique || !idx.matches_row(&row) {
                         continue;
                     }
                     let key_vals: Vec<Value> =
@@ -1123,6 +1272,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                         return Ok(InsertOutcome::Conflict {
                             existing_pk,
                             existing_row,
+                            conflict_cols: idx.cols.clone(),
                         });
                     }
                 }
@@ -1143,9 +1293,8 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
             .ok_or_else(|| ZenonError::InvalidArg("no active tx for update_row".into()))?;
         let schema = self
             .catalog
-            .table_by_id(table_id)
-            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?
-            .clone();
+            .table_arc(table_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("table {} not found", table_id.0)))?;
         let ns_id = schema.tenant_id;
         let pk_cols = schema.layout.pk_cols.clone();
         let bigserial_cols: Vec<u16> = schema
@@ -1198,11 +1347,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 .ok()
                 .map(|()| after);
             if new_pk != old_pk {
-                let old_bucket = if old_pk_bytes.is_empty() {
-                    BucketId(0)
-                } else {
-                    BucketId(hash_partition_bucket(&old_pk_bytes, 16).0)
-                };
+                let old_bucket = cdc_bucket_id(&old_pk_bytes);
                 self.record_tx_change(
                     tx_id,
                     PendingRowChange {
@@ -1215,11 +1360,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                         after: None,
                     },
                 );
-                let new_bucket = if new_pk_bytes.is_empty() {
-                    BucketId(0)
-                } else {
-                    BucketId(hash_partition_bucket(&new_pk_bytes, 16).0)
-                };
+                let new_bucket = cdc_bucket_id(&new_pk_bytes);
                 self.record_tx_change(
                     tx_id,
                     PendingRowChange {
@@ -1233,11 +1374,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                     },
                 );
             } else {
-                let bucket_id = if new_pk_bytes.is_empty() {
-                    BucketId(0)
-                } else {
-                    BucketId(hash_partition_bucket(&new_pk_bytes, 16).0)
-                };
+                let bucket_id = cdc_bucket_id(&new_pk_bytes);
                 self.record_tx_change(
                     tx_id,
                     PendingRowChange {
@@ -1261,7 +1398,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         let tx_id = self
             .active_tx
             .ok_or_else(|| ZenonError::InvalidArg("no active tx for delete_row".into()))?;
-        let schema_opt = self.catalog.table_by_id(table_id).cloned();
+        let schema_opt = self.catalog.table_arc(table_id);
         let ns_id = schema_opt
             .as_ref()
             .map(|s| s.tenant_id)
@@ -1294,11 +1431,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                 self.fire_table_box_rules(tx_id, schema, BoxOpKind::Delete, &pk_bytes, old_row)?;
             }
             if capture_changes {
-                let bucket_id = if pk_bytes.is_empty() {
-                    BucketId(0)
-                } else {
-                    BucketId(hash_partition_bucket(&pk_bytes, 16).0)
-                };
+                let bucket_id = cdc_bucket_id(&pk_bytes);
                 self.record_tx_change(
                     tx_id,
                     PendingRowChange {
@@ -1323,21 +1456,6 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
 
     fn exec_tx(&mut self, tx: &TxControlPlan) -> Result<TxExecResult> {
         match tx {
-            TxControlPlan::Begin { .. } => Ok(TxExecResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                command_tag: "BEGIN".into(),
-            }),
-            TxControlPlan::Commit => Ok(TxExecResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                command_tag: "COMMIT".into(),
-            }),
-            TxControlPlan::Rollback => Ok(TxExecResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                command_tag: "ROLLBACK".into(),
-            }),
             TxControlPlan::Set { key, value } => {
                 self.session_vars
                     .insert(key.to_ascii_lowercase(), value.clone());
@@ -1353,6 +1471,7 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                     .session_vars
                     .get(&lower)
                     .cloned()
+                    .or_else(|| default_session_var(&lower).map(str::to_owned))
                     .unwrap_or_else(|| "off".into());
                 Ok(TxExecResult {
                     columns: vec![OutputCol {
@@ -1363,6 +1482,14 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
                     command_tag: "SHOW".into(),
                 })
             }
+            TxControlPlan::Begin { .. }
+            | TxControlPlan::Commit
+            | TxControlPlan::Rollback
+            | TxControlPlan::Savepoint(_)
+            | TxControlPlan::RollbackToSavepoint(_)
+            | TxControlPlan::ReleaseSavepoint(_) => Err(ZenonError::InvalidSql(
+                "transaction control must execute via execute_sql_statement".into(),
+            )),
             TxControlPlan::Copy(_) => Err(ZenonError::InvalidSql(
                 "COPY is not supported over ZNW1".into(),
             )),
@@ -1379,15 +1506,38 @@ impl<E: StorageEnv> QueryBackend for ZenonEngine<E> {
         let tx_id = self
             .active_tx
             .ok_or_else(|| ZenonError::InvalidArg("no active tx for acquire_row_lock".into()))?;
-        let outcome = self.lock_mgr.acquire(LockRequest {
-            key: LockKey::row(table_id, pk_bytes),
-            owner: LockOwner::Tx(tx_id),
+        let owner = LockOwner::Tx(tx_id);
+
+        if matches!(policy, RowLockPolicy::SkipLocked | RowLockPolicy::NoWait)
+            && !self.lock_mgr.owner_has_locks(owner)
+            && let Some(flags) = self
+                .tx_mgr
+                .table(table_id)
+                .and_then(|s| s.row_flags(pk_bytes))
+            && flags.is_locked_ex()
+        {
+            return match policy {
+                RowLockPolicy::SkipLocked => Ok(RowLockStep::Skipped),
+                RowLockPolicy::NoWait => Err(ZenonError::LockNotAvailable(
+                    "could not obtain lock on row".into(),
+                )),
+                RowLockPolicy::Wait => unreachable!(),
+            };
+        }
+
+        let ns_id = self
+            .catalog
+            .table_by_id(table_id)
+            .map_or(self.active_ns, |s| s.tenant_id);
+        let outcome = self.lock_mgr.acquire_row(RowLockReq {
+            ns_id,
+            table_id,
+            pk: pk_bytes,
+            owner,
             mode,
             policy,
             now_ns: CoreClock::coarse_ns(),
             timeout_ms: self.lock_timeout_ms(),
-            lease_ms: 0,
-            auto_grant_on_wake: false,
         });
         match outcome {
             LockAcquireOutcome::Acquired { row_bits, .. } => {

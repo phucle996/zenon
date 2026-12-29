@@ -6,16 +6,19 @@ use hashbrown::HashSet;
 use zenon_core::{
     CoreClock, LogisticsTask, Lsn, NamespaceId, StorageEnv, TableId, ZenonError, wyhash_bytes,
 };
+use zenon_engine::{
+    DeferredExecOutcome, PendingRowChange, ReplicatedEntry, ZenonEngine, decode_replicated_entry,
+};
 use zenon_topology::{EntryPayload, LogEntry};
 use zenon_transport::ZNW1_IDEMPOTENT_SEQ_BIT;
-use zenon_wal::{TX_FLAG_DURABLE, WalChangeRecord};
+use zenon_wal::{TX_FLAG_DURABLE, TxDurabilityBits, WalChangeRecord};
+use zenon_worker::ExecResult;
 
 use crate::runtime::server::{AdminStats, PoolStatsSnapshot};
 use crate::runtime::stream_hub::StreamHub;
 use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
 use crate::sql::ddl_rbac::exec_rbac_ddl_standalone;
 use crate::topology_runtime::{ClusterRuntime, LocalRaftView};
-use zenon_engine::{PendingRowChange, ReplicatedEntry, ZenonEngine, decode_replicated_entry};
 
 use super::boxes::{BoxClientTarget, BoxWatchHub};
 use super::locks::{LockWaiterTable, ParkedSqlWaiter, StreamLockTarget};
@@ -23,6 +26,229 @@ use super::{
     EngineCmd, LogisticsHandle, PendingProposal, PendingProposalKind, PendingReply, SnapshotSlot,
     WriteReply, WriteReq, WriterServices, WriterTelemetry,
 };
+
+#[inline]
+pub(super) fn rebuild_and_publish<E: StorageEnv>(
+    engine: &ZenonEngine<E>,
+    snap: &mut SnapshotSlot<'_>,
+) {
+    *snap.current = Arc::new(engine.build_read_snapshot());
+    snap.published.publish(Arc::clone(snap.current));
+}
+
+pub(super) struct LocalWriteState<'a> {
+    pub(super) lock_waiters: &'a mut LockWaiterTable,
+    pub(super) box_hub: &'a mut BoxWatchHub,
+    pub(super) stream_hub: &'a StreamHub,
+    pub(super) dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
+    pub(super) wal_dirty: bool,
+}
+
+pub(super) fn handle_local_write_req<E: StorageEnv>(
+    req: WriteReq,
+    engine: &mut ZenonEngine<E>,
+    local: &mut LocalWriteState<'_>,
+) -> Option<WriteReq> {
+    match req {
+        WriteReq::AbortTx { tx_id } => {
+            engine.abort_tx(tx_id);
+        }
+        WriteReq::ProducerConnect { ns_id, producer } => {
+            engine.on_producer_connect(ns_id, producer);
+        }
+        WriteReq::ConnClosed {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            now_ns,
+        } => {
+            local
+                .lock_waiters
+                .on_conn_closed(engine, worker_id, handle, ns_id, producer, now_ns);
+            local
+                .box_hub
+                .on_conn_closed(engine, local.stream_hub, worker_id, handle);
+        }
+        WriteReq::LockAcquire {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            stream_id,
+            req,
+        } => {
+            local.lock_waiters.handle_lock_acquire(
+                engine,
+                local.stream_hub,
+                StreamLockTarget {
+                    worker_id,
+                    handle,
+                    ns_id,
+                    producer,
+                    stream_id,
+                },
+                req,
+            );
+        }
+        WriteReq::LockRelease {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            stream_id,
+            req,
+        } => {
+            local.lock_waiters.handle_lock_release(
+                engine,
+                local.stream_hub,
+                StreamLockTarget {
+                    worker_id,
+                    handle,
+                    ns_id,
+                    producer,
+                    stream_id,
+                },
+                req,
+            );
+        }
+        WriteReq::LockCancel {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            stream_id,
+            waiter_id,
+        } => {
+            local.lock_waiters.handle_lock_cancel(
+                engine,
+                local.stream_hub,
+                StreamLockTarget {
+                    worker_id,
+                    handle,
+                    ns_id,
+                    producer,
+                    stream_id,
+                },
+                waiter_id,
+            );
+        }
+        WriteReq::BoxPush {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            stream_id,
+            req,
+        } => {
+            let (dirty, dkeys) = local.box_hub.handle_box_push(
+                engine,
+                local.stream_hub,
+                BoxClientTarget {
+                    worker_id,
+                    handle,
+                    ns_id,
+                    producer,
+                    stream_id,
+                },
+                req,
+            );
+            local.wal_dirty |= dirty;
+            local.dirty_keys.extend(dkeys);
+        }
+        WriteReq::BoxWatchOpen {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            stream_id,
+            req,
+        } => {
+            local.box_hub.handle_box_watch_open(
+                engine,
+                local.stream_hub,
+                BoxClientTarget {
+                    worker_id,
+                    handle,
+                    ns_id,
+                    producer,
+                    stream_id,
+                },
+                req,
+            );
+        }
+        WriteReq::BoxAck {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            stream_id,
+            req,
+        } => {
+            local.wal_dirty |= local.box_hub.handle_box_ack(
+                engine,
+                local.stream_hub,
+                BoxClientTarget {
+                    worker_id,
+                    handle,
+                    ns_id,
+                    producer,
+                    stream_id,
+                },
+                req,
+            );
+        }
+        WriteReq::BoxWatchClose {
+            worker_id,
+            handle,
+            ns_id,
+            producer,
+            stream_id,
+            req,
+        } => {
+            local.box_hub.handle_box_watch_close(
+                engine,
+                local.stream_hub,
+                BoxClientTarget {
+                    worker_id,
+                    handle,
+                    ns_id,
+                    producer,
+                    stream_id,
+                },
+                req,
+            );
+        }
+        other => return Some(other),
+    }
+    None
+}
+
+struct BatchOutcomeAccum<'a> {
+    wal_dirty: bool,
+    full_snapshot_rebuild: bool,
+    dirty_keys: &'a mut Vec<(TableId, Vec<u8>)>,
+    wal_changes: &'a mut Vec<WalChangeRecord>,
+}
+
+fn record_exec_outcome(
+    outcome: DeferredExecOutcome,
+    producer_bytes: &[u8],
+    accum: &mut BatchOutcomeAccum<'_>,
+) -> (ExecResult, TxDurabilityBits) {
+    let durability = if outcome.wal_dirty {
+        0
+    } else {
+        TX_FLAG_DURABLE
+    };
+    accum.wal_dirty |= outcome.wal_dirty;
+    accum.full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
+    if !outcome.committed_changes.is_empty() {
+        push_committed_changes(outcome.committed_changes, producer_bytes, accum.wal_changes);
+    }
+    accum.dirty_keys.extend(outcome.dirty_keys);
+    (outcome.result, durability)
+}
 
 pub(super) struct CmdCtx<'a> {
     pub(super) svc: &'a WriterServices<'a>,
@@ -46,8 +272,6 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
     let pitr_archived_segments = ctx.telemetry.pitr_archived_segments;
     let pitr_archive_gaps = ctx.telemetry.pitr_archive_gaps;
     let shadow_stats = &mut *ctx.telemetry.shadow_stats;
-    let current_snap = &mut *ctx.snap.current;
-    let read_snapshot = ctx.snap.published;
     match cmd {
         EngineCmd::GetStats(reply) => {
             let mut es = engine.stats();
@@ -113,8 +337,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 {
                     shadow_stats.wal_reclaimed_segments += reclaimed as u64;
                 }
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
                 outcome.sealed_count
             });
             let _ = reply.send(res);
@@ -171,8 +394,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
                 }
             }
             if changed {
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
             }
         }
         EngineCmd::SealTabletToColdPax {
@@ -184,8 +406,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             {
                 if sealed {
                     shadow_stats.sealed_tablets += 1;
-                    *current_snap = Arc::new(engine.build_read_snapshot());
-                    read_snapshot.publish(Arc::clone(current_snap));
+                    rebuild_and_publish(engine, ctx.snap);
                 }
                 if let Some(checkpoint_lsn) = ckpt
                     && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
@@ -203,8 +424,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             {
                 if repacked {
                     shadow_stats.repacked_tablets += 1;
-                    *current_snap = Arc::new(engine.build_read_snapshot());
-                    read_snapshot.publish(Arc::clone(current_snap));
+                    rebuild_and_publish(engine, ctx.snap);
                 }
                 if let Some(checkpoint_lsn) = ckpt
                     && logistics_tx.dispatch(LogisticsTask::ReclaimWalSlots { checkpoint_lsn })
@@ -221,8 +441,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
         EngineCmd::HibernateNamespace { ns_id, reply } => {
             let res = engine.hibernate_namespace(ns_id);
             if res.is_ok() {
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
             }
             if let Some(tx) = reply {
                 let _ = tx.send(res);
@@ -241,8 +460,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
         EngineCmd::SnapshotNamespaceHardlink { ns_id, name, reply } => {
             let res = engine.snapshot_namespace(ns_id, &name);
             if res.is_ok() {
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
             }
             let _ = reply.send(res);
         }
@@ -252,8 +470,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
         EngineCmd::RollbackNamespaceSnapshot { ns_id, name, reply } => {
             let res = engine.rollback_namespace_snapshot(ns_id, &name);
             if res.is_ok() {
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
             }
             let _ = reply.send(res);
         }
@@ -265,8 +482,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
         } => {
             let res = engine.clone_namespace_snapshot(src_ns_id, &snap_name, &dst_ns_name);
             if res.is_ok() {
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
             }
             let _ = reply.send(res);
         }
@@ -280,8 +496,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
         } => {
             let res = engine.prepare_backup_snapshot_view(backup_id, namespace_filter);
             if res.is_ok() {
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
             }
             let _ = reply.send(res);
         }
@@ -298,8 +513,7 @@ pub(super) fn handle_engine_cmd<E: StorageEnv>(
             let res =
                 engine.mount_restored_namespace(&ns_name, archived_ns_id, quota, &staged_ns_dir);
             if res.is_ok() {
-                *current_snap = Arc::new(engine.build_read_snapshot());
-                read_snapshot.publish(Arc::clone(current_snap));
+                rebuild_and_publish(engine, ctx.snap);
             }
             let _ = reply.send(res);
         }
@@ -385,176 +599,28 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
     pending_replies.clear();
     batch_dirty_keys.clear();
     wal_changes.clear();
-    let mut wal_dirty = false;
-    let mut full_snapshot_rebuild = false;
+    let mut accum = BatchOutcomeAccum {
+        wal_dirty: false,
+        full_snapshot_rebuild: false,
+        dirty_keys: batch_dirty_keys,
+        wal_changes,
+    };
 
     for req in batch.drain(..) {
+        let mut local = LocalWriteState {
+            lock_waiters,
+            box_hub,
+            stream_hub,
+            dirty_keys: accum.dirty_keys,
+            wal_dirty: accum.wal_dirty,
+        };
+        let remaining = handle_local_write_req(req, engine, &mut local);
+        accum.wal_dirty = local.wal_dirty;
+        let Some(req) = remaining else {
+            continue;
+        };
+
         match req {
-            WriteReq::AbortTx { tx_id } => {
-                engine.abort_tx(tx_id);
-            }
-            WriteReq::ProducerConnect { ns_id, producer } => {
-                engine.on_producer_connect(ns_id, producer);
-            }
-            WriteReq::ConnClosed {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                now_ns,
-            } => {
-                lock_waiters.on_conn_closed(engine, worker_id, handle, ns_id, producer, now_ns);
-                box_hub.on_conn_closed(engine, stream_hub, worker_id, handle);
-            }
-            WriteReq::LockAcquire {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                stream_id,
-                req,
-            } => {
-                lock_waiters.handle_lock_acquire(
-                    engine,
-                    stream_hub,
-                    StreamLockTarget {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        producer,
-                        stream_id,
-                    },
-                    req,
-                );
-            }
-            WriteReq::LockRelease {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                stream_id,
-                req,
-            } => {
-                lock_waiters.handle_lock_release(
-                    engine,
-                    stream_hub,
-                    StreamLockTarget {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        producer,
-                        stream_id,
-                    },
-                    req,
-                );
-            }
-            WriteReq::LockCancel {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                stream_id,
-                waiter_id,
-            } => {
-                lock_waiters.handle_lock_cancel(
-                    engine,
-                    stream_hub,
-                    StreamLockTarget {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        producer,
-                        stream_id,
-                    },
-                    waiter_id,
-                );
-            }
-            WriteReq::BoxPush {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                stream_id,
-                req,
-            } => {
-                let (dirty, dkeys) = box_hub.handle_box_push(
-                    engine,
-                    stream_hub,
-                    BoxClientTarget {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        producer,
-                        stream_id,
-                    },
-                    req,
-                );
-                wal_dirty |= dirty;
-                batch_dirty_keys.extend(dkeys);
-            }
-            WriteReq::BoxWatchOpen {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                stream_id,
-                req,
-            } => {
-                box_hub.handle_box_watch_open(
-                    engine,
-                    stream_hub,
-                    BoxClientTarget {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        producer,
-                        stream_id,
-                    },
-                    req,
-                );
-            }
-            WriteReq::BoxAck {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                stream_id,
-                req,
-            } => {
-                wal_dirty |= box_hub.handle_box_ack(
-                    engine,
-                    stream_hub,
-                    BoxClientTarget {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        producer,
-                        stream_id,
-                    },
-                    req,
-                );
-            }
-            WriteReq::BoxWatchClose {
-                worker_id,
-                handle,
-                ns_id,
-                producer,
-                stream_id,
-                req,
-            } => {
-                box_hub.handle_box_watch_close(
-                    engine,
-                    stream_hub,
-                    BoxClientTarget {
-                        worker_id,
-                        handle,
-                        ns_id,
-                        producer,
-                        stream_id,
-                    },
-                    req,
-                );
-            }
             WriteReq::RbacDdl {
                 worker_id,
                 handle,
@@ -593,10 +659,9 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                     session_ns: ns_id,
                     actor: &actor,
                 };
-                let res = exec_namespace_ddl_standalone(engine, &ddl_ctx, &stmt);
-                let reply_res = match res {
+                let reply_res = match exec_namespace_ddl_standalone(engine, &ddl_ctx, &stmt) {
                     Ok((exec_res, rebuild)) => {
-                        full_snapshot_rebuild |= rebuild;
+                        accum.full_snapshot_rebuild |= rebuild;
                         Ok(exec_res)
                     }
                     Err(e) => Err(e),
@@ -646,7 +711,7 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                             meta,
                             conn_tx: None,
                             tx_still_pending: false,
-                            result: Ok(zenon_worker::ExecResult {
+                            result: Ok(ExecResult {
                                 columns: Vec::new(),
                                 rows: Vec::new(),
                                 rows_affected: cached_rows,
@@ -685,21 +750,8 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                             );
                             continue;
                         }
-                        let durability = if outcome.wal_dirty {
-                            0
-                        } else {
-                            TX_FLAG_DURABLE
-                        };
-                        wal_dirty |= outcome.wal_dirty;
-                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                        if !outcome.committed_changes.is_empty() {
-                            push_committed_changes(
-                                outcome.committed_changes,
-                                producer.as_bytes(),
-                                wal_changes,
-                            );
-                        }
-                        batch_dirty_keys.extend(outcome.dirty_keys);
+                        let (result, durability) =
+                            record_exec_outcome(outcome, producer.as_bytes(), &mut accum);
                         pending_replies.push(PendingReply {
                             worker_id,
                             durability,
@@ -708,7 +760,7 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                                 meta,
                                 conn_tx,
                                 tx_still_pending: false,
-                                result: Ok(outcome.result),
+                                result: Ok(result),
                             },
                         });
                     }
@@ -728,10 +780,11 @@ pub(super) fn apply_standalone_batch<E: StorageEnv + Send>(
                     }
                 }
             }
+            _ => unreachable!(),
         }
     }
 
-    (wal_dirty, full_snapshot_rebuild)
+    (accum.wal_dirty, accum.full_snapshot_rebuild)
 }
 
 pub(super) struct ClusterApplyCtx<'a> {
@@ -752,14 +805,16 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
     let pending_proposals = &mut *ctx.pending_proposals;
     let in_flight_raft_keys = &mut *ctx.in_flight_raft_keys;
     let pending_replies = &mut *ctx.pending_replies;
-    let batch_dirty_keys = &mut *ctx.batch_dirty_keys;
-    let wal_changes = &mut *ctx.wal_changes;
 
     pending_replies.clear();
-    batch_dirty_keys.clear();
-    wal_changes.clear();
-    let mut wal_dirty = false;
-    let mut full_snapshot_rebuild = false;
+    ctx.batch_dirty_keys.clear();
+    ctx.wal_changes.clear();
+    let mut accum = BatchOutcomeAccum {
+        wal_dirty: false,
+        full_snapshot_rebuild: false,
+        dirty_keys: ctx.batch_dirty_keys,
+        wal_changes: ctx.wal_changes,
+    };
 
     for entry in committed {
         while let Some(front) = pending_proposals.front() {
@@ -823,105 +878,81 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                     handle,
                     meta,
                     ..
-                }) => match engine.commit_staged_tx_deferred(tid) {
-                    Ok(outcome) => {
-                        let durability = if outcome.wal_dirty {
-                            0
-                        } else {
-                            TX_FLAG_DURABLE
-                        };
-                        wal_dirty |= outcome.wal_dirty;
-                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                        if !outcome.committed_changes.is_empty() {
-                            push_committed_changes(
-                                outcome.committed_changes,
-                                b"cluster",
-                                wal_changes,
-                            );
+                }) => {
+                    let (durability, result) = match engine.commit_staged_tx_deferred(tid) {
+                        Ok(outcome) => {
+                            let (res, dur) = record_exec_outcome(outcome, b"cluster", &mut accum);
+                            (dur, Ok(res))
                         }
-                        batch_dirty_keys.extend(outcome.dirty_keys);
-                        pending_replies.push(PendingReply {
-                            worker_id,
-                            durability,
-                            reply: WriteReply {
-                                handle,
-                                meta,
-                                conn_tx: None,
-                                tx_still_pending: false,
-                                result: Ok(outcome.result),
-                            },
-                        });
-                    }
-                    Err(e) => {
-                        pending_replies.push(PendingReply {
-                            worker_id,
-                            durability: TX_FLAG_DURABLE,
-                            reply: WriteReply {
-                                handle,
-                                meta,
-                                conn_tx: None,
-                                tx_still_pending: false,
-                                result: Err(e),
-                            },
-                        });
-                    }
-                },
+                        Err(e) => (TX_FLAG_DURABLE, Err(e)),
+                    };
+                    pending_replies.push(PendingReply {
+                        worker_id,
+                        durability,
+                        reply: WriteReply {
+                            handle,
+                            meta,
+                            conn_tx: None,
+                            tx_still_pending: false,
+                            result,
+                        },
+                    });
+                }
                 Some(PendingProposal {
                     kind: PendingProposalKind::AutocommitStaged { tx_id, result },
                     worker_id,
                     handle,
                     meta,
                     ..
-                }) => match engine.commit_staged_tx_deferred(tx_id) {
-                    Ok(outcome) => {
-                        if let ReplicatedEntry::RowBatch {
-                            idempotency: Some((ph, seq, rows)),
+                }) => {
+                    let dup_rows = match &repl {
+                        ReplicatedEntry::RowBatch {
+                            idempotency: Some((ph, seq, _)),
                             ..
-                        } = repl
-                        {
-                            engine.record_idempotent(ph, seq, rows);
+                        } => engine.lookup_idempotent(*ph, *seq),
+                        _ => None,
+                    };
+                    let (durability, reply_res) = if let Some(cached_rows) = dup_rows {
+                        engine.abort_tx(tx_id);
+                        (
+                            TX_FLAG_DURABLE,
+                            Ok(ExecResult {
+                                columns: Vec::new(),
+                                rows: Vec::new(),
+                                rows_affected: cached_rows,
+                                command_tag: format!("IDEMPOTENT OK {cached_rows}"),
+                                batches_yielded: 0,
+                            }),
+                        )
+                    } else {
+                        match engine.commit_staged_tx_deferred(tx_id) {
+                            Ok(outcome) => {
+                                if let ReplicatedEntry::RowBatch {
+                                    idempotency: Some((ph, seq, rows)),
+                                    ..
+                                } = repl
+                                {
+                                    engine.record_idempotent(ph, seq, rows);
+                                }
+                                let (_, dur) =
+                                    record_exec_outcome(outcome, b"cluster", &mut accum);
+                                (dur, Ok(result))
+                            }
+                            Err(e) => (TX_FLAG_DURABLE, Err(e)),
                         }
-                        let durability = if outcome.wal_dirty {
-                            0
-                        } else {
-                            TX_FLAG_DURABLE
-                        };
-                        wal_dirty |= outcome.wal_dirty;
-                        full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                        if !outcome.committed_changes.is_empty() {
-                            push_committed_changes(
-                                outcome.committed_changes,
-                                b"cluster",
-                                wal_changes,
-                            );
-                        }
-                        batch_dirty_keys.extend(outcome.dirty_keys);
-                        pending_replies.push(PendingReply {
-                            worker_id,
-                            durability,
-                            reply: WriteReply {
-                                handle,
-                                meta,
-                                conn_tx: None,
-                                tx_still_pending: false,
-                                result: Ok(result),
-                            },
-                        });
-                    }
-                    Err(e) => {
-                        pending_replies.push(PendingReply {
-                            worker_id,
-                            durability: TX_FLAG_DURABLE,
-                            reply: WriteReply {
-                                handle,
-                                meta,
-                                conn_tx: None,
-                                tx_still_pending: false,
-                                result: Err(e),
-                            },
-                        });
-                    }
-                },
+                    };
+                    pending_replies.push(PendingReply {
+                        worker_id,
+                        durability,
+                        reply: WriteReply {
+                            handle,
+                            meta,
+                            conn_tx: None,
+                            tx_still_pending: false,
+                            result: reply_res,
+                        },
+                    });
+                }
                 Some(PendingProposal {
                     kind: PendingProposalKind::Ddl,
                     worker_id,
@@ -931,54 +962,31 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                 }) => {
                     if let ReplicatedEntry::Ddl { ns_id, sql, .. } = repl {
                         let mut local_tx = None;
-                        match engine.execute_sql_statement_deferred(
-                            NamespaceId(ns_id),
-                            &mut local_tx,
-                            &sql,
-                            &[],
-                        ) {
+                        let (durability, conn_tx, result) = match engine
+                            .execute_sql_statement_deferred(
+                                NamespaceId(ns_id),
+                                &mut local_tx,
+                                &sql,
+                                &[],
+                            ) {
                             Ok(outcome) => {
-                                let durability = if outcome.wal_dirty {
-                                    0
-                                } else {
-                                    TX_FLAG_DURABLE
-                                };
-                                wal_dirty |= outcome.wal_dirty;
-                                full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                                if !outcome.committed_changes.is_empty() {
-                                    push_committed_changes(
-                                        outcome.committed_changes,
-                                        b"cluster",
-                                        wal_changes,
-                                    );
-                                }
-                                batch_dirty_keys.extend(outcome.dirty_keys);
-                                pending_replies.push(PendingReply {
-                                    worker_id,
-                                    durability,
-                                    reply: WriteReply {
-                                        handle,
-                                        meta,
-                                        conn_tx: local_tx,
-                                        tx_still_pending: false,
-                                        result: Ok(outcome.result),
-                                    },
-                                });
+                                let (res, dur) =
+                                    record_exec_outcome(outcome, b"cluster", &mut accum);
+                                (dur, local_tx, Ok(res))
                             }
-                            Err(e) => {
-                                pending_replies.push(PendingReply {
-                                    worker_id,
-                                    durability: TX_FLAG_DURABLE,
-                                    reply: WriteReply {
-                                        handle,
-                                        meta,
-                                        conn_tx: None,
-                                        tx_still_pending: false,
-                                        result: Err(e),
-                                    },
-                                });
-                            }
-                        }
+                            Err(e) => (TX_FLAG_DURABLE, None, Err(e)),
+                        };
+                        pending_replies.push(PendingReply {
+                            worker_id,
+                            durability,
+                            reply: WriteReply {
+                                handle,
+                                meta,
+                                conn_tx,
+                                tx_still_pending: false,
+                                result,
+                            },
+                        });
                     }
                 }
                 None => match repl {
@@ -989,22 +997,19 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                         idempotency,
                         ..
                     } => {
+                        if let Some((ph, seq, _)) = idempotency
+                            && engine.lookup_idempotent(ph, seq).is_some()
+                        {
+                            local_raft_view.set_applied_index(entry.index);
+                            continue;
+                        }
                         if let Ok(outcome) =
                             engine.apply_replicated_batch(NamespaceId(ns_id), &row_ops, &box_ops)
                         {
                             if let Some((ph, seq, rows)) = idempotency {
                                 engine.record_idempotent(ph, seq, rows);
                             }
-                            wal_dirty |= outcome.wal_dirty;
-                            full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                            if !outcome.committed_changes.is_empty() {
-                                push_committed_changes(
-                                    outcome.committed_changes,
-                                    b"cluster",
-                                    wal_changes,
-                                );
-                            }
-                            batch_dirty_keys.extend(outcome.dirty_keys);
+                            let _ = record_exec_outcome(outcome, b"cluster", &mut accum);
                         }
                     }
                     ReplicatedEntry::Ddl { ns_id, sql, .. } => {
@@ -1032,7 +1037,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                                     if engine.namespace_id_by_name(&s.name).is_none()
                                         && engine.create_namespace(&s.name, s.ns_id, quota).is_ok()
                                     {
-                                        full_snapshot_rebuild = true;
+                                        accum.full_snapshot_rebuild = true;
                                     }
                                 }
                                 zenon_planner::Statement::DropNamespace { name, if_exists }
@@ -1042,7 +1047,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                                         .flatten()
                                         .is_some() =>
                                 {
-                                    full_snapshot_rebuild = true;
+                                    accum.full_snapshot_rebuild = true;
                                 }
                                 _ => {}
                             }
@@ -1054,16 +1059,7 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
                                 &sql,
                                 &[],
                             ) {
-                                wal_dirty |= outcome.wal_dirty;
-                                full_snapshot_rebuild |= outcome.full_snapshot_rebuild;
-                                if !outcome.committed_changes.is_empty() {
-                                    push_committed_changes(
-                                        outcome.committed_changes,
-                                        b"cluster",
-                                        wal_changes,
-                                    );
-                                }
-                                batch_dirty_keys.extend(outcome.dirty_keys);
+                                let _ = record_exec_outcome(outcome, b"cluster", &mut accum);
                             }
                         }
                     }
@@ -1074,5 +1070,5 @@ pub(super) fn apply_committed_cluster_entries<E: StorageEnv + Send>(
         local_raft_view.set_applied_index(entry.index);
     }
 
-    (wal_dirty, full_snapshot_rebuild)
+    (accum.wal_dirty, accum.full_snapshot_rebuild)
 }

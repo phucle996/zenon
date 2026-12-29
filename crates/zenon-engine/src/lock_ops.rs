@@ -1,13 +1,12 @@
-use hashbrown::HashSet;
 use zenon_core::{
     ColType, CoreClock, LockOwner, NamespaceId, ProducerId, Result, RowLockMode, RowLockPolicy,
     StorageEnv, TableId, TxId, Value, ZenonError,
 };
 use zenon_lock::{
-    LockAcquireOutcome, LockKey, LockManager, LockRequest, LockSnapshotEntry, LockWakeup,
-    RowBitUpdate, RowLockBits, WaiterId,
+    AdvisoryLockReq, LockAcquireOutcome, LockManager, LockSnapshotEntry, LockWakeup, RowBitUpdate,
+    RowLockBits, WaiterId,
 };
-use zenon_planner::{CatalogProvider, OutputCol};
+use zenon_planner::OutputCol;
 use zenon_worker::ExecResult;
 
 use super::{DeferredExecOutcome, ZenonEngine, collapse_ws_lower};
@@ -58,19 +57,26 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
     }
 
-    pub(crate) fn release_tx_locks(&mut self, tx_id: TxId, committed_dirty: &[(TableId, Vec<u8>)]) {
-        let modified: HashSet<(TableId, Vec<u8>)> = if committed_dirty.is_empty() {
-            HashSet::new()
-        } else {
-            committed_dirty.iter().cloned().collect()
-        };
-        let report = self.lock_mgr.release_owner(LockOwner::Tx(tx_id), &modified);
+    #[inline]
+    fn flush_lock_release_scratch(&mut self) {
+        let mut report = std::mem::take(&mut self.lock_release_scratch);
         if !report.row_updates.is_empty() {
             self.apply_row_bit_updates(&report.row_updates);
         }
         if !report.wakeups.is_empty() {
-            self.pending_lock_wakeups.extend(report.wakeups);
+            self.pending_lock_wakeups.append(&mut report.wakeups);
         }
+        report.clear();
+        self.lock_release_scratch = report;
+    }
+
+    pub(crate) fn release_tx_locks(&mut self, tx_id: TxId, committed_dirty: &[(TableId, Vec<u8>)]) {
+        self.lock_mgr.release_owner_into(
+            LockOwner::Tx(tx_id),
+            committed_dirty,
+            &mut self.lock_release_scratch,
+        );
+        self.flush_lock_release_scratch();
     }
 
     pub fn on_producer_connect(&mut self, ns_id: NamespaceId, producer: ProducerId) {
@@ -83,30 +89,24 @@ impl<E: StorageEnv> ZenonEngine<E> {
         producer: ProducerId,
         now_ns: u64,
     ) {
-        let report = self
-            .lock_mgr
-            .on_producer_disconnect(ns_id, producer, now_ns);
-        if !report.row_updates.is_empty() {
-            self.apply_row_bit_updates(&report.row_updates);
-        }
-        if !report.wakeups.is_empty() {
-            self.pending_lock_wakeups.extend(report.wakeups);
-        }
+        self.lock_mgr.on_producer_disconnect_into(
+            ns_id,
+            producer,
+            now_ns,
+            &mut self.lock_release_scratch,
+        );
+        self.flush_lock_release_scratch();
     }
 
     pub fn sweep_expired_locks(&mut self, now_ns: u64) {
-        let report = self.lock_mgr.sweep_expired(now_ns);
-        if !report.row_updates.is_empty() {
-            self.apply_row_bit_updates(&report.row_updates);
-        }
-        if !report.wakeups.is_empty() {
-            self.pending_lock_wakeups.extend(report.wakeups);
-        }
+        self.lock_mgr
+            .sweep_expired_into(now_ns, &mut self.lock_release_scratch);
+        self.flush_lock_release_scratch();
     }
 
     pub fn cancel_lock_waiter(&mut self, waiter_id: WaiterId) -> bool {
         if let Some(u) = self.lock_mgr.cancel_waiter(waiter_id) {
-            self.apply_row_bit_updates(&[u]);
+            self.apply_row_bit(u.table_id, &u.pk, u.bits);
             true
         } else {
             false
@@ -114,8 +114,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 
     pub fn acquire_producer_lock(&mut self, req: ProducerLockAcquire) -> LockAcquireOutcome {
-        self.lock_mgr.acquire(LockRequest {
-            key: LockKey::advisory(req.ns_id, req.key),
+        self.lock_mgr.acquire_advisory(AdvisoryLockReq {
+            ns_id: req.ns_id,
+            key: req.key as u64,
             owner: LockOwner::Producer {
                 ns_id: req.ns_id,
                 producer_id: req.producer,
@@ -142,38 +143,24 @@ impl<E: StorageEnv> ZenonEngine<E> {
             producer_id: producer,
         };
         if release_all {
-            let empty = HashSet::new();
-            let report = self.lock_mgr.release_owner(owner, &empty);
-            if !report.row_updates.is_empty() {
-                self.apply_row_bit_updates(&report.row_updates);
-            }
-            if !report.wakeups.is_empty() {
-                self.pending_lock_wakeups.extend(report.wakeups);
-            }
+            self.lock_mgr
+                .release_owner_into(owner, &[], &mut self.lock_release_scratch);
+            self.flush_lock_release_scratch();
             return true;
         }
-        let (released, report) =
-            self.lock_mgr
-                .release_key(owner, &LockKey::advisory(ns_id, key), mode);
-        if !report.row_updates.is_empty() {
-            self.apply_row_bit_updates(&report.row_updates);
-        }
-        if !report.wakeups.is_empty() {
-            self.pending_lock_wakeups.extend(report.wakeups);
-        }
+        let released = self.lock_mgr.release_advisory_into(
+            owner,
+            ns_id,
+            key as u64,
+            mode,
+            &mut self.lock_release_scratch,
+        );
+        self.flush_lock_release_scratch();
         released
     }
 
     pub fn lock_snapshot(&self, ns_id: NamespaceId) -> Vec<LockSnapshotEntry> {
-        let mut entries = self.lock_mgr.snapshot(Some(ns_id));
-        entries.retain(|e| match e.table_id {
-            Some(tid) => self
-                .catalog
-                .table_by_id(tid)
-                .is_some_and(|s| s.tenant_id == ns_id),
-            None => e.ns_id == Some(ns_id),
-        });
-        entries
+        self.lock_mgr.snapshot(Some(ns_id))
     }
 
     pub(crate) fn lock_timeout_ms(&self) -> u64 {
@@ -285,8 +272,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
             )
         };
 
-        let outcome = self.lock_mgr.acquire(LockRequest {
-            key: LockKey::advisory(ns_id, key),
+        let outcome = self.lock_mgr.acquire_advisory(AdvisoryLockReq {
+            ns_id,
+            key: key as u64,
             owner,
             mode,
             policy,

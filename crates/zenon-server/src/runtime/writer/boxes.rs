@@ -335,12 +335,7 @@ fn push_ok(
     tag: &str,
 ) {
     let mut payload = Vec::with_capacity(24 + tag.len());
-    let ok = OkAckPayload {
-        rows_affected,
-        tx_id,
-        tag: tag.to_owned(),
-    };
-    if ok.encode(&mut payload).is_ok() {
+    if OkAckPayload::encode_borrowed(rows_affected, tx_id, tag, &mut payload).is_ok() {
         stream_hub.push_to_conn(
             target.worker_id,
             StreamPushMsg {
@@ -365,12 +360,7 @@ fn push_err(
     msg: &str,
 ) {
     let mut payload = Vec::with_capacity(16 + msg.len());
-    let err = ErrorRespPayload {
-        sqlstate,
-        code,
-        message: msg.to_owned(),
-    };
-    if err.encode(&mut payload).is_ok() {
+    if ErrorRespPayload::encode_borrowed(sqlstate, code, msg, &mut payload).is_ok() {
         stream_hub.push_to_conn(
             target.worker_id,
             StreamPushMsg {

@@ -1,37 +1,58 @@
 use std::rc::Rc;
+use std::sync::Arc;
 
 use zenon_core::{NamespaceId, Result, Value, ZenonError};
+use zenon_engine::{format_describe_table_result, format_show_tables_result};
+use zenon_engine::{
+    LocalReadCtx, LocalTryResult, prepare_statement_on_snapshot, try_execute_local,
+};
 use zenon_identity::{PermMask, SessionIdentityCache, check_base_perm_fast, check_perm_fast};
 use zenon_planner::{Statement, parse_sql, required_permissions};
 use zenon_transport::{
-    NativeFlags, NativeFrameHeader, NativeOp, PrepareAck, PrepareReq, WireColDesc,
-    ZNW1_IDEMPOTENT_SEQ_BIT, ZNW1_MAGIC,
+    NativeFlags, NativeFrameHeader, NativeOp, PrepareReq, ZNW1_IDEMPOTENT_SEQ_BIT, ZNW1_MAGIC,
+    decode_exec_prepared_header, decode_exec_prepared_params_into, encode_col_descs_from_types,
 };
 use zenon_worker::ExecResult;
-
-use zenon_engine::dml::{format_describe_table_result, format_show_tables_result};
 
 use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
 use crate::runtime::writer::{ReplyMeta, WriteReq};
 use crate::sql::ddl_namespace::exec_show_namespaces_for_user;
 use crate::sql::ddl_rbac::{exec_show_roles, exec_show_users};
 use crate::sql::system_views::{exec_system_view_for_user, match_system_view_query};
-use zenon_engine::{
-    LocalReadCtx, LocalTryResult, prepare_statement_on_snapshot, try_execute_local,
-};
 
 use super::wire::{
-    FrameBufs, WireHeader, col_type_to_wire, decode_exec_prepared_header,
-    decode_exec_prepared_params_into, send_error_resp, send_exec_result, send_zenon_error,
-    send_znw1_frame,
+    FrameBufs, WireHeader, send_error_resp, send_exec_result, send_zenon_error, send_znw1_frame,
 };
-use super::{NativeConn, PreparedNativeStmt, PreparedStmtKind};
+use super::{CONN_FLAG_USE_CRC, NativeConn, PreparedNativeStmt, PreparedStmtKind};
 
 #[derive(Clone, Copy)]
 pub(super) struct AuthedRequest {
     pub(super) hdr: NativeFrameHeader,
     pub(super) target_ns: NamespaceId,
     pub(super) identity: SessionIdentityCache,
+}
+
+enum SqlText<'a> {
+    Borrowed(&'a str),
+    Shared(Arc<str>),
+}
+
+impl SqlText<'_> {
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+
+    #[inline(always)]
+    fn into_arc(self) -> Arc<str> {
+        match self {
+            Self::Borrowed(s) => Arc::from(s),
+            Self::Shared(s) => s,
+        }
+    }
 }
 
 pub(super) fn handle_prepare(
@@ -82,14 +103,16 @@ pub(super) fn handle_prepare(
         }
     };
 
-    let columns: Vec<WireColDesc> = info
-        .output_cols
-        .iter()
-        .map(|c| WireColDesc {
-            name: c.name.clone(),
-            col_type: col_type_to_wire(c.col_type),
-        })
-        .collect();
+    let Ok(col_count) = u16::try_from(info.output_cols.len()) else {
+        return send_error_resp(
+            conn,
+            target,
+            *b"54000",
+            500,
+            "prepare.columns exceeds u16::MAX",
+            bufs,
+        );
+    };
     let param_count = info.param_oids.len() as u16;
     let kind = match parsed_stmt.as_ref() {
         Some(stmt)
@@ -132,7 +155,7 @@ pub(super) fn handle_prepare(
         _ => PreparedStmtKind::General,
     };
     conn.prepared_stmts.push(PreparedNativeStmt {
-        sql: Rc::from(req.sql),
+        sql: Arc::from(req.sql),
         parsed: parsed_stmt.map(Rc::new),
         param_oids: info.param_oids,
         param_types: info.param_types,
@@ -142,13 +165,23 @@ pub(super) fn handle_prepare(
     });
     let stmt_id = conn.prepared_stmts.len() as u32;
 
-    let ack = PrepareAck {
-        stmt_id,
-        param_count,
-        columns,
-    };
     bufs.payload_scratch.clear();
-    if ack.encode(bufs.payload_scratch).is_err() {
+    bufs.payload_scratch
+        .reserve(8 + info.output_cols.len() * 8);
+    bufs.payload_scratch
+        .extend_from_slice(&stmt_id.to_le_bytes());
+    bufs.payload_scratch
+        .extend_from_slice(&param_count.to_le_bytes());
+    bufs.payload_scratch
+        .extend_from_slice(&col_count.to_le_bytes());
+    if encode_col_descs_from_types(
+        info.output_cols
+            .iter()
+            .map(|c| (c.name.as_str(), c.col_type)),
+        bufs.payload_scratch,
+    )
+    .is_err()
+    {
         return true;
     }
     let resp_hdr = NativeFrameHeader {
@@ -225,7 +258,7 @@ pub(super) fn handle_exec_prepared(
         let close = send_zenon_error(conn, target, &e, bufs);
         return (close, false);
     }
-    let sql = Rc::clone(&stmt.sql);
+    let sql = Arc::clone(&stmt.sql);
     let perm_valid = !ctx.cfg.auth.is_identity()
         || (stmt.checked_ns == req_ctx.target_ns
             && stmt.checked_id_epoch == req_ctx.identity.cached_epoch);
@@ -262,7 +295,7 @@ pub(super) fn handle_exec_prepared(
                         ns_id: req_ctx.target_ns,
                         conn_tx: None,
                         producer: conn.cold.producer_id,
-                        sql: sql.to_string(),
+                        sql,
                         params,
                         meta: ReplyMeta {
                             stream_id: hdr.stream_id,
@@ -270,7 +303,7 @@ pub(super) fn handle_exec_prepared(
                             req_tx_id: hdr.tx_id,
                             op: hdr.op,
                             req_flags: hdr.flags,
-                            use_crc: conn.use_crc(),
+                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                         },
                     },
                 );
@@ -286,7 +319,7 @@ pub(super) fn handle_exec_prepared(
         conn,
         req_ctx,
         SqlPayload {
-            sql: &sql,
+            sql: SqlText::Shared(sql),
             parsed: parsed.as_deref(),
             params,
         },
@@ -296,7 +329,7 @@ pub(super) fn handle_exec_prepared(
 }
 
 struct SqlPayload<'a> {
-    sql: &'a str,
+    sql: SqlText<'a>,
     parsed: Option<&'a Statement>,
     params: Vec<Value>,
 }
@@ -315,7 +348,7 @@ pub(super) fn dispatch_native_sql(
         conn,
         req_ctx,
         SqlPayload {
-            sql,
+            sql: SqlText::Borrowed(sql),
             parsed: None,
             params,
         },
@@ -350,8 +383,14 @@ fn dispatch_native_sql_with(
         crc_flag,
     };
     let owned_parsed = if pre_parsed.is_none() {
-        let trimmed = sql.trim().trim_end_matches(';').trim();
-        parse_sql(trimmed).ok()
+        let trimmed = sql.as_str().trim().trim_end_matches(';').trim();
+        if ctx.cfg.auth.is_identity()
+            || zenon_planner::is_control_or_meta_sql(trimmed, target_ns.is_system())
+        {
+            parse_sql(trimmed).ok()
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -471,7 +510,7 @@ fn dispatch_native_sql_with(
                             req_tx_id: hdr.tx_id,
                             op: hdr.op,
                             req_flags: hdr.flags,
-                            use_crc: conn.use_crc(),
+                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                         },
                     },
                 );
@@ -498,7 +537,7 @@ fn dispatch_native_sql_with(
                             req_tx_id: hdr.tx_id,
                             op: hdr.op,
                             req_flags: hdr.flags,
-                            use_crc: conn.use_crc(),
+                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                         },
                     },
                 );
@@ -552,7 +591,7 @@ fn dispatch_native_sql_with(
             log_tx: ctx.log_tx,
             gate,
         };
-        match try_execute_local(&mut local_ctx, sql, &params) {
+        match try_execute_local(&mut local_ctx, sql.as_str(), &params) {
             LocalTryResult::Handled(Ok(exec)) => {
                 let close = send_exec_result(conn, target, hdr.flags, &exec, bufs);
                 return (close, false);
@@ -573,7 +612,7 @@ fn dispatch_native_sql_with(
             ns_id: target_ns,
             conn_tx,
             producer: conn.cold.producer_id,
-            sql: sql.to_owned(),
+            sql: sql.into_arc(),
             params,
             meta: ReplyMeta {
                 stream_id: hdr.stream_id,
@@ -581,7 +620,7 @@ fn dispatch_native_sql_with(
                 req_tx_id: hdr.tx_id,
                 op: hdr.op,
                 req_flags: hdr.flags,
-                use_crc: conn.use_crc(),
+                use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
             },
         },
     );

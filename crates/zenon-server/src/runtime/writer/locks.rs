@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use hashbrown::HashMap;
 use zenon_core::{LockOwner, NamespaceId, ProducerId, StorageEnv, TxId, Value, ZenonError};
@@ -22,7 +23,7 @@ pub(super) struct ParkedSqlWaiter {
     pub(super) conn_tx: Option<TxId>,
     pub(super) autocommit_tx: Option<TxId>,
     pub(super) producer: ProducerId,
-    pub(super) sql: String,
+    pub(super) sql: Arc<str>,
     pub(super) params: Vec<Value>,
     pub(super) meta: ReplyMeta,
 }
@@ -426,7 +427,7 @@ impl LockWaiterTable {
                     NativeFlags::PUSH | NativeFlags::EOS,
                     LockEventPayload {
                         status: LockEventStatus::Revoked,
-                        key,
+                        key: key as i64,
                         fence_token: fence_token.0,
                         waiter_id: 0,
                         lease_ms: 0,

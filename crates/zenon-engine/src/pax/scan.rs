@@ -102,14 +102,16 @@ pub(crate) fn pax_col_has_nulls(col: &PaxColumn) -> bool {
 
 pub(crate) fn pax_page_to_batch_direct(
     page: &ColdPaxPage,
+    schema: &TableSchema,
     col_types: &[ColType],
     sel: Option<Vec<u16>>,
 ) -> Result<VectorBatch> {
-    pax_page_to_batch_projected(page, col_types, sel, None)
+    pax_page_to_batch_projected(page, schema, col_types, sel, None)
 }
 
 pub(crate) fn pax_page_to_batch_projected(
     page: &ColdPaxPage,
+    schema: &TableSchema,
     col_types: &[ColType],
     sel: Option<Vec<u16>>,
     needed_mask: Option<&[bool]>,
@@ -120,7 +122,19 @@ pub(crate) fn pax_page_to_batch_projected(
             cols.push(ColumnVector::with_capacity(ct, 0));
             continue;
         }
-        let pax_col = &page.columns[ci];
+        let Some(pax_col) = page.columns.get(ci) else {
+            let mut cv = ColumnVector::with_capacity(ct, page.row_count);
+            let fill = schema
+                .cols
+                .get(ci)
+                .and_then(|c| c.default_val.as_ref())
+                .unwrap_or(&Value::Null);
+            for _ in 0..page.row_count {
+                cv.push_value(fill)?;
+            }
+            cols.push(cv);
+            continue;
+        };
         let nulls = if pax_col_has_nulls(pax_col) {
             let mut m = NullMask::with_capacity(page.row_count);
             for r in 0..page.row_count {
@@ -186,6 +200,18 @@ pub(crate) fn pax_page_to_batch_projected(
                 data: values.clone(),
                 nulls,
             },
+            (PaxColumn::I64 { values, .. }, ColType::Decimal64(scale)) => ColumnVector::Decimal64 {
+                data: values.clone(),
+                scale,
+                nulls,
+            },
+            (PaxColumn::Fixed16 { values, .. }, ColType::Decimal128(scale)) => {
+                ColumnVector::Decimal128 {
+                    data: values.clone(),
+                    scale,
+                    nulls,
+                }
+            }
             _ => {
                 let mut cv = ColumnVector::with_capacity(ct, page.row_count);
                 for r in 0..page.row_count {
@@ -270,7 +296,8 @@ pub(crate) fn decode_hot_slice_projected(
                     }
                 }
                 (ColumnVector::Int64 { data, nulls }, ColType::Int64)
-                | (ColumnVector::Timestamp { data, nulls }, ColType::Timestamp) => {
+                | (ColumnVector::Timestamp { data, nulls }, ColType::Timestamp)
+                | (ColumnVector::Decimal64 { data, nulls, .. }, ColType::Decimal64(_)) => {
                     for &raw in entries {
                         let is_null = (raw[null_byte] & null_bit) != 0;
                         data.push(if is_null {
@@ -293,7 +320,8 @@ pub(crate) fn decode_hot_slice_projected(
                     }
                 }
                 (ColumnVector::Uuid { data, nulls }, ColType::Uuid)
-                | (ColumnVector::Ulid { data, nulls }, ColType::Ulid) => {
+                | (ColumnVector::Ulid { data, nulls }, ColType::Ulid)
+                | (ColumnVector::Decimal128 { data, nulls, .. }, ColType::Decimal128(_)) => {
                     for &raw in entries {
                         let is_null = (raw[null_byte] & null_bit) != 0;
                         data.push(if is_null {
@@ -455,27 +483,6 @@ pub(crate) fn find_tablet_for_pk(store: &TableStore, pk_bytes: &[u8]) -> Option<
         }
     }
     None
-}
-
-pub(crate) fn derive_part_key_from_pk(
-    schema: &TableSchema,
-    pk_values: &[Value],
-    pk_bytes: &[u8],
-) -> Option<Vec<u8>> {
-    if schema.pure_range {
-        return Some(Vec::new());
-    }
-    if schema.layout.partition_cols == schema.layout.pk_cols {
-        return Some(pk_bytes.to_vec());
-    }
-    let mut part_vals = Vec::with_capacity(schema.layout.partition_cols.len());
-    for &pcol in &schema.layout.partition_cols {
-        let pos = schema.layout.pk_cols.iter().position(|&c| c == pcol)?;
-        part_vals.push(pk_values.get(pos)?.clone());
-    }
-    let mut out = Vec::with_capacity(32);
-    encode_key_into(&part_vals, &mut out);
-    Some(out)
 }
 
 pub(crate) fn extract_key_bytes(cols: &[u16], row: &[Value]) -> Vec<u8> {

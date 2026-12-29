@@ -273,7 +273,8 @@ struct ColdPageRef<'a> {
 
 struct PartialAggState {
     dense_used: [bool; DENSE_GROUP_LIMIT],
-    dense_acc: Vec<Vec<FastAggAcc>>,
+    dense_acc: Vec<FastAggAcc>,
+    num_aggs: usize,
     overflow_acc: HashMap<Option<i64>, Vec<FastAggAcc>>,
     ungrouped_acc: Vec<FastAggAcc>,
     pruned_pages: u64,
@@ -283,21 +284,42 @@ struct PartialAggState {
 
 impl PartialAggState {
     fn new(fast_aggs: &[FastAggSpec], grouped: bool) -> Self {
+        let num_aggs = fast_aggs.len();
         let mut dense_acc = Vec::new();
-        if grouped {
-            dense_acc.resize_with(DENSE_GROUP_LIMIT, || {
-                fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
-            });
+        if grouped && num_aggs > 0 {
+            dense_acc.reserve_exact(DENSE_GROUP_LIMIT * num_aggs);
+            for _ in 0..DENSE_GROUP_LIMIT {
+                for &s in fast_aggs {
+                    dense_acc.push(FastAggAcc::new(s));
+                }
+            }
         }
         Self {
             dense_used: [false; DENSE_GROUP_LIMIT],
             dense_acc,
+            num_aggs,
             overflow_acc: HashMap::new(),
             ungrouped_acc: fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect(),
             pruned_pages: 0,
             batches_yielded: 0,
             unsupported: false,
         }
+    }
+
+    #[inline(always)]
+    fn dense_slice(&self, idx: usize) -> &[FastAggAcc] {
+        let base = idx * self.num_aggs;
+        self.dense_acc
+            .get(base..base + self.num_aggs)
+            .unwrap_or(&[])
+    }
+
+    #[inline(always)]
+    fn dense_slice_mut(&mut self, idx: usize) -> &mut [FastAggAcc] {
+        let base = idx * self.num_aggs;
+        self.dense_acc
+            .get_mut(base..base + self.num_aggs)
+            .unwrap_or(&mut [])
     }
 
     fn merge_from(&mut self, other: &Self, fast_aggs: &[FastAggSpec], grouped: bool) {
@@ -310,11 +332,15 @@ impl PartialAggState {
                     continue;
                 }
                 self.dense_used[idx] = true;
-                for (dst, src) in self.dense_acc[idx]
-                    .iter_mut()
-                    .zip(other.dense_acc[idx].iter())
-                {
-                    dst.merge(src);
+                let base = idx * self.num_aggs;
+                let end = base + self.num_aggs;
+                if let (Some(dst_slice), Some(src_slice)) = (
+                    self.dense_acc.get_mut(base..end),
+                    other.dense_acc.get(base..end),
+                ) {
+                    for (dst, src) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                        dst.merge(src);
+                    }
                 }
             }
             for (g_key, other_accs) in &other.overflow_acc {
@@ -354,8 +380,12 @@ fn scan_cold_page_slice(
         let page_idx = item.page_idx;
         let page = item.page;
         if eval_zps.iter().any(|zp| {
-            !zp.may_match(&page.zone_maps[zp.col_idx as usize])
-                || !zp.may_match_bloom(&page.bloom_filters[zp.col_idx as usize])
+            let ci = zp.col_idx as usize;
+            page.zone_maps.get(ci).is_some_and(|zm| !zp.may_match(zm))
+                || page
+                    .bloom_filters
+                    .get(ci)
+                    .is_some_and(|bf| !zp.may_match_bloom(bf))
         }) {
             state.pruned_pages += 1;
             continue;
@@ -369,7 +399,7 @@ fn scan_cold_page_slice(
 
         let matched_len = if let Some(p_idx) = primary_simd_pred_idx {
             let pred = preds[p_idx];
-            let PaxColumn::I64 { values, nulls } = &page.columns[pred.tbl_col] else {
+            let Some(PaxColumn::I64 { values, nulls }) = page.columns.get(pred.tbl_col) else {
                 state.unsupported = true;
                 return state;
             };
@@ -445,11 +475,11 @@ fn scan_cold_page_slice(
                         }
                     }
                 };
-                let accs = match g_key {
+                let accs: &mut [FastAggAcc] = match g_key {
                     Some(k) if (0..DENSE_GROUP_LIMIT as i64).contains(&k) => {
                         let idx = k as usize;
                         state.dense_used[idx] = true;
-                        &mut state.dense_acc[idx]
+                        state.dense_slice_mut(idx)
                     }
                     other => state
                         .overflow_acc
@@ -723,11 +753,11 @@ pub(crate) fn try_exec_pax_hash_aggregate(
                 }
                 if let Some((g_col_idx, _)) = group_col {
                     let g_key = row[g_col_idx].as_i64();
-                    let accs = match g_key {
+                    let accs: &mut [FastAggAcc] = match g_key {
                         Some(k) if (0..DENSE_GROUP_LIMIT as i64).contains(&k) => {
                             let idx = k as usize;
                             state.dense_used[idx] = true;
-                            &mut state.dense_acc[idx]
+                            state.dense_slice_mut(idx)
                         }
                         other => state.overflow_acc.entry(other).or_insert_with(|| {
                             fast_aggs.iter().map(|&s| FastAggAcc::new(s)).collect()
@@ -763,10 +793,10 @@ pub(crate) fn try_exec_pax_hash_aggregate(
             if !*used {
                 continue;
             }
-            let accs = std::mem::take(&mut state.dense_acc[idx]);
+            let accs = state.dense_slice(idx);
             let mut combined = Vec::with_capacity(1 + accs.len());
             combined.push(coerce_i64_value(idx as i64, g_ct));
-            combined.extend(accs.into_iter().map(FastAggAcc::finalize));
+            combined.extend(accs.iter().copied().map(FastAggAcc::finalize));
             if let Some(h) = having {
                 match eval_expr(h, &combined, params) {
                     Ok(Value::Bool(true)) => {}

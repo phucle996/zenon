@@ -19,7 +19,10 @@ use zenon_engine::ReadSnapshot;
 use super::wire::{
     FrameBufs, WireHeader, send_error_resp, send_hello_ack, send_ok_ack, send_znw1_frame,
 };
-use super::{NativeConn, ZNW1_MAX_STREAMS, ZNW1_SERVER_VERSION};
+use super::{
+    CONN_FLAG_AUTHENTICATED, CONN_FLAG_CLOSING, CONN_FLAG_USE_CRC, NativeConn, ZNW1_MAX_STREAMS,
+    ZNW1_SERVER_VERSION,
+};
 
 pub(super) fn handle_hello(
     conn: &mut NativeConn,
@@ -29,7 +32,10 @@ pub(super) fn handle_hello(
     payload_scratch: &mut Vec<u8>,
     ctx: &WorkerCtx<'_>,
 ) -> bool {
-    conn.set_use_crc(!(conn.io.is_tls() && (hdr.flags & NativeFlags::CRC32C) == 0));
+    conn.set_flag(
+        CONN_FLAG_USE_CRC,
+        !(conn.io.is_tls() && (hdr.flags & NativeFlags::CRC32C) == 0),
+    );
     let crc_flag = conn.crc_flag();
     let mut bufs = FrameBufs {
         frame_slot,
@@ -48,7 +54,7 @@ pub(super) fn handle_hello(
     let req = match HelloReq::decode(payload) {
         Ok(r) => r,
         Err(e) => {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(conn, req_target, *b"08P01", 400, &e.to_string(), &mut bufs);
         }
     };
@@ -62,7 +68,7 @@ pub(super) fn handle_hello(
     match ProducerId::new(req.producer_id.trim()) {
         Ok(pid) => conn.cold.producer_id = pid,
         Err(e) => {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
                 conn,
                 req_target,
@@ -87,7 +93,7 @@ pub(super) fn handle_hello(
 
     if client_auth_mode == ClientAuthMode::MtlsWithScram {
         let Some(cert_user) = conn.cold.tls_cert_user.clone() else {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
                 conn,
                 zero_target,
@@ -98,7 +104,7 @@ pub(super) fn handle_hello(
             );
         };
         if !conn.cold.hello_user.is_empty() && conn.cold.hello_user != cert_user {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
                 conn,
                 zero_target,
@@ -115,7 +121,7 @@ pub(super) fn handle_hello(
 
     if is_mtls_cert {
         let Some(cert_user) = conn.cold.tls_cert_user.clone() else {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
                 conn,
                 zero_target,
@@ -126,7 +132,7 @@ pub(super) fn handle_hello(
             );
         };
         if !conn.cold.hello_user.is_empty() && conn.cold.hello_user != cert_user {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
                 conn,
                 zero_target,
@@ -156,14 +162,14 @@ pub(super) fn handle_hello(
                 Ok((resolved_ns, cache)) => {
                     conn.ns_id = resolved_ns;
                     conn.identity = cache;
-                    conn.set_authenticated(true);
+                    conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
                 }
                 Err(ZenonError::NotFound(msg)) => {
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     return send_error_resp(conn, zero_target, *b"42P01", 404, &msg, &mut bufs);
                 }
                 Err(e) => {
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     return send_error_resp(
                         conn,
                         zero_target,
@@ -179,7 +185,7 @@ pub(super) fn handle_hello(
                 Some(ns_name) => match resolve_ns_id_from_str(rsnap, ns_name) {
                     Some(id) => NamespaceId(id),
                     None => {
-                        conn.set_closing(true);
+                        conn.set_flag(CONN_FLAG_CLOSING, true);
                         return send_error_resp(
                             conn,
                             zero_target,
@@ -194,7 +200,7 @@ pub(super) fn handle_hello(
             };
             conn.ns_id = resolved_ns;
             conn.identity = SessionIdentityCache::root(id_epoch);
-            conn.set_authenticated(true);
+            conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
         }
         conn.last_topology_epoch = topo_epoch;
         conn.last_identity_epoch = id_epoch;
@@ -222,7 +228,7 @@ pub(super) fn handle_hello(
             Some(id) => NamespaceId(id),
             None => {
                 if !ctx.cfg.auth.is_identity() {
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     return send_error_resp(
                         conn,
                         zero_target,
@@ -247,16 +253,16 @@ pub(super) fn handle_hello(
 
     let auth_required = match &ctx.cfg.auth {
         AuthMode::Trust => {
-            conn.set_authenticated(true);
+            conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
             conn.identity = SessionIdentityCache::root(id_epoch);
             AUTH_REQUIRED_NONE
         }
         AuthMode::Cleartext { .. } => {
-            conn.set_authenticated(false);
+            conn.set_flag(CONN_FLAG_AUTHENTICATED, false);
             AUTH_REQUIRED_PASSWORD
         }
         AuthMode::ScramSha256 { .. } | AuthMode::Identity { .. } => {
-            conn.set_authenticated(false);
+            conn.set_flag(CONN_FLAG_AUTHENTICATED, false);
             AUTH_REQUIRED_SCRAM
         }
     };
@@ -315,7 +321,7 @@ pub(super) fn handle_auth_password(
     } else if let Ok(pass_str) = std::str::from_utf8(payload) {
         (conn.cold.hello_user.clone(), pass_str.to_owned())
     } else {
-        conn.set_closing(true);
+        conn.set_flag(CONN_FLAG_CLOSING, true);
         return send_error_resp(
             conn,
             req_target,
@@ -328,7 +334,7 @@ pub(super) fn handle_auth_password(
 
     match &ctx.cfg.auth {
         AuthMode::Trust => {
-            conn.set_authenticated(true);
+            conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
             conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
             send_ok_ack(conn, conn_ns_target, 0, "AUTH OK", &mut bufs)
         }
@@ -338,11 +344,11 @@ pub(super) fn handle_auth_password(
         } => {
             let user_ok = exp_user.is_empty() || username == *exp_user;
             if user_ok && password == *exp_pass {
-                conn.set_authenticated(true);
+                conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
                 conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
                 send_ok_ack(conn, conn_ns_target, 0, "AUTH OK", &mut bufs)
             } else {
-                conn.set_closing(true);
+                conn.set_flag(CONN_FLAG_CLOSING, true);
                 send_error_resp(
                     conn,
                     req_target,
@@ -354,7 +360,7 @@ pub(super) fn handle_auth_password(
             }
         }
         AuthMode::ScramSha256 { .. } => {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             send_error_resp(
                 conn,
                 req_target,
@@ -370,7 +376,7 @@ pub(super) fn handle_auth_password(
                 .rate_limiter
                 .check_allowed(&username, conn.cold.peer_ip, now_ms)
             {
-                conn.set_closing(true);
+                conn.set_flag(CONN_FLAG_CLOSING, true);
                 return send_error_resp(
                     conn,
                     req_target,
@@ -390,13 +396,13 @@ pub(super) fn handle_auth_password(
             ) {
                 Ok(found) => found,
                 Err(ZenonError::NotFound(msg)) => {
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     return send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs);
                 }
                 Err(_) => {
                     ctx.rate_limiter
                         .record_failure(&username, conn.cold.peer_ip, now_ms);
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     return send_error_resp(
                         conn,
                         req_target,
@@ -410,7 +416,7 @@ pub(super) fn handle_auth_password(
             if !verify_password_direct(&password, scram) {
                 ctx.rate_limiter
                     .record_failure(&username, conn.cold.peer_ip, now_ms);
-                conn.set_closing(true);
+                conn.set_flag(CONN_FLAG_CLOSING, true);
                 return send_error_resp(
                     conn,
                     req_target,
@@ -426,7 +432,7 @@ pub(super) fn handle_auth_password(
                         .record_success(&username, conn.cold.peer_ip);
                     conn.ns_id = NamespaceId(target_ns);
                     conn.identity = cache;
-                    conn.set_authenticated(true);
+                    conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
                     conn.last_identity_epoch = id_snap.epoch;
                     let ok_target = WireHeader {
                         ns_id: target_ns,
@@ -435,11 +441,11 @@ pub(super) fn handle_auth_password(
                     send_ok_ack(conn, ok_target, 0, "AUTH OK", &mut bufs)
                 }
                 Err(ZenonError::NotFound(msg)) => {
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs)
                 }
                 Err(e) => {
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs)
                 }
             }
@@ -486,7 +492,7 @@ pub(super) fn handle_auth_scram_start(
     let (mut server, pending_user) = match &ctx.cfg.auth {
         AuthMode::ScramSha256 { user, creds } => {
             if !user.is_empty() && username != *user {
-                conn.set_closing(true);
+                conn.set_flag(CONN_FLAG_CLOSING, true);
                 return send_error_resp(
                     conn,
                     req_target,
@@ -504,7 +510,7 @@ pub(super) fn handle_auth_scram_start(
                 .rate_limiter
                 .check_allowed(&username, conn.cold.peer_ip, now_ms)
             {
-                conn.set_closing(true);
+                conn.set_flag(CONN_FLAG_CLOSING, true);
                 return send_error_resp(
                     conn,
                     req_target,
@@ -524,13 +530,13 @@ pub(super) fn handle_auth_scram_start(
             ) {
                 Ok(found) => found,
                 Err(ZenonError::NotFound(msg)) => {
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     return send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs);
                 }
                 Err(_) => {
                     ctx.rate_limiter
                         .record_failure(&username, conn.cold.peer_ip, now_ms);
-                    conn.set_closing(true);
+                    conn.set_flag(CONN_FLAG_CLOSING, true);
                     return send_error_resp(
                         conn,
                         req_target,
@@ -547,7 +553,7 @@ pub(super) fn handle_auth_scram_start(
             )
         }
         AuthMode::Trust | AuthMode::Cleartext { .. } => {
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
                 conn,
                 req_target,
@@ -566,7 +572,7 @@ pub(super) fn handle_auth_scram_start(
                 ctx.rate_limiter
                     .record_failure(&uname, conn.cold.peer_ip, CoreClock::wall_ms());
             }
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs);
         }
     };
@@ -607,7 +613,7 @@ pub(super) fn handle_auth_scram_continue(
         crc_flag,
     };
     let Some(mut server) = conn.cold.scram.take() else {
-        conn.set_closing(true);
+        conn.set_flag(CONN_FLAG_CLOSING, true);
         return send_error_resp(
             conn,
             req_target,
@@ -625,7 +631,7 @@ pub(super) fn handle_auth_scram_continue(
                 ctx.rate_limiter
                     .record_failure(&uname, conn.cold.peer_ip, CoreClock::wall_ms());
             }
-            conn.set_closing(true);
+            conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
                 conn,
                 req_target,
@@ -644,7 +650,7 @@ pub(super) fn handle_auth_scram_continue(
             Ok(cache) => {
                 conn.ns_id = NamespaceId(target_ns);
                 conn.identity = cache;
-                conn.set_authenticated(true);
+                conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
                 conn.last_identity_epoch = id_snap.epoch;
                 let ok_target = WireHeader {
                     ns_id: target_ns,
@@ -653,16 +659,16 @@ pub(super) fn handle_auth_scram_continue(
                 send_ok_ack(conn, ok_target, 0, &server_final, &mut bufs)
             }
             Err(ZenonError::NotFound(msg)) => {
-                conn.set_closing(true);
+                conn.set_flag(CONN_FLAG_CLOSING, true);
                 send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs)
             }
             Err(e) => {
-                conn.set_closing(true);
+                conn.set_flag(CONN_FLAG_CLOSING, true);
                 send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs)
             }
         }
     } else {
-        conn.set_authenticated(true);
+        conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
         conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
         let ok_target = WireHeader {
             ns_id: conn.ns_id.0,

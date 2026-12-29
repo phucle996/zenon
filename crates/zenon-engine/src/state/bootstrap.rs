@@ -8,7 +8,7 @@ use zenon_core::{
     AutoIdKind, CoreClock, IndexDef, MAX_BATCH_WORKERS, NamespaceId, Result, StorageEnv, TableId,
     TableSchema, Value, ZenonError, crc32c, decode_tuple,
 };
-use zenon_lock::LockManager;
+use zenon_lock::{LockManager, LockReleaseReport};
 use zenon_planner::PlanCache;
 use zenon_storage::{NamespaceLifecycleManager, PaxDiskStore, SYSTEM_NS_ID, namespace_dir};
 use zenon_wal::{PartitionedWalCluster, WalConfig};
@@ -329,7 +329,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
             active_tx: None,
             active_producer: None,
             idempotency: crate::IdempotencyCache::new(),
-            lock_mgr: LockManager::new(),
+            lock_mgr: {
+                let mut lm = LockManager::new();
+                lm.activate_namespace(NamespaceId::DEFAULT);
+                lm
+            },
+            lock_release_scratch: LockReleaseReport::default(),
             box_store,
             tx_box_ops: HashMap::new(),
             pending_box_ready: Vec::new(),
@@ -338,13 +343,14 @@ impl<E: StorageEnv> ZenonEngine<E> {
             tx_dirty_tables: HashMap::new(),
             tx_dirty_keys: HashMap::new(),
             tx_row_changes: HashMap::new(),
+            tx_savepoints: HashMap::new(),
             tx_use_partitioned_wal: HashSet::new(),
             wal_broker: None,
             session_vars,
+            active_exec_limits: zenon_worker::ExecLimits::default(),
             queries_executed: 0,
             wal_sync_barriers: 0,
             partitioned_wal_commits: 0,
-            parallel_batch_scans: Cell::new(0),
             parallel_batch_writes: 0,
             pre_agg_hits: Cell::new(0),
             pages_pruned: Cell::new(0),

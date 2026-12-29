@@ -41,5 +41,6 @@ rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
 zenon-client = { path = "../../sdk/rust" }
+zenon-sim = { workspace = true }
 ring = { workspace = true }
 base64 = { workspace = true }

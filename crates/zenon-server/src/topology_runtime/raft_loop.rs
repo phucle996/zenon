@@ -835,8 +835,9 @@ impl<E: StorageEnv> ClusterRuntime<E> {
 
     pub(super) fn persist_and_flush(&mut self) -> bool {
         let sync = self.mode == TopologyMode::Quorum;
-        let _ = self.raft.persist_ready_entries(&mut self.raft_wal, sync);
-        let outbox = self.raft.drain_outbox();
+        let Ok(outbox) = self.raft.persist_and_drain_outbox(&mut self.raft_wal, sync) else {
+            return false;
+        };
         if outbox.is_empty() {
             return false;
         }
