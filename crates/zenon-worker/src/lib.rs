@@ -7,6 +7,7 @@ mod hlc;
 mod parallel;
 mod rollup;
 mod runtime;
+mod scheduler;
 mod simd;
 mod tx_table;
 
@@ -45,6 +46,11 @@ pub use parallel::{
 };
 pub use rollup::{RollupDef, RollupStore};
 pub use runtime::{WorkerJob, WorkerPool, WorkerPoolConfig, WorkerReq, WorkerStats};
+pub use scheduler::{
+    DEFAULT_ANTI_STARVE_HIGH_STREAK, DEFAULT_FUEL_QUANTUM, FuelScheduler, FuelStepOutcome,
+    FuelTaskSlot, SLOT_NONE, SLOT_STATE_DONE, SLOT_STATE_FREE, SLOT_STATE_READY,
+    SLOT_STATE_RUNNING, SLOT_STATE_YIELDED,
+};
 pub use simd::{
     simd_filter_between_i64, simd_filter_eq_i64, simd_filter_ge_i64, simd_filter_gt_i64,
     simd_filter_lt_i64, simd_min_max_i64, simd_sum_f64, simd_sum_i64,

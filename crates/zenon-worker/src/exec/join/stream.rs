@@ -947,6 +947,7 @@ pub(in crate::exec) fn execute_batch_pipeline<B: QueryBackend>(
         ctes: Vec::new(),
         batches_yielded: 0,
         limits: backend.exec_limits(),
+        jit_filter: None,
     };
     let arenas = build_arenas(backend, &pipeline.build_tables, params, &mut ctx)?;
     let (col_types, eval_zps) = eval_zone_preds(backend, &pipeline.leaf, params)?;
@@ -1095,6 +1096,7 @@ pub(in crate::exec) fn execute_batch_pipeline_analyzed<B: QueryBackend>(
         ctes: Vec::new(),
         batches_yielded: 0,
         limits: backend.exec_limits(),
+        jit_filter: None,
     };
     let t_build = CoreClock::now_ns();
     let arenas = build_arenas(backend, &pipeline.build_tables, params, &mut ctx)?;

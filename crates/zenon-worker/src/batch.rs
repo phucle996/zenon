@@ -46,6 +46,11 @@ impl NullMask {
         self.null_count
     }
 
+    #[inline(always)]
+    pub fn as_words(&self) -> &[u64] {
+        &self.bits
+    }
+
     pub fn clear(&mut self) {
         self.bits.clear();
         self.len = 0;

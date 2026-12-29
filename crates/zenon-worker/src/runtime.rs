@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -7,7 +6,8 @@ use std::time::Duration;
 use ahash::RandomState;
 use hashbrown::HashMap;
 use zenon_core::{
-    CoreId, Result, SpscRing, Value, ZenonError, encode_key_into, pin_thread_to_core,
+    CoreId, Result, SpscRing, SubTaskDesc, SubTaskKind, TARGET_CORE_ANY, TASK_FLAG_HIGH_PRIORITY,
+    Value, ZenonError, encode_key_into, pin_thread_to_core,
 };
 use zenon_planner::{ScatterTask, estimate_row_bytes};
 
@@ -19,6 +19,7 @@ use crate::chunk::{
     CHUNK_MAX_PAYLOAD, ChunkHeader, ChunkSlotRef, CreditTracker, DEFAULT_INITIAL_CREDITS,
     DrrChunkScheduler, decode_chunk_frame, encode_chunk_frame,
 };
+use crate::scheduler::{FuelScheduler, FuelStepOutcome};
 
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerPoolConfig {
@@ -434,8 +435,9 @@ fn worker_loop(
 ) {
     let slot_count = arena.slot_count();
     let mut free_slots: Vec<u16> = (0..slot_count).rev().collect();
-    let mut priority_jobs: VecDeque<ActiveJob> = VecDeque::new();
-    let mut normal_jobs: VecDeque<ActiveJob> = VecDeque::new();
+    let mut sched = FuelScheduler::with_capacity(64, 1);
+    let mut jobs: Vec<Option<ActiveJob>> = Vec::with_capacity(64);
+    let mut free_job_ids: Vec<u32> = Vec::new();
 
     loop {
         while let Some(slot_id) = free_ring.try_pop() {
@@ -443,11 +445,38 @@ fn worker_loop(
         }
         while let Some(req) = req_ring.try_pop() {
             let job = ActiveJob::from_req(req);
-            if job.priority_oltp {
-                priority_jobs.push_back(job);
+            let flags = if job.priority_oltp {
+                TASK_FLAG_HIGH_PRIORITY
             } else {
-                normal_jobs.push_back(job);
-            }
+                0
+            };
+            let task_id = job.req_id as u64;
+            let payload_len = job.chunks.len() as u32;
+            let job_id = if let Some(reuse) = free_job_ids.pop() {
+                jobs[reuse as usize] = Some(job);
+                reuse
+            } else {
+                let id = jobs.len() as u32;
+                jobs.push(Some(job));
+                id
+            };
+            let desc = SubTaskDesc {
+                task_id,
+                offset: 0,
+                arg0: 0,
+                arg1: 0,
+                sub_id: job_id,
+                ns_id: 0,
+                fuel_cost: 1,
+                payload_len,
+                source_idx: job_id,
+                part_index: 0,
+                part_count: 1,
+                kind: SubTaskKind::SqlBatchPipeline as u8,
+                flags,
+                target_core: TARGET_CORE_ANY,
+            };
+            sched.enqueue(0, job_id, &desc);
         }
 
         if shutdown.load(Ordering::Acquire) {
@@ -455,27 +484,13 @@ fn worker_loop(
         }
 
         let mut progressed = false;
-
-        if let Some(job) = priority_jobs.pop_front() {
-            match step_job(
-                worker_id,
-                &arena,
-                &resp_ring,
-                &mut free_slots,
-                &metrics,
-                job,
-            ) {
-                StepOutcome::Done => progressed = true,
-                StepOutcome::Yielded(job, made_progress) => {
-                    progressed |= made_progress;
-                    priority_jobs.push_back(job);
-                }
-            }
-        } else if !normal_jobs.is_empty() {
-            let attempts = normal_jobs.len();
-            for _ in 0..attempts {
-                let Some(job) = normal_jobs.pop_front() else {
-                    break;
+        let attempts = sched.len();
+        for _ in 0..attempts {
+            let mut stepped_ok = false;
+            if !sched.step_next(None, |slot, _q| {
+                let jid = slot.sub_idx as usize;
+                let Some(job) = jobs.get_mut(jid).and_then(Option::take) else {
+                    return FuelStepOutcome::Completed { fuel_used: 0 };
                 };
                 match step_job(
                     worker_id,
@@ -486,17 +501,31 @@ fn worker_loop(
                     job,
                 ) {
                     StepOutcome::Done => {
-                        progressed = true;
-                        break;
+                        stepped_ok = true;
+                        free_job_ids.push(slot.sub_idx);
+                        FuelStepOutcome::Completed { fuel_used: 1 }
                     }
                     StepOutcome::Yielded(job, made_progress) => {
-                        normal_jobs.push_back(job);
-                        if made_progress {
-                            progressed = true;
-                            break;
+                        stepped_ok = made_progress;
+                        let next_work_ptr = job
+                            .chunks
+                            .get(job.next_idx)
+                            .map_or(0, |c| c.as_ptr() as usize);
+                        let cursor = job.next_idx as u64;
+                        jobs[jid] = Some(job);
+                        FuelStepOutcome::Yielded {
+                            new_cursor: cursor,
+                            fuel_used: 1,
+                            next_work_ptr,
                         }
                     }
                 }
+            }) {
+                break;
+            }
+            if stepped_ok {
+                progressed = true;
+                break;
             }
         }
 

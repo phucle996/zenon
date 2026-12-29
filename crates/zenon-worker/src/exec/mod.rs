@@ -14,8 +14,8 @@ use zenon_core::{
 };
 use zenon_observability::{AnalyzeMode, PmuSession};
 use zenon_planner::{
-    CatalogProvider, CompiledPlan, CompiledProgram, DdlPlan, OutputCol, PhysicalPlan,
-    TxControlPlan, compile_batch_pipeline, format_explain,
+    CatalogProvider, CompiledFilterJit, CompiledPlan, CompiledProgram, DdlPlan, OutputCol,
+    PhysicalPlan, TxControlPlan, compile_batch_pipeline, format_explain,
 };
 
 pub use eval::{coerce_value, eval_expr};
@@ -240,6 +240,7 @@ pub(super) struct ExecCtx {
     ctes: Vec<Vec<Vec<Value>>>,
     batches_yielded: u64,
     limits: ExecLimits,
+    jit_filter: Option<Arc<CompiledFilterJit>>,
 }
 
 pub fn execute_compiled_plan<B: QueryBackend>(
@@ -250,7 +251,7 @@ pub fn execute_compiled_plan<B: QueryBackend>(
     if let Some(pipeline) = &compiled.batch_pipeline {
         return join::stream::execute_batch_pipeline(&*backend, pipeline, params);
     }
-    execute_plan(backend, &compiled.plan, params)
+    execute_plan_with_jit(backend, &compiled.plan, params, compiled.jit_filter.clone())
 }
 
 pub fn execute_program<B: QueryBackend>(
@@ -268,13 +269,22 @@ pub fn execute_program<B: QueryBackend>(
     if let Some(pipeline) = &program.batch_pipeline {
         return join::stream::execute_batch_pipeline(&*backend, pipeline, params);
     }
-    execute_plan(backend, &program.plan, params)
+    execute_plan_with_jit(backend, &program.plan, params, program.jit_filter.clone())
 }
 
 pub fn execute_plan<B: QueryBackend>(
     backend: &mut B,
     plan: &PhysicalPlan,
     params: &[Value],
+) -> Result<ExecResult> {
+    execute_plan_with_jit(backend, plan, params, None)
+}
+
+fn execute_plan_with_jit<B: QueryBackend>(
+    backend: &mut B,
+    plan: &PhysicalPlan,
+    params: &[Value],
+    jit_filter: Option<Arc<CompiledFilterJit>>,
 ) -> Result<ExecResult> {
     match plan {
         PhysicalPlan::Ddl(ddl) => {
@@ -436,6 +446,7 @@ pub fn execute_plan<B: QueryBackend>(
                 ctes: Vec::new(),
                 batches_yielded: 0,
                 limits: backend.exec_limits(),
+                jit_filter,
             };
             let candidates = exec_read_plan(&*backend, input, params, &mut ctx)?;
             let mut pk_buf = Vec::with_capacity(64);
@@ -483,6 +494,7 @@ pub fn execute_plan<B: QueryBackend>(
                 ctes: Vec::new(),
                 batches_yielded: 0,
                 limits: backend.exec_limits(),
+                jit_filter,
             };
             let rows = exec_read_plan(&*backend, plan, params, &mut ctx)?;
             let count = rows.len() as u64;

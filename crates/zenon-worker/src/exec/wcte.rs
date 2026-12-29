@@ -19,6 +19,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
         ctes: Vec::with_capacity(pipeline.steps.len()),
         batches_yielded: 0,
         limits: backend.exec_limits(),
+        jit_filter: None,
     };
 
     let mut last_step_affected = 0u64;

@@ -1913,3 +1913,41 @@ fn exec_auto_ids() {
     assert!(matches!(funcs.rows[0][2], Value::Uuid(_)));
     assert!(matches!(funcs.rows[0][3], Value::Ulid(_)));
 }
+
+/// Verifies cached SQL plans compile compound integer WHERE predicates to native x86_64 JIT, matching SQL NULL and overflow semantics.
+#[test]
+fn jit_filter_and_overflow() {
+    let mut b = MockBackend::new();
+    let run_sql = |backend: &mut MockBackend, sql: &str| {
+        let plan = plan_sql(backend, sql).unwrap();
+        execute_plan(backend, &plan, &[]).unwrap()
+    };
+    run_sql(
+        &mut b,
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, price BIGINT, qty BIGINT)",
+    );
+    run_sql(
+        &mut b,
+        "INSERT INTO items (id, price, qty) VALUES (1, 5, 100), (2, 10, 5), (3, 20, 10), (4, 30, 15), (5, 25, NULL), (6, 60, 10)",
+    );
+
+    let mut cache = zenon_planner::PlanCache::new(16);
+    let compiled = zenon_planner::plan_sql_cached(
+        &b,
+        &mut cache,
+        "SELECT id FROM items WHERE (price + qty * 2) > $1 AND price BETWEEN 10 AND 50 ORDER BY id",
+    )
+    .unwrap();
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    assert!(compiled.jit_filter.is_some());
+
+    let res = execute_compiled_plan(&mut b, &compiled, &[Value::Int64(25)]).unwrap();
+    assert_eq!(res.rows, vec![vec![Value::Int64(3)], vec![Value::Int64(4)]]);
+
+    run_sql(
+        &mut b,
+        "INSERT INTO items (id, price, qty) VALUES (7, 9223372036854775807, 1)",
+    );
+    let ov_err = execute_compiled_plan(&mut b, &compiled, &[Value::Int64(25)]).unwrap_err();
+    assert!(matches!(ov_err, ZenonError::NumericOverflow(_)));
+}
