@@ -434,38 +434,64 @@ impl QueryBackend for MockBackend {
         Ok(None)
     }
 
-    fn index_lookup(
+    fn index_range_scan_visit(
         &self,
-        table_id: TableId,
-        index_id: IndexId,
-        _is_local: bool,
-        bucket: Option<BucketId>,
-        key_values: &[Value],
-    ) -> Result<Vec<Vec<Value>>> {
-        let tbl = &self.tables[&table_id];
+        req: crate::IndexRangeScanReq<'_>,
+        visit: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<()> {
+        let tbl = &self.tables[&req.table_id];
         let idx_def = tbl
             .schema
             .indexes
             .iter()
-            .find(|i| i.id == index_id)
+            .find(|i| i.id == req.index_id)
             .unwrap();
-        let mut out = Vec::new();
+        let mut entries: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
         for row in &tbl.rows {
-            if let Some(b) = bucket
+            if !idx_def.matches_row(row) {
+                continue;
+            }
+            if let Some(b) = req.bucket
                 && row_bucket(&tbl.schema, row) != b
             {
                 continue;
             }
-            let matches = idx_def
-                .cols
+            let (mut k, _) = zenon_core::extract_index_key_bytes(
+                &idx_def.cols,
+                &idx_def.col_desc,
+                row,
+            );
+            let pk_vals: Vec<Value> = tbl
+                .schema
+                .layout
+                .pk_cols
                 .iter()
-                .zip(key_values.iter())
-                .all(|(&c, v)| row[c as usize] == *v);
-            if matches {
-                out.push(row.clone());
+                .map(|&c| row[c as usize].clone())
+                .collect();
+            encode_key_into(&pk_vals, &mut k);
+            if k.as_slice() < req.lower {
+                continue;
+            }
+            if let Some(hi) = req.upper
+                && k.as_slice() >= hi
+            {
+                continue;
+            }
+            entries.push((k, row.clone()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if req.reverse {
+            entries.reverse();
+        }
+        for (visited, (_, row)) in entries.into_iter().enumerate() {
+            if req.limit.is_some_and(|l| visited >= l) {
+                break;
+            }
+            if !visit(&row)? {
+                break;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn open_scan<'a>(
@@ -531,6 +557,7 @@ impl QueryBackend for MockBackend {
                 return Ok(InsertOutcome::Conflict {
                     existing_pk: epk,
                     existing_row: existing.clone(),
+                    conflict_cols: tbl.schema.layout.pk_cols.clone(),
                 });
             }
         }
@@ -629,6 +656,9 @@ impl QueryBackend for MockBackend {
             TxControlPlan::Begin { .. } => "BEGIN",
             TxControlPlan::Commit => "COMMIT",
             TxControlPlan::Rollback => "ROLLBACK",
+            TxControlPlan::Savepoint(_) => "SAVEPOINT",
+            TxControlPlan::RollbackToSavepoint(_) => "ROLLBACK",
+            TxControlPlan::ReleaseSavepoint(_) => "RELEASE",
             TxControlPlan::Set { .. } => "SET",
             TxControlPlan::Show { .. } => "SHOW",
             TxControlPlan::Copy(_) => "COPY",
@@ -672,16 +702,20 @@ fn make_test_backend() -> MockBackend {
         name: "idx_users_email".into(),
         table_id: TableId(1),
         cols: vec![2],
+        col_desc: vec![false],
         unique: true,
         kind: IndexKind::Global,
+        predicate: Vec::new(),
     });
     users.indexes.push(IndexDef {
         id: IndexId(11),
         name: "idx_users_local_tier".into(),
         table_id: TableId(1),
         cols: vec![3],
+        col_desc: vec![false],
         unique: false,
         kind: IndexKind::Local,
+        predicate: Vec::new(),
     });
     b.add_table(users);
 
@@ -1321,8 +1355,10 @@ fn unique_index_hybrid() {
         name: "idx_tenant_local".into(),
         table_id: TableId(1),
         cols: vec![1],
+        col_desc: vec![false],
         unique: false,
         kind: IndexKind::Local,
+        predicate: Vec::new(),
     };
     mgr.create_index(local_idx).unwrap();
 
@@ -1347,8 +1383,10 @@ fn unique_index_hybrid() {
         name: "idx_email_global_uniq".into(),
         table_id: TableId(1),
         cols: vec![2],
+        col_desc: vec![false],
         unique: true,
         kind: IndexKind::Global,
+        predicate: Vec::new(),
     };
     mgr.create_index(global_unique).unwrap();
 
@@ -1575,16 +1613,20 @@ fn dst_2pc_crash_recovery() {
             name: "idx_email_uniq".into(),
             table_id: TableId(1),
             cols: vec![2],
+            col_desc: vec![false],
             unique: true,
             kind: IndexKind::Global,
+            predicate: Vec::new(),
         });
         s.indexes.push(IndexDef {
             id: IndexId(2),
             name: "idx_tenant_local".into(),
             table_id: TableId(1),
             cols: vec![1],
+            col_desc: vec![false],
             unique: false,
             kind: IndexKind::Local,
+            predicate: Vec::new(),
         });
         s
     };

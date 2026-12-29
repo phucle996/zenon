@@ -49,6 +49,30 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
     eval_expr_with_ctes(expr, row, params, &[])
 }
 
+#[cold]
+#[inline(never)]
+fn err_overflow(msg: &'static str) -> ZenonError {
+    ZenonError::NumericOverflow(msg.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn err_div_zero(msg: &'static str) -> ZenonError {
+    ZenonError::DivisionByZero(msg.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_arg(msg: &'static str) -> ZenonError {
+    ZenonError::InvalidArg(msg.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn err_missing_param(idx: u16) -> ZenonError {
+    ZenonError::InvalidArg(format!("missing parameter ${}", idx + 1))
+}
+
 pub(super) fn eval_expr_with_ctes(
     expr: &BoundExpr,
     row: &[Value],
@@ -56,12 +80,15 @@ pub(super) fn eval_expr_with_ctes(
     ctes: &[Vec<Vec<Value>>],
 ) -> Result<Value> {
     match expr {
-        BoundExpr::Col { idx, .. } => Ok(row[*idx as usize].clone()),
+        BoundExpr::Col { idx, .. } => row
+            .get(*idx as usize)
+            .cloned()
+            .ok_or_else(|| err_invalid_arg("column index out of bounds")),
         BoundExpr::Literal(v) => Ok(v.clone()),
         BoundExpr::Param { idx, .. } => params
             .get(idx.0 as usize)
             .cloned()
-            .ok_or_else(|| ZenonError::InvalidArg(format!("missing parameter ${}", idx.0 + 1))),
+            .ok_or_else(|| err_missing_param(idx.0)),
         BoundExpr::Unary { op, expr } => {
             let v = eval_expr_with_ctes(expr, row, params, ctes)?;
             if v.is_null() {
@@ -70,17 +97,27 @@ pub(super) fn eval_expr_with_ctes(
             match op {
                 UnaryOpAst::Not => match v {
                     Value::Bool(b) => Ok(Value::Bool(!b)),
-                    _ => Err(ZenonError::InvalidArg(
-                        "NOT requires boolean operand".into(),
-                    )),
+                    _ => Err(err_invalid_arg("NOT requires boolean operand")),
                 },
                 UnaryOpAst::Neg => match v {
-                    Value::Int32(n) => Ok(Value::Int32(-n)),
-                    Value::Int64(n) => Ok(Value::Int64(-n)),
+                    Value::Int32(n) => n
+                        .checked_neg()
+                        .map(Value::Int32)
+                        .ok_or_else(|| err_overflow("INT32 negation overflow")),
+                    Value::Int64(n) => n
+                        .checked_neg()
+                        .map(Value::Int64)
+                        .ok_or_else(|| err_overflow("INT64 negation overflow")),
                     Value::Float64(f) => Ok(Value::Float64(-f)),
-                    _ => Err(ZenonError::InvalidArg(
-                        "unary '-' requires numeric operand".into(),
-                    )),
+                    Value::Decimal64 { val, scale } => val
+                        .checked_neg()
+                        .map(|n| Value::Decimal64 { val: n, scale })
+                        .ok_or_else(|| err_overflow("DECIMAL64 negation overflow")),
+                    Value::Decimal128 { raw, scale } => zenon_core::dec128_to_i128(raw)
+                        .checked_neg()
+                        .map(|n| Value::decimal128(n, scale))
+                        .ok_or_else(|| err_overflow("DECIMAL128 negation overflow")),
+                    _ => Err(err_invalid_arg("unary '-' requires numeric operand")),
                 },
             }
         }
@@ -226,9 +263,27 @@ pub(super) fn eval_expr_with_ctes(
                 let v = eval_expr_with_ctes(&args[0], row, params, ctes)?;
                 match v {
                     Value::Null => Ok(Value::Null),
-                    Value::Int32(n) => Ok(Value::Int32(n.abs())),
-                    Value::Int64(n) => Ok(Value::Int64(n.abs())),
+                    Value::Int32(n) => n
+                        .checked_abs()
+                        .map(Value::Int32)
+                        .ok_or_else(|| ZenonError::NumericOverflow("INT32 abs overflow".into())),
+                    Value::Int64(n) => n
+                        .checked_abs()
+                        .map(Value::Int64)
+                        .ok_or_else(|| ZenonError::NumericOverflow("INT64 abs overflow".into())),
                     Value::Float64(f) => Ok(Value::Float64(f.abs())),
+                    Value::Decimal64 { val, scale } => val
+                        .checked_abs()
+                        .map(|n| Value::Decimal64 { val: n, scale })
+                        .ok_or_else(|| {
+                            ZenonError::NumericOverflow("DECIMAL64 abs overflow".into())
+                        }),
+                    Value::Decimal128 { raw, scale } => zenon_core::dec128_to_i128(raw)
+                        .checked_abs()
+                        .map(|n| Value::decimal128(n, scale))
+                        .ok_or_else(|| {
+                            ZenonError::NumericOverflow("DECIMAL128 abs overflow".into())
+                        }),
                     _ => Err(ZenonError::InvalidArg("ABS requires numeric arg".into())),
                 }
             }
@@ -332,7 +387,9 @@ pub(super) fn eval_expr_with_ctes(
     }
 }
 
-fn cmp_sql_coerced(lv: &Value, rv: &Value) -> Result<Ordering> {
+#[cold]
+#[inline(never)]
+fn cmp_sql_coerced_cold(lv: &Value, rv: &Value) -> Result<Ordering> {
     match (lv, rv) {
         (Value::Uuid(a), Value::Text(s)) => {
             let b = parse_uuid_str(s)
@@ -358,6 +415,165 @@ fn cmp_sql_coerced(lv: &Value, rv: &Value) -> Result<Ordering> {
     }
 }
 
+#[inline]
+fn cmp_sql_coerced(lv: &Value, rv: &Value) -> Result<Ordering> {
+    match (lv, rv) {
+        (Value::Int64(a), Value::Int64(b)) => Ok(a.cmp(b)),
+        (Value::Int32(a), Value::Int32(b)) => Ok(a.cmp(b)),
+        (
+            Value::Decimal64 { val: a, scale: sa },
+            Value::Decimal64 { val: b, scale: sb },
+        ) => {
+            if sa == sb {
+                Ok(a.cmp(b))
+            } else {
+                Ok(zenon_core::dec_cmp(*a as i128, *sa, *b as i128, *sb))
+            }
+        }
+        (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
+        (Value::Bool(a), Value::Bool(b)) => Ok(a.cmp(b)),
+        (Value::Timestamp(a), Value::Timestamp(b)) => Ok(a.cmp(b)),
+        (Value::Float64(a), Value::Float64(b)) => Ok(a.total_cmp(b)),
+        _ => cmp_sql_coerced_cold(lv, rv),
+    }
+}
+
+#[inline]
+fn eval_i64_arith(op: BinOpAst, li: i64, ri: i64) -> Result<Value> {
+    let res = match op {
+        BinOpAst::Add => li
+            .checked_add(ri)
+            .ok_or_else(|| err_overflow("INT64 addition overflow"))?,
+        BinOpAst::Sub => li
+            .checked_sub(ri)
+            .ok_or_else(|| err_overflow("INT64 subtraction overflow"))?,
+        BinOpAst::Mul => li
+            .checked_mul(ri)
+            .ok_or_else(|| err_overflow("INT64 multiplication overflow"))?,
+        BinOpAst::Div => {
+            if ri == 0 {
+                return Err(err_div_zero("division by zero"));
+            }
+            li.checked_div(ri)
+                .ok_or_else(|| err_overflow("INT64 division overflow"))?
+        }
+        BinOpAst::Mod => {
+            if ri == 0 {
+                return Err(err_div_zero("modulo by zero"));
+            }
+            li.checked_rem(ri)
+                .ok_or_else(|| err_overflow("INT64 modulo overflow"))?
+        }
+        _ => unreachable!(),
+    };
+    Ok(Value::Int64(res))
+}
+
+#[inline]
+fn eval_dec64_arith(op: BinOpAst, la: i64, ls: u8, ra: i64, rs: u8) -> Result<Value> {
+    let (v, s) = match op {
+        BinOpAst::Add => zenon_core::dec64_add(la, ls, ra, rs)?,
+        BinOpAst::Sub => zenon_core::dec64_sub(la, ls, ra, rs)?,
+        BinOpAst::Mul => zenon_core::dec64_mul(la, ls, ra, rs)?,
+        BinOpAst::Div => zenon_core::dec64_div(la, ls, ra, rs)?,
+        BinOpAst::Mod => {
+            let s = ls.max(rs);
+            let a = zenon_core::rescale_i64(la, ls, s)?;
+            let b = zenon_core::rescale_i64(ra, rs, s)?;
+            if b == 0 {
+                return Err(err_div_zero("DECIMAL64 modulo by zero"));
+            }
+            let r = a
+                .checked_rem(b)
+                .ok_or_else(|| err_overflow("DECIMAL64 modulo overflow"))?;
+            (r, s)
+        }
+        _ => unreachable!(),
+    };
+    Ok(Value::Decimal64 { val: v, scale: s })
+}
+
+#[inline]
+fn eval_f64_arith(op: BinOpAst, lf: f64, rf: f64) -> Result<Value> {
+    let res = match op {
+        BinOpAst::Add => lf + rf,
+        BinOpAst::Sub => lf - rf,
+        BinOpAst::Mul => lf * rf,
+        BinOpAst::Div => {
+            if rf == 0.0 {
+                return Err(err_div_zero("division by zero"));
+            }
+            lf / rf
+        }
+        BinOpAst::Mod => {
+            if rf == 0.0 {
+                return Err(err_div_zero("modulo by zero"));
+            }
+            lf % rf
+        }
+        _ => unreachable!(),
+    };
+    Ok(Value::Float64(res))
+}
+
+#[cold]
+#[inline(never)]
+fn eval_binary_mixed_cold(op: BinOpAst, lv: &Value, rv: &Value) -> Result<Value> {
+    if matches!(lv, Value::Decimal128 { .. }) || matches!(rv, Value::Decimal128 { .. }) {
+        let (la, ls) = value_to_dec128_pair(lv)?;
+        let (ra, rs) = value_to_dec128_pair(rv)?;
+        let (v, s) = match op {
+            BinOpAst::Add => zenon_core::dec128_add(la, ls, ra, rs)?,
+            BinOpAst::Sub => zenon_core::dec128_sub(la, ls, ra, rs)?,
+            BinOpAst::Mul => zenon_core::dec128_mul(la, ls, ra, rs)?,
+            BinOpAst::Div => zenon_core::dec128_div(la, ls, ra, rs)?,
+            BinOpAst::Mod => {
+                let s = ls.max(rs);
+                let a = zenon_core::rescale_i128(la, ls, s)?;
+                let b = zenon_core::rescale_i128(ra, rs, s)?;
+                if b == 0 {
+                    return Err(err_div_zero("DECIMAL128 modulo by zero"));
+                }
+                let r = a
+                    .checked_rem(b)
+                    .ok_or_else(|| err_overflow("DECIMAL128 modulo overflow"))?;
+                (r, s)
+            }
+            _ => unreachable!(),
+        };
+        return Ok(Value::decimal128(v, s));
+    }
+    if matches!(lv, Value::Decimal64 { .. }) || matches!(rv, Value::Decimal64 { .. }) {
+        let (la, ls) = value_to_dec64_pair(lv)?;
+        let (ra, rs) = value_to_dec64_pair(rv)?;
+        return eval_dec64_arith(op, la, ls, ra, rs);
+    }
+    if matches!(lv, Value::Float64(_)) || matches!(rv, Value::Float64(_)) {
+        let lf = lv
+            .as_f64()
+            .ok_or_else(|| err_invalid_arg("numeric operand required"))?;
+        let rf = rv
+            .as_f64()
+            .ok_or_else(|| err_invalid_arg("numeric operand required"))?;
+        return eval_f64_arith(op, lf, rf);
+    }
+    let li = lv
+        .as_i64()
+        .ok_or_else(|| err_invalid_arg("numeric operand required"))?;
+    let ri = rv
+        .as_i64()
+        .ok_or_else(|| err_invalid_arg("numeric operand required"))?;
+    eval_i64_arith(op, li, ri)
+}
+
+#[cold]
+#[inline(never)]
+fn eval_concat_cold(lv: &Value, rv: &Value) -> Result<Value> {
+    let ls = lv.to_pg_text().unwrap_or_default();
+    let rs = rv.to_pg_text().unwrap_or_default();
+    Ok(Value::Text(format!("{ls}{rs}")))
+}
+
 fn eval_binary_non_null(op: BinOpAst, lv: &Value, rv: &Value) -> Result<Value> {
     match op {
         BinOpAst::Eq => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? == Ordering::Equal)),
@@ -366,64 +582,19 @@ fn eval_binary_non_null(op: BinOpAst, lv: &Value, rv: &Value) -> Result<Value> {
         BinOpAst::Le => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? != Ordering::Greater)),
         BinOpAst::Gt => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? == Ordering::Greater)),
         BinOpAst::Ge => Ok(Value::Bool(cmp_sql_coerced(lv, rv)? != Ordering::Less)),
-        BinOpAst::Concat => {
-            let ls = lv.to_pg_text().unwrap_or_default();
-            let rs = rv.to_pg_text().unwrap_or_default();
-            Ok(Value::Text(format!("{ls}{rs}")))
-        }
+        BinOpAst::Concat => eval_concat_cold(lv, rv),
         BinOpAst::Add | BinOpAst::Sub | BinOpAst::Mul | BinOpAst::Div | BinOpAst::Mod => {
-            if matches!(lv, Value::Float64(_)) || matches!(rv, Value::Float64(_)) {
-                let lf = lv
-                    .as_f64()
-                    .ok_or_else(|| ZenonError::InvalidArg("numeric operand required".into()))?;
-                let rf = rv
-                    .as_f64()
-                    .ok_or_else(|| ZenonError::InvalidArg("numeric operand required".into()))?;
-                let res = match op {
-                    BinOpAst::Add => lf + rf,
-                    BinOpAst::Sub => lf - rf,
-                    BinOpAst::Mul => lf * rf,
-                    BinOpAst::Div => {
-                        if rf == 0.0 {
-                            return Err(ZenonError::InvalidArg("division by zero".into()));
-                        }
-                        lf / rf
-                    }
-                    BinOpAst::Mod => {
-                        if rf == 0.0 {
-                            return Err(ZenonError::InvalidArg("modulo by zero".into()));
-                        }
-                        lf % rf
-                    }
-                    _ => unreachable!(),
-                };
-                Ok(Value::Float64(res))
-            } else {
-                let li = lv
-                    .as_i64()
-                    .ok_or_else(|| ZenonError::InvalidArg("numeric operand required".into()))?;
-                let ri = rv
-                    .as_i64()
-                    .ok_or_else(|| ZenonError::InvalidArg("numeric operand required".into()))?;
-                let res = match op {
-                    BinOpAst::Add => li.wrapping_add(ri),
-                    BinOpAst::Sub => li.wrapping_sub(ri),
-                    BinOpAst::Mul => li.wrapping_mul(ri),
-                    BinOpAst::Div => {
-                        if ri == 0 {
-                            return Err(ZenonError::InvalidArg("division by zero".into()));
-                        }
-                        li / ri
-                    }
-                    BinOpAst::Mod => {
-                        if ri == 0 {
-                            return Err(ZenonError::InvalidArg("modulo by zero".into()));
-                        }
-                        li % ri
-                    }
-                    _ => unreachable!(),
-                };
-                Ok(Value::Int64(res))
+            match (lv, rv) {
+                (Value::Int64(li), Value::Int64(ri)) => eval_i64_arith(op, *li, *ri),
+                (
+                    Value::Decimal64 { val: la, scale: ls },
+                    Value::Decimal64 { val: ra, scale: rs },
+                ) => eval_dec64_arith(op, *la, *ls, *ra, *rs),
+                (Value::Float64(lf), Value::Float64(rf)) => eval_f64_arith(op, *lf, *rf),
+                (Value::Int32(li), Value::Int32(ri)) => {
+                    eval_i64_arith(op, *li as i64, *ri as i64)
+                }
+                _ => eval_binary_mixed_cold(op, lv, rv),
             }
         }
         BinOpAst::And | BinOpAst::Or => unreachable!(),
@@ -467,11 +638,59 @@ fn sql_like_match_slice<T: Copy + Eq>(t: &[T], p: &[T], any_one: T, any_many: T)
     pi == p.len()
 }
 
+fn value_to_dec64_pair(v: &Value) -> Result<(i64, u8)> {
+    match v {
+        Value::Decimal64 { val, scale } => Ok((*val, *scale)),
+        Value::Int32(n) => Ok((*n as i64, 0)),
+        Value::Int64(n) => Ok((*n, 0)),
+        Value::Float64(f) => {
+            let s = f.to_string();
+            let (abs, scale, neg) = zenon_core::parse_decimal_parts(&s)?;
+            let scale = scale.min(zenon_core::MAX_DEC64_SCALE);
+            let raw = zenon_core::parse_decimal64(&s, scale)?;
+            let _ = (abs, neg);
+            Ok((raw, scale))
+        }
+        Value::Text(s) => {
+            let (_, scale, _) = zenon_core::parse_decimal_parts(s)?;
+            let scale = scale.min(zenon_core::MAX_DEC64_SCALE);
+            Ok((zenon_core::parse_decimal64(s, scale)?, scale))
+        }
+        _ => Err(ZenonError::InvalidArg(
+            "DECIMAL64 numeric operand required".into(),
+        )),
+    }
+}
+
+fn value_to_dec128_pair(v: &Value) -> Result<(i128, u8)> {
+    match v {
+        Value::Decimal128 { raw, scale } => Ok((zenon_core::dec128_to_i128(*raw), *scale)),
+        Value::Decimal64 { val, scale } => Ok((*val as i128, *scale)),
+        Value::Int32(n) => Ok((*n as i128, 0)),
+        Value::Int64(n) => Ok((*n as i128, 0)),
+        Value::Float64(f) => {
+            let s = f.to_string();
+            let (_, scale, _) = zenon_core::parse_decimal_parts(&s)?;
+            let scale = scale.min(zenon_core::MAX_DEC128_SCALE);
+            Ok((zenon_core::parse_decimal128(&s, scale)?, scale))
+        }
+        Value::Text(s) => {
+            let (_, scale, _) = zenon_core::parse_decimal_parts(s)?;
+            let scale = scale.min(zenon_core::MAX_DEC128_SCALE);
+            Ok((zenon_core::parse_decimal128(s, scale)?, scale))
+        }
+        _ => Err(ZenonError::InvalidArg(
+            "DECIMAL128 numeric operand required".into(),
+        )),
+    }
+}
+
 pub(super) fn coerce_i64_to_type(v: i64, ty: ColType) -> Value {
     match ty {
         ColType::Int32 => Value::Int32(v as i32),
         ColType::Timestamp => Value::Timestamp(v),
         ColType::Float64 => Value::Float64(v as f64),
+        ColType::Decimal64(scale) => Value::Decimal64 { val: v, scale },
         _ => Value::Int64(v),
     }
 }
@@ -483,7 +702,9 @@ pub fn coerce_value(val: Value, target: ColType) -> Result<Value> {
     match (target, val) {
         (ColType::Bool, Value::Bool(b)) => Ok(Value::Bool(b)),
         (ColType::Int32, Value::Int32(v)) => Ok(Value::Int32(v)),
-        (ColType::Int32, Value::Int64(v)) => Ok(Value::Int32(v as i32)),
+        (ColType::Int32, Value::Int64(v)) => i32::try_from(v)
+            .map(Value::Int32)
+            .map_err(|_| ZenonError::NumericOverflow(format!("value {v} overflows INT32"))),
         (ColType::Int64, Value::Int64(v)) => Ok(Value::Int64(v)),
         (ColType::Int64, Value::Int32(v)) => Ok(Value::Int64(v as i64)),
         (ColType::Float64, Value::Float64(v)) => Ok(Value::Float64(v)),
@@ -504,6 +725,57 @@ pub fn coerce_value(val: Value, target: ColType) -> Result<Value> {
         (ColType::Ulid, Value::Bytes(b)) if b.len() == 16 => Ok(Value::Ulid(b.try_into().unwrap())),
         (ColType::Jsonb, Value::Jsonb(b)) => Ok(Value::Jsonb(b)),
         (ColType::Jsonb, Value::Text(s)) => Ok(Value::Jsonb(s.into_bytes())),
+        (ColType::Decimal64(scale), Value::Decimal64 { val, scale: src }) => Ok(Value::Decimal64 {
+            val: zenon_core::rescale_i64(val, src, scale)?,
+            scale,
+        }),
+        (ColType::Decimal64(scale), Value::Decimal128 { raw, scale: src }) => {
+            let v128 = zenon_core::rescale_i128(zenon_core::dec128_to_i128(raw), src, scale)?;
+            let v64 = i64::try_from(v128).map_err(|_| {
+                ZenonError::NumericOverflow(format!("value overflows DECIMAL64({scale})"))
+            })?;
+            Ok(Value::Decimal64 { val: v64, scale })
+        }
+        (ColType::Decimal64(scale), Value::Int64(n)) => Ok(Value::Decimal64 {
+            val: zenon_core::rescale_i64(n, 0, scale)?,
+            scale,
+        }),
+        (ColType::Decimal64(scale), Value::Int32(n)) => Ok(Value::Decimal64 {
+            val: zenon_core::rescale_i64(n as i64, 0, scale)?,
+            scale,
+        }),
+        (ColType::Decimal64(scale), Value::Float64(f)) => Ok(Value::Decimal64 {
+            val: zenon_core::parse_decimal64(&f.to_string(), scale)?,
+            scale,
+        }),
+        (ColType::Decimal64(scale), Value::Text(s)) => Ok(Value::Decimal64 {
+            val: zenon_core::parse_decimal64(&s, scale)?,
+            scale,
+        }),
+        (ColType::Decimal128(scale), Value::Decimal128 { raw, scale: src }) => {
+            let v128 = zenon_core::rescale_i128(zenon_core::dec128_to_i128(raw), src, scale)?;
+            Ok(Value::decimal128(v128, scale))
+        }
+        (ColType::Decimal128(scale), Value::Decimal64 { val, scale: src }) => {
+            let v128 = zenon_core::rescale_i128(val as i128, src, scale)?;
+            Ok(Value::decimal128(v128, scale))
+        }
+        (ColType::Decimal128(scale), Value::Int64(n)) => Ok(Value::decimal128(
+            zenon_core::rescale_i128(n as i128, 0, scale)?,
+            scale,
+        )),
+        (ColType::Decimal128(scale), Value::Int32(n)) => Ok(Value::decimal128(
+            zenon_core::rescale_i128(n as i128, 0, scale)?,
+            scale,
+        )),
+        (ColType::Decimal128(scale), Value::Float64(f)) => Ok(Value::decimal128(
+            zenon_core::parse_decimal128(&f.to_string(), scale)?,
+            scale,
+        )),
+        (ColType::Decimal128(scale), Value::Text(s)) => Ok(Value::decimal128(
+            zenon_core::parse_decimal128(&s, scale)?,
+            scale,
+        )),
         (ty, other) => Err(ZenonError::InvalidArg(format!(
             "cannot coerce {:?} to {:?}",
             other, ty
@@ -605,5 +877,7 @@ fn cast_value(val: Value, target: ColType) -> Result<Value> {
             }
             _ => Err(ZenonError::InvalidArg("cannot cast value to jsonb".into())),
         },
+        ColType::Decimal64(scale) => coerce_value(val, ColType::Decimal64(scale)),
+        ColType::Decimal128(scale) => coerce_value(val, ColType::Decimal128(scale)),
     }
 }

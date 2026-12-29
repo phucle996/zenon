@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use hashbrown::{HashMap, HashSet};
 use zenon_core::{
     BucketId, IndexDef, IndexId, IndexKind, Result, StorageEnv, TableId, TabletId, TxId,
-    ZenonError, decode_tuple,
+    ZenonError, decode_tuple, extract_index_key_bytes,
 };
 use zenon_storage::{Snapshot, UndoLog};
 
@@ -62,10 +62,12 @@ impl<E: StorageEnv> TxManager<E> {
             for idx_def in &store.schema.indexes {
                 let old_prefix = old_row
                     .as_ref()
-                    .map(|r| extract_key_bytes(&idx_def.cols, r));
+                    .filter(|r| idx_def.matches_row(r))
+                    .map(|r| extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, r));
                 let new_prefix = new_row
                     .as_ref()
-                    .map(|r| extract_key_bytes(&idx_def.cols, r));
+                    .filter(|r| idx_def.matches_row(r))
+                    .map(|r| extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, r));
 
                 if old_prefix.as_ref().map(|x| &x.0) == new_prefix.as_ref().map(|x| &x.0) {
                     continue;
@@ -259,7 +261,10 @@ impl<E: StorageEnv> TxManager<E> {
                 }
             }
             for (pk_bytes, row) in rows {
-                let (idx_prefix, _) = extract_key_bytes(&def.cols, &row);
+                if !def.matches_row(&row) {
+                    continue;
+                }
+                let (idx_prefix, _) = extract_index_key_bytes(&def.cols, &def.col_desc, &row);
                 let part_bytes = extract_key_bytes(&schema.layout.partition_cols, &row).0;
                 let bucket = self
                     .tables

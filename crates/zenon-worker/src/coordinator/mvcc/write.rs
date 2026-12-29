@@ -1,14 +1,15 @@
 use hashbrown::HashSet;
 use zenon_core::{
     BucketId, IndexDef, IndexId, IndexKind, Result, StorageEnv, TX_ID_NONE, TableId, TxId, Value,
-    ZenonError, decode_tuple, encode_key_into, encode_tuple_into,
+    ZenonError, decode_tuple, encode_key_into, encode_tuple_into, extract_index_key_bytes,
+    next_prefix_bytes,
 };
 use zenon_storage::Snapshot;
 
 use crate::tx_table::TxState;
 
 use super::super::{KeyVisibility, PreEncodedPutRow, TxManager, WriteOp};
-use super::{derive_part_key_from_pk, extract_key_bytes, next_prefix_bytes};
+use super::{derive_part_key_from_pk, extract_key_bytes};
 
 impl<E: StorageEnv> TxManager<E> {
     pub fn tx_put_preencoded_batch(
@@ -70,10 +71,11 @@ impl<E: StorageEnv> TxManager<E> {
             self.check_write_conflict(table_id, part_bytes, pk_bytes, tx_id, &snap)?;
             if has_unique_indexes {
                 for idx_def in &store.schema.indexes {
-                    if !idx_def.unique {
+                    if !idx_def.unique || !idx_def.matches_row(row) {
                         continue;
                     }
-                    let (idx_prefix, has_null) = extract_key_bytes(&idx_def.cols, row);
+                    let (idx_prefix, has_null) =
+                        extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, row);
                     if !has_null && !batch_unique.insert((idx_def.id, idx_prefix)) {
                         return Err(ZenonError::DuplicateKey(format!(
                             "duplicate key in unique index '{}'",
@@ -160,8 +162,9 @@ impl<E: StorageEnv> TxManager<E> {
                 } => {
                     if let Some(store) = self.tables.get(table_id) {
                         for idx_def in &store.schema.indexes {
-                            if idx_def.unique {
-                                let (idx_prefix, has_null) = extract_key_bytes(&idx_def.cols, row);
+                            if idx_def.unique && idx_def.matches_row(row) {
+                                let (idx_prefix, has_null) =
+                                    extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, row);
                                 if !has_null {
                                     conflict_keys
                                         .push((TableId(u32::MAX - idx_def.id.0), idx_prefix));
@@ -375,10 +378,11 @@ impl<E: StorageEnv> TxManager<E> {
             .ok_or_else(|| ZenonError::NotFound(format!("table {}", table_id.0)))?;
 
         for idx_def in &store.schema.indexes {
-            if !idx_def.unique {
+            if !idx_def.unique || !idx_def.matches_row(new_row) {
                 continue;
             }
-            let (idx_prefix, has_null) = extract_key_bytes(&idx_def.cols, new_row);
+            let (idx_prefix, has_null) =
+                extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, new_row);
             if has_null {
                 continue;
             }
@@ -388,8 +392,11 @@ impl<E: StorageEnv> TxManager<E> {
                     if *tid != table_id || other_pk.as_slice() == new_pk {
                         continue;
                     }
-                    if let WriteOp::Put { row, .. } = op {
-                        let (other_prefix, other_null) = extract_key_bytes(&idx_def.cols, row);
+                    if let WriteOp::Put { row, .. } = op
+                        && idx_def.matches_row(row)
+                    {
+                        let (other_prefix, other_null) =
+                            extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, row);
                         if !other_null && other_prefix == idx_prefix {
                             return Err(ZenonError::DuplicateKey(format!(
                                 "duplicate key in unique index '{}'",
@@ -411,7 +418,11 @@ impl<E: StorageEnv> TxManager<E> {
                     match op {
                         WriteOp::Delete { .. } => continue,
                         WriteOp::Put { row, .. } => {
-                            let (p, n) = extract_key_bytes(&idx_def.cols, row);
+                            if !idx_def.matches_row(row) {
+                                continue;
+                            }
+                            let (p, n) =
+                                extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, row);
                             if n || p != idx_prefix {
                                 continue;
                             }

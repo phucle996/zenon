@@ -2,11 +2,13 @@ mod commit;
 mod write;
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use hashbrown::HashSet;
 
 use zenon_core::{
     BucketId, ColDef, ColType, IndexDef, IndexId, IndexKind, Result, StorageEnv, TableId,
-    TableSchema, TxId, Value, ZenonError, decode_tuple, encode_key_into, encode_tuple_into,
+    TableSchema, TxId, Value, ZenonError, decode_tuple, derive_part_key_from_pk,
+    encode_index_key_into, encode_key_into, encode_tuple_into, extract_index_key_bytes,
+    next_prefix_bytes,
 };
 use zenon_storage::{
     HotBTree, RowVersionMeta, Snapshot, TableStore, Tablet, UNDO_PTR_NONE, UndoLog,
@@ -15,6 +17,16 @@ use zenon_storage::{
 use crate::tx_table::TxState;
 
 use super::{GLOBAL_INDEX_TABLE_MASK, KeyVisibility, TxManager, WriteOp};
+
+pub struct TxIndexRangeScan<'a> {
+    pub table_id: TableId,
+    pub index_id: IndexId,
+    pub bucket_filter: Option<BucketId>,
+    pub lower: &'a [u8],
+    pub upper: Option<&'a [u8]>,
+    pub reverse: bool,
+    pub limit: Option<usize>,
+}
 
 impl<E: StorageEnv> TxManager<E> {
     pub fn tx_get(
@@ -103,6 +115,58 @@ impl<E: StorageEnv> TxManager<E> {
         index_id: IndexId,
         key_values: &[Value],
     ) -> Result<Vec<Vec<Value>>> {
+        let idx_def = self
+            .index_defs
+            .get(&index_id)
+            .ok_or_else(|| ZenonError::NotFound(format!("index {}", index_id.0)))?;
+        let mut idx_prefix = Vec::with_capacity(32);
+        encode_index_key_into(key_values, &idx_def.col_desc, &mut idx_prefix);
+        let range_end = next_prefix_bytes(&idx_prefix);
+        self.tx_scan_index_range(
+            tx_id,
+            TxIndexRangeScan {
+                table_id,
+                index_id,
+                bucket_filter: None,
+                lower: &idx_prefix,
+                upper: range_end.as_deref(),
+                reverse: false,
+                limit: None,
+            },
+        )
+    }
+
+    pub fn tx_scan_index_range(
+        &self,
+        tx_id: TxId,
+        req: TxIndexRangeScan<'_>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let mut rows = Vec::new();
+        self.tx_scan_index_range_visit(tx_id, req, |row| {
+            rows.push(row);
+            Ok(true)
+        })?;
+        Ok(rows)
+    }
+
+    pub fn tx_scan_index_range_visit<F>(
+        &self,
+        tx_id: TxId,
+        req: TxIndexRangeScan<'_>,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<Value>) -> Result<bool>,
+    {
+        let TxIndexRangeScan {
+            table_id,
+            index_id,
+            bucket_filter,
+            lower,
+            upper,
+            reverse,
+            limit,
+        } = req;
         let store = self
             .tables
             .get(&table_id)
@@ -117,116 +181,152 @@ impl<E: StorageEnv> TxManager<E> {
                 index_id.0, table_id.0
             )));
         }
+        if limit == Some(0) {
+            return Ok(());
+        }
+        if let Some(u) = upper
+            && lower >= u
+        {
+            return Ok(());
+        }
 
-        let mut idx_prefix = Vec::with_capacity(32);
-        encode_key_into(key_values, &mut idx_prefix);
-        let range_end = next_prefix_bytes(&idx_prefix);
         let snap = self.tx_table.snapshot(tx_id);
-
-        let mut candidates: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut ordered: BTreeMap<Vec<u8>, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
         match idx_def.kind {
             IndexKind::Global => {
                 let idx_store = self
                     .global_indexes
                     .get(&index_id)
                     .ok_or_else(|| ZenonError::NotFound(format!("global index {}", index_id.0)))?;
-                let bucket = idx_store.bucket_for_partition_key(&idx_prefix);
-                for range in &idx_store.buckets[bucket.0 as usize].ranges {
-                    if !range.max_key.is_empty()
-                        && range.max_key.as_slice() <= idx_prefix.as_slice()
-                    {
-                        continue;
-                    }
-                    if let Some(end) = range_end.as_deref()
-                        && !range.min_key.is_empty()
-                        && range.min_key.as_slice() >= end
-                    {
-                        continue;
-                    }
-                    let Some(tablet) = idx_store.tablet(range.tablet_id) else {
-                        continue;
-                    };
-                    let visible = self.scan_tablet_prefix_raw(
-                        tablet,
-                        &idx_store.schema,
-                        &idx_prefix,
-                        range_end.as_deref(),
-                        &snap,
-                    )?;
-                    for (_full_key, tuple_bytes) in visible {
-                        let (part_bytes, pk_bytes) =
-                            decode_global_index_tuple(&idx_store.schema, &tuple_bytes)?;
-                        candidates.insert(pk_bytes, part_bytes);
+                for b in &idx_store.buckets {
+                    for range in &b.ranges {
+                        if !range.max_key.is_empty() && range.max_key.as_slice() <= lower {
+                            continue;
+                        }
+                        if let Some(end) = upper
+                            && !range.min_key.is_empty()
+                            && range.min_key.as_slice() >= end
+                        {
+                            continue;
+                        }
+                        let Some(tablet) = idx_store.tablet(range.tablet_id) else {
+                            continue;
+                        };
+                        let visible = self.scan_tablet_prefix_raw(
+                            tablet,
+                            &idx_store.schema,
+                            lower,
+                            upper,
+                            &snap,
+                        )?;
+                        for (full_key, tuple_bytes) in visible {
+                            let (part_bytes, pk_bytes) =
+                                decode_global_index_tuple(&idx_store.schema, &tuple_bytes)?;
+                            ordered.insert(full_key, (part_bytes, pk_bytes));
+                        }
                     }
                 }
             }
             IndexKind::Local => {
-                for b in 0..store.buckets.len() {
-                    let key = (index_id, BucketId(b as u16));
+                let buckets: Vec<BucketId> = match bucket_filter {
+                    Some(b) => vec![b],
+                    None => (0..store.buckets.len()).map(|b| BucketId(b as u16)).collect(),
+                };
+                for b in buckets {
+                    let key = (index_id, b);
                     let (Some(tree), Some(undo)) = (
                         self.local_indexes.get(&key),
                         self.local_index_undos.get(&key),
                     ) else {
                         continue;
                     };
-                    let entries = self.scan_btree_prefix_visible(
-                        tree,
-                        undo,
-                        &idx_prefix,
-                        range_end.as_deref(),
-                        &snap,
-                    );
-                    for (_full_key, ref_bytes) in entries {
+                    let entries =
+                        self.scan_btree_prefix_visible(tree, undo, lower, upper, &snap);
+                    for (full_key, ref_bytes) in entries {
                         let (part_bytes, pk_bytes) = decode_index_ref(&ref_bytes)?;
-                        candidates.insert(pk_bytes, part_bytes);
+                        ordered.insert(full_key, (part_bytes, pk_bytes));
                     }
                 }
             }
         }
 
         if let Some(ws) = self.write_sets.get(&tx_id) {
-            for ((tid, pk), op) in &ws.ops {
-                if *tid != table_id {
-                    continue;
+            let mut modified_pks: HashSet<&[u8]> = HashSet::new();
+            for (tid, pk) in ws.ops.keys() {
+                if *tid == table_id {
+                    modified_pks.insert(pk.as_slice());
                 }
-                match op {
-                    WriteOp::Put {
+            }
+            if !modified_pks.is_empty() {
+                ordered.retain(|_, (_, pk)| !modified_pks.contains(pk.as_slice()));
+                for ((tid, pk), op) in &ws.ops {
+                    if *tid != table_id {
+                        continue;
+                    }
+                    if let WriteOp::Put {
                         part_bytes, row, ..
-                    } => {
-                        let (row_prefix, _) = extract_key_bytes(&idx_def.cols, row);
-                        if row_prefix == idx_prefix {
-                            candidates.insert(pk.clone(), part_bytes.clone());
-                        } else {
-                            candidates.remove(pk);
+                    } = op
+                    {
+                        if let Some(bf) = bucket_filter
+                            && store.bucket_for_partition_key(part_bytes) != bf
+                        {
+                            continue;
+                        }
+                        if !idx_def.matches_row(row) {
+                            continue;
+                        }
+                        let (idx_key, _) =
+                            extract_index_key_bytes(&idx_def.cols, &idx_def.col_desc, row);
+                        if key_in_range(&idx_key, lower, upper) {
+                            let full_key = concat_bytes(&idx_key, pk);
+                            ordered.insert(full_key, (part_bytes.clone(), pk.clone()));
                         }
                     }
-                    WriteOp::Delete { .. } => {
-                        candidates.remove(pk);
+                }
+            }
+        }
+
+        let mut emitted = 0usize;
+        let resolve_row = |part_bytes: &[u8], pk_bytes: &[u8]| -> Result<Option<Vec<Value>>> {
+            if let Some(ws) = self.write_sets.get(&tx_id)
+                && let Some(op) = ws.ops.get(&(table_id, pk_bytes.to_vec()))
+            {
+                return Ok(match op {
+                    WriteOp::Put { row, .. } => Some(row.clone()),
+                    WriteOp::Delete { .. } => None,
+                });
+            }
+            let tid = store.route_tablet(part_bytes, pk_bytes);
+            if let Some(tablet) = store.tablet(tid)
+                && let KeyVisibility::Visible(raw) =
+                    self.resolve_tablet_key(tablet, &store.schema, pk_bytes, &snap)?
+            {
+                return Ok(Some(decode_tuple(&store.schema, &raw)?));
+            }
+            Ok(None)
+        };
+
+        if !reverse {
+            for (part_bytes, pk_bytes) in ordered.values() {
+                if let Some(row) = resolve_row(part_bytes, pk_bytes)? {
+                    emitted += 1;
+                    if !visit(row)? || limit.is_some_and(|l| emitted >= l) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (_, (part_bytes, pk_bytes)) in ordered.iter().rev() {
+                if let Some(row) = resolve_row(part_bytes, pk_bytes)? {
+                    emitted += 1;
+                    if !visit(row)? || limit.is_some_and(|l| emitted >= l) {
+                        break;
                     }
                 }
             }
         }
 
-        let mut rows = Vec::with_capacity(candidates.len());
-        for (pk_bytes, part_bytes) in candidates {
-            if let Some(ws) = self.write_sets.get(&tx_id)
-                && let Some(op) = ws.ops.get(&(table_id, pk_bytes.clone()))
-            {
-                if let WriteOp::Put { row, .. } = op {
-                    rows.push(row.clone());
-                }
-                continue;
-            }
-            let tid = store.route_tablet(&part_bytes, &pk_bytes);
-            if let Some(tablet) = store.tablet(tid)
-                && let KeyVisibility::Visible(raw) =
-                    self.resolve_tablet_key(tablet, &store.schema, &pk_bytes, &snap)?
-            {
-                rows.push(decode_tuple(&store.schema, &raw)?);
-            }
-        }
-
-        Ok(rows)
+        Ok(())
     }
 
     pub(in crate::coordinator) fn ensure_tx_pending(&self, tx_id: TxId) -> Result<()> {
@@ -294,14 +394,14 @@ impl<E: StorageEnv> TxManager<E> {
 
         let mut ptr = meta.undo_ptr;
         while ptr != UNDO_PTR_NONE {
-            let Some(rec) = undo.get(ptr) else {
+            let Some((rec, prev_payload)) = undo.get(ptr) else {
                 break;
             };
             if self.is_ts_visible(rec.prev_tx_id, snap) {
                 return if rec.prev_deleted {
                     KeyVisibility::Deleted
                 } else {
-                    KeyVisibility::Visible(rec.prev_payload.clone())
+                    KeyVisibility::Visible(prev_payload.to_vec())
                 };
             }
             ptr = rec.prev_undo_ptr;
@@ -385,12 +485,12 @@ impl<E: StorageEnv> TxManager<E> {
             if let Some(cold) = tablet.cold.as_ref() {
                 for page in &cold.pages {
                     for r in 0..page.row_count {
-                        let k = &page.pk_keys[r];
-                        if decided.contains_key(k.as_slice()) {
+                        let k = page.pk_key(r);
+                        if decided.contains_key(k) {
                             continue;
                         }
                         if page.all_visible || self.is_ts_visible(page.row_tx_id(r), snap) {
-                            decided.insert(k.clone(), Some(page.decode_row(&store.schema, r)));
+                            decided.insert(k.to_vec(), Some(page.decode_row(&store.schema, r)));
                         }
                     }
                 }
@@ -413,12 +513,26 @@ impl<E: StorageEnv> TxManager<E> {
         end: Option<&[u8]>,
         snap: &Snapshot,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let start = if prefix.is_empty() {
+            None
+        } else {
+            Some(prefix)
+        };
+        if tablet.delta.overlay.is_empty() && tablet.cold.is_none() {
+            let mut out = Vec::new();
+            for (k, meta, payload) in tablet.hot.scan_raw_range(start, end) {
+                if let KeyVisibility::Visible(raw) =
+                    self.resolve_raw_entry(meta, payload, &tablet.undo, snap)
+                {
+                    out.push((k.to_vec(), raw));
+                }
+            }
+            return Ok(out);
+        }
+
         let mut decided: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
 
-        for (k, meta, payload) in tablet.hot.scan_raw() {
-            if !key_in_range(k, prefix, end) {
-                continue;
-            }
+        for (k, meta, payload) in tablet.hot.scan_raw_range(start, end) {
             match self.resolve_raw_entry(meta, payload, &tablet.undo, snap) {
                 KeyVisibility::Visible(raw) => {
                     decided.insert(k.to_vec(), Some(raw));
@@ -430,18 +544,20 @@ impl<E: StorageEnv> TxManager<E> {
             }
         }
 
-        for (k, meta, payload) in tablet.delta.overlay.scan_raw() {
-            if !key_in_range(k, prefix, end) || decided.contains_key(k) {
-                continue;
-            }
-            match self.resolve_raw_entry(meta, payload, &tablet.undo, snap) {
-                KeyVisibility::Visible(raw) => {
-                    decided.insert(k.to_vec(), Some(raw));
+        if !tablet.delta.overlay.is_empty() {
+            for (k, meta, payload) in tablet.delta.overlay.scan_raw_range(start, end) {
+                if decided.contains_key(k) {
+                    continue;
                 }
-                KeyVisibility::Deleted => {
-                    decided.insert(k.to_vec(), None);
+                match self.resolve_raw_entry(meta, payload, &tablet.undo, snap) {
+                    KeyVisibility::Visible(raw) => {
+                        decided.insert(k.to_vec(), Some(raw));
+                    }
+                    KeyVisibility::Deleted => {
+                        decided.insert(k.to_vec(), None);
+                    }
+                    KeyVisibility::NotFound => {}
                 }
-                KeyVisibility::NotFound => {}
             }
         }
 
@@ -454,17 +570,37 @@ impl<E: StorageEnv> TxManager<E> {
                 if let Some(end_k) = end
                     && page.min_pk.as_slice() >= end_k
                 {
-                    continue;
+                    break;
                 }
-                for r in 0..page.row_count {
-                    let k = &page.pk_keys[r];
-                    if !key_in_range(k, prefix, end) || decided.contains_key(k.as_slice()) {
+                let start_r = if prefix.is_empty() || page.min_pk.as_slice() >= prefix {
+                    0
+                } else {
+                    let mut lo = 0usize;
+                    let mut hi = page.row_count;
+                    while lo < hi {
+                        let mid = lo + ((hi - lo) >> 1);
+                        if page.pk_key(mid) < prefix {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
+                };
+                for r in start_r..page.row_count {
+                    let k = page.pk_key(r);
+                    if let Some(end_k) = end
+                        && k >= end_k
+                    {
+                        break;
+                    }
+                    if decided.contains_key(k) {
                         continue;
                     }
                     if page.all_visible || self.is_ts_visible(page.row_tx_id(r), snap) {
                         buf.clear();
                         page.encode_row_tuple(schema, r, &mut buf)?;
-                        decided.insert(k.clone(), Some(buf.clone()));
+                        decided.insert(k.to_vec(), Some(buf.clone()));
                     }
                 }
             }
@@ -496,64 +632,13 @@ impl<E: StorageEnv> TxManager<E> {
 
 #[inline]
 fn key_in_range(key: &[u8], start: &[u8], end: Option<&[u8]>) -> bool {
-    let lo = Bound::Included(start);
-    let hi = match end {
-        Some(e) => Bound::Excluded(e),
-        None => Bound::Unbounded,
-    };
-    let ge_lo = match lo {
-        Bound::Included(s) => key >= s,
-        _ => true,
-    };
-    let lt_hi = match hi {
-        Bound::Excluded(e) => key < e,
-        _ => true,
-    };
+    let ge_lo = key >= start;
+    let lt_hi = end.is_none_or(|e| key < e);
     ge_lo && lt_hi
 }
 
-fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut out = prefix.to_vec();
-    while let Some(last) = out.pop() {
-        if last < u8::MAX {
-            out.push(last + 1);
-            return Some(out);
-        }
-    }
-    None
-}
-
 pub(super) fn extract_key_bytes(cols: &[u16], row: &[Value]) -> (Vec<u8>, bool) {
-    let mut vals = Vec::with_capacity(cols.len());
-    let mut has_null = false;
-    for &c in cols {
-        let v = row.get(c as usize).cloned().unwrap_or(Value::Null);
-        if v.is_null() {
-            has_null = true;
-        }
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity(cols.len() * 9);
-    encode_key_into(&vals, &mut out);
-    (out, has_null)
-}
-
-fn derive_part_key_from_pk(
-    schema: &TableSchema,
-    pk_values: &[Value],
-    pk_bytes: &[u8],
-) -> Option<Vec<u8>> {
-    if schema.layout.partition_cols == schema.layout.pk_cols {
-        return Some(pk_bytes.to_vec());
-    }
-    let mut part_vals = Vec::with_capacity(schema.layout.partition_cols.len());
-    for &pcol in &schema.layout.partition_cols {
-        let pos = schema.layout.pk_cols.iter().position(|&c| c == pcol)?;
-        part_vals.push(pk_values.get(pos)?.clone());
-    }
-    let mut out = Vec::with_capacity(part_vals.len() * 9);
-    encode_key_into(&part_vals, &mut out);
-    Some(out)
+    extract_index_key_bytes(cols, &[], row)
 }
 
 #[inline]
@@ -573,11 +658,7 @@ pub(super) fn build_global_index_schema(base: &TableSchema, idx: &IndexDef) -> T
         format!("__gidx_{}_{}", base.name, idx.name),
         cols,
         vec![0],
-        zenon_core::PartitionSpec {
-            cols: vec![0],
-            bucket_count: base.bucket_count.max(4),
-            pure_range: false,
-        },
+        zenon_core::PartitionSpec::pure_range(),
     )
 }
 

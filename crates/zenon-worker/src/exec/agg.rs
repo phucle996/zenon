@@ -8,10 +8,10 @@ use zenon_planner::{AggFuncAst, AggSpec, BoundExpr, PhysicalPlan, PreAggSpec, So
 use crate::batch::ColumnVector;
 use crate::simd::{simd_min_max_i64, simd_sum_f64, simd_sum_i64};
 
-use super::scan::BatchCursor;
+use super::scan::{BatchCursor, IndexVisitSpec, visit_index_scan_rows};
 use super::{
-    ExecCtx, QueryBackend, coerce_i64_to_type, eval_expr, eval_pred, eval_projection,
-    exec_read_plan,
+    ExecCtx, QueryBackend, coerce_i64_to_type, eval_expr, eval_pred, eval_pred_with_ctes,
+    eval_projection, exec_read_plan,
 };
 
 pub(super) fn exec_preagg_shortcut<B: QueryBackend>(
@@ -234,15 +234,44 @@ impl AggState {
         self.count += 1;
         match self.func {
             AggFuncAst::Count => {}
-            AggFuncAst::Sum => {
-                if self.col_type == ColType::Float64 {
+            AggFuncAst::Sum => match self.col_type {
+                ColType::Float64 => {
                     self.sum_f64 += val.as_f64().unwrap_or(0.0);
-                } else {
-                    self.sum_i128 += val.as_i64().unwrap_or(0) as i128;
                 }
-            }
+                ColType::Decimal64(s) | ColType::Decimal128(s) => {
+                    let addend = match val {
+                        Value::Decimal64 { val: v, scale } => {
+                            zenon_core::rescale_i128(*v as i128, *scale, s)?
+                        }
+                        Value::Decimal128 { raw, scale } => {
+                            zenon_core::rescale_i128(zenon_core::dec128_to_i128(*raw), *scale, s)?
+                        }
+                        _ => zenon_core::rescale_i128(val.as_i64().unwrap_or(0) as i128, 0, s)?,
+                    };
+                    self.sum_i128 = self.sum_i128.checked_add(addend).ok_or_else(|| {
+                        zenon_core::ZenonError::NumericOverflow("SUM decimal overflow".into())
+                    })?;
+                }
+                _ => {
+                    self.sum_i128 = self
+                        .sum_i128
+                        .checked_add(val.as_i64().unwrap_or(0) as i128)
+                        .ok_or_else(|| {
+                            zenon_core::ZenonError::NumericOverflow("SUM integer overflow".into())
+                        })?;
+                }
+            },
             AggFuncAst::Avg => {
-                self.sum_f64 += val.as_f64().unwrap_or(0.0);
+                self.sum_f64 += match val {
+                    Value::Decimal64 { val: v, scale } => {
+                        (*v as f64) / (zenon_core::POW10_I64[*scale as usize] as f64)
+                    }
+                    Value::Decimal128 { raw, scale } => {
+                        (zenon_core::dec128_to_i128(*raw) as f64)
+                            / (zenon_core::POW10_U128[*scale as usize] as f64)
+                    }
+                    _ => val.as_f64().unwrap_or(0.0),
+                };
             }
             AggFuncAst::Min => match &self.min_val {
                 None => self.min_val = Some(val.clone()),
@@ -266,10 +295,14 @@ impl AggState {
             AggFuncAst::Sum => {
                 if self.count == 0 {
                     Value::Null
-                } else if self.col_type == ColType::Float64 {
-                    Value::Float64(self.sum_f64)
                 } else {
-                    Value::Int64(self.sum_i128 as i64)
+                    match self.col_type {
+                        ColType::Float64 => Value::Float64(self.sum_f64),
+                        ColType::Decimal64(s) | ColType::Decimal128(s) => {
+                            Value::decimal128(self.sum_i128, s)
+                        }
+                        _ => Value::Int64(self.sum_i128 as i64),
+                    }
                 }
             }
             AggFuncAst::Avg => {
@@ -293,6 +326,200 @@ pub(super) struct HashAggArgs<'a> {
     pub(super) post_proj: &'a [BoundExpr],
 }
 
+enum GroupTable {
+    NoGroup {
+        states: Vec<AggState>,
+    },
+    SingleInt {
+        key_ty: ColType,
+        map: HashMap<Option<i64>, usize, RandomState>,
+        keys: Vec<Option<i64>>,
+        states: Vec<Vec<AggState>>,
+    },
+    Generic {
+        map: HashMap<Vec<u8>, usize, RandomState>,
+        keys: Vec<Vec<Value>>,
+        states: Vec<Vec<AggState>>,
+        key_buf: Vec<u8>,
+        gvals: Vec<Value>,
+    },
+}
+
+impl GroupTable {
+    fn new(group_exprs: &[BoundExpr], aggs: &[AggSpec]) -> Self {
+        if group_exprs.is_empty() {
+            let states = aggs
+                .iter()
+                .map(|a| AggState::new(a.func, a.distinct, a.col_type))
+                .collect();
+            return Self::NoGroup { states };
+        }
+        if group_exprs.len() == 1 {
+            let ty = group_exprs[0].inferred_type();
+            if matches!(ty, ColType::Int64 | ColType::Int32 | ColType::Timestamp) {
+                return Self::SingleInt {
+                    key_ty: ty,
+                    map: HashMap::with_hasher(RandomState::default()),
+                    keys: Vec::new(),
+                    states: Vec::new(),
+                };
+            }
+        }
+        Self::Generic {
+            map: HashMap::with_hasher(RandomState::default()),
+            keys: Vec::new(),
+            states: Vec::new(),
+            key_buf: Vec::with_capacity(32),
+            gvals: Vec::with_capacity(group_exprs.len()),
+        }
+    }
+
+    #[inline]
+    fn group_count(&self) -> usize {
+        match self {
+            Self::NoGroup { .. } => 1,
+            Self::SingleInt { keys, .. } => keys.len(),
+            Self::Generic { keys, .. } => keys.len(),
+        }
+    }
+
+    #[inline]
+    fn push_row(
+        &mut self,
+        row: &[Value],
+        group_exprs: &[BoundExpr],
+        aggs: &[AggSpec],
+        params: &[Value],
+    ) -> Result<()> {
+        let states: &mut [AggState] = match self {
+            Self::NoGroup { states } => states,
+            Self::SingleInt {
+                map, keys, states, ..
+            } => {
+                let gv = eval_expr(&group_exprs[0], row, params)?;
+                let key = match gv {
+                    Value::Null => None,
+                    Value::Int64(n) | Value::Timestamp(n) => Some(n),
+                    Value::Int32(n) => Some(n as i64),
+                    other => other.as_i64(),
+                };
+                let gidx = if let Some(&idx) = map.get(&key) {
+                    idx
+                } else {
+                    let idx = keys.len();
+                    map.insert(key, idx);
+                    keys.push(key);
+                    states.push(
+                        aggs.iter()
+                            .map(|a| AggState::new(a.func, a.distinct, a.col_type))
+                            .collect(),
+                    );
+                    idx
+                };
+                &mut states[gidx]
+            }
+            Self::Generic {
+                map,
+                keys,
+                states,
+                key_buf,
+                gvals,
+            } => {
+                gvals.clear();
+                for g in group_exprs {
+                    gvals.push(eval_expr(g, row, params)?);
+                }
+                key_buf.clear();
+                encode_key_into(gvals, key_buf);
+                let gidx = if let Some(&idx) = map.get(key_buf.as_slice()) {
+                    idx
+                } else {
+                    let idx = keys.len();
+                    map.insert(key_buf.clone(), idx);
+                    keys.push(gvals.clone());
+                    states.push(
+                        aggs.iter()
+                            .map(|a| AggState::new(a.func, a.distinct, a.col_type))
+                            .collect(),
+                    );
+                    idx
+                };
+                &mut states[gidx]
+            }
+        };
+        for (spec, st) in aggs.iter().zip(states.iter_mut()) {
+            match &spec.arg {
+                None => st.count += 1,
+                Some(arg_expr) => {
+                    let v = eval_expr(arg_expr, row, params)?;
+                    st.update(&v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(
+        self,
+        having: Option<&BoundExpr>,
+        post_proj: &[BoundExpr],
+        params: &[Value],
+    ) -> Result<Vec<Vec<Value>>> {
+        match self {
+            Self::NoGroup { states } => {
+                let agg_row: Vec<Value> = states.into_iter().map(AggState::finalize).collect();
+                if let Some(h) = having
+                    && !eval_pred(h, &agg_row, params)?
+                {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![eval_projection(post_proj, &agg_row, params)?])
+            }
+            Self::SingleInt {
+                key_ty,
+                keys,
+                states,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(keys.len());
+                let mut combined = Vec::with_capacity(1 + states.first().map_or(0, Vec::len));
+                for (key, st_vec) in keys.into_iter().zip(states) {
+                    combined.clear();
+                    let k_val = match key {
+                        None => Value::Null,
+                        Some(n) => coerce_i64_to_type(n, key_ty),
+                    };
+                    combined.push(k_val);
+                    for s in st_vec {
+                        combined.push(s.finalize());
+                    }
+                    if let Some(h) = having
+                        && !eval_pred(h, &combined, params)?
+                    {
+                        continue;
+                    }
+                    out.push(eval_projection(post_proj, &combined, params)?);
+                }
+                Ok(out)
+            }
+            Self::Generic { keys, states, .. } => {
+                let mut out = Vec::with_capacity(keys.len());
+                for (gvals, st_vec) in keys.into_iter().zip(states) {
+                    let mut combined = gvals;
+                    combined.extend(st_vec.into_iter().map(AggState::finalize));
+                    if let Some(h) = having
+                        && !eval_pred(h, &combined, params)?
+                    {
+                        continue;
+                    }
+                    out.push(eval_projection(post_proj, &combined, params)?);
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 pub(super) fn exec_hash_aggregate<B: QueryBackend>(
     backend: &B,
     args: HashAggArgs<'_>,
@@ -306,84 +533,97 @@ pub(super) fn exec_hash_aggregate<B: QueryBackend>(
         having,
         post_proj,
     } = args;
-    let rows = exec_read_plan(backend, input, params, ctx)?;
 
-    if group_exprs.is_empty() {
-        let mut states: Vec<AggState> = aggs
-            .iter()
-            .map(|a| AggState::new(a.func, a.distinct, a.col_type))
-            .collect();
-        for row in &rows {
-            for (spec, st) in aggs.iter().zip(states.iter_mut()) {
-                match &spec.arg {
-                    None => st.count += 1,
-                    Some(arg_expr) => {
-                        let v = eval_expr(arg_expr, row, params)?;
-                        st.update(&v)?;
-                    }
-                }
-            }
+    let mut table = GroupTable::new(group_exprs, aggs);
+
+    if let PhysicalPlan::IndexLookup {
+        table_id,
+        index_id,
+        is_local,
+        bucket_prune,
+        key_exprs,
+        range,
+        reverse,
+        limit_hint,
+        residual_filter,
+        projection,
+        col_mask,
+        ..
+    } = input
+    {
+        if *limit_hint == Some(0) {
+            return table.finalize(having, post_proj, params);
         }
-        let agg_row: Vec<Value> = states.into_iter().map(AggState::finalize).collect();
-        if let Some(h) = having
-            && !eval_pred(h, &agg_row, params)?
+        let schema = backend.table_by_id(*table_id).ok_or_else(|| {
+            zenon_core::ZenonError::NotFound(format!("table {:?} not found", table_id))
+        })?;
+        let identity_proj = projection.len() == schema.cols.len()
+            && projection
+                .iter()
+                .enumerate()
+                .all(|(i, e)| matches!(e, BoundExpr::Col { idx, .. } if *idx as usize == i));
+        let scan_limit = if residual_filter.is_none()
+            && !range.as_ref().is_some_and(|r| !r.in_list.is_empty())
         {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![eval_projection(post_proj, &agg_row, params)?]);
-    }
-
-    let mut groups: HashMap<Vec<u8>, usize, RandomState> =
-        HashMap::with_hasher(RandomState::default());
-    let mut group_keys_vec: Vec<Vec<Value>> = Vec::new();
-    let mut group_states: Vec<Vec<AggState>> = Vec::new();
-    let mut key_buf = Vec::new();
-    let mut gvals = Vec::with_capacity(group_exprs.len());
-
-    for row in &rows {
-        gvals.clear();
-        for g in group_exprs {
-            gvals.push(eval_expr(g, row, params)?);
-        }
-        key_buf.clear();
-        encode_key_into(&gvals, &mut key_buf);
-        let gidx = if let Some(&idx) = groups.get(&key_buf) {
-            idx
+            *limit_hint
         } else {
-            let idx = group_keys_vec.len();
-            groups.insert(key_buf.clone(), idx);
-            group_keys_vec.push(gvals.clone());
-            group_states.push(
-                aggs.iter()
-                    .map(|a| AggState::new(a.func, a.distinct, a.col_type))
-                    .collect(),
-            );
-            idx
+            None
         };
-        let states = &mut group_states[gidx];
-        for (spec, st) in aggs.iter().zip(states.iter_mut()) {
-            match &spec.arg {
-                None => st.count += 1,
-                Some(arg_expr) => {
-                    let v = eval_expr(arg_expr, row, params)?;
-                    st.update(&v)?;
+        let mut scanned = 0usize;
+        let mut matched = 0usize;
+        let mut proj_buf = Vec::with_capacity(projection.len());
+        visit_index_scan_rows(
+            backend,
+            schema,
+            IndexVisitSpec {
+                table_id: *table_id,
+                index_id: *index_id,
+                is_local: *is_local,
+                bucket_prune: bucket_prune.as_deref(),
+                key_exprs,
+                range: range.as_ref(),
+                reverse: *reverse,
+                limit: scan_limit,
+                col_mask: *col_mask,
+            },
+            params,
+            &ctx.ctes,
+            &mut |row| {
+                scanned += 1;
+                if (scanned & 63) == 0 {
+                    ctx.limits
+                        .check(table.group_count().saturating_mul(256))?;
                 }
-            }
-        }
+                if let Some(pred) = residual_filter.as_ref()
+                    && !eval_pred_with_ctes(pred, row, params, &ctx.ctes)?
+                {
+                    return Ok(true);
+                }
+                if identity_proj {
+                    table.push_row(row, group_exprs, aggs, params)?;
+                } else {
+                    proj_buf.clear();
+                    for expr in projection {
+                        proj_buf.push(eval_expr(expr, row, params)?);
+                    }
+                    table.push_row(&proj_buf, group_exprs, aggs, params)?;
+                }
+                matched += 1;
+                Ok(limit_hint.is_none_or(|l| matched < l))
+            },
+        )?;
+        return table.finalize(having, post_proj, params);
     }
 
-    let mut out = Vec::with_capacity(group_keys_vec.len());
-    for (gvals, states) in group_keys_vec.into_iter().zip(group_states) {
-        let mut combined = gvals;
-        combined.extend(states.into_iter().map(AggState::finalize));
-        if let Some(h) = having
-            && !eval_pred(h, &combined, params)?
-        {
-            continue;
+    let rows = exec_read_plan(backend, input, params, ctx)?;
+    for (row_i, row) in rows.iter().enumerate() {
+        if (row_i & 63) == 0 {
+            ctx.limits
+                .check(table.group_count().saturating_mul(256))?;
         }
-        out.push(eval_projection(post_proj, &combined, params)?);
+        table.push_row(row, group_exprs, aggs, params)?;
     }
-    Ok(out)
+    table.finalize(having, post_proj, params)
 }
 
 pub(super) fn exec_distinct<B: QueryBackend>(
@@ -397,7 +637,10 @@ pub(super) fn exec_distinct<B: QueryBackend>(
         HashSet::with_capacity_and_hasher(rows.len(), RandomState::default());
     let mut out = Vec::with_capacity(rows.len());
     let mut key_buf = Vec::new();
-    for row in rows {
+    for (row_i, row) in rows.into_iter().enumerate() {
+        if (row_i & 63) == 0 {
+            ctx.limits.check(out.len().saturating_mul(192))?;
+        }
         key_buf.clear();
         encode_key_into(&row, &mut key_buf);
         if !seen.contains(&key_buf) {
@@ -416,6 +659,7 @@ pub(super) fn exec_sort<B: QueryBackend>(
     ctx: &mut ExecCtx,
 ) -> Result<Vec<Vec<Value>>> {
     let rows = exec_read_plan(backend, input, params, ctx)?;
+    ctx.limits.check(rows.len().saturating_mul(192))?;
     let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(rows.len());
     for row in rows {
         let mut k = Vec::with_capacity(keys.len());

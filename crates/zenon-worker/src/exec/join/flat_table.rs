@@ -26,8 +26,8 @@ pub fn estimate_row_width_bytes(types: &[ColType]) -> usize {
         width += match t {
             ColType::Bool => 1,
             ColType::Int32 => 4,
-            ColType::Int64 | ColType::Float64 | ColType::Timestamp => 8,
-            ColType::Uuid | ColType::Ulid => 16,
+            ColType::Int64 | ColType::Float64 | ColType::Timestamp | ColType::Decimal64(_) => 8,
+            ColType::Uuid | ColType::Ulid | ColType::Decimal128(_) => 16,
             ColType::Text | ColType::Bytes | ColType::Jsonb => 24,
         };
     }
@@ -69,6 +69,16 @@ pub enum FlatCol {
     },
     Ulid {
         vals: Vec<[u8; 16]>,
+        nulls: Vec<u64>,
+    },
+    Decimal64 {
+        vals: Vec<i64>,
+        scale: u8,
+        nulls: Vec<u64>,
+    },
+    Decimal128 {
+        vals: Vec<[u8; 16]>,
+        scale: u8,
         nulls: Vec<u64>,
     },
     VarBytes {
@@ -134,6 +144,16 @@ impl FlatCol {
                 vals: Vec::with_capacity(cap),
                 nulls: Vec::with_capacity(null_words),
             },
+            ColType::Decimal64(scale) => Self::Decimal64 {
+                vals: Vec::with_capacity(cap),
+                scale,
+                nulls: Vec::with_capacity(null_words),
+            },
+            ColType::Decimal128(scale) => Self::Decimal128 {
+                vals: Vec::with_capacity(cap),
+                scale,
+                nulls: Vec::with_capacity(null_words),
+            },
             ColType::Text => {
                 let mut offsets = Vec::with_capacity(cap + 1);
                 offsets.push(0);
@@ -177,7 +197,9 @@ impl FlatCol {
                 vals.clear();
                 nulls.clear();
             }
-            Self::Int64 { vals, nulls } | Self::Timestamp { vals, nulls } => {
+            Self::Int64 { vals, nulls }
+            | Self::Timestamp { vals, nulls }
+            | Self::Decimal64 { vals, nulls, .. } => {
                 vals.clear();
                 nulls.clear();
             }
@@ -185,7 +207,9 @@ impl FlatCol {
                 vals.clear();
                 nulls.clear();
             }
-            Self::Uuid { vals, nulls } | Self::Ulid { vals, nulls } => {
+            Self::Uuid { vals, nulls }
+            | Self::Ulid { vals, nulls }
+            | Self::Decimal128 { vals, nulls, .. } => {
                 vals.clear();
                 nulls.clear();
             }
@@ -207,9 +231,13 @@ impl FlatCol {
         match self {
             Self::Bool { vals, .. } => vals.is_empty(),
             Self::Int32 { vals, .. } => vals.is_empty(),
-            Self::Int64 { vals, .. } | Self::Timestamp { vals, .. } => vals.is_empty(),
+            Self::Int64 { vals, .. }
+            | Self::Timestamp { vals, .. }
+            | Self::Decimal64 { vals, .. } => vals.is_empty(),
             Self::Float64 { vals, .. } => vals.is_empty(),
-            Self::Uuid { vals, .. } | Self::Ulid { vals, .. } => vals.is_empty(),
+            Self::Uuid { vals, .. }
+            | Self::Ulid { vals, .. }
+            | Self::Decimal128 { vals, .. } => vals.is_empty(),
             Self::VarBytes { offsets, .. } => offsets.len() <= 1,
         }
     }
@@ -224,6 +252,8 @@ impl FlatCol {
             | Self::Timestamp { nulls, .. }
             | Self::Uuid { nulls, .. }
             | Self::Ulid { nulls, .. }
+            | Self::Decimal64 { nulls, .. }
+            | Self::Decimal128 { nulls, .. }
             | Self::VarBytes { nulls, .. } => nulls,
         };
         nulls.iter().any(|&w| w != 0)
@@ -239,6 +269,8 @@ impl FlatCol {
             | Self::Timestamp { nulls, .. }
             | Self::Uuid { nulls, .. }
             | Self::Ulid { nulls, .. }
+            | Self::Decimal64 { nulls, .. }
+            | Self::Decimal128 { nulls, .. }
             | Self::VarBytes { nulls, .. } => nulls,
         };
         is_null_bit(nulls, idx)
@@ -310,13 +342,30 @@ impl FlatCol {
                     }
                 }
                 (Self::Uuid { vals, nulls }, ColumnVector::Uuid { data, nulls: sn })
-                | (Self::Ulid { vals, nulls }, ColumnVector::Ulid { data, nulls: sn }) => {
+                | (Self::Ulid { vals, nulls }, ColumnVector::Ulid { data, nulls: sn })
+                | (
+                    Self::Decimal128 { vals, nulls, .. },
+                    ColumnVector::Decimal128 { data, nulls: sn, .. },
+                ) => {
                     let has_n = sn.has_nulls();
                     for &ri in sel_slice {
                         let r = ri as usize;
                         let dst = vals.len();
                         let n = has_n && sn.is_null(r);
                         vals.push(if n { [0u8; 16] } else { data[r] });
+                        set_null_bit(nulls, dst, n);
+                    }
+                }
+                (
+                    Self::Decimal64 { vals, nulls, .. },
+                    ColumnVector::Decimal64 { data, nulls: sn, .. },
+                ) => {
+                    let has_n = sn.has_nulls();
+                    for &ri in sel_slice {
+                        let r = ri as usize;
+                        let dst = vals.len();
+                        let n = has_n && sn.is_null(r);
+                        vals.push(if n { 0 } else { data[r] });
                         set_null_bit(nulls, dst, n);
                     }
                 }
@@ -384,7 +433,11 @@ impl FlatCol {
                 }
             }
             (Self::Int64 { vals, nulls }, ColumnVector::Int64 { data, nulls: sn })
-            | (Self::Timestamp { vals, nulls }, ColumnVector::Timestamp { data, nulls: sn }) => {
+            | (Self::Timestamp { vals, nulls }, ColumnVector::Timestamp { data, nulls: sn })
+            | (
+                Self::Decimal64 { vals, nulls, .. },
+                ColumnVector::Decimal64 { data, nulls: sn, .. },
+            ) => {
                 let base = vals.len();
                 vals.extend_from_slice(&data[..row_count.min(data.len())]);
                 if sn.has_nulls() {
@@ -403,7 +456,11 @@ impl FlatCol {
                 }
             }
             (Self::Uuid { vals, nulls }, ColumnVector::Uuid { data, nulls: sn })
-            | (Self::Ulid { vals, nulls }, ColumnVector::Ulid { data, nulls: sn }) => {
+            | (Self::Ulid { vals, nulls }, ColumnVector::Ulid { data, nulls: sn })
+            | (
+                Self::Decimal128 { vals, nulls, .. },
+                ColumnVector::Decimal128 { data, nulls: sn, .. },
+            ) => {
                 let base = vals.len();
                 vals.extend_from_slice(&data[..row_count.min(data.len())]);
                 if sn.has_nulls() {
@@ -471,13 +528,13 @@ impl FlatCol {
         match self {
             Self::Bool { vals, nulls } => vals.capacity() + nulls.capacity() * 8,
             Self::Int32 { vals, nulls } => vals.capacity() * 4 + nulls.capacity() * 8,
-            Self::Int64 { vals, nulls } | Self::Timestamp { vals, nulls } => {
-                vals.capacity() * 8 + nulls.capacity() * 8
-            }
+            Self::Int64 { vals, nulls }
+            | Self::Timestamp { vals, nulls }
+            | Self::Decimal64 { vals, nulls, .. } => vals.capacity() * 8 + nulls.capacity() * 8,
             Self::Float64 { vals, nulls } => vals.capacity() * 8 + nulls.capacity() * 8,
-            Self::Uuid { vals, nulls } | Self::Ulid { vals, nulls } => {
-                vals.capacity() * 16 + nulls.capacity() * 8
-            }
+            Self::Uuid { vals, nulls }
+            | Self::Ulid { vals, nulls }
+            | Self::Decimal128 { vals, nulls, .. } => vals.capacity() * 16 + nulls.capacity() * 8,
             Self::VarBytes {
                 data,
                 offsets,
@@ -499,7 +556,9 @@ impl FlatCol {
                 vals.push(0);
                 set_null_bit(nulls, idx, true);
             }
-            Self::Int64 { vals, nulls } | Self::Timestamp { vals, nulls } => {
+            Self::Int64 { vals, nulls }
+            | Self::Timestamp { vals, nulls }
+            | Self::Decimal64 { vals, nulls, .. } => {
                 let idx = vals.len();
                 vals.push(0);
                 set_null_bit(nulls, idx, true);
@@ -509,7 +568,9 @@ impl FlatCol {
                 vals.push(0.0);
                 set_null_bit(nulls, idx, true);
             }
-            Self::Uuid { vals, nulls } | Self::Ulid { vals, nulls } => {
+            Self::Uuid { vals, nulls }
+            | Self::Ulid { vals, nulls }
+            | Self::Decimal128 { vals, nulls, .. } => {
                 let idx = vals.len();
                 vals.push([0u8; 16]);
                 set_null_bit(nulls, idx, true);
@@ -596,6 +657,16 @@ impl FlatCol {
             (Self::Ulid { vals, nulls }, Value::Ulid(v)) => {
                 let idx = vals.len();
                 vals.push(*v);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Decimal64 { vals, nulls, .. }, Value::Decimal64 { val, .. }) => {
+                let idx = vals.len();
+                vals.push(*val);
+                set_null_bit(nulls, idx, false);
+            }
+            (Self::Decimal128 { vals, nulls, .. }, Value::Decimal128 { raw, .. }) => {
+                let idx = vals.len();
+                vals.push(*raw);
                 set_null_bit(nulls, idx, false);
             }
             (
@@ -704,10 +775,31 @@ impl FlatCol {
                     vals: svals,
                     nulls: snulls,
                 },
+            )
+            | (
+                Self::Decimal128 { vals, nulls, .. },
+                Self::Decimal128 {
+                    vals: svals,
+                    nulls: snulls,
+                    ..
+                },
             ) => {
                 let dst = vals.len();
                 let is_null = is_null_bit(snulls, src_idx);
                 vals.push(if is_null { [0u8; 16] } else { svals[src_idx] });
+                set_null_bit(nulls, dst, is_null);
+            }
+            (
+                Self::Decimal64 { vals, nulls, .. },
+                Self::Decimal64 {
+                    vals: svals,
+                    nulls: snulls,
+                    ..
+                },
+            ) => {
+                let dst = vals.len();
+                let is_null = is_null_bit(snulls, src_idx);
+                vals.push(if is_null { 0 } else { svals[src_idx] });
                 set_null_bit(nulls, dst, is_null);
             }
             (
@@ -787,6 +879,26 @@ impl FlatCol {
                     Value::Null
                 } else {
                     Value::Ulid(vals[idx])
+                }
+            }
+            Self::Decimal64 { vals, scale, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Decimal64 {
+                        val: vals[idx],
+                        scale: *scale,
+                    }
+                }
+            }
+            Self::Decimal128 { vals, scale, nulls } => {
+                if is_null_bit(nulls, idx) {
+                    Value::Null
+                } else {
+                    Value::Decimal128 {
+                        raw: vals[idx],
+                        scale: *scale,
+                    }
                 }
             }
             Self::VarBytes {
@@ -1041,6 +1153,8 @@ pub fn resolve_col_types(declared: &[ColType], rows: &[Vec<Value>]) -> Vec<ColTy
                     Value::Uuid(_) => *t = ColType::Uuid,
                     Value::Jsonb(_) => *t = ColType::Jsonb,
                     Value::Ulid(_) => *t = ColType::Ulid,
+                    Value::Decimal64 { scale, .. } => *t = ColType::Decimal64(*scale),
+                    Value::Decimal128 { scale, .. } => *t = ColType::Decimal128(*scale),
                 }
                 break;
             }

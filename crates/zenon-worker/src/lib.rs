@@ -1,14 +1,14 @@
-pub mod arena;
-pub mod batch;
-pub mod chunk;
-pub mod coordinator;
-pub mod exec;
-pub mod hlc;
-pub mod parallel;
-pub mod rollup;
-pub mod runtime;
-pub mod simd;
-pub mod tx_table;
+mod arena;
+mod batch;
+mod chunk;
+mod coordinator;
+mod exec;
+mod hlc;
+mod parallel;
+mod rollup;
+mod runtime;
+mod simd;
+mod tx_table;
 
 pub use arena::{
     CHUNK_SLOT_BYTES, DEFAULT_SCRATCH_BYTES, DEFAULT_SLOTS_PER_WORKER, GUARD_PAGE_BYTES,
@@ -21,7 +21,9 @@ pub use chunk::{
     ChunkSlotRef, CreditTracker, DEFAULT_INITIAL_CREDITS, DrrChunkScheduler, MAX_INITIAL_CREDITS,
     decode_chunk_frame, encode_chunk_frame,
 };
-pub use coordinator::{MaintenanceReport, PreEncodedPutRow, ReplicatedRowOp, TxManager};
+pub use coordinator::{
+    MaintenanceReport, PreEncodedPutRow, ReplicatedRowOp, TxIndexRangeScan, TxManager, TxWriteSet,
+};
 pub use exec::join::hash_table::{
     EMPTY_SLOT, FlatHashBuildI64, FlatHashProbeBytes, FlatHashProbeI64, FlatJoinBuildArena,
     PROBE_MODE_ANTI, PROBE_MODE_INNER, PROBE_MODE_LEFT, PROBE_MODE_SEMI, hash_join_keys_i64_asm,
@@ -29,8 +31,9 @@ pub use exec::join::hash_table::{
 };
 pub use exec::join::{flat_table, hash_table};
 pub use exec::{
-    BatchCursor, EvaluatedZonePred, ExecResult, InsertOutcome, QueryBackend, RowLockStep,
-    TxExecResult, coerce_value, eval_expr, execute_compiled_plan, execute_plan, execute_program,
+    BatchCursor, EvaluatedZonePred, ExecLimits, ExecResult, IndexRangeScanReq, InsertOutcome,
+    QueryBackend, RowLockStep, TxExecResult, coerce_value, eval_expr, execute_compiled_plan,
+    execute_plan, execute_program,
 };
 pub use hlc::{
     HLC_LOGICAL_BITS, HLC_LOGICAL_MASK, HLC_PHYSICAL_MASK, HlcClock, hlc_logical, hlc_physical_ms,

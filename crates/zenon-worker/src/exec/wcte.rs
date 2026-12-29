@@ -1,106 +1,14 @@
-use zenon_core::{
-    AutoIdKind, Result, TableId, TableSchema, UlidGen, Uuid4Gen, Uuid7Gen, VECTOR_BATCH_SIZE,
-    Value, ZenonError, next_global_snowflake,
-};
+use zenon_core::{Result, RowLockMode, RowLockPolicy, Value, ZenonError, encode_key_into};
 use zenon_planner::{
-    BoundExpr, BoundOnConflict, CteGuard, OuterDmlKind, WriteCtePipeline, WriteCteStepKind,
+    BoundExpr, CteGuard, DmlAccessPath, OuterDmlKind, WriteCtePipeline, WriteCteStepKind,
 };
 
-use super::dml;
+use super::dml::{self, InsertRowArgs, apply_insert_row, gen_auto_id};
 use super::scan::BatchCursor;
 use super::{
-    ExecCtx, ExecResult, InsertOutcome, QueryBackend, coerce_value, eval_expr_with_ctes,
+    ExecCtx, ExecResult, QueryBackend, RowLockStep, coerce_value, eval_expr_with_ctes,
     eval_pred_with_ctes, eval_projection_with_ctes, exec_read_plan,
 };
-
-#[inline]
-fn gen_auto_id<B: QueryBackend>(
-    backend: &mut B,
-    table_id: TableId,
-    col_idx: u16,
-    kind: AutoIdKind,
-) -> Result<Value> {
-    match kind {
-        AutoIdKind::None => Ok(Value::Null),
-        AutoIdKind::BigSerial => Ok(Value::Int64(backend.next_bigserial(table_id, col_idx)?)),
-        AutoIdKind::Snowflake => Ok(Value::Int64(next_global_snowflake())),
-        AutoIdKind::Uuid7 => Ok(Value::Uuid(Uuid7Gen::next_id())),
-        AutoIdKind::Uuid4 => Ok(Value::Uuid(Uuid4Gen::next_id())),
-        AutoIdKind::Ulid => Ok(Value::Ulid(UlidGen::next_id())),
-    }
-}
-
-#[derive(Clone, Copy)]
-struct InsertRowArgs<'a> {
-    schema: &'a TableSchema,
-    table_id: TableId,
-    on_conflict: Option<&'a BoundOnConflict>,
-    returning: &'a [BoundExpr],
-    params: &'a [Value],
-    ctes: &'a [Vec<Vec<Value>>],
-}
-
-fn apply_insert_row<B: QueryBackend>(
-    backend: &mut B,
-    args: InsertRowArgs<'_>,
-    full_row: Vec<Value>,
-    ret_rows: &mut Vec<Vec<Value>>,
-) -> Result<u64> {
-    let InsertRowArgs {
-        schema,
-        table_id,
-        on_conflict,
-        returning,
-        params,
-        ctes,
-    } = args;
-    for (col, val) in schema.cols.iter().zip(full_row.iter()) {
-        if val.is_null() && !col.nullable {
-            return Err(ZenonError::InvalidArg(format!(
-                "null value in column '{}' violates NOT NULL constraint",
-                col.name
-            )));
-        }
-    }
-    match backend.insert_row(table_id, full_row.clone())? {
-        InsertOutcome::Inserted(inserted) => {
-            if !returning.is_empty() {
-                ret_rows.push(eval_projection_with_ctes(
-                    returning, &inserted, params, ctes,
-                )?);
-            }
-            Ok(1)
-        }
-        InsertOutcome::Conflict {
-            existing_pk,
-            existing_row,
-        } => match on_conflict {
-            None => Err(ZenonError::DuplicateKey(format!(
-                "duplicate key in table '{}'",
-                schema.name
-            ))),
-            Some(BoundOnConflict::DoNothing) => Ok(0),
-            Some(BoundOnConflict::DoUpdate { assignments }) => {
-                let mut combined = Vec::with_capacity(existing_row.len() + full_row.len());
-                combined.extend_from_slice(&existing_row);
-                combined.extend_from_slice(&full_row);
-                let mut updated = existing_row;
-                for (col_idx, expr) in assignments {
-                    let v = eval_expr_with_ctes(expr, &combined, params, ctes)?;
-                    updated[*col_idx as usize] =
-                        coerce_value(v, schema.cols[*col_idx as usize].col_type)?;
-                }
-                let final_row = backend.update_row(table_id, &existing_pk, updated)?;
-                if !returning.is_empty() {
-                    ret_rows.push(eval_projection_with_ctes(
-                        returning, &final_row, params, ctes,
-                    )?);
-                }
-                Ok(1)
-            }
-        },
-    }
-}
 
 pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
     backend: &mut B,
@@ -110,6 +18,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
     let mut ctx = ExecCtx {
         ctes: Vec::with_capacity(pipeline.steps.len()),
         batches_yielded: 0,
+        limits: backend.exec_limits(),
     };
 
     let mut last_step_affected = 0u64;
@@ -137,13 +46,12 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                 returning,
             } => {
                 let schema = backend
-                    .table_by_id(*table_id)
-                    .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?
-                    .clone();
+                    .table_arc(*table_id)
+                    .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?;
                 let mut ret_rows = Vec::with_capacity(rows.len());
                 let mut affected = 0u64;
                 for row_exprs in rows {
-                    let mut full_row = vec![Value::Null; schema.cols.len()];
+                    let mut full_row = schema.default_row();
                     for (&col_idx, expr) in col_indices.iter().zip(row_exprs.iter()) {
                         let v = match expr {
                             BoundExpr::AutoId(kind) => {
@@ -184,12 +92,9 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                 if src_len == 0 {
                     (Vec::new(), 0)
                 } else {
-                    let schema = backend
-                        .table_by_id(*table_id)
-                        .ok_or_else(|| {
-                            ZenonError::NotFound(format!("table {:?} not found", table_id))
-                        })?
-                        .clone();
+                    let schema = backend.table_arc(*table_id).ok_or_else(|| {
+                        ZenonError::NotFound(format!("table {:?} not found", table_id))
+                    })?;
                     let mut ret_rows = Vec::with_capacity(src_len);
                     let mut affected = 0u64;
                     for row_i in 0..src_len {
@@ -199,7 +104,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                         {
                             continue;
                         }
-                        let mut full_row = vec![Value::Null; schema.cols.len()];
+                        let mut full_row = schema.default_row();
                         for (&col_idx, expr) in col_indices.iter().zip(select_exprs.iter()) {
                             let v = eval_expr_with_ctes(expr, src_row, params, &ctx.ctes)?;
                             full_row[col_idx as usize] =
@@ -242,13 +147,10 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                 if !pass {
                     (Vec::new(), 0)
                 } else {
-                    let schema = backend
-                        .table_by_id(*table_id)
-                        .ok_or_else(|| {
-                            ZenonError::NotFound(format!("table {:?} not found", table_id))
-                        })?
-                        .clone();
-                    let mut full_row = vec![Value::Null; schema.cols.len()];
+                    let schema = backend.table_arc(*table_id).ok_or_else(|| {
+                        ZenonError::NotFound(format!("table {:?} not found", table_id))
+                    })?;
+                    let mut full_row = schema.default_row();
                     for (&col_idx, expr) in col_indices.iter().zip(row_exprs.iter()) {
                         let v = match expr {
                             BoundExpr::AutoId(kind) => {
@@ -288,16 +190,13 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                 if in_rows.is_empty() {
                     (Vec::new(), 0)
                 } else {
-                    let schema = backend
-                        .table_by_id(*table_id)
-                        .ok_or_else(|| {
-                            ZenonError::NotFound(format!("table {:?} not found", table_id))
-                        })?
-                        .clone();
+                    let schema = backend.table_arc(*table_id).ok_or_else(|| {
+                        ZenonError::NotFound(format!("table {:?} not found", table_id))
+                    })?;
                     let mut ret_rows = Vec::with_capacity(in_rows.len());
                     let mut affected = 0u64;
                     for in_row in in_rows {
-                        let mut full_row = vec![Value::Null; schema.cols.len()];
+                        let mut full_row = schema.default_row();
                         for (&col_idx, val) in col_indices.iter().zip(in_row) {
                             full_row[col_idx as usize] =
                                 coerce_value(val, schema.cols[col_idx as usize].col_type)?;
@@ -329,7 +228,7 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                 from_cte_idx,
                 assignments,
                 filter,
-                pk_lookup,
+                access,
                 returning,
             } => match from_cte_idx {
                 None => {
@@ -339,9 +238,10 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                             table_id: *table_id,
                             assignments,
                             filter: filter.as_ref(),
-                            pk_lookup: pk_lookup.as_deref(),
+                            access,
                             returning,
                             output_cols: &step.output_cols,
+                            ctes: &ctx.ctes,
                         },
                         params,
                     )?;
@@ -353,37 +253,48 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                     if src_len == 0 {
                         (Vec::new(), 0)
                     } else {
-                        let schema = backend
-                            .table_by_id(*table_id)
-                            .ok_or_else(|| {
-                                ZenonError::NotFound(format!("table {:?} not found", table_id))
-                            })?
-                            .clone();
-                        let mut targets: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
-                        {
-                            let mut cursor = backend.open_scan(*table_id, None, &[])?;
-                            while let Some(batch) = cursor.next_batch()? {
-                                for row in batch.to_rows() {
-                                    let pk: Vec<Value> = schema
-                                        .layout
-                                        .pk_cols
-                                        .iter()
-                                        .map(|&c| row[c as usize].clone())
-                                        .collect();
-                                    targets.push((pk, row));
-                                }
-                                ctx.batches_yielded += 1;
-                                backend.cooperative_yield();
-                            }
-                        }
+                        let schema = backend.table_arc(*table_id).ok_or_else(|| {
+                            ZenonError::NotFound(format!("table {:?} not found", table_id))
+                        })?;
                         let mut ret_rows = Vec::new();
                         let mut affected = 0u64;
+                        let mut pk_buf = Vec::with_capacity(64);
                         let mut combined = Vec::with_capacity(
                             schema.cols.len() + ctx.ctes[*src_idx as usize][0].len(),
                         );
-                        for (old_pk, old_row) in targets {
+                        if let DmlAccessPath::PkPoint(pk_exprs) = access {
+                            let mut pk_vals = Vec::with_capacity(pk_exprs.len());
+                            let mut seen_pks: Option<hashbrown::HashSet<Vec<u8>>> = if src_len > 1 {
+                                Some(hashbrown::HashSet::with_capacity(src_len))
+                            } else {
+                                None
+                            };
                             for row_i in 0..src_len {
                                 let cte_row = &ctx.ctes[*src_idx as usize][row_i];
+                                pk_vals.clear();
+                                let mut has_null = false;
+                                for (i, e) in pk_exprs.iter().enumerate() {
+                                    let v = eval_expr_with_ctes(e, cte_row, params, &ctx.ctes)?;
+                                    if v.is_null() {
+                                        has_null = true;
+                                        break;
+                                    }
+                                    let ty = schema.cols[schema.layout.pk_cols[i] as usize].col_type;
+                                    pk_vals.push(coerce_value(v, ty)?);
+                                }
+                                if has_null {
+                                    continue;
+                                }
+                                pk_buf.clear();
+                                encode_key_into(&pk_vals, &mut pk_buf);
+                                if let Some(seen) = seen_pks.as_ref()
+                                    && seen.contains(&pk_buf)
+                                {
+                                    continue;
+                                }
+                                let Some(old_row) = backend.pk_lookup(*table_id, &pk_vals)? else {
+                                    continue;
+                                };
                                 combined.clear();
                                 combined.extend_from_slice(&old_row);
                                 combined.extend_from_slice(cte_row);
@@ -392,14 +303,35 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                                 {
                                     continue;
                                 }
-                                let mut new_row = old_row.clone();
+                                if matches!(
+                                    backend.acquire_row_lock(
+                                        *table_id,
+                                        &pk_buf,
+                                        RowLockMode::Exclusive,
+                                        RowLockPolicy::Wait,
+                                    )?,
+                                    RowLockStep::Queued(_)
+                                ) {
+                                    return Ok(ExecResult {
+                                        columns: pipeline.output_cols.clone(),
+                                        rows: Vec::new(),
+                                        rows_affected: 0,
+                                        command_tag: String::new(),
+                                        batches_yielded: ctx.batches_yielded,
+                                    });
+                                }
+                                let mut new_row = old_row;
                                 for (col_idx, expr) in assignments {
                                     let v =
                                         eval_expr_with_ctes(expr, &combined, params, &ctx.ctes)?;
                                     new_row[*col_idx as usize] =
                                         coerce_value(v, schema.cols[*col_idx as usize].col_type)?;
                                 }
-                                let updated = backend.update_row(*table_id, &old_pk, new_row)?;
+                                schema.validate_row(&new_row)?;
+                                let updated = backend.update_row(*table_id, &pk_vals, new_row)?;
+                                if let Some(seen) = seen_pks.as_mut() {
+                                    seen.insert(pk_buf.clone());
+                                }
                                 affected += 1;
                                 if !returning.is_empty() {
                                     combined.clear();
@@ -409,10 +341,79 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                                         returning, &combined, params, &ctx.ctes,
                                     )?);
                                 }
-                                break;
+                            }
+                        } else {
+                            let mut targets: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+                            {
+                                let mut cursor = backend.open_scan(*table_id, None, &[])?;
+                                while let Some(batch) = cursor.next_batch()? {
+                                    for row in batch.to_rows() {
+                                        let pk: Vec<Value> = schema
+                                            .layout
+                                            .pk_cols
+                                            .iter()
+                                            .map(|&c| row[c as usize].clone())
+                                            .collect();
+                                        targets.push((pk, row));
+                                    }
+                                    ctx.batches_yielded += 1;
+                                    backend.cooperative_yield();
+                                }
+                            }
+                            for (old_pk, old_row) in targets {
+                                for row_i in 0..src_len {
+                                    let cte_row = &ctx.ctes[*src_idx as usize][row_i];
+                                    combined.clear();
+                                    combined.extend_from_slice(&old_row);
+                                    combined.extend_from_slice(cte_row);
+                                    if let Some(pred) = filter
+                                        && !eval_pred_with_ctes(pred, &combined, params, &ctx.ctes)?
+                                    {
+                                        continue;
+                                    }
+                                    pk_buf.clear();
+                                    encode_key_into(&old_pk, &mut pk_buf);
+                                    if matches!(
+                                        backend.acquire_row_lock(
+                                            *table_id,
+                                            &pk_buf,
+                                            RowLockMode::Exclusive,
+                                            RowLockPolicy::Wait,
+                                        )?,
+                                        RowLockStep::Queued(_)
+                                    ) {
+                                        return Ok(ExecResult {
+                                            columns: pipeline.output_cols.clone(),
+                                            rows: Vec::new(),
+                                            rows_affected: 0,
+                                            command_tag: String::new(),
+                                            batches_yielded: ctx.batches_yielded,
+                                        });
+                                    }
+                                    let mut new_row = old_row.clone();
+                                    for (col_idx, expr) in assignments {
+                                        let v =
+                                            eval_expr_with_ctes(expr, &combined, params, &ctx.ctes)?;
+                                        new_row[*col_idx as usize] = coerce_value(
+                                            v,
+                                            schema.cols[*col_idx as usize].col_type,
+                                        )?;
+                                    }
+                                    schema.validate_row(&new_row)?;
+                                    let updated = backend.update_row(*table_id, &old_pk, new_row)?;
+                                    affected += 1;
+                                    if !returning.is_empty() {
+                                        combined.clear();
+                                        combined.extend_from_slice(&updated);
+                                        combined.extend_from_slice(cte_row);
+                                        ret_rows.push(eval_projection_with_ctes(
+                                            returning, &combined, params, &ctx.ctes,
+                                        )?);
+                                    }
+                                    break;
+                                }
                             }
                         }
-                        let _ = VECTOR_BATCH_SIZE;
                         (ret_rows, affected)
                     }
                 }
@@ -420,16 +421,19 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
             WriteCteStepKind::Delete {
                 table_id,
                 filter,
-                pk_lookup,
+                access,
                 returning,
             } => {
                 let res = dml::exec_delete(
                     backend,
-                    *table_id,
-                    filter.as_ref(),
-                    pk_lookup.as_deref(),
-                    returning,
-                    &step.output_cols,
+                    dml::DeleteArgs {
+                        table_id: *table_id,
+                        filter: filter.as_ref(),
+                        access,
+                        returning,
+                        output_cols: &step.output_cols,
+                        ctes: &ctx.ctes,
+                    },
                     params,
                 )?;
                 ctx.batches_yielded += res.batches_yielded;
@@ -460,13 +464,10 @@ pub(super) fn exec_write_cte_pipeline<B: QueryBackend>(
                 key_expr,
                 payload_expr,
             } => {
-                let src_rows = ctx
-                    .ctes
-                    .get(*src_cte_idx as usize)
-                    .cloned()
-                    .unwrap_or_default();
-                let mut out_rows = Vec::with_capacity(src_rows.len());
-                for row in &src_rows {
+                let src_len = ctx.ctes.get(*src_cte_idx as usize).map_or(0, Vec::len);
+                let mut out_rows = Vec::with_capacity(src_len);
+                for row_i in 0..src_len {
+                    let row = &ctx.ctes[*src_cte_idx as usize][row_i];
                     let k_val = eval_expr_with_ctes(key_expr, row, params, &ctx.ctes)?;
                     let p_val = eval_expr_with_ctes(payload_expr, row, params, &ctx.ctes)?;
                     let k_bytes = value_to_raw_bytes(&k_val);
@@ -524,5 +525,9 @@ fn value_to_raw_bytes(v: &Value) -> Vec<u8> {
         }
         Value::Uuid(u) => u.to_vec(),
         Value::Ulid(u) => u.to_vec(),
+        Value::Decimal64 { val, scale } => zenon_core::format_decimal64(*val, *scale).into_bytes(),
+        Value::Decimal128 { raw, scale } => {
+            zenon_core::format_decimal128(zenon_core::dec128_to_i128(*raw), *scale).into_bytes()
+        }
     }
 }

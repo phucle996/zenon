@@ -1,8 +1,11 @@
+use std::cmp::Ordering;
+
 use zenon_core::{
-    BloomFilter64, BucketId, IndexId, Result, TableId, TableSchema, VECTOR_BATCH_SIZE, Value,
-    ZenonError, ZoneMap, encode_key_into, hash_partition_bucket,
+    BloomFilter64, BucketId, IndexId, IndexRangeBound, Result, TableId, TableSchema,
+    VECTOR_BATCH_SIZE, Value, ZenonError, ZoneMap, encode_index_key_into,
+    encode_index_range_bounds, encode_key_into, encode_like_prefix_bounds, hash_partition_bucket,
 };
-use zenon_planner::{BinOpAst, BoundExpr, ZoneOp, ZonePredicate};
+use zenon_planner::{BinOpAst, BoundExpr, IndexRangePlan, ZoneOp, ZonePredicate};
 
 use crate::batch::{ColumnVector, VectorBatch};
 use crate::simd::{
@@ -10,7 +13,10 @@ use crate::simd::{
     simd_filter_lt_i64,
 };
 
-use super::{ExecCtx, QueryBackend, coerce_value, eval_expr, eval_pred, eval_projection};
+use super::{
+    ExecCtx, IndexRangeScanReq, QueryBackend, coerce_value, eval_expr, eval_expr_with_ctes,
+    eval_pred, eval_projection,
+};
 
 pub trait BatchCursor {
     fn next_batch(&mut self) -> Result<Option<VectorBatch>>;
@@ -96,6 +102,7 @@ pub(super) fn exec_pk_point_lookup<B: QueryBackend>(
     key_exprs: &[BoundExpr],
     residual_filter: Option<&BoundExpr>,
     projection: &[BoundExpr],
+    col_mask: u64,
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>> {
     let schema = backend
@@ -104,10 +111,13 @@ pub(super) fn exec_pk_point_lookup<B: QueryBackend>(
     let mut key_vals = Vec::with_capacity(key_exprs.len());
     for (i, expr) in key_exprs.iter().enumerate() {
         let raw = eval_expr(expr, &[], params)?;
+        if raw.is_null() {
+            return Ok(Vec::new());
+        }
         let col_ty = schema.cols[schema.layout.pk_cols[i] as usize].col_type;
         key_vals.push(coerce_value(raw, col_ty)?);
     }
-    let Some(row) = backend.pk_lookup(table_id, &key_vals)? else {
+    let Some(row) = backend.pk_lookup_projected(table_id, &key_vals, col_mask)? else {
         return Ok(Vec::new());
     };
     if let Some(pred) = residual_filter
@@ -116,6 +126,92 @@ pub(super) fn exec_pk_point_lookup<B: QueryBackend>(
         return Ok(Vec::new());
     }
     Ok(vec![eval_projection_owned(projection, row, params)?])
+}
+
+pub(super) fn eval_dedup_in_values(
+    in_exprs: &[BoundExpr],
+    target_ty: zenon_core::ColType,
+    params: &[Value],
+    ctes: &[Vec<Vec<Value>>],
+) -> Result<Vec<Value>> {
+    let mut vals = Vec::with_capacity(in_exprs.len());
+    for expr in in_exprs {
+        let raw = eval_expr_with_ctes(expr, &[], params, ctes)?;
+        if raw.is_null() {
+            continue;
+        }
+        vals.push(coerce_value(raw, target_ty)?);
+    }
+    if vals.len() > 1 {
+        vals.sort_by(Value::cmp_sql);
+        vals.dedup_by(|a, b| a.cmp_sql(b) == Ordering::Equal);
+    }
+    Ok(vals)
+}
+
+pub(super) struct PkMultiLookupArgs<'a> {
+    pub(super) table_id: TableId,
+    pub(super) prefix_exprs: &'a [BoundExpr],
+    pub(super) in_exprs: &'a [BoundExpr],
+    pub(super) residual_filter: Option<&'a BoundExpr>,
+    pub(super) projection: &'a [BoundExpr],
+    pub(super) col_mask: u64,
+}
+
+pub(super) fn exec_pk_multi_lookup<B: QueryBackend>(
+    backend: &B,
+    args: PkMultiLookupArgs<'_>,
+    params: &[Value],
+    ctx: &ExecCtx,
+) -> Result<Vec<Vec<Value>>> {
+    let PkMultiLookupArgs {
+        table_id,
+        prefix_exprs,
+        in_exprs,
+        residual_filter,
+        projection,
+        col_mask,
+    } = args;
+    let schema = backend
+        .table_by_id(table_id)
+        .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?;
+    let pk_cols = &schema.layout.pk_cols;
+    let Some(&last_pk_col) = pk_cols.last() else {
+        return Ok(Vec::new());
+    };
+    let mut pk_vals = Vec::with_capacity(pk_cols.len());
+    for (i, expr) in prefix_exprs.iter().enumerate() {
+        let raw = eval_expr_with_ctes(expr, &[], params, &ctx.ctes)?;
+        if raw.is_null() {
+            return Ok(Vec::new());
+        }
+        let col_ty = schema.cols[pk_cols[i] as usize].col_type;
+        pk_vals.push(coerce_value(raw, col_ty)?);
+    }
+    let last_ty = schema.cols[last_pk_col as usize].col_type;
+    let in_vals = eval_dedup_in_values(in_exprs, last_ty, params, &ctx.ctes)?;
+    if in_vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    pk_vals.push(Value::Null);
+    let last_pos = pk_vals.len() - 1;
+    let mut out = Vec::with_capacity(in_vals.len());
+    for (i, val) in in_vals.into_iter().enumerate() {
+        if (i & 63) == 0 {
+            ctx.limits.check(out.len().saturating_mul(128))?;
+        }
+        pk_vals[last_pos] = val;
+        let Some(row) = backend.pk_lookup_projected(table_id, &pk_vals, col_mask)? else {
+            continue;
+        };
+        if let Some(pred) = residual_filter
+            && !super::eval_pred_with_ctes(pred, &row, params, &ctx.ctes)?
+        {
+            continue;
+        }
+        out.push(eval_projection_owned(projection, row, params)?);
+    }
+    Ok(out)
 }
 
 fn eval_projection_owned(
@@ -169,8 +265,12 @@ pub(super) struct IndexLookupArgs<'a> {
     pub(super) is_local: bool,
     pub(super) bucket_prune: Option<&'a [BoundExpr]>,
     pub(super) key_exprs: &'a [BoundExpr],
+    pub(super) range: Option<&'a IndexRangePlan>,
+    pub(super) reverse: bool,
+    pub(super) limit_hint: Option<usize>,
     pub(super) residual_filter: Option<&'a BoundExpr>,
     pub(super) projection: &'a [BoundExpr],
+    pub(super) col_mask: u64,
 }
 
 pub(super) struct TableScanArgs<'a> {
@@ -183,10 +283,187 @@ pub(super) struct TableScanArgs<'a> {
     pub(super) max_rows: Option<usize>,
 }
 
+type EncodedRangeBounds = (Vec<u8>, Option<Vec<u8>>);
+
+pub(super) struct IndexVisitSpec<'a> {
+    pub(super) table_id: TableId,
+    pub(super) index_id: IndexId,
+    pub(super) is_local: bool,
+    pub(super) bucket_prune: Option<&'a [BoundExpr]>,
+    pub(super) key_exprs: &'a [BoundExpr],
+    pub(super) range: Option<&'a IndexRangePlan>,
+    pub(super) reverse: bool,
+    pub(super) limit: Option<usize>,
+    pub(super) col_mask: u64,
+}
+
+pub(super) fn visit_index_scan_rows<B: QueryBackend>(
+    backend: &B,
+    schema: &TableSchema,
+    spec: IndexVisitSpec<'_>,
+    params: &[Value],
+    ctes: &[Vec<Vec<Value>>],
+    visit: &mut dyn FnMut(&[Value]) -> Result<bool>,
+) -> Result<()> {
+    let idx_def = schema
+        .indexes
+        .iter()
+        .find(|idx| idx.id == spec.index_id)
+        .ok_or_else(|| ZenonError::NotFound(format!("index {:?} not found", spec.index_id)))?;
+    let bucket = eval_bucket_prune(schema, spec.bucket_prune, params)?;
+
+    if let Some(r) = spec.range
+        && !r.in_list.is_empty()
+    {
+        let mut probe_keys = Vec::with_capacity(spec.key_exprs.len() + 1);
+        for (i, expr) in spec.key_exprs.iter().enumerate() {
+            let raw = eval_expr_with_ctes(expr, &[], params, ctes)?;
+            if raw.is_null() {
+                return Ok(());
+            }
+            let col_ty = schema.cols[idx_def.cols[i] as usize].col_type;
+            probe_keys.push(coerce_value(raw, col_ty)?);
+        }
+        let in_vals = eval_dedup_in_values(&r.in_list, r.col_type, params, ctes)?;
+        if in_vals.is_empty() {
+            return Ok(());
+        }
+        probe_keys.push(Value::Null);
+        let last_pos = probe_keys.len() - 1;
+        let mut keep_going = true;
+        for val in in_vals {
+            if !keep_going {
+                break;
+            }
+            probe_keys[last_pos] = val;
+            let Some((lo, hi)) =
+                encode_index_range_bounds(&probe_keys, None, None, None, &idx_def.col_desc)
+            else {
+                continue;
+            };
+            backend.index_range_scan_visit(
+                IndexRangeScanReq {
+                    table_id: spec.table_id,
+                    index_id: spec.index_id,
+                    is_local: spec.is_local,
+                    bucket,
+                    lower: &lo,
+                    upper: hi.as_deref(),
+                    reverse: spec.reverse,
+                    limit: spec.limit,
+                    col_mask: spec.col_mask,
+                },
+                &mut |row| {
+                    let cont = visit(row)?;
+                    if !cont {
+                        keep_going = false;
+                    }
+                    Ok(cont)
+                },
+            )?;
+        }
+        return Ok(());
+    }
+
+    let Some((lo, hi)) = eval_index_scan_bounds(schema, idx_def, spec.key_exprs, spec.range, params, ctes)?
+    else {
+        return Ok(());
+    };
+    backend.index_range_scan_visit(
+        IndexRangeScanReq {
+            table_id: spec.table_id,
+            index_id: spec.index_id,
+            is_local: spec.is_local,
+            bucket,
+            lower: &lo,
+            upper: hi.as_deref(),
+            reverse: spec.reverse,
+            limit: spec.limit,
+            col_mask: spec.col_mask,
+        },
+        visit,
+    )
+}
+
+fn eval_index_scan_bounds(
+    schema: &TableSchema,
+    idx_def: &zenon_core::IndexDef,
+    key_exprs: &[BoundExpr],
+    range: Option<&IndexRangePlan>,
+    params: &[Value],
+    ctes: &[Vec<Vec<Value>>],
+) -> Result<Option<EncodedRangeBounds>> {
+    let mut key_vals = Vec::with_capacity(key_exprs.len());
+    for (i, expr) in key_exprs.iter().enumerate() {
+        let raw = eval_expr_with_ctes(expr, &[], params, ctes)?;
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let col_ty = schema.cols[idx_def.cols[i] as usize].col_type;
+        key_vals.push(coerce_value(raw, col_ty)?);
+    }
+
+    let bounds = match range {
+        Some(r) => {
+            if let Some(ref pref) = r.like_prefix {
+                let mut prefix_eq = Vec::with_capacity(key_vals.len() * 10);
+                encode_index_key_into(&key_vals, &idx_def.col_desc, &mut prefix_eq);
+                encode_like_prefix_bounds(&prefix_eq, pref, idx_def.is_col_desc(key_vals.len()))
+            } else {
+                let lo_bound = match &r.lower {
+                    Some(b) => {
+                        let raw = eval_expr_with_ctes(&b.expr, &[], params, ctes)?;
+                        if raw.is_null() {
+                            return Ok(None);
+                        }
+                        Some(IndexRangeBound {
+                            value: coerce_value(raw, r.col_type)?,
+                            inclusive: b.inclusive,
+                        })
+                    }
+                    None => None,
+                };
+                let hi_bound = match &r.upper {
+                    Some(b) => {
+                        let raw = eval_expr_with_ctes(&b.expr, &[], params, ctes)?;
+                        if raw.is_null() {
+                            return Ok(None);
+                        }
+                        Some(IndexRangeBound {
+                            value: coerce_value(raw, r.col_type)?,
+                            inclusive: b.inclusive,
+                        })
+                    }
+                    None => None,
+                };
+                let Some(b) = encode_index_range_bounds(
+                    &key_vals,
+                    Some(r.col_type),
+                    lo_bound.as_ref(),
+                    hi_bound.as_ref(),
+                    &idx_def.col_desc,
+                ) else {
+                    return Ok(None);
+                };
+                b
+            }
+        }
+        None => {
+            let Some(b) = encode_index_range_bounds(&key_vals, None, None, None, &idx_def.col_desc)
+            else {
+                return Ok(None);
+            };
+            b
+        }
+    };
+    Ok(Some(bounds))
+}
+
 pub(super) fn exec_index_lookup<B: QueryBackend>(
     backend: &B,
     args: IndexLookupArgs<'_>,
     params: &[Value],
+    ctx: &ExecCtx,
 ) -> Result<Vec<Vec<Value>>> {
     let IndexLookupArgs {
         table_id,
@@ -194,34 +471,61 @@ pub(super) fn exec_index_lookup<B: QueryBackend>(
         is_local,
         bucket_prune,
         key_exprs,
+        range,
+        reverse,
+        limit_hint,
         residual_filter,
         projection,
+        col_mask,
     } = args;
+    if limit_hint == Some(0) {
+        return Ok(Vec::new());
+    }
     let schema = backend
         .table_by_id(table_id)
         .ok_or_else(|| ZenonError::NotFound(format!("table {:?} not found", table_id)))?;
-    let idx_def = schema
-        .indexes
-        .iter()
-        .find(|idx| idx.id == index_id)
-        .ok_or_else(|| ZenonError::NotFound(format!("index {:?} not found", index_id)))?;
-    let mut key_vals = Vec::with_capacity(key_exprs.len());
-    for (i, expr) in key_exprs.iter().enumerate() {
-        let raw = eval_expr(expr, &[], params)?;
-        let col_ty = schema.cols[idx_def.cols[i] as usize].col_type;
-        key_vals.push(coerce_value(raw, col_ty)?);
-    }
-    let bucket = eval_bucket_prune(schema, bucket_prune, params)?;
-    let matched = backend.index_lookup(table_id, index_id, is_local, bucket, &key_vals)?;
-    let mut out = Vec::with_capacity(matched.len());
-    for row in &matched {
-        if let Some(pred) = residual_filter
-            && !eval_pred(pred, row, params)?
-        {
-            continue;
-        }
-        out.push(eval_projection(projection, row, params)?);
-    }
+    let mut out = match limit_hint {
+        Some(l) => Vec::with_capacity(l.min(VECTOR_BATCH_SIZE)),
+        None => Vec::new(),
+    };
+    let scan_limit = if residual_filter.is_none()
+        && !range.is_some_and(|r| !r.in_list.is_empty())
+    {
+        limit_hint
+    } else {
+        None
+    };
+    let mut scanned = 0usize;
+    visit_index_scan_rows(
+        backend,
+        schema,
+        IndexVisitSpec {
+            table_id,
+            index_id,
+            is_local,
+            bucket_prune,
+            key_exprs,
+            range,
+            reverse,
+            limit: scan_limit,
+            col_mask,
+        },
+        params,
+        &ctx.ctes,
+        &mut |row| {
+            scanned += 1;
+            if (scanned & 63) == 0 {
+                ctx.limits.check(out.len().saturating_mul(128))?;
+            }
+            if let Some(pred) = residual_filter
+                && !super::eval_pred_with_ctes(pred, row, params, &ctx.ctes)?
+            {
+                return Ok(true);
+            }
+            out.push(eval_projection(projection, row, params)?);
+            Ok(limit_hint.is_none_or(|l| out.len() < l))
+        },
+    )?;
     Ok(out)
 }
 
@@ -273,6 +577,7 @@ pub(super) fn exec_parallel_table_scan<B: QueryBackend>(
             project_batch_into(&batch, projection, params, max_rows, &mut out)?;
         }
         ctx.batches_yielded += 1;
+        ctx.limits.check(out.len().saturating_mul(128))?;
         if max_rows.is_some_and(|m| out.len() >= m) {
             break;
         }
@@ -306,7 +611,7 @@ pub(super) fn exec_cte_scan(
     Ok(out)
 }
 
-fn eval_bucket_prune(
+pub(super) fn eval_bucket_prune(
     schema: &TableSchema,
     prune_exprs: Option<&[BoundExpr]>,
     params: &[Value],

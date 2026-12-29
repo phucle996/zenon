@@ -10,8 +10,8 @@ use zenon_wal::{CoreWal, WalConfig, WalRecord, WalRecordKind};
 use crate::tx_table::{ParticipantKey, TxState};
 
 use super::{
-    CommitPlan, DecodedWalIntent, DecodedWalStage, IntentMessage, PreparedIntent, StagedTxContext,
-    TxManager, wal_tablet_id,
+    CommitPlan, DecodedWalIntent, DecodedWalStage, PreparedIntent, StagedTxContext, TxManager,
+    wal_tablet_id,
 };
 
 impl<E: StorageEnv> TxManager<E> {
@@ -414,32 +414,13 @@ impl<E: StorageEnv> TxManager<E> {
             });
         }
 
-        let channel_count = self.intent_channels.len();
-        let mut applied_intents: Vec<ParticipantKey> = Vec::with_capacity(prepared.len());
-
-        for item in &prepared {
-            let msg = IntentMessage {
-                table_id: item.participant.table_id,
-                index_id: item.participant.index_id,
-                tablet_id: item.participant.tablet_id,
-                key: item.participant.key.clone(),
-                value: item.value.clone(),
+        for (idx, item) in prepared.iter().enumerate() {
+            if let Err(e) = self.write_participant_intent(
+                &item.participant,
+                item.value.as_deref(),
                 commit_ts,
-            };
-            let ch = (item.participant.tablet_id.0 as usize) % channel_count;
-            if let Err(returned) = self.intent_channels[ch].try_push(msg) {
-                if let Err(e) = self.drain_intent_channel(ch, &mut applied_intents) {
-                    self.rollback_applied_intents(&applied_intents, commit_ts, tx_id);
-                    self.tx_table.abort(tx_id);
-                    return Err(e);
-                }
-                let _ = self.intent_channels[ch].try_push(returned);
-            }
-        }
-
-        for ch in 0..channel_count {
-            if let Err(e) = self.drain_intent_channel(ch, &mut applied_intents) {
-                self.rollback_applied_intents(&applied_intents, commit_ts, tx_id);
+            ) {
+                self.rollback_prepared_intents(&prepared[..idx], commit_ts, tx_id);
                 self.tx_table.abort(tx_id);
                 return Err(e);
             }
@@ -489,7 +470,7 @@ impl<E: StorageEnv> TxManager<E> {
         self.wal.append_record(&stage_rec);
 
         if sync_wal && let Err(e) = self.wal.flush_group_commit(true) {
-            self.rollback_applied_intents(&applied_intents, commit_ts, tx_id);
+            self.rollback_prepared_intents(&prepared, commit_ts, tx_id);
             self.tx_table.abort(tx_id);
             return Err(e);
         }
@@ -508,51 +489,44 @@ impl<E: StorageEnv> TxManager<E> {
         Ok(commit_ts)
     }
 
-    fn drain_intent_channel(&mut self, ch: usize, applied: &mut Vec<ParticipantKey>) -> Result<()> {
-        while let Some(msg) = self.intent_channels[ch].try_pop() {
-            let p = ParticipantKey {
-                table_id: msg.table_id,
-                index_id: msg.index_id,
-                tablet_id: msg.tablet_id,
-                key: msg.key.clone(),
-            };
-            match msg.index_id {
-                None => {
-                    let store = self
-                        .tables
-                        .get_mut(&msg.table_id)
-                        .ok_or_else(|| ZenonError::NotFound(format!("table {}", msg.table_id.0)))?;
-                    let tablet = store.tablet_mut(msg.tablet_id).ok_or_else(|| {
-                        ZenonError::NotFound(format!("tablet {}", msg.tablet_id.0))
-                    })?;
-                    write_tablet_intent(tablet, msg.key, msg.value, msg.commit_ts)?;
-                }
-                Some(idx_id) => {
-                    let idx_store = self.global_indexes.get_mut(&idx_id).ok_or_else(|| {
-                        ZenonError::NotFound(format!("global index {}", idx_id.0))
-                    })?;
-                    let tablet = idx_store.tablet_mut(msg.tablet_id).ok_or_else(|| {
-                        ZenonError::NotFound(format!("index tablet {}", msg.tablet_id.0))
-                    })?;
-                    write_tablet_intent(tablet, msg.key, msg.value, msg.commit_ts)?;
-                }
+    fn write_participant_intent(
+        &mut self,
+        p: &ParticipantKey,
+        value: Option<&[u8]>,
+        commit_ts: TxId,
+    ) -> Result<()> {
+        match p.index_id {
+            None => {
+                let store = self
+                    .tables
+                    .get_mut(&p.table_id)
+                    .ok_or_else(|| ZenonError::NotFound(format!("table {}", p.table_id.0)))?;
+                let tablet = store
+                    .tablet_mut(p.tablet_id)
+                    .ok_or_else(|| ZenonError::NotFound(format!("tablet {}", p.tablet_id.0)))?;
+                write_tablet_intent(tablet, &p.key, value, commit_ts)
             }
-            applied.push(p);
+            Some(idx_id) => {
+                let idx_store = self
+                    .global_indexes
+                    .get_mut(&idx_id)
+                    .ok_or_else(|| ZenonError::NotFound(format!("global index {}", idx_id.0)))?;
+                let tablet = idx_store.tablet_mut(p.tablet_id).ok_or_else(|| {
+                    ZenonError::NotFound(format!("index tablet {}", p.tablet_id.0))
+                })?;
+                write_tablet_intent(tablet, &p.key, value, commit_ts)
+            }
         }
-        Ok(())
     }
 
-    fn rollback_applied_intents(
+    fn rollback_prepared_intents(
         &mut self,
-        applied: &[ParticipantKey],
+        prepared: &[PreparedIntent],
         commit_ts: TxId,
         tx_id: TxId,
     ) {
-        for ch in &self.intent_channels {
-            while ch.try_pop().is_some() {}
-        }
-        for p in applied {
-            let _ = self.rollback_participant_intent(p, commit_ts, tx_id);
+        for item in prepared {
+            let _ = self.rollback_participant_intent(&item.participant, commit_ts, tx_id);
         }
     }
 
@@ -620,23 +594,23 @@ impl<E: StorageEnv> TxManager<E> {
 
 fn write_tablet_intent(
     tablet: &mut Tablet,
-    key: Vec<u8>,
-    value: Option<Vec<u8>>,
+    key: &[u8],
+    value: Option<&[u8]>,
     commit_ts: TxId,
 ) -> Result<()> {
     let in_cold = tablet
         .cold
         .as_ref()
-        .is_some_and(|c| c.find_row_by_key(&key).is_some());
+        .is_some_and(|c| c.find_row_by_key(key).is_some());
     if in_cold {
         tablet
             .delta
             .overlay
-            .write_intent(&key, value.as_deref(), commit_ts, &mut tablet.undo)
+            .write_intent(key, value, commit_ts, &mut tablet.undo)
     } else {
         tablet
             .hot
-            .write_intent(&key, value.as_deref(), commit_ts, &mut tablet.undo)
+            .write_intent(key, value, commit_ts, &mut tablet.undo)
     }
 }
 

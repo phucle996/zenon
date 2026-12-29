@@ -1,5 +1,6 @@
 mod fast_path;
 mod mvcc;
+pub use mvcc::TxIndexRangeScan;
 mod two_pc;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,8 +8,8 @@ use std::path::PathBuf;
 
 use hashbrown::{HashMap, HashSet};
 use zenon_core::{
-    BucketId, IndexDef, IndexId, IndexKind, Lsn, PreAggregates, RaftTerm, Result, SpscRing,
-    StorageEnv, TableId, TableSchema, TabletId, TxId, Value, ZenonError,
+    BucketId, IndexDef, IndexId, IndexKind, Lsn, PreAggregates, RaftTerm, Result, StorageEnv,
+    TableId, TableSchema, TabletId, TxId, Value, ZenonError,
 };
 use zenon_storage::{
     CowSnapshotManifest, DEFAULT_MAX_TABLET_PAGES, HotBTree, Snapshot, TableStore, UndoLog,
@@ -27,8 +28,6 @@ use mvcc::{
     extract_key_bytes,
 };
 
-const DEFAULT_INTENT_CHANNELS: usize = 8;
-const INTENT_RING_CAPACITY: usize = 1024;
 pub(super) const GLOBAL_INDEX_TABLE_MASK: u32 = 0x8000_0000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,8 +58,8 @@ pub(super) enum WriteOp {
     },
 }
 
-#[derive(Debug, Default)]
-pub(super) struct TxWriteSet {
+#[derive(Debug, Default, Clone)]
+pub struct TxWriteSet {
     pub(super) ops: BTreeMap<(TableId, Vec<u8>), WriteOp>,
 }
 
@@ -77,16 +76,6 @@ pub enum ReplicatedRowOp {
         part_bytes: Vec<u8>,
         pk_bytes: Vec<u8>,
     },
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct IntentMessage {
-    pub(super) table_id: TableId,
-    pub(super) index_id: Option<IndexId>,
-    pub(super) tablet_id: TabletId,
-    pub(super) key: Vec<u8>,
-    pub(super) value: Option<Vec<u8>>,
-    pub(super) commit_ts: TxId,
 }
 
 #[derive(Debug, Clone)]
@@ -184,7 +173,6 @@ pub struct TxManager<E: StorageEnv> {
     pub(super) local_index_undos: HashMap<(IndexId, BucketId), UndoLog>,
     pub(super) index_defs: HashMap<IndexId, IndexDef>,
     pub(super) rollups: HashMap<String, RollupStore>,
-    pub(super) intent_channels: Vec<SpscRing<IntentMessage>>,
     pub(super) write_sets: HashMap<TxId, TxWriteSet>,
     pub(super) staged_contexts: HashMap<TxId, StagedTxContext>,
     pub(super) next_snapshot_id: u64,
@@ -202,10 +190,6 @@ impl<E: StorageEnv> TxManager<E> {
     }
 
     pub(super) fn from_wal(wal: CoreWal<E>, wall_us: u64) -> Self {
-        let mut intent_channels = Vec::with_capacity(DEFAULT_INTENT_CHANNELS);
-        for _ in 0..DEFAULT_INTENT_CHANNELS {
-            intent_channels.push(SpscRing::with_capacity(INTENT_RING_CAPACITY));
-        }
         Self {
             wal,
             hlc: HlcClock::new(wall_us),
@@ -216,7 +200,6 @@ impl<E: StorageEnv> TxManager<E> {
             local_index_undos: HashMap::new(),
             index_defs: HashMap::new(),
             rollups: HashMap::new(),
-            intent_channels,
             write_sets: HashMap::new(),
             staged_contexts: HashMap::new(),
             next_snapshot_id: 1,
@@ -309,6 +292,130 @@ impl<E: StorageEnv> TxManager<E> {
         Ok(())
     }
 
+    pub fn alter_table_schema(
+        &mut self,
+        table_id: TableId,
+        new_schema: TableSchema,
+        added_default: Option<zenon_core::Value>,
+    ) -> Result<()> {
+        let Some(store) = self.tables.get_mut(&table_id) else {
+            return Err(ZenonError::NotFound(format!("table {}", table_id.0)));
+        };
+        let old_schema = store.schema.clone();
+        struct AlterWalPut {
+            tablet_id: TabletId,
+            term: RaftTerm,
+            part: Vec<u8>,
+            pk: Vec<u8>,
+            tuple: Vec<u8>,
+        }
+        let mut wal_puts: Vec<AlterWalPut> = Vec::new();
+        if let Some(fill) = added_default {
+            for tablet in store.tablets_iter_mut() {
+                let tid = tablet.id;
+                let term = tablet.raft_term;
+                tablet
+                    .delta
+                    .overlay
+                    .transform_live_payloads(|key, raw, out| {
+                        let mut row = zenon_core::decode_tuple(&old_schema, raw)?;
+                        row.push(fill.clone());
+                        zenon_core::encode_tuple_into(&new_schema, &row, out)?;
+                        let (part, _) =
+                            extract_key_bytes(&new_schema.layout.partition_cols, &row);
+                        wal_puts.push(AlterWalPut {
+                            tablet_id: tid,
+                            term,
+                            part,
+                            pk: key.to_vec(),
+                            tuple: out.clone(),
+                        });
+                        Ok(())
+                    })?;
+                tablet.hot.transform_live_payloads(|key, raw, out| {
+                    let mut row = zenon_core::decode_tuple(&old_schema, raw)?;
+                    row.push(fill.clone());
+                    zenon_core::encode_tuple_into(&new_schema, &row, out)?;
+                    let (part, _) =
+                        extract_key_bytes(&new_schema.layout.partition_cols, &row);
+                    wal_puts.push(AlterWalPut {
+                        tablet_id: tid,
+                        term,
+                        part,
+                        pk: key.to_vec(),
+                        tuple: out.clone(),
+                    });
+                    Ok(())
+                })?;
+                tablet.undo.transform_live_payloads(|raw, out| {
+                    let mut row = zenon_core::decode_tuple(&old_schema, raw)?;
+                    row.push(fill.clone());
+                    zenon_core::encode_tuple_into(&new_schema, &row, out)
+                })?;
+            }
+        }
+        store.schema = new_schema;
+        if !wal_puts.is_empty() {
+            let commit_ts = self.hlc.next_ts(self.wal.env().wall_unix_us() / 1_000);
+            let mut lsns: Vec<(TabletId, Lsn)> = Vec::with_capacity(wal_puts.len());
+            for put in &wal_puts {
+                let rec = WalRecord {
+                    kind: zenon_wal::WalRecordKind::Put,
+                    tablet_id: wal_tablet_id(table_id, None, put.tablet_id),
+                    raft_term: put.term,
+                    tablet_lsn: Lsn(0),
+                    tx_id: commit_ts,
+                    payload: zenon_storage::encode_wal_put_payload(
+                        table_id, &put.part, &put.pk, &put.tuple,
+                    ),
+                };
+                let lsn = self.wal.append_record(&rec);
+                lsns.push((put.tablet_id, lsn));
+            }
+            self.wal.flush_group_commit(true)?;
+            self.tx_table.commit(commit_ts, commit_ts);
+            if let Some(store) = self.tables.get_mut(&table_id) {
+                for (tid, lsn) in lsns {
+                    if let Some(tablet) = store.tablet_mut(tid) {
+                        tablet.last_lsn = tablet.last_lsn.max(lsn);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn table_has_any_live_row(&mut self, table_id: TableId) -> Result<bool> {
+        let tx = self.begin_tx();
+        let rows = self.tx_scan_table(tx, table_id)?;
+        let _ = self.abort_tx(tx);
+        Ok(!rows.is_empty())
+    }
+
+    pub fn table_col_has_null(&mut self, table_id: TableId, col_idx: usize) -> Result<bool> {
+        let tx = self.begin_tx();
+        let rows = self.tx_scan_table(tx, table_id)?;
+        let _ = self.abort_tx(tx);
+        Ok(rows
+            .iter()
+            .any(|(_, r)| r.get(col_idx).is_none_or(zenon_core::Value::is_null)))
+    }
+
+    pub fn tx_clone_write_set(&self, tx_id: TxId) -> Option<TxWriteSet> {
+        self.write_sets.get(&tx_id).cloned()
+    }
+
+    pub fn tx_restore_write_set(&mut self, tx_id: TxId, ws: Option<TxWriteSet>) {
+        match ws {
+            Some(saved) => {
+                self.write_sets.insert(tx_id, saved);
+            }
+            None => {
+                self.write_sets.remove(&tx_id);
+            }
+        }
+    }
+
     pub fn drop_table(&mut self, table_id: TableId) -> Result<()> {
         let Some(store) = self.tables.remove(&table_id) else {
             return Err(ZenonError::NotFound(format!("table {}", table_id.0)));
@@ -366,7 +473,11 @@ impl<E: StorageEnv> TxManager<E> {
                 let mut idx_store = TableStore::new(idx_schema, self.default_max_pages);
                 let mut seen_unique: HashSet<Vec<u8>> = HashSet::new();
                 for (pk_bytes, row) in &existing_rows {
-                    let (idx_prefix, has_null) = extract_key_bytes(&index.cols, row);
+                    if !index.matches_row(row) {
+                        continue;
+                    }
+                    let (idx_prefix, has_null) =
+                        zenon_core::extract_index_key_bytes(&index.cols, &index.col_desc, row);
                     if index.unique && !has_null && !seen_unique.insert(idx_prefix.clone()) {
                         return Err(ZenonError::DuplicateKey(format!(
                             "duplicate key in unique index '{}'",
@@ -388,7 +499,11 @@ impl<E: StorageEnv> TxManager<E> {
                 }
                 let mut seen_unique: HashSet<Vec<u8>> = HashSet::new();
                 for (pk_bytes, row) in &existing_rows {
-                    let (idx_prefix, has_null) = extract_key_bytes(&index.cols, row);
+                    if !index.matches_row(row) {
+                        continue;
+                    }
+                    let (idx_prefix, has_null) =
+                        zenon_core::extract_index_key_bytes(&index.cols, &index.col_desc, row);
                     if index.unique && !has_null && !seen_unique.insert(idx_prefix.clone()) {
                         return Err(ZenonError::DuplicateKey(format!(
                             "duplicate key in unique local index '{}'",

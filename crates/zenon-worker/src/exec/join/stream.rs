@@ -2,8 +2,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use zenon_core::{
-    ColType, CoreClock, CoreId, Result, VECTOR_BATCH_SIZE, Value, ZenonError, fast_hash_bytes_asm,
-    pin_thread_to_core, types::schema::encode_key_into,
+    ColType, CoreClock, CoreId, Result, VECTOR_BATCH_SIZE, Value, ZenonError, encode_key_into,
+    fast_hash_bytes_asm, pin_thread_to_core,
 };
 use zenon_observability::{
     ActiveTapeProbe, AnalyzeMode, NoopProbe, PmuSession, QueryAnalyzeReport, TapeProbe,
@@ -946,6 +946,7 @@ pub(in crate::exec) fn execute_batch_pipeline<B: QueryBackend>(
     let mut ctx = ExecCtx {
         ctes: Vec::new(),
         batches_yielded: 0,
+        limits: backend.exec_limits(),
     };
     let arenas = build_arenas(backend, &pipeline.build_tables, params, &mut ctx)?;
     let (col_types, eval_zps) = eval_zone_preds(backend, &pipeline.leaf, params)?;
@@ -1093,6 +1094,7 @@ pub(in crate::exec) fn execute_batch_pipeline_analyzed<B: QueryBackend>(
     let mut ctx = ExecCtx {
         ctes: Vec::new(),
         batches_yielded: 0,
+        limits: backend.exec_limits(),
     };
     let t_build = CoreClock::now_ns();
     let arenas = build_arenas(backend, &pipeline.build_tables, params, &mut ctx)?;

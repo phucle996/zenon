@@ -93,6 +93,16 @@ pub enum ColumnVector {
         data: Vec<[u8; 16]>,
         nulls: NullMask,
     },
+    Decimal64 {
+        data: Vec<i64>,
+        scale: u8,
+        nulls: NullMask,
+    },
+    Decimal128 {
+        data: Vec<[u8; 16]>,
+        scale: u8,
+        nulls: NullMask,
+    },
     Jsonb {
         offsets: Vec<u32>,
         data: Vec<u8>,
@@ -154,6 +164,16 @@ impl ColumnVector {
                 data: Vec::with_capacity(cap),
                 nulls,
             },
+            ColType::Decimal64(scale) => Self::Decimal64 {
+                data: Vec::with_capacity(cap),
+                scale,
+                nulls,
+            },
+            ColType::Decimal128(scale) => Self::Decimal128 {
+                data: Vec::with_capacity(cap),
+                scale,
+                nulls,
+            },
             ColType::Jsonb => {
                 let mut offsets = Vec::with_capacity(if cap > 0 { cap + 1 } else { 0 });
                 if cap > 0 {
@@ -180,6 +200,8 @@ impl ColumnVector {
             Self::Timestamp { .. } => ColType::Timestamp,
             Self::Uuid { .. } => ColType::Uuid,
             Self::Ulid { .. } => ColType::Ulid,
+            Self::Decimal64 { scale, .. } => ColType::Decimal64(*scale),
+            Self::Decimal128 { scale, .. } => ColType::Decimal128(*scale),
             Self::Jsonb { .. } => ColType::Jsonb,
         }
     }
@@ -196,6 +218,8 @@ impl ColumnVector {
             Self::Timestamp { data, .. } => data.len(),
             Self::Uuid { data, .. } => data.len(),
             Self::Ulid { data, .. } => data.len(),
+            Self::Decimal64 { data, .. } => data.len(),
+            Self::Decimal128 { data, .. } => data.len(),
             Self::Jsonb { offsets, .. } => offsets.len().saturating_sub(1),
         }
     }
@@ -217,6 +241,8 @@ impl ColumnVector {
             | Self::Timestamp { nulls, .. }
             | Self::Uuid { nulls, .. }
             | Self::Ulid { nulls, .. }
+            | Self::Decimal64 { nulls, .. }
+            | Self::Decimal128 { nulls, .. }
             | Self::Jsonb { nulls, .. } => nulls,
         }
     }
@@ -232,7 +258,9 @@ impl ColumnVector {
                 data.push(0);
                 nulls.push(true);
             }
-            Self::Int64 { data, nulls } | Self::Timestamp { data, nulls } => {
+            Self::Int64 { data, nulls }
+            | Self::Timestamp { data, nulls }
+            | Self::Decimal64 { data, nulls, .. } => {
                 data.push(0);
                 nulls.push(true);
             }
@@ -261,7 +289,9 @@ impl ColumnVector {
                 offsets.push(data.len() as u32);
                 nulls.push(true);
             }
-            Self::Uuid { data, nulls } | Self::Ulid { data, nulls } => {
+            Self::Uuid { data, nulls }
+            | Self::Ulid { data, nulls }
+            | Self::Decimal128 { data, nulls, .. } => {
                 data.push([0u8; 16]);
                 nulls.push(true);
             }
@@ -404,6 +434,37 @@ impl ColumnVector {
                 data.push(*u);
                 nulls.push(false);
             }
+            (Self::Decimal64 { data, nulls, .. }, Value::Null) => {
+                data.push(0);
+                nulls.push(true);
+            }
+            (
+                Self::Decimal64 {
+                    data,
+                    scale: col_s,
+                    nulls,
+                },
+                Value::Decimal64 { val, scale },
+            ) => {
+                data.push(zenon_core::rescale_i64(*val, *scale, *col_s)?);
+                nulls.push(false);
+            }
+            (Self::Decimal128 { data, nulls, .. }, Value::Null) => {
+                data.push([0u8; 16]);
+                nulls.push(true);
+            }
+            (
+                Self::Decimal128 {
+                    data,
+                    scale: col_s,
+                    nulls,
+                },
+                Value::Decimal128 { raw, scale },
+            ) => {
+                let v = zenon_core::rescale_i128(zenon_core::dec128_to_i128(*raw), *scale, *col_s)?;
+                data.push(zenon_core::i128_to_dec128(v));
+                nulls.push(false);
+            }
             (
                 Self::Jsonb {
                     offsets,
@@ -487,6 +548,14 @@ impl ColumnVector {
             Self::Timestamp { data, .. } => Value::Timestamp(data[row_idx]),
             Self::Uuid { data, .. } => Value::Uuid(data[row_idx]),
             Self::Ulid { data, .. } => Value::Ulid(data[row_idx]),
+            Self::Decimal64 { data, scale, .. } => Value::Decimal64 {
+                val: data[row_idx],
+                scale: *scale,
+            },
+            Self::Decimal128 { data, scale, .. } => Value::Decimal128 {
+                raw: data[row_idx],
+                scale: *scale,
+            },
             Self::Jsonb { offsets, data, .. } => {
                 let slice = &data[offsets[row_idx] as usize..offsets[row_idx + 1] as usize];
                 Value::Jsonb(slice.to_vec())
@@ -543,6 +612,14 @@ impl ColumnVector {
                 nulls.clear();
             }
             Self::Ulid { data, nulls } => {
+                data.clear();
+                nulls.clear();
+            }
+            Self::Decimal64 { data, nulls, .. } => {
+                data.clear();
+                nulls.clear();
+            }
+            Self::Decimal128 { data, nulls, .. } => {
                 data.clear();
                 nulls.clear();
             }

@@ -1,15 +1,16 @@
 mod agg;
 mod dml;
 mod eval;
-pub mod join;
+pub(crate) mod join;
 mod scan;
 mod wcte;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 
 use zenon_core::{
     BucketId, CoreClock, IndexId, PreAggregates, Result, RowLockMode, RowLockPolicy, TableId,
-    Value, ZenonError, encode_key_into,
+    TableSchema, Value, ZenonError, encode_key_into,
 };
 use zenon_observability::{AnalyzeMode, PmuSession};
 use zenon_planner::{
@@ -31,6 +32,7 @@ pub enum InsertOutcome {
     Conflict {
         existing_pk: Vec<Value>,
         existing_row: Vec<Value>,
+        conflict_cols: Vec<u16>,
     },
 }
 
@@ -48,6 +50,53 @@ pub struct TxExecResult {
     pub command_tag: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecLimits {
+    pub deadline_ns: u64,
+    pub max_mem_bytes: usize,
+}
+
+impl ExecLimits {
+    #[inline(always)]
+    pub fn check_deadline(&self) -> Result<()> {
+        if self.deadline_ns != 0 && CoreClock::coarse_ns() >= self.deadline_ns {
+            return Err(ZenonError::QueryCanceled(
+                "canceling statement due to statement timeout".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn check_mem(&self, approx_bytes: usize) -> Result<()> {
+        if self.max_mem_bytes != 0 && approx_bytes > self.max_mem_bytes {
+            return Err(ZenonError::OutOfMemory(format!(
+                "query memory {} bytes exceeds work_mem limit {} bytes",
+                approx_bytes, self.max_mem_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn check(&self, approx_bytes: usize) -> Result<()> {
+        self.check_deadline()?;
+        self.check_mem(approx_bytes)
+    }
+}
+
+pub struct IndexRangeScanReq<'a> {
+    pub table_id: TableId,
+    pub index_id: IndexId,
+    pub is_local: bool,
+    pub bucket: Option<BucketId>,
+    pub lower: &'a [u8],
+    pub upper: Option<&'a [u8]>,
+    pub reverse: bool,
+    pub limit: Option<usize>,
+    pub col_mask: u64,
+}
+
 pub trait QueryBackend: CatalogProvider {
     type ScanCursor<'a>: BatchCursor + Send
     where
@@ -57,16 +106,30 @@ pub trait QueryBackend: CatalogProvider {
         None
     }
 
+    fn table_arc(&self, id: TableId) -> Option<Arc<TableSchema>> {
+        self.table_by_id(id).cloned().map(Arc::new)
+    }
+
     fn pk_lookup(&self, table_id: TableId, pk_values: &[Value]) -> Result<Option<Vec<Value>>>;
 
-    fn index_lookup(
+    fn pk_lookup_projected(
         &self,
         table_id: TableId,
-        index_id: IndexId,
-        is_local: bool,
-        bucket: Option<BucketId>,
-        key_values: &[Value],
-    ) -> Result<Vec<Vec<Value>>>;
+        pk_values: &[Value],
+        _col_mask: u64,
+    ) -> Result<Option<Vec<Value>>> {
+        self.pk_lookup(table_id, pk_values)
+    }
+
+    fn index_range_scan_visit(
+        &self,
+        _req: IndexRangeScanReq<'_>,
+        _visit: &mut dyn FnMut(&[Value]) -> Result<bool>,
+    ) -> Result<()> {
+        Err(ZenonError::InvalidArg(
+            "ordered index range scan unsupported on backend".into(),
+        ))
+    }
 
     fn open_scan<'a>(
         &'a self,
@@ -83,25 +146,6 @@ pub trait QueryBackend: CatalogProvider {
         _needed_cols: Option<&[u16]>,
     ) -> Result<Self::ScanCursor<'a>> {
         self.open_scan(table_id, bucket, zone_preds)
-    }
-
-    fn open_scan_partitioned<'a>(
-        &'a self,
-        table_id: TableId,
-        bucket: Option<BucketId>,
-        zone_preds: &[EvaluatedZonePred],
-        needed_cols: Option<&[u16]>,
-        partition_idx: usize,
-        num_partitions: usize,
-    ) -> Result<Self::ScanCursor<'a>> {
-        if partition_idx == 0 {
-            self.open_scan_projected(table_id, bucket, zone_preds, needed_cols)
-        } else {
-            let _ = num_partitions;
-            Err(ZenonError::InvalidArg(
-                "partitioned scan unsupported".into(),
-            ))
-        }
     }
 
     fn supports_partitioned_scan(&self) -> bool {
@@ -124,6 +168,10 @@ pub trait QueryBackend: CatalogProvider {
     }
 
     fn cooperative_yield(&self) {}
+
+    fn exec_limits(&self) -> ExecLimits {
+        ExecLimits::default()
+    }
 
     fn next_bigserial(&mut self, _table_id: TableId, _col_idx: u16) -> Result<i64> {
         static FALLBACK_BIGSERIAL: AtomicI64 = AtomicI64::new(1);
@@ -191,6 +239,7 @@ pub struct ExecResult {
 pub(super) struct ExecCtx {
     ctes: Vec<Vec<Vec<Value>>>,
     batches_yielded: u64,
+    limits: ExecLimits,
 }
 
 pub fn execute_compiled_plan<B: QueryBackend>(
@@ -333,7 +382,7 @@ pub fn execute_plan<B: QueryBackend>(
             table_id,
             assignments,
             filter,
-            pk_lookup,
+            access,
             returning,
             output_cols,
         } => dml::exec_update(
@@ -342,25 +391,29 @@ pub fn execute_plan<B: QueryBackend>(
                 table_id: *table_id,
                 assignments,
                 filter: filter.as_ref(),
-                pk_lookup: pk_lookup.as_deref(),
+                access,
                 returning,
                 output_cols,
+                ctes: &[],
             },
             params,
         ),
         PhysicalPlan::DmlDelete {
             table_id,
             filter,
-            pk_lookup,
+            access,
             returning,
             output_cols,
         } => dml::exec_delete(
             backend,
-            *table_id,
-            filter.as_ref(),
-            pk_lookup.as_deref(),
-            returning,
-            output_cols,
+            dml::DeleteArgs {
+                table_id: *table_id,
+                filter: filter.as_ref(),
+                access,
+                returning,
+                output_cols,
+                ctes: &[],
+            },
             params,
         ),
         PhysicalPlan::WriteCtePipeline(pipeline) => {
@@ -382,6 +435,7 @@ pub fn execute_plan<B: QueryBackend>(
             let mut ctx = ExecCtx {
                 ctes: Vec::new(),
                 batches_yielded: 0,
+                limits: backend.exec_limits(),
             };
             let candidates = exec_read_plan(&*backend, input, params, &mut ctx)?;
             let mut pk_buf = Vec::with_capacity(64);
@@ -428,6 +482,7 @@ pub fn execute_plan<B: QueryBackend>(
             let mut ctx = ExecCtx {
                 ctes: Vec::new(),
                 batches_yielded: 0,
+                limits: backend.exec_limits(),
             };
             let rows = exec_read_plan(&*backend, plan, params, &mut ctx)?;
             let count = rows.len() as u64;
@@ -468,6 +523,7 @@ fn exec_read_plan<B: QueryBackend>(
             key_exprs,
             residual_filter,
             projection,
+            col_mask,
             ..
         } => scan::exec_pk_point_lookup(
             backend,
@@ -475,7 +531,29 @@ fn exec_read_plan<B: QueryBackend>(
             key_exprs,
             residual_filter.as_ref(),
             projection,
+            *col_mask,
             params,
+        ),
+        PhysicalPlan::PkMultiLookup {
+            table_id,
+            prefix_exprs,
+            in_exprs,
+            residual_filter,
+            projection,
+            col_mask,
+            ..
+        } => scan::exec_pk_multi_lookup(
+            backend,
+            scan::PkMultiLookupArgs {
+                table_id: *table_id,
+                prefix_exprs,
+                in_exprs,
+                residual_filter: residual_filter.as_ref(),
+                projection,
+                col_mask: *col_mask,
+            },
+            params,
+            ctx,
         ),
         PhysicalPlan::IndexLookup {
             table_id,
@@ -483,8 +561,12 @@ fn exec_read_plan<B: QueryBackend>(
             is_local,
             bucket_prune,
             key_exprs,
+            range,
+            reverse,
+            limit_hint,
             residual_filter,
             projection,
+            col_mask,
             ..
         } => scan::exec_index_lookup(
             backend,
@@ -494,10 +576,15 @@ fn exec_read_plan<B: QueryBackend>(
                 is_local: *is_local,
                 bucket_prune: bucket_prune.as_deref(),
                 key_exprs,
+                range: range.as_ref(),
+                reverse: *reverse,
+                limit_hint: *limit_hint,
                 residual_filter: residual_filter.as_ref(),
                 projection,
+                col_mask: *col_mask,
             },
             params,
+            ctx,
         ),
         PhysicalPlan::ParallelTableScan {
             table_id,
@@ -575,7 +662,11 @@ fn exec_read_plan<B: QueryBackend>(
                 sink: *sink,
                 output_swapped: *output_swapped,
                 limit_hint: *limit_hint,
-                max_build_bytes: join::flat_table::DEFAULT_MAX_JOIN_BUILD_BYTES,
+                max_build_bytes: if ctx.limits.max_mem_bytes != 0 {
+                    ctx.limits.max_mem_bytes
+                } else {
+                    join::flat_table::DEFAULT_MAX_JOIN_BUILD_BYTES
+                },
             },
             params,
             ctx,

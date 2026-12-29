@@ -24,17 +24,32 @@ pub enum TxState {
     Aborted,
 }
 
-#[derive(Debug, Default)]
+const TX_TABLE_GC_THRESHOLD: usize = 16_384;
+
+#[derive(Debug)]
 pub struct TxTable {
     states: HashMap<TxId, TxState>,
     active: BTreeSet<TxId>,
     snapshots: HashMap<TxId, Snapshot>,
     commit_to_tx: HashMap<TxId, TxId>,
+    next_gc_at: usize,
+}
+
+impl Default for TxTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TxTable {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            states: HashMap::new(),
+            active: BTreeSet::new(),
+            snapshots: HashMap::new(),
+            commit_to_tx: HashMap::new(),
+            next_gc_at: TX_TABLE_GC_THRESHOLD,
+        }
     }
 
     pub fn begin(&mut self, tx_id: TxId) -> Snapshot {
@@ -85,6 +100,31 @@ impl TxTable {
         self.states.insert(tx_id, TxState::Committed(commit_ts));
         self.active.remove(&tx_id);
         self.snapshots.remove(&tx_id);
+        if self.states.len() >= self.next_gc_at {
+            self.gc_committed_cold();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gc_committed_cold(&mut self) {
+        let min_active = self.min_active_tx();
+        let commit_to_tx = &mut self.commit_to_tx;
+        self.states.retain(|&tx_id, state| {
+            if let TxState::Committed(commit_ts) = *state
+                && tx_id < min_active
+                && commit_ts < min_active
+            {
+                commit_to_tx.remove(&commit_ts);
+                return false;
+            }
+            true
+        });
+        self.next_gc_at = self
+            .states
+            .len()
+            .saturating_mul(2)
+            .max(TX_TABLE_GC_THRESHOLD);
     }
 
     pub fn abort(&mut self, tx_id: TxId) {
@@ -125,6 +165,11 @@ impl TxTable {
     }
 
     fn collect_active_excluding(&self, read_ts: TxId) -> Vec<TxId> {
+        if self.active.is_empty()
+            || (self.active.len() == 1 && self.active.contains(&read_ts))
+        {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(self.active.len());
         for &id in &self.active {
             if id == read_ts {
