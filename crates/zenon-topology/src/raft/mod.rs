@@ -589,17 +589,30 @@ impl MultiRaftCore {
         wal: &mut CoreWal<E>,
         sync: bool,
     ) -> Result<usize> {
+        struct PendingPersistUpdate {
+            tablet_id: TabletId,
+            persisted_index: Option<Lsn>,
+            hard_state: Option<(RaftTerm, Option<NodeId>, Lsn)>,
+        }
         let mut count = 0usize;
+        let mut updates: Vec<PendingPersistUpdate> = Vec::new();
         for g in self.tablets.values_mut() {
             let start_lsn = g.persisted_index.0.max(g.snapshot_index.0) + 1;
             let last_lsn = g.last_log_index().0;
             let voted_tx = TxId(g.voted_for.map_or(0, |n| (n.0 as u64) + 1));
 
+            let mut persisted_index = None;
             if start_lsn <= last_lsn {
                 for lsn in start_lsn..=last_lsn {
                     let offset = (lsn - g.snapshot_index.0) as usize;
                     let entry = &g.log[offset - 1];
-                    let (kind, payload) = encode_wal_entry(&entry.payload)?;
+                    let (kind, payload) = match encode_wal_entry(&entry.payload) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            wal.discard_pending();
+                            return Err(e);
+                        }
+                    };
                     let rec = WalRecord {
                         kind,
                         tablet_id: g.tablet_id,
@@ -611,13 +624,14 @@ impl MultiRaftCore {
                     wal.append_record(&rec);
                     count += 1;
                 }
-                g.persisted_index = Lsn(last_lsn);
+                persisted_index = Some(Lsn(last_lsn));
             }
 
             let hard_state_dirty = g.current_term != g.persisted_term
                 || g.voted_for != g.persisted_voted_for
                 || g.log_truncated
                 || Lsn(last_lsn) != g.persisted_log_end;
+            let mut hard_state = None;
             if hard_state_dirty {
                 let hs_rec = WalRecord {
                     kind: WalRecordKind::Checkpoint,
@@ -628,17 +642,47 @@ impl MultiRaftCore {
                     payload: encode_hard_state(g.current_term, g.voted_for, Lsn(last_lsn)),
                 };
                 wal.append_record(&hs_rec);
-                g.persisted_term = g.current_term;
-                g.persisted_voted_for = g.voted_for;
-                g.persisted_log_end = Lsn(last_lsn);
-                g.log_truncated = false;
+                hard_state = Some((g.current_term, g.voted_for, Lsn(last_lsn)));
                 count += 1;
             }
+
+            if persisted_index.is_some() || hard_state.is_some() {
+                updates.push(PendingPersistUpdate {
+                    tablet_id: g.tablet_id,
+                    persisted_index,
+                    hard_state,
+                });
+            }
         }
-        if count > 0 {
-            wal.flush_group_commit(sync)?;
+        if count > 0
+            && let Err(e) = wal.flush_group_commit(sync)
+        {
+            wal.discard_pending();
+            return Err(e);
+        }
+        for u in updates {
+            if let Some(g) = self.tablets.get_mut(&u.tablet_id) {
+                if let Some(idx) = u.persisted_index {
+                    g.persisted_index = idx;
+                }
+                if let Some((term, voted_for, log_end)) = u.hard_state {
+                    g.persisted_term = term;
+                    g.persisted_voted_for = voted_for;
+                    g.persisted_log_end = log_end;
+                    g.log_truncated = false;
+                }
+            }
         }
         Ok(count)
+    }
+
+    pub fn persist_and_drain_outbox<E: StorageEnv>(
+        &mut self,
+        wal: &mut CoreWal<E>,
+        sync: bool,
+    ) -> Result<Vec<OutboundMsg>> {
+        self.persist_ready_entries(wal, sync)?;
+        Ok(self.drain_outbox())
     }
 
     pub fn recover_raft_state<E: StorageEnv>(&mut self, wal: &mut CoreWal<E>) -> Result<usize> {

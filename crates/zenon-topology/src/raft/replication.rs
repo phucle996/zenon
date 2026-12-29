@@ -604,7 +604,8 @@ impl MultiRaftCore {
         };
 
         if last_included_index > g.snapshot_index {
-            if last_included_index >= g.last_log_index() {
+            let prefix_matches = g.term_at(last_included_index) == Some(last_included_term);
+            if !prefix_matches || last_included_index >= g.last_log_index() {
                 g.log.clear();
             } else {
                 let drop_count = (last_included_index.0 - g.snapshot_index.0) as usize;
