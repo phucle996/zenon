@@ -7,6 +7,7 @@ pub mod ids;
 pub mod key_codec;
 pub mod lock;
 pub mod schema;
+pub mod task;
 pub mod tuple_codec;
 pub mod value;
 pub mod vocab;
@@ -50,6 +51,10 @@ pub use schema::{
     CheckAtom, CheckConstraintDef, CheckOp, ColDef, ColType, IndexDef, IndexKind, IndexPredAtom,
     IndexPredOp, PartitionSpec, TableSchema, TupleLayout, eval_check_constraint,
     eval_index_predicate,
+};
+pub use task::{
+    CronSpec, SubTaskDesc, SubTaskKind, TARGET_CORE_ANY, TASK_FLAG_HIGH_PRIORITY,
+    TASK_FLAG_NEEDS_IO_LANE, TASK_FLAG_READ_ONLY, TASK_FLAG_REUSED_SKIP, civil_from_days,
 };
 pub use tuple_codec::{
     decode_tuple, decode_tuple_mask_into, decode_tuple_projected, encode_tuple_into,

@@ -26,7 +26,8 @@ pub use types::ids::*;
 pub use types::vocab;
 pub use types::{
     AutoIdKind, BOX_WAL_TABLET_TAG, BoxMode, BoxOpKind, BoxRuleAction, BoxRuleDef, BoxRuleTrigger,
-    BoxSchema, CheckAtom, CheckConstraintDef, CheckOp, ColDef, ColType, DEFAULT_BOX_LEASE_MS,
+    BoxSchema, CheckAtom, CheckConstraintDef, CheckOp, ColDef, ColType, CronSpec,
+    DEFAULT_BOX_LEASE_MS,
     DEFAULT_BOX_MAX_BYTES, FenceToken, IndexDef, IndexKind, IndexPredAtom, IndexPredOp,
     IndexRangeBound, KEYWORD_BUCKET_LUT, KEYWORD_CLASS_LUT, KEYWORD_COUNT, KEYWORD_ENTRIES,
     KEYWORD_STR_LUT, KW_CLASS_ADMIN, KW_CLASS_AGG, KW_CLASS_AUTO_ID, KW_CLASS_CLAUSE, KW_CLASS_DDL,
@@ -34,8 +35,11 @@ pub use types::{
     MAX_DEC128_SCALE, MAX_NAMESPACE_SHARDS, MAX_PRODUCER_ID_LEN, POW10_I64, POW10_U128,
     PartitionSpec, ProducerId, ROW_FLAG_HAS_WAITERS, ROW_FLAG_LIVE, ROW_FLAG_LOCK_EX,
     ROW_FLAG_LOCK_MASK, ROW_FLAG_LOCK_SH, Result, RowLockClause, RowLockMode, RowLockPolicy,
-    RowMetaFlags, SHARD_TABLET_FLAG, ShardLaneLut, SnowflakeGen, TableSchema, TupleLayout, UlidGen,
-    Uuid4Gen, Uuid7Gen, VOCAB_LUT_LEN, Value, ZENON_EPOCH_MS, ZenonError, col_type_key_tag,
+    RowMetaFlags, SHARD_TABLET_FLAG, ShardLaneLut, SnowflakeGen, SubTaskDesc, SubTaskKind,
+    TARGET_CORE_ANY, TASK_FLAG_HIGH_PRIORITY, TASK_FLAG_NEEDS_IO_LANE, TASK_FLAG_READ_ONLY,
+    TASK_FLAG_REUSED_SKIP, TableSchema, TupleLayout, UlidGen,
+    Uuid4Gen, Uuid7Gen, VOCAB_LUT_LEN, Value, ZENON_EPOCH_MS, ZenonError, civil_from_days,
+    col_type_key_tag,
     dec_cmp, dec64_add, dec64_div, dec64_mul, dec64_sub, dec128_add, dec128_div, dec128_mul,
     dec128_sub, dec128_to_i128, decode_shard_tablet_id, decode_split_key_cols_into, decode_tuple,
     decode_tuple_mask_into, decode_tuple_projected, decode_ulid_26_asm,
