@@ -988,3 +988,56 @@ fn znw1_disconnect_tx_rollback() {
     server.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Verifies frontline L1d bitmask zombie reaper closes silent connections past idle timeout while keeping Ping-active connections alive.
+#[test]
+fn zombie_conn_idle_timeout() {
+    assert_eq!(
+        ServerConfig::default().conn_idle_timeout_ms,
+        zenon_pool::DEFAULT_CONN_IDLE_TIMEOUT_MS
+    );
+    assert_eq!(zenon_pool::DEFAULT_CONN_IDLE_TIMEOUT_MS, 15_000);
+
+    let dir = temp_data_dir("znw1_zombie_timeout");
+    let cfg = ServerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.clone(),
+        cores: 2,
+        conn_idle_timeout_ms: 300,
+        ..ServerConfig::default()
+    };
+    let server = ZenonServer::start(cfg).unwrap();
+    let addr = server.listen_addr();
+
+    let mut zombie = NativeClient::connect_plain(addr);
+    zombie.hello("zenon", "").unwrap();
+
+    let mut alive = NativeClient::connect_plain(addr);
+    alive.hello("zenon", "").unwrap();
+
+    for step in 0..5u32 {
+        thread::sleep(Duration::from_millis(120));
+        alive.send_frame(step + 1, alive.ns_id, 0, NativeOp::Ping, NativeFlags::EOS, &[]);
+        let (hdr, _) = alive.read_non_hint_frame();
+        assert_eq!(hdr.op, NativeOp::OkAck as u8);
+    }
+
+    let ok = alive.query_rows(99, alive.ns_id, 0, "SELECT 1").unwrap();
+    assert_eq!(ok.rows.len(), 1);
+
+    let mut probe = [0u8; 16];
+    let z_read = match &mut zombie.io {
+        ClientIo::Plain(s) => {
+            s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            s.read(&mut probe)
+        }
+        ClientIo::Tls(_) => unreachable!(),
+    };
+    assert!(
+        matches!(z_read, Ok(0) | Err(_)),
+        "silent zombie connection must be closed by idle reaper, got {z_read:?}"
+    );
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenon_core::{Result, ZenonError};
-use zenon_pool::{CorePool, PoolMode, PoolableResource, TargetRole, ZenonPoolKey};
+use zenon_pool::{
+    CorePool, DEFAULT_CONN_IDLE_TIMEOUT_MS, PoolableResource, TargetRole, ZenonPoolKey,
+};
 use zenon_transport::{MetadataRespPayload, WireColDesc, WireValue};
 
 use crate::config::ClientConfig;
@@ -12,7 +14,7 @@ use crate::result::QueryResult;
 use crate::router::ClusterRouter;
 use crate::stream::{ListenStream, WatchOpenOptions, WatchStream};
 
-const IDLE_TIMEOUT_MS: u64 = 300_000;
+const IDLE_TIMEOUT_MS: u64 = DEFAULT_CONN_IDLE_TIMEOUT_MS;
 const MAX_LIFETIME_MS: u64 = 3_600_000;
 const DEFAULT_LANE: usize = 0;
 
@@ -69,7 +71,6 @@ impl ZenonPool {
             1,
             0,
             TargetRole::Leader,
-            PoolMode::Transaction,
             ns_id,
             identity_epoch as u32,
             topology_epoch,
@@ -316,7 +317,6 @@ impl ZenonPool {
             1,
             0,
             TargetRole::Leader,
-            PoolMode::Transaction,
             guard.ns_id,
             guard.identity_epoch as u32,
             guard.topology_epoch,
@@ -380,7 +380,6 @@ impl ZenonPool {
             1,
             0,
             TargetRole::Leader,
-            PoolMode::Transaction,
             guard.ns_id,
             new_id as u32,
             new_topo,

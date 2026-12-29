@@ -17,7 +17,7 @@ use zenon_engine::{ReadGate, ReadSnapshot, WorkerReadMetrics};
 use zenon_identity::{AuthRateLimiter, IdentityEngine};
 use zenon_observability::{LogProducer, ObservabilityRuntime};
 use zenon_planner::PlanCache;
-use zenon_pool::{ZenonPoolManager, set_current_thread_lane};
+use zenon_pool::{HARD_MAX_CONNS_PER_CORE, ZenonPoolManager, set_current_thread_lane};
 use zenon_tls::TlsHandshakeLimiter;
 use zenon_topology::{TopologyMode, TopologyWatch};
 use zenon_transport::{NativeOp, SockListener};
@@ -35,18 +35,21 @@ use native::{
     CONN_FLAG_AWAITING_WRITER, CONN_FLAG_CLOSING, CONN_FLAG_URING_MODE, CONN_FLAG_URING_POLL,
     CONN_FLAG_URING_RECV, CONN_FLAG_URING_SEND, NativeConn, NativeConnSlab, accept_pending_native,
     close_native_connection, deliver_stream_push, drive_native_connection,
-    handle_native_writer_reply, process_native_frames, push_topology_hints_all,
+    handle_native_writer_reply, monotonic_ds, process_native_frames, push_topology_hints_all,
 };
 use uring::{
     URING_OP_LISTEN, URING_OP_POLL, URING_OP_RECV, URING_OP_REPLY, URING_OP_SEND, WorkerIoUring,
     decode_uring_tag, encode_uring_tag,
 };
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ConnHandle {
-    pub(crate) index: u32,
-    pub(crate) generation: u32,
+    pub(crate) index: u16,
+    pub(crate) generation: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<ConnHandle>() == 4);
 
 pub(crate) struct WorkerCtx<'a> {
     pub(crate) worker_id: usize,
@@ -174,7 +177,8 @@ struct WorkerCtxState {
 struct WorkerIoBufs {
     arena: IsolatedWorkerArena,
     slab: NativeConnSlab,
-    active_handles: Vec<ConnHandle>,
+    handle_scratch: Vec<ConnHandle>,
+    zombie_scratch: Vec<ConnHandle>,
     payload_scratch: Vec<u8>,
     frame_copy_scratch: Vec<u8>,
     stream_push_scratch: Vec<StreamPushMsg>,
@@ -182,6 +186,9 @@ struct WorkerIoBufs {
     last_hint_id_epoch: u64,
     last_pool_sweep_ns: u64,
     pool_sweep_interval_ns: u64,
+    last_idle_sweep_ns: u64,
+    idle_sweep_interval_ns: u64,
+    idle_timeout_ds: u32,
 }
 
 impl WorkerShared {
@@ -309,14 +316,19 @@ fn accept_connections(
     ctx: &mut WorkerCtx<'_>,
     mut on_accept: impl FnMut(ConnHandle, &mut NativeConnSlab),
 ) {
-    let accepted = accept_pending_native(&shared.listener, &mut io.slab, &mut io.active_handles, ctx);
+    let accepted = accept_pending_native(&shared.listener, &mut io.slab, ctx);
     for h in accepted {
         on_accept(h, &mut io.slab);
     }
+    let active = io.slab.active_count();
+    shared
+        .forward_pool
+        .balancer()
+        .set_core_active(shared.worker_id, active as u32);
     shared
         .metrics
         .active_connections
-        .store(io.slab.active_count(), Ordering::Relaxed);
+        .store(active, Ordering::Relaxed);
 }
 
 fn maybe_push_topology_hints(
@@ -325,7 +337,7 @@ fn maybe_push_topology_hints(
     ctx: &WorkerCtx<'_>,
     mut on_conn: impl FnMut(ConnHandle, bool, &mut NativeConnSlab),
 ) {
-    if io.active_handles.is_empty() {
+    if io.slab.active_count() == 0 {
         return;
     }
     let cur_topo_epoch = shared.topology_watch.current().epoch.0;
@@ -335,10 +347,11 @@ fn maybe_push_topology_hints(
     }
     io.last_hint_topo_epoch = cur_topo_epoch;
     io.last_hint_id_epoch = cur_id_epoch;
+    io.slab.collect_active_handles(&mut io.handle_scratch);
     let frame_slot = io.arena.slot_mut(0).expect("native hint slot 0");
     let hint_closed = push_topology_hints_all(
         &mut io.slab,
-        &io.active_handles,
+        &io.handle_scratch,
         frame_slot,
         &mut io.payload_scratch,
         ctx,
@@ -346,8 +359,29 @@ fn maybe_push_topology_hints(
     for h in hint_closed {
         on_conn(h, true, &mut io.slab);
     }
-    for &h in &io.active_handles {
+    for &h in &io.handle_scratch {
         on_conn(h, false, &mut io.slab);
+    }
+}
+
+fn sweep_zombie_conns(
+    io: &mut WorkerIoBufs,
+    mut on_zombie: impl FnMut(ConnHandle, &mut NativeConnSlab),
+) {
+    if io.idle_timeout_ds == 0 || io.slab.active_count() == 0 {
+        return;
+    }
+    let now_ns = CoreClock::coarse_ns();
+    if now_ns.saturating_sub(io.last_idle_sweep_ns) < io.idle_sweep_interval_ns {
+        return;
+    }
+    io.last_idle_sweep_ns = now_ns;
+    io.zombie_scratch.clear();
+    io.slab
+        .collect_idle_zombies(monotonic_ds(), io.idle_timeout_ds, &mut io.zombie_scratch);
+    for idx in 0..io.zombie_scratch.len() {
+        let h = io.zombie_scratch[idx];
+        on_zombie(h, &mut io.slab);
     }
 }
 
@@ -378,17 +412,19 @@ fn close_conn_batch(
         ) {
             sent_abort = true;
         }
-        if let Some(pos) = io.active_handles.iter().position(|&x| x == h) {
-            io.active_handles.swap_remove(pos);
-        }
     }
     if sent_abort {
         shared.writer_wake.notify();
     }
+    let active = io.slab.active_count();
+    shared
+        .forward_pool
+        .balancer()
+        .set_core_active(shared.worker_id, active as u32);
     shared
         .metrics
         .active_connections
-        .store(io.slab.active_count(), Ordering::Relaxed);
+        .store(active, Ordering::Relaxed);
 }
 
 fn shutdown_worker(
@@ -397,7 +433,8 @@ fn shutdown_worker(
     epoll: Option<&WorkerEpoll>,
 ) {
     let mut sent_abort = false;
-    for h in io.active_handles.drain(..) {
+    io.slab.collect_active_handles(&mut io.handle_scratch);
+    for h in io.handle_scratch.drain(..) {
         if close_native_connection(
             shared.worker_id,
             h,
@@ -412,6 +449,10 @@ fn shutdown_worker(
     if sent_abort {
         shared.writer_wake.notify();
     }
+    shared
+        .forward_pool
+        .balancer()
+        .set_core_active(shared.worker_id, 0);
     shared.metrics.active_connections.store(0, Ordering::Relaxed);
     let _ = shared.logistics_tx.dispatch(LogisticsTask::Shutdown);
     shared.logistics_wake.signal();
@@ -421,10 +462,23 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     let _ = configure_frontline_thread(args.core);
     set_current_thread_lane(args.worker_id);
 
-    let max_conns = args.cfg.max_slab_conns.max(16);
+    let max_conns = args.cfg.max_slab_conns.clamp(16, HARD_MAX_CONNS_PER_CORE);
     let pool_sweep_interval_ns = args.cfg.shadow_interval.as_nanos().max(1) as u64;
+    let idle_timeout_ms = args.cfg.conn_idle_timeout_ms;
+    let idle_timeout_ds = if idle_timeout_ms == 0 {
+        0
+    } else {
+        (idle_timeout_ms.div_ceil(100) as u32).max(1)
+    };
+    let idle_sweep_interval_ns = if idle_timeout_ms == 0 {
+        u64::MAX
+    } else {
+        (idle_timeout_ms / 4).clamp(50, 500).saturating_mul(1_000_000)
+    };
+    let cluster_reserved = args.cfg.topology_mode != TopologyMode::Standalone;
     let last_hint_topo_epoch = args.topology_watch.current().epoch.0;
     let last_hint_id_epoch = args.identity.epoch();
+    let now_ns = CoreClock::coarse_ns();
 
     let mut ctx_state = WorkerCtxState {
         snap_cache: WorkerSnapshotCache::new(&args.read_snapshot),
@@ -435,15 +489,19 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     };
     let mut io = WorkerIoBufs {
         arena: args.worker_arena,
-        slab: NativeConnSlab::new(args.worker_id, max_conns),
-        active_handles: Vec::with_capacity(64),
+        slab: NativeConnSlab::new(args.worker_id, max_conns, cluster_reserved),
+        handle_scratch: Vec::with_capacity(64),
+        zombie_scratch: Vec::with_capacity(16),
         payload_scratch: Vec::with_capacity(CHUNK_SLOT_BYTES),
         frame_copy_scratch: Vec::with_capacity(CHUNK_SLOT_BYTES),
         stream_push_scratch: Vec::with_capacity(32),
         last_hint_topo_epoch,
         last_hint_id_epoch,
-        last_pool_sweep_ns: CoreClock::coarse_ns(),
+        last_pool_sweep_ns: now_ns,
         pool_sweep_interval_ns,
+        last_idle_sweep_ns: now_ns,
+        idle_sweep_interval_ns,
+        idle_timeout_ds,
     };
     let shared = WorkerShared {
         worker_id: args.worker_id,
@@ -605,6 +663,10 @@ fn run_uring_loop(
             }
         });
 
+        sweep_zombie_conns(io, |h, slab| {
+            begin_close_uring(h, slab, &mut ring, &mut ready_to_destroy);
+        });
+
         if ctx.pushed_to_writer {
             shared.writer_wake.notify();
         }
@@ -660,7 +722,9 @@ fn handle_uring_recv(
                 close_now = true;
             }
         }
-        if close_now || conn.has_flag(CONN_FLAG_CLOSING) {
+        let closing = close_now || conn.has_flag(CONN_FLAG_CLOSING);
+        io.slab.touch_io(handle);
+        if closing {
             begin_close_uring(handle, &mut io.slab, ring, ready_to_destroy);
         } else {
             arm_conn_uring(handle, &mut io.slab, ring);
@@ -697,10 +761,15 @@ fn handle_uring_send(
     conn.set_flag(CONN_FLAG_URING_SEND, false);
     if res > 0 {
         conn.commit_uring_send(res as usize);
+        let mut should_close = false;
         if let Some((ptr, len)) = conn.pending_uring_send_slice() {
             conn.set_flag(CONN_FLAG_URING_SEND, true);
             ring.submit_send_fixed(handle, ptr, len);
         } else if conn.has_flag(CONN_FLAG_CLOSING) && !conn.has_flag(CONN_FLAG_AWAITING_WRITER) {
+            should_close = true;
+        }
+        slab.touch_io(handle);
+        if should_close {
             begin_close_uring(handle, slab, ring, ready_to_destroy);
         }
     } else if res == -libc::EAGAIN || res == -libc::EINTR {
@@ -830,6 +899,10 @@ fn run_epoll_loop(
             if close {
                 native_to_close.push(h);
             }
+        });
+
+        sweep_zombie_conns(io, |h, _| {
+            native_to_close.push(h);
         });
 
         if ctx.pushed_to_writer {

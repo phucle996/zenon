@@ -15,6 +15,7 @@ use hashbrown::HashMap;
 use zenon_core::{ColType, CoreClock, NamespaceId, Result, TxId, ZenonError, prefetch_read_l1};
 use zenon_identity::{ScramServer, SessionIdentityCache, UserId};
 use zenon_planner::Statement;
+use zenon_pool::{ConnBitmask, HARD_MAX_CONNS_PER_CORE};
 use zenon_stream::ProducerId;
 use zenon_tls::{
     ClientAuthMode, KtlsUpgrade, TlsSessionMeta, TlsStream, parse_peer_cert_der,
@@ -115,10 +116,10 @@ const POLL_META_CLOSING: u8 = 1 << 2;
 #[derive(Clone, Copy)]
 struct PollMeta {
     fd: RawFd,
-    generation: u32,
     epoll_events: u32,
+    generation: u16,
     flags: u8,
-    _pad: [u8; 3],
+    _pad: [u8; 5],
 }
 
 const _: () = assert!(std::mem::size_of::<PollMeta>() == 16);
@@ -126,10 +127,10 @@ const _: () = assert!(std::mem::size_of::<PollMeta>() == 16);
 impl PollMeta {
     const EMPTY: Self = Self {
         fd: -1,
-        generation: 0,
         epoll_events: 0,
+        generation: 0,
         flags: 0,
-        _pad: [0; 3],
+        _pad: [0; 5],
     };
 
     #[inline(always)]
@@ -146,10 +147,10 @@ impl PollMeta {
         }
         Self {
             fd: conn.io.as_raw_fd(),
-            generation: conn.generation,
             epoll_events,
+            generation: conn.generation,
             flags,
-            _pad: [0; 3],
+            _pad: [0; 5],
         }
     }
 }
@@ -176,7 +177,8 @@ pub(in crate::ingress) struct NativeConn {
     read_buf: Vec<u8>,
     read_pos: u32,
     write_pos: u32,
-    generation: u32,
+    generation: u16,
+    _gen_pad: u16,
     ns_id: NamespaceId,
     write_buf: Vec<u8>,
     last_topology_epoch: u64,
@@ -312,33 +314,92 @@ impl NativeConn {
     }
 }
 
+#[inline(always)]
+pub(in crate::ingress) fn monotonic_ds() -> u32 {
+    (CoreClock::coarse_ns() / 100_000_000) as u32
+}
+
 pub(in crate::ingress) struct NativeConnSlab {
+    bitmask: ConnBitmask,
+    last_io_ds: Vec<u32>,
     poll_meta: Vec<PollMeta>,
     slots: Vec<Option<NativeConn>>,
-    free_list: Vec<u32>,
-    next_gen: u32,
+    next_gen: u16,
     next_session_id: u64,
-    active: usize,
-    max_conns: usize,
 }
 
 impl NativeConnSlab {
-    pub(in crate::ingress) fn new(worker_id: usize, max_conns: usize) -> Self {
-        let init_cap = max_conns.min(64);
+    pub(in crate::ingress) fn new(worker_id: usize, max_conns: usize, cluster_reserved: bool) -> Self {
+        let clamped = max_conns.clamp(2, HARD_MAX_CONNS_PER_CORE);
+        let init_cap = clamped.clamp(2, 64);
+        let mut bitmask = ConnBitmask::new(clamped);
+        bitmask.set_cluster_active(cluster_reserved);
+        let mut last_io_ds = Vec::with_capacity(init_cap);
+        let mut poll_meta = Vec::with_capacity(init_cap);
+        let mut slots = Vec::with_capacity(init_cap);
+        last_io_ds.push(0);
+        poll_meta.push(PollMeta::EMPTY);
+        slots.push(None);
         Self {
-            poll_meta: Vec::with_capacity(init_cap),
-            slots: Vec::with_capacity(init_cap),
-            free_list: Vec::new(),
+            bitmask,
+            last_io_ds,
+            poll_meta,
+            slots,
             next_gen: 1,
             next_session_id: ((worker_id as u64 + 1) << 32) | 1,
-            active: 0,
-            max_conns,
         }
     }
 
     #[inline(always)]
     pub(in crate::ingress) fn active_count(&self) -> usize {
-        self.active
+        self.bitmask.ingress_count()
+    }
+
+    #[inline(always)]
+    pub(in crate::ingress) fn touch_io(&mut self, h: ConnHandle) {
+        let idx = h.index as usize;
+        if let Some(slot_ds) = self.last_io_ds.get_mut(idx) {
+            *slot_ds = monotonic_ds();
+        }
+    }
+
+    #[inline]
+    pub(in crate::ingress) fn collect_active_handles(&self, out: &mut Vec<ConnHandle>) {
+        out.clear();
+        self.bitmask.for_each_ingress_active(|idx| {
+            let gen_id = self.poll_meta.get(idx as usize).map_or(0, |m| m.generation);
+            if gen_id != 0 {
+                out.push(ConnHandle {
+                    index: idx,
+                    generation: gen_id,
+                });
+            }
+        });
+    }
+
+    #[inline]
+    pub(in crate::ingress) fn collect_idle_zombies(
+        &self,
+        now_ds: u32,
+        timeout_ds: u32,
+        out: &mut Vec<ConnHandle>,
+    ) {
+        if timeout_ds == 0 || self.bitmask.ingress_count() == 0 {
+            return;
+        }
+        self.bitmask.for_each_ingress_active(|idx| {
+            let i = idx as usize;
+            if let Some(&last) = self.last_io_ds.get(i)
+                && now_ds.wrapping_sub(last) >= timeout_ds
+                && let Some(meta) = self.poll_meta.get(i)
+                && meta.generation != 0
+            {
+                out.push(ConnHandle {
+                    index: idx,
+                    generation: meta.generation,
+                });
+            }
+        });
     }
 
     #[inline(always)]
@@ -386,11 +447,9 @@ impl NativeConnSlab {
         init_topo_epoch: u64,
         init_id_epoch: u64,
     ) -> Option<ConnHandle> {
-        if self.active >= self.max_conns {
-            return None;
-        }
+        let index = self.bitmask.alloc_ingress_slot()?;
         let generation = self.next_gen;
-        self.next_gen = (self.next_gen.wrapping_add(1) & 0x0FFF_FFFF).max(1);
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let session_id = self.next_session_id;
         self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
         let flags = if !io.is_tls() { CONN_FLAG_USE_CRC } else { 0 };
@@ -400,6 +459,7 @@ impl NativeConnSlab {
             read_pos: 0,
             write_pos: 0,
             generation,
+            _gen_pad: 0,
             ns_id: NamespaceId(DEFAULT_TENANT_ID),
             write_buf: Vec::with_capacity(CHUNK_SLOT_BYTES),
             last_topology_epoch: init_topo_epoch,
@@ -425,17 +485,17 @@ impl NativeConnSlab {
             prepared_stmts: Vec::new(),
         };
         let meta = PollMeta::from_conn(&conn, EPOLL_BASE_EVENTS);
-        let index = if let Some(idx) = self.free_list.pop() {
-            self.slots[idx as usize] = Some(conn);
-            self.poll_meta[idx as usize] = meta;
-            idx
-        } else {
-            let idx = self.slots.len() as u32;
-            self.slots.push(Some(conn));
-            self.poll_meta.push(meta);
-            idx
-        };
-        self.active += 1;
+        let now_ds = monotonic_ds();
+        let idx = index as usize;
+        if idx >= self.slots.len() {
+            let new_len = idx + 1;
+            self.slots.resize_with(new_len, || None);
+            self.poll_meta.resize(new_len, PollMeta::EMPTY);
+            self.last_io_ds.resize(new_len, 0);
+        }
+        self.slots[idx] = Some(conn);
+        self.poll_meta[idx] = meta;
+        self.last_io_ds[idx] = now_ds;
         Some(ConnHandle { index, generation })
     }
 
@@ -479,8 +539,10 @@ impl NativeConnSlab {
         if let Some(meta) = self.poll_meta.get_mut(idx) {
             *meta = PollMeta::EMPTY;
         }
-        self.active = self.active.saturating_sub(1);
-        self.free_list.push(h.index);
+        if let Some(ds) = self.last_io_ds.get_mut(idx) {
+            *ds = 0;
+        }
+        let _ = self.bitmask.free_ingress_slot(h.index);
     }
 
     fn take_release(&mut self, h: ConnHandle) -> Option<NativeConn> {
@@ -489,8 +551,8 @@ impl NativeConnSlab {
         if slot.as_ref().is_some_and(|c| c.generation == h.generation) {
             let conn = slot.take();
             self.poll_meta[idx] = PollMeta::EMPTY;
-            self.active = self.active.saturating_sub(1);
-            self.free_list.push(h.index);
+            self.last_io_ds[idx] = 0;
+            let _ = self.bitmask.free_ingress_slot(h.index);
             return conn;
         }
         None
@@ -500,7 +562,6 @@ impl NativeConnSlab {
 pub(in crate::ingress) fn accept_pending_native(
     listener: &SockListener,
     native_slab: &mut NativeConnSlab,
-    native_active_handles: &mut Vec<ConnHandle>,
     ctx: &mut WorkerCtx<'_>,
 ) -> Vec<ConnHandle> {
     let init_topo_epoch = ctx.topology_watch.current().epoch.0;
@@ -537,7 +598,6 @@ pub(in crate::ingress) fn accept_pending_native(
                 let _ = native_slab.take_release(handle);
                 continue;
             }
-            native_active_handles.push(handle);
             accepted.push(handle);
         }
     }

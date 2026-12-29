@@ -14,18 +14,17 @@ pub(crate) const URING_OP_CANCEL: u64 = 5;
 const URING_TAG_REPLY: u64 = URING_OP_REPLY << 60;
 const URING_TAG_LISTEN: u64 = URING_OP_LISTEN << 60;
 const URING_TAG_CANCEL: u64 = URING_OP_CANCEL << 60;
-const URING_GEN_MASK: u64 = 0x0FFF_FFFF;
 
 #[inline(always)]
 pub(crate) const fn encode_uring_tag(op: u64, h: ConnHandle) -> u64 {
-    (op << 60) | (((h.generation as u64) & URING_GEN_MASK) << 32) | (h.index as u64)
+    (op << 60) | ((h.generation as u64) << 16) | (h.index as u64)
 }
 
 #[inline(always)]
 pub(crate) const fn decode_uring_tag(tag: u64) -> (u64, ConnHandle) {
     let op = tag >> 60;
-    let generation = ((tag >> 32) & URING_GEN_MASK) as u32;
-    let index = tag as u32;
+    let generation = (tag >> 16) as u16;
+    let index = tag as u16;
     (op, ConnHandle { index, generation })
 }
 
@@ -88,26 +87,28 @@ impl WorkerIoUring {
     }
 
     #[inline]
-    pub(crate) fn register_conn_fd(&self, slot: u32, fd: RawFd) -> bool {
-        if slot >= self.fixed_slots {
+    pub(crate) fn register_conn_fd(&self, slot: u16, fd: RawFd) -> bool {
+        let slot_u32 = slot as u32;
+        if slot_u32 >= self.fixed_slots {
             return false;
         }
         self.ring
             .submitter()
-            .register_files_update(slot, &[fd])
+            .register_files_update(slot_u32, &[fd])
             .is_ok()
     }
 
     #[inline]
-    pub(crate) fn unregister_conn_fd(&self, slot: u32) {
-        if slot < self.fixed_slots {
-            let _ = self.ring.submitter().register_files_update(slot, &[-1]);
+    pub(crate) fn unregister_conn_fd(&self, slot: u16) {
+        let slot_u32 = slot as u32;
+        if slot_u32 < self.fixed_slots {
+            let _ = self.ring.submitter().register_files_update(slot_u32, &[-1]);
         }
     }
 
     #[inline]
     pub(crate) fn submit_recv_fixed(&mut self, handle: ConnHandle, ptr: *mut u8, len: u32) {
-        let sqe = opcode::Recv::new(types::Fixed(handle.index), ptr, len)
+        let sqe = opcode::Recv::new(types::Fixed(handle.index as u32), ptr, len)
             .build()
             .user_data(encode_uring_tag(URING_OP_RECV, handle));
         self.push_sqe(sqe);
@@ -115,7 +116,7 @@ impl WorkerIoUring {
 
     #[inline]
     pub(crate) fn submit_send_fixed(&mut self, handle: ConnHandle, ptr: *const u8, len: u32) {
-        let sqe = opcode::Send::new(types::Fixed(handle.index), ptr, len)
+        let sqe = opcode::Send::new(types::Fixed(handle.index as u32), ptr, len)
             .flags(libc::MSG_NOSIGNAL)
             .build()
             .user_data(encode_uring_tag(URING_OP_SEND, handle));

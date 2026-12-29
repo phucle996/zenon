@@ -11,14 +11,14 @@ pub(crate) const EPOLL_RW_EVENTS: u32 = (libc::EPOLLIN | libc::EPOLLOUT | libc::
 
 #[inline(always)]
 pub(crate) const fn encode_conn_tag(h: ConnHandle) -> u64 {
-    ((h.generation as u64) << 32) | (h.index as u64)
+    ((h.generation as u64) << 16) | (h.index as u64)
 }
 
 #[inline(always)]
 pub(crate) const fn decode_conn_tag(tag: u64) -> ConnHandle {
     ConnHandle {
-        index: tag as u32,
-        generation: (tag >> 32) as u32,
+        index: tag as u16,
+        generation: (tag >> 16) as u16,
     }
 }
 

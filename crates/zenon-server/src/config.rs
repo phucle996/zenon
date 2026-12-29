@@ -6,6 +6,9 @@ use std::time::Duration;
 use zenon_config::{ObservabilityConfig, StreamConfig, ZenonConfig};
 use zenon_core::{BootstrapHardwareProfile, Result, ZenonError};
 use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
+use zenon_pool::{
+    DEFAULT_CONN_IDLE_TIMEOUT_MS, DEFAULT_MAX_CONNS_PER_CORE, HARD_MAX_CONNS_PER_CORE,
+};
 use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsFilePaths};
 use zenon_topology::{
     DEFAULT_DEAD_NODE_TIMEOUT_MS, FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode,
@@ -54,6 +57,7 @@ pub struct ServerConfig {
     pub admin_addr: Option<SocketAddr>,
     pub wal_config: WalConfig,
     pub max_slab_conns: usize,
+    pub conn_idle_timeout_ms: u64,
     pub seal_threshold: usize,
     pub shadow_interval: Duration,
     pub max_namespaces: usize,
@@ -86,7 +90,8 @@ impl Default for ServerConfig {
             uds_socket: None,
             admin_addr: None,
             wal_config: WalConfig::default(),
-            max_slab_conns: 1024,
+            max_slab_conns: DEFAULT_MAX_CONNS_PER_CORE,
+            conn_idle_timeout_ms: DEFAULT_CONN_IDLE_TIMEOUT_MS,
             seal_threshold: 4096,
             shadow_interval: Duration::from_secs(2),
             max_namespaces: 100_000,
@@ -287,7 +292,8 @@ impl ServerConfig {
             uds_socket: Some(cfg.effective_uds_socket()),
             admin_addr,
             wal_config,
-            max_slab_conns: cfg.transport.max_conns,
+            max_slab_conns: cfg.transport.max_conns.clamp(16, HARD_MAX_CONNS_PER_CORE),
+            conn_idle_timeout_ms: DEFAULT_CONN_IDLE_TIMEOUT_MS,
             seal_threshold: cfg.storage.seal_threshold,
             shadow_interval: Duration::from_millis(cfg.storage.logistics_interval_ms),
             max_namespaces: cfg.storage.max_namespaces,

@@ -8,9 +8,7 @@ use zenon_identity::{
     ROOT_USER_ID, RoleId, SessionIdentityCache, UserId, check_base_perm_fast, check_perm_fast,
     decode_identity_op, decode_snapshot_bin, encode_snapshot_bin, verify_password_direct,
 };
-use zenon_pool::{
-    PoolConfig, PoolMode, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager,
-};
+use zenon_pool::{PoolConfig, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager};
 use zenon_sim::SimRng;
 
 const PERM_BITS: [PermMask; 14] = [
@@ -274,7 +272,7 @@ fn verify_pool_epoch_drain(
 ) {
     let mut conns: BTreeMap<u32, (ZenonPoolKey, Arc<AtomicBool>, Arc<AtomicU32>)> = BTreeMap::new();
     for tid in 0..=3u32 {
-        let key = ZenonPoolKey::new(1, 0, TargetRole::Leader, PoolMode::Transaction, tid, 1, 1);
+        let key = ZenonPoolKey::new(1, 0, TargetRole::Leader, tid, 1, 1);
         let (c, closed, close_cnt) = PoolConn::new(now_ms);
         assert!(pool.prewarm_to_lane(0, key, c));
         conns.insert(tid, (key, closed, close_cnt));

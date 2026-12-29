@@ -8,7 +8,7 @@ use zenon_core::{ColType, CoreClock, ProducerId, Result, Value, ZenonError};
 use zenon_identity::ScramClient;
 use zenon_planner::OutputCol;
 use zenon_pool::{
-    PoolMode, PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager, set_current_thread_lane,
+    PoolableResource, TargetRole, ZenonPoolKey, ZenonPoolManager, set_current_thread_lane,
 };
 use zenon_topology::{NodeId, TopologyMode, TopologyWatch};
 use zenon_transport::{
@@ -117,7 +117,6 @@ impl LeaderKeyTracker {
             leader.0,
             0,
             TargetRole::Leader,
-            PoolMode::Transaction,
             FORWARD_POOL_TENANT_ID,
             0,
             self.key_epoch,

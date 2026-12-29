@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zenon_core::{BucketId, CoreId, TableId, TabletId, ZenonError};
+use zenon_core::{BucketId, CoreId, NamespaceId, TableId, TabletId, ZenonError};
 use zenon_pool::{
-    PeerStreamLease, PoolConfig, PoolMode, PoolableResource, SessionLease, TargetRole, TxLease,
-    ZenonPoolKey, ZenonPoolManager,
+    PeerStreamLease, PoolConfig, PoolableResource, TargetRole, TxLease, ZenonPoolKey,
+    ZenonPoolManager,
 };
 use zenon_sim::SimRng;
 use zenon_topology::{
@@ -778,7 +778,7 @@ fn tx_lease_failover_dst() {
         max_idle_per_key: 8,
         idle_timeout_ms: 5_000,
         max_lifetime_ms: 30_000,
-        max_conns_per_tenant: 16,
+        max_conns_per_namespace: 16,
         max_streams_per_conn: 4,
         prewarm_per_lane: 2,
     };
@@ -796,7 +796,6 @@ fn tx_lease_failover_dst() {
     let mut next_conn_id = 1u64;
     let mut records: BTreeMap<u64, ConnRecord> = BTreeMap::new();
     let mut active_tx: Vec<TxLease<TrackedConn>> = Vec::new();
-    let mut active_sess: Vec<SessionLease<TrackedConn>> = Vec::new();
     let mut active_peer: Vec<PeerStreamLease<TrackedConn>> = Vec::new();
 
     let mut clean_reuses = 0usize;
@@ -808,7 +807,7 @@ fn tx_lease_failover_dst() {
         now_ms += 25;
         let op = rng.range(100);
 
-        if op < 30 {
+        if op < 45 {
             let tenant_id = 1 + rng.range(4) as u32;
             let lane = rng.range(4);
             let use_leader = rng.range(100) < 70;
@@ -817,15 +816,7 @@ fn tx_lease_failover_dst() {
             } else {
                 ((leader % 3) + 1, TargetRole::Voter)
             };
-            let key = ZenonPoolKey::new(
-                node_id,
-                lane as u16,
-                role,
-                PoolMode::Transaction,
-                tenant_id,
-                1,
-                epoch,
-            );
+            let key = ZenonPoolKey::new(node_id, lane as u16, role, tenant_id, 1, epoch);
             match mgr.acquire_tx(lane, &key, now_ms) {
                 Ok(Some(mut lease)) => {
                     assert_eq!(lease.tenant_id, tenant_id);
@@ -863,58 +854,10 @@ fn tx_lease_failover_dst() {
                 }
                 Err(e) => panic!("unexpected acquire_tx error: {e}"),
             }
-        } else if op < 45 {
-            let tenant_id = 1 + rng.range(4) as u32;
-            let lane = rng.range(4);
-            let key = ZenonPoolKey::new(
-                leader,
-                lane as u16,
-                TargetRole::Leader,
-                PoolMode::Session,
-                tenant_id,
-                1,
-                epoch,
-            );
-            match mgr.acquire_session(lane, &key, now_ms) {
-                Ok(Some(lease)) => {
-                    assert_eq!(lease.tenant_id, tenant_id);
-                    assert_eq!(lease.node_id, leader);
-                    assert_eq!(lease.created_epoch, epoch);
-                    assert!(!lease.ever_dirty.load(Ordering::Acquire));
-                    assert!(!lease.closed.load(Ordering::Acquire));
-                    clean_reuses += 1;
-                    active_sess.push(lease);
-                }
-                Ok(None) => {
-                    let cid = next_conn_id;
-                    next_conn_id += 1;
-                    let (conn, rec) =
-                        TrackedConn::new(cid, tenant_id, leader, TargetRole::Leader, epoch, now_ms);
-                    records.insert(cid, rec);
-                    match mgr.wrap_session(lane, key, conn, now_ms) {
-                        Ok(lease) => active_sess.push(lease),
-                        Err(ZenonError::QuotaExceeded(_)) => {
-                            assert!(records[&cid].closed.load(Ordering::Acquire));
-                            quota_hits += 1;
-                        }
-                        Err(e) => panic!("unexpected wrap_session error: {e}"),
-                    }
-                }
-                Err(ZenonError::QuotaExceeded(_)) => quota_hits += 1,
-                Err(e) => panic!("unexpected acquire_session error: {e}"),
-            }
         } else if op < 58 {
             let tenant_id = 1 + rng.range(4) as u32;
             let lane = rng.range(4);
-            let key = ZenonPoolKey::new(
-                leader,
-                lane as u16,
-                TargetRole::Leader,
-                PoolMode::Transaction,
-                tenant_id,
-                2,
-                epoch,
-            );
+            let key = ZenonPoolKey::new(leader, lane as u16, TargetRole::Leader, tenant_id, 2, epoch);
             match mgr.acquire_peer_stream(lane, &key) {
                 Ok(Some(lease)) => {
                     assert_eq!(lease.tenant_id, tenant_id);
@@ -956,20 +899,13 @@ fn tx_lease_failover_dst() {
                         "in-flight tx lease returned to draining bucket must close immediately"
                     );
                 }
-            } else if !active_sess.is_empty() && rng.range(100) < 50 {
-                let idx = rng.range(active_sess.len());
-                let mut lease = active_sess.remove(idx);
-                lease.mark_tx_clean();
-                lease.set_release_time_ms(now_ms);
-                drop(lease);
             } else if !active_peer.is_empty() {
                 let idx = rng.range(active_peer.len());
-                let mut lease = active_peer.remove(idx);
-                lease.mark_tx_clean();
+                let lease = active_peer.remove(idx);
                 drop(lease);
             }
         } else if op < 92 {
-            let pick = rng.range(3);
+            let pick = rng.range(2);
             if pick == 0 && !active_tx.is_empty() {
                 let idx = rng.range(active_tx.len());
                 let mut lease = active_tx.remove(idx);
@@ -988,23 +924,6 @@ fn tx_lease_failover_dst() {
                 );
                 assert_eq!(records[&cid].close_count.load(Ordering::Acquire), 1);
                 dirty_drops += 1;
-            } else if pick == 1 && !active_sess.is_empty() {
-                let idx = rng.range(active_sess.len());
-                let mut lease = active_sess.remove(idx);
-                let cid = lease.id;
-                lease.ever_dirty.store(true, Ordering::Release);
-                if rng.range(2) == 0 {
-                    lease.mark_in_tx();
-                } else {
-                    lease.reset_ok.store(false, Ordering::Release);
-                }
-                drop(lease);
-                assert!(
-                    records[&cid].closed.load(Ordering::Acquire),
-                    "dirty SessionLease must close underlying conn immediately"
-                );
-                assert_eq!(records[&cid].close_count.load(Ordering::Acquire), 1);
-                dirty_drops += 1;
             } else if !active_peer.is_empty() {
                 let idx = rng.range(active_peer.len());
                 let mut lease = active_peer.remove(idx);
@@ -1012,11 +931,7 @@ fn tx_lease_failover_dst() {
                 let lane = lease.lane;
                 let poisoned_id = lease.id;
                 lease.ever_dirty.store(true, Ordering::Release);
-                if rng.range(2) == 0 {
-                    lease.mark_in_tx();
-                } else {
-                    lease.mark_poisoned();
-                }
+                lease.mark_poisoned();
                 drop(lease);
                 assert_ne!(mgr.mux().goaway_mask_for_key(lane, &key), 0);
                 if let Ok(Some(next_lease)) = mgr.acquire_peer_stream(lane, &key) {
@@ -1048,7 +963,6 @@ fn tx_lease_failover_dst() {
                         old_leader,
                         lane as u16,
                         TargetRole::Leader,
-                        PoolMode::Transaction,
                         tenant_id,
                         1,
                         old_epoch,
@@ -1064,7 +978,6 @@ fn tx_lease_failover_dst() {
                         leader,
                         lane as u16,
                         TargetRole::Leader,
-                        PoolMode::Transaction,
                         tenant_id,
                         1,
                         epoch,
@@ -1083,7 +996,6 @@ fn tx_lease_failover_dst() {
     }
 
     drop(active_tx);
-    drop(active_sess);
     drop(active_peer);
 
     now_ms += cfg.idle_timeout_ms + 1_000;
@@ -1115,7 +1027,7 @@ fn tx_lease_failover_dst() {
     }
 
     for tenant_id in 1..=4u32 {
-        assert_eq!(mgr.active_conns_for_tenant(tenant_id), 0);
+        assert_eq!(mgr.active_conns_for_namespace(NamespaceId(tenant_id)), 0);
     }
     let stats = mgr.stats();
     assert_eq!(stats.idle_conns, 0);

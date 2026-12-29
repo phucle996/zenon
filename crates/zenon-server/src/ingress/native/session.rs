@@ -165,12 +165,19 @@ pub(in crate::ingress) fn drive_native_connection(
     };
 
     let mut peer_eof = false;
+    let mut io_progress = false;
     if is_handshaking
         || (epoll_events & (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLRDHUP) as u32) != 0
     {
+        let prev_len = conn.read_buf.len();
         let recv_slot = worker_arena.slot_mut(1).expect("native recv slot 1");
         match read_native_io(&mut conn.io, recv_slot, &mut conn.read_buf) {
-            Ok(eof) => peer_eof = eof,
+            Ok(eof) => {
+                peer_eof = eof;
+                if conn.read_buf.len() > prev_len {
+                    io_progress = true;
+                }
+            }
             Err(()) => return true,
         }
     }
@@ -191,10 +198,17 @@ pub(in crate::ingress) fn drive_native_connection(
         }
     }
 
-    if (conn.has_pending_write() || conn.io.is_tls()) && flush_native_conn(conn).is_err() {
-        conn.set_flag(CONN_FLAG_CLOSING, true);
-        native_slab.sync_epoll(handle, ctx.epoll);
-        return true;
+    if conn.has_pending_write() || conn.io.is_tls() {
+        let prev_wpos = conn.write_pos;
+        let prev_wlen = conn.write_buf.len();
+        if flush_native_conn(conn).is_err() {
+            conn.set_flag(CONN_FLAG_CLOSING, true);
+            native_slab.sync_epoll(handle, ctx.epoll);
+            return true;
+        }
+        if conn.write_pos != prev_wpos || conn.write_buf.len() != prev_wlen {
+            io_progress = true;
+        }
     }
 
     let close_now = (conn.has_flag(CONN_FLAG_CLOSING) && !conn.has_flag(CONN_FLAG_AWAITING_WRITER) && !conn.has_pending_write())
@@ -203,6 +217,9 @@ pub(in crate::ingress) fn drive_native_connection(
             && !conn.has_flag(CONN_FLAG_HAS_BATCH)
             && conn.unread().is_empty()
             && !conn.has_pending_write());
+    if io_progress {
+        native_slab.touch_io(handle);
+    }
     native_slab.sync_epoll(handle, ctx.epoll);
     close_now
 }
