@@ -738,6 +738,11 @@ impl SimulatedCluster {
         }
 
         let max_lsn = self.max_committed_lsn.get(&tid).copied().unwrap_or(Lsn(0));
+        let max_term = self
+            .max_committed_term
+            .get(&tid)
+            .copied()
+            .unwrap_or(RaftTerm(0));
         for node in &self.nodes {
             if node.crashed {
                 continue;
@@ -748,7 +753,7 @@ impl SimulatedCluster {
             if g.role != RaftRole::Leader {
                 continue;
             }
-            if g.last_log_index() < max_lsn {
+            if g.current_term >= max_term && g.last_log_index() < max_lsn {
                 return Err(ZenonError::Corruption(format!(
                     "LEADER COMPLETENESS VIOLATION seed={} now={} tablet={:?} leader={:?} term={:?}: last_log_index {:?} < committed {:?}",
                     self.seed,
@@ -761,16 +766,18 @@ impl SimulatedCluster {
                 )));
             }
             for (&(t, lsn), canon) in &self.canonical_committed {
-                if t != tid || lsn <= g.snapshot_index {
+                if t != tid || lsn <= g.snapshot_index || g.current_term < canon.term {
                     continue;
                 }
                 if g.term_at(lsn) != Some(canon.term) {
                     return Err(ZenonError::Corruption(format!(
-                        "LEADER COMPLETENESS TERM VIOLATION seed={} now={} tablet={:?} leader={:?} lsn={:?}: expected term {:?}, got {:?}",
+                        "LEADER COMPLETENESS TERM VIOLATION seed={} now={} tablet={:?} leader={:?} leader_term={:?} max_committed_term={:?} lsn={:?}: expected term {:?}, got {:?}",
                         self.seed,
                         now,
                         tid,
                         node.node_id,
+                        g.current_term,
+                        self.max_committed_term.get(&tid),
                         lsn,
                         canon.term,
                         g.term_at(lsn)

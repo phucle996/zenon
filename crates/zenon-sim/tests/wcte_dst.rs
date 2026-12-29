@@ -90,14 +90,7 @@ impl CatalogProvider for MockCatalog {
 }
 
 fn col_def(name: &str, col_type: ColType, nullable: bool, auto_id: AutoIdKind) -> ColDef {
-    ColDef {
-        name: name.into(),
-        col_type,
-        nullable,
-        fixed_offset: 0,
-        var_slot: 0,
-        auto_id,
-    }
+    ColDef::new(name, col_type, nullable).with_auto_id(auto_id)
 }
 
 fn test_wal_cfg() -> WalConfig {

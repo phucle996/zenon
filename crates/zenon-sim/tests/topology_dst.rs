@@ -743,3 +743,65 @@ fn topology_elle_si() {
     ];
     assert!(check_elle_snapshot_isolation(&bad_g_single).is_err());
 }
+
+/// Guards Raft WAL durability against Fsyncgate (2018): when fdatasync returns EIO,
+/// persisted_* markers stay dirty, outbox frames are never emitted, and retry recovers cleanly.
+#[test]
+fn raft_fsync_fail_gate() {
+    let wal_cfg = zenon_wal::WalConfig {
+        segment_size: (zenon_core::SECTOR_SIZE as u64) * 32,
+        batch_buf_size: zenon_core::SECTOR_SIZE * 4,
+        gc_live_ratio_threshold: 0.5,
+    };
+    let dir = std::path::PathBuf::from("/sim/raft_fsync_gate");
+    let env = zenon_sim::SimulatedEnv::new(0xF51C_6A7E);
+    let mut wal = zenon_wal::CoreWal::open(env, &dir, wal_cfg).unwrap();
+
+    let cfg = RaftConfig::default();
+    let mut core = zenon_topology::MultiRaftCore::new(NodeId(1), cfg).unwrap();
+    let reps = vec![
+        mk_replica(1, ReplicaRole::Voter),
+        mk_replica(2, ReplicaRole::Voter),
+        mk_replica(3, ReplicaRole::Voter),
+    ];
+    let tid = TabletId(1);
+    core.register_tablet(tid, TopologyMode::Quorum, reps.clone(), Some(NodeId(1)), 1_000)
+        .unwrap();
+    let _ = core.persist_and_drain_outbox(&mut wal, true).unwrap();
+    let persisted_before = core.tablet(tid).unwrap().persisted_index;
+
+    let (_term, prop_lsn) = core
+        .propose(tid, b"must-not-leak-on-eio".to_vec(), 2_000)
+        .unwrap();
+    assert!(prop_lsn > persisted_before);
+
+    wal.env_mut().inject_sync_errors(1);
+    let err = core.persist_and_drain_outbox(&mut wal, true);
+    assert!(err.is_err(), "injected fdatasync EIO must fail persist_and_drain_outbox");
+    assert_eq!(
+        core.tablet(tid).unwrap().persisted_index,
+        persisted_before,
+        "persisted_index must not advance when fdatasync fails"
+    );
+
+    let drained = core.persist_and_drain_outbox(&mut wal, true).unwrap();
+    assert!(
+        !drained.is_empty(),
+        "queued outbox frames must survive failed sync and flush once disk recovers"
+    );
+    assert_eq!(core.tablet(tid).unwrap().persisted_index, prop_lsn);
+
+    let mut env_after = wal.into_env();
+    env_after.crash_power_loss();
+    let (mut rec_wal, _) = zenon_wal::CoreWal::recover(env_after, &dir, wal_cfg).unwrap();
+    let mut rec_core = zenon_topology::MultiRaftCore::new(NodeId(1), cfg).unwrap();
+    rec_core
+        .register_tablet(tid, TopologyMode::Quorum, reps, None, 3_000)
+        .unwrap();
+    rec_core.recover_raft_state(&mut rec_wal).unwrap();
+    assert_eq!(
+        rec_core.tablet(tid).unwrap().last_log_index(),
+        prop_lsn,
+        "recovered Raft log must contain retried durable entry"
+    );
+}

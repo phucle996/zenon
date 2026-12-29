@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use zenon_core::{
-    AutoIdKind, BatchPartitionPlan, ColDef, ColType, DbId, MAX_BATCH_WORKERS, NamespaceId,
+    BatchPartitionPlan, ColDef, ColType, DbId, MAX_BATCH_WORKERS, NamespaceId,
     SECTOR_SIZE, TableId, TableSchema, TabletId, TxId, Value, ZenonError, compute_batch_slice_asm,
     encode_key_into, encode_tuple_into, route_core_by_bytes_asm, route_core_by_key_asm,
 };
@@ -23,14 +23,7 @@ fn test_wal_cfg() -> WalConfig {
 }
 
 fn col_def(name: &str, col_type: ColType, nullable: bool) -> ColDef {
-    ColDef {
-        name: name.into(),
-        col_type,
-        nullable,
-        fixed_offset: 0,
-        var_slot: 0,
-        auto_id: AutoIdKind::None,
-    }
+    ColDef::new(name, col_type, nullable)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

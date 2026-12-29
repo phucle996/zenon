@@ -498,6 +498,16 @@ fn row_vs_columnar_200() {
                         b[8..].copy_from_slice(&rng.next_u64().to_le_bytes());
                         WireValue::Ulid(b)
                     }
+                    WireColType::Decimal64 => WireValue::Decimal64 {
+                        val: rng.next_u64() as i64,
+                        scale: 2,
+                    },
+                    WireColType::Decimal128 => {
+                        let mut b = [0u8; 16];
+                        b[..8].copy_from_slice(&rng.next_u64().to_le_bytes());
+                        b[8..].copy_from_slice(&rng.next_u64().to_le_bytes());
+                        WireValue::Decimal128 { raw: b, scale: 6 }
+                    }
                 };
                 row.push(val);
             }

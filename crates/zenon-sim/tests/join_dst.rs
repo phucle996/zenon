@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use zenon_core::{
-    BucketId, ColDef, ColType, DbId, IndexId, PartitionSpec, Result, TableId, TableSchema,
-    TenantId, VECTOR_BATCH_SIZE, Value, ZenonError, types::schema::encode_key_into,
+    BucketId, ColDef, ColType, DbId, PartitionSpec, Result, TableId, TableSchema, TenantId,
+    VECTOR_BATCH_SIZE, Value, ZenonError, encode_key_into,
 };
 use zenon_planner::{
     BinOpAst, BoundExpr, CatalogProvider, DdlPlan, JoinSink, JoinType, OutputCol, PhysicalPlan,
@@ -99,17 +99,6 @@ impl QueryBackend for MemBackend {
 
     fn pk_lookup(&self, _table_id: TableId, _pk_values: &[Value]) -> Result<Option<Vec<Value>>> {
         Ok(None)
-    }
-
-    fn index_lookup(
-        &self,
-        _table_id: TableId,
-        _index_id: IndexId,
-        _is_local: bool,
-        _bucket: Option<BucketId>,
-        _key_values: &[Value],
-    ) -> Result<Vec<Vec<Value>>> {
-        Ok(Vec::new())
     }
 
     fn open_scan<'a>(

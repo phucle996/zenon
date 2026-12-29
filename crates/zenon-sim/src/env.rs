@@ -23,6 +23,7 @@ pub struct SimulatedEnv {
     now_ns: u64,
     wall_unix_us: u64,
     rng_state: u64,
+    sync_error_budget: u32,
 }
 
 impl SimulatedEnv {
@@ -40,7 +41,12 @@ impl SimulatedEnv {
             now_ns: 0,
             wall_unix_us: BASE_WALL_UNIX_US,
             rng_state: state,
+            sync_error_budget: 0,
         }
+    }
+
+    pub fn inject_sync_errors(&mut self, count: u32) {
+        self.sync_error_budget = count;
     }
 
     #[inline]
@@ -231,6 +237,10 @@ impl BlockIo for SimulatedEnv {
     }
 
     fn fdatasync(&mut self, file: BlockFileId) -> Result<()> {
+        if self.sync_error_budget > 0 {
+            self.sync_error_budget -= 1;
+            return Err(ZenonError::Io(IoError::other("injected fsync EIO")));
+        }
         let path = self.file_path(file)?.to_path_buf();
         if let Some(data) = self.pending_files.get(&path) {
             self.durable_files.insert(path, data.clone());

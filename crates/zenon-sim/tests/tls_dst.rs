@@ -7,7 +7,7 @@ use zenon_core::ZenonError;
 use zenon_identity::{ActorContext, IdentityEngine, PermMask, ROOT_LEVEL, check_perm_fast};
 use zenon_sim::SimRng;
 use zenon_tls::{
-    ALPN_ZENON_L4, ALPN_ZENON_PEER, CertSerial, ClientAuthMode, ParsedPeerCert, TlsEngine,
+    ALPN_ZENON_NATIVE, ALPN_ZENON_PEER, CertSerial, ClientAuthMode, ParsedPeerCert, TlsEngine,
     TlsHandshakeLimiter, TlsPemBundle, TlsSessionMeta, check_tls_epoch_asm, check_tls_epoch_fast,
     parse_peer_cert_der, pki_gen,
 };
@@ -306,7 +306,7 @@ fn tls_der_mtls_fuzz() {
                 peer_ca_pem: None,
             },
             ClientAuthMode::MtlsCertIdentity,
-            vec![ALPN_ZENON_L4.to_vec()],
+            vec![ALPN_ZENON_NATIVE.to_vec()],
             false,
         )
         .unwrap(),
@@ -392,7 +392,7 @@ fn tls_der_mtls_fuzz() {
                 peer_ca_pem: Some(ca.cert_pem.clone()),
             },
             ClientAuthMode::None,
-            vec![ALPN_ZENON_L4.to_vec()],
+            vec![ALPN_ZENON_NATIVE.to_vec()],
             false,
         )
         .unwrap();

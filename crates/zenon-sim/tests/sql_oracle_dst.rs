@@ -97,7 +97,7 @@ fn assert_partition_invariant(store: &TableStore) {
             }
             if let Some(cold) = tablet.cold.as_ref() {
                 for page in &cold.pages {
-                    for k in &page.pk_keys {
+                    for k in page.iter_pk_keys() {
                         assert!(tablet.contains_key(k));
                     }
                 }
@@ -724,6 +724,8 @@ fn sql_linux_env_dst() {
     let _ = reopened.close().unwrap();
 }
 
+/// Guards Hermitage Snapshot Isolation anomalies (G0 dirty write via row lock, G1a/b/c,
+/// P4 first-committer-wins lost update, repeatable read, read skew, and write skew behavior).
 #[test]
 fn hermitage_si_sql() {
     let dir = test_dir("hermitage_sql");
@@ -745,7 +747,10 @@ fn hermitage_si_sql() {
     exec_ok(&mut engine, &mut t1, "BEGIN");
     exec_ok(&mut engine, &mut t2, "BEGIN");
     exec_ok(&mut engine, &mut t1, "UPDATE kv SET v = 11 WHERE k = 1");
-    exec_ok(&mut engine, &mut t2, "UPDATE kv SET v = 12 WHERE k = 1");
+    assert!(matches!(
+        engine.execute_sql_statement(&mut t2, "UPDATE kv SET v = 12 WHERE k = 1", &[]),
+        Err(ZenonError::LockNotAvailable(_))
+    ));
     exec_ok(&mut engine, &mut t1, "UPDATE kv SET v = 21 WHERE k = 2");
     exec_ok(&mut engine, &mut t1, "COMMIT");
     assert!(matches!(
@@ -753,9 +758,10 @@ fn hermitage_si_sql() {
         Err(ZenonError::TxConflict(_))
     ));
     assert!(matches!(
-        engine.execute_sql_statement(&mut t2, "COMMIT", &[]),
+        engine.execute_sql_statement(&mut t2, "UPDATE kv SET v = 12 WHERE k = 1", &[]),
         Err(ZenonError::TxConflict(_))
     ));
+    exec_ok(&mut engine, &mut t2, "ROLLBACK");
     assert_eq!(
         exec_ok(&mut engine, &mut admin, "SELECT k, v FROM kv ORDER BY k").rows,
         vec![
@@ -826,16 +832,24 @@ fn hermitage_si_sql() {
         &mut p1,
         &format!("UPDATE kv SET v = {} WHERE k = 1", v1 + 10),
     );
-    exec_ok(
-        &mut engine,
-        &mut p2,
-        &format!("UPDATE kv SET v = {} WHERE k = 1", v2 + 20),
-    );
+    assert!(matches!(
+        engine.execute_sql_statement(
+            &mut p2,
+            &format!("UPDATE kv SET v = {} WHERE k = 1", v2 + 20),
+            &[],
+        ),
+        Err(ZenonError::LockNotAvailable(_))
+    ));
     exec_ok(&mut engine, &mut p1, "COMMIT");
     assert!(matches!(
-        engine.execute_sql_statement(&mut p2, "COMMIT", &[]),
+        engine.execute_sql_statement(
+            &mut p2,
+            &format!("UPDATE kv SET v = {} WHERE k = 1", v2 + 20),
+            &[],
+        ),
         Err(ZenonError::TxConflict(_))
     ));
+    exec_ok(&mut engine, &mut p2, "ROLLBACK");
     assert_eq!(
         exec_ok(&mut engine, &mut admin, "SELECT v FROM kv WHERE k = 1").rows,
         vec![vec![Value::Int64(v1 + 10)]]
@@ -897,6 +911,8 @@ fn hermitage_si_sql() {
     );
 }
 
+/// Guards Hot-vs-Cold PAX equivalence across sealed pages, hot overlay updates/deletes,
+/// zone-map/pre-aggregate pruning, and shadow repack maintenance.
 #[test]
 fn hot_cold_oracle_dst() {
     let dir_hot = test_dir("diff_oracle_hot");
@@ -1274,4 +1290,306 @@ fn partition_and_2pc_invariants() {
             .unwrap(),
         live_b
     );
+}
+
+fn exec_local_snap(snap: &zenon_engine::ReadSnapshot, sql: &str) -> ExecResult {
+    let mut plan_cache = zenon_planner::PlanCache::new(64);
+    let mut session_vars = hashbrown::HashMap::new();
+    let metrics = zenon_engine::WorkerReadMetrics::default();
+    let obs = zenon_observability::ObservabilityRuntime::new(
+        1,
+        zenon_observability::LogLevel::Error,
+        zenon_observability::LogFormat::Text,
+        10_000,
+        false,
+    );
+    let (log_tx, _log_rx) = zenon_observability::create_core_log_channel(
+        0,
+        zenon_observability::LogLevel::Error,
+        zenon_observability::LogFormat::Text,
+    );
+    let mut ctx = zenon_engine::LocalReadCtx {
+        worker_id: 0,
+        snap,
+        ns_id: zenon_core::NamespaceId::DEFAULT,
+        plan_cache: &mut plan_cache,
+        session_vars: &mut session_vars,
+        metrics: &metrics,
+        observability: &obs,
+        log_tx: &log_tx,
+        gate: zenon_engine::ReadGate::Standalone,
+    };
+    match zenon_engine::try_execute_local(&mut ctx, sql, &[]) {
+        zenon_engine::LocalTryResult::Handled(Ok(res)) => res,
+        zenon_engine::LocalTryResult::Handled(Err(e)) => {
+            panic!("local read failed:\n  {sql}\nerror: {e}")
+        }
+        zenon_engine::LocalTryResult::NeedsWriter => {
+            panic!("expected ReadSnapshot local read, got NeedsWriter:\n  {sql}")
+        }
+    }
+}
+
+fn apply_sync_with_snap(
+    eng: &mut ZenonEngine<SimulatedEnv>,
+    snap: &mut zenon_engine::ReadSnapshot,
+    sess: &mut Option<TxId>,
+    sql: &str,
+) {
+    let out = eng
+        .execute_sql_statement_deferred(zenon_core::NamespaceId::DEFAULT, sess, sql, &[])
+        .unwrap_or_else(|e| panic!("deferred exec failed:\n  {sql}\nerror: {e}"));
+    if out.wal_dirty {
+        eng.flush_wal_group_commit().unwrap();
+    }
+    if out.full_snapshot_rebuild {
+        *snap = eng.build_read_snapshot();
+    } else if !out.dirty_keys.is_empty() {
+        *snap = eng.apply_dirty_keys_to_snapshot(snap, &out.dirty_keys);
+    }
+}
+
+fn sort_rows_canonical(rows: &mut [Vec<Value>]) {
+    rows.sort_by(|a, b| {
+        for (x, y) in a.iter().zip(b.iter()) {
+            let ord = format!("{x:?}").cmp(&format!("{y:?}"));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    });
+}
+
+/// Guards ReadSnapshot covering/projected index scans (col_mask, tzcnt, ASC/DESC, partial, PAX, ALTER, PK update)
+/// against a full-scan oracle, plus SQLancer TLP 3-valued NULL logic and INT64_MIN/-1 & DECIMAL64 overflow traps.
+#[test]
+fn index_tlp_oracle() {
+    let dir_idx = test_dir("idx_cov_tlp_indexed");
+    let dir_pln = test_dir("idx_cov_tlp_plain");
+    let mut idx = ZenonEngine::open(SimulatedEnv::new(0xC0DE_1001), &dir_idx, wal_cfg()).unwrap();
+    let mut pln = ZenonEngine::open(SimulatedEnv::new(0xC0DE_1002), &dir_pln, wal_cfg()).unwrap();
+    let (mut si, mut sp) = (None, None);
+
+    let ddl = "CREATE TABLE orders (\
+        id INT8 PRIMARY KEY, \
+        tenant INT8 NOT NULL, \
+        status INT8, \
+        amount INT8, \
+        dec_amt DECIMAL64(2), \
+        score FLOAT8, \
+        tag TEXT, \
+        note TEXT\
+    ) PARTITION BY HASH (id) BUCKETS 4";
+    exec_ok(&mut idx, &mut si, ddl);
+    exec_ok(&mut pln, &mut sp, ddl);
+
+    exec_ok(
+        &mut idx,
+        &mut si,
+        "CREATE INDEX idx_ts ON orders (tenant ASC, status DESC)",
+    );
+    exec_ok(
+        &mut idx,
+        &mut si,
+        "CREATE INDEX idx_active_amt ON orders (tenant, amount) WHERE status > 0",
+    );
+    exec_ok(
+        &mut idx,
+        &mut si,
+        "CREATE UNIQUE INDEX idx_tag ON orders (tag)",
+    );
+    exec_ok(
+        &mut idx,
+        &mut si,
+        "CREATE INDEX idx_note ON orders (note)",
+    );
+
+    let mut snap_idx = idx.build_read_snapshot();
+    let mut snap_pln = pln.build_read_snapshot();
+
+    let mut rng = Prng::new(0xCAFE_BABE_2026);
+    for id in 1..=240i64 {
+        let tenant = (rng.next_u64() % 6) as i64;
+        let status = match rng.range(7) {
+            0 => "NULL".to_string(),
+            1 => "-1".to_string(),
+            2 => "0".to_string(),
+            r => (r as i64).to_string(),
+        };
+        let amount = if rng.range(8) == 0 {
+            "NULL".to_string()
+        } else {
+            (((rng.next_u64() % 5000) as i64) - 1000).to_string()
+        };
+        let dec_amt = if rng.range(9) == 0 {
+            "NULL".to_string()
+        } else {
+            format!("{:.2}", (((rng.next_u64() % 10_000) as i64) - 2500) as f64 / 100.0)
+        };
+        let score = match rng.range(10) {
+            0 => "NULL".to_string(),
+            1 => "-0.0".to_string(),
+            2 => "0.0".to_string(),
+            _ => format!("{:.2}", (((rng.next_u64() % 400) as i64) - 200) as f64 * 0.25),
+        };
+        let tag = if rng.range(5) == 0 {
+            "NULL".to_string()
+        } else {
+            format!("'u_tag_{id}'")
+        };
+        let note = match id {
+            1 => "'tiếng Việt 🚀'".to_string(),
+            2 => "'has''quote_%_\\\\'".to_string(),
+            3 => "'zzzz_end_\u{FFFF}'".to_string(),
+            _ if rng.range(6) == 0 => "NULL".to_string(),
+            _ => format!("'n_{}_{:03}'", tenant, id % 31),
+        };
+        let ins = format!(
+            "INSERT INTO orders VALUES ({id}, {tenant}, {status}, {amount}, {dec_amt}, {score}, {tag}, {note})"
+        );
+        apply_sync_with_snap(&mut idx, &mut snap_idx, &mut si, &ins);
+        apply_sync_with_snap(&mut pln, &mut snap_pln, &mut sp, &ins);
+    }
+
+    let check_all = |label: &str, s_idx: &zenon_engine::ReadSnapshot, s_pln: &zenon_engine::ReadSnapshot| {
+        let queries = [
+            "SELECT COUNT(*) FROM orders WHERE tenant = 1",
+            "SELECT COUNT(*) FROM orders WHERE tenant = 2 AND status >= 3",
+            "SELECT id, tenant, status FROM orders WHERE tenant = 1 ORDER BY status DESC, id ASC",
+            "SELECT id, tenant, status FROM orders WHERE tenant = 3 AND status <= 4 ORDER BY status ASC, id ASC",
+            "SELECT status, COUNT(*) FROM orders WHERE tenant = 2 GROUP BY status ORDER BY status ASC",
+            "SELECT status, COUNT(*), SUM(amount), MIN(dec_amt), MAX(dec_amt) FROM orders WHERE tenant = 1 GROUP BY status ORDER BY status ASC",
+            "SELECT id, amount, note FROM orders WHERE tenant = 2 AND status > 0 AND amount >= 500 ORDER BY id ASC",
+            "SELECT id, tag FROM orders WHERE tag = 'u_tag_42'",
+            "SELECT COUNT(*) FROM orders WHERE tag IS NULL",
+            "SELECT id, note FROM orders WHERE note LIKE 'n_1_%' ORDER BY id ASC",
+            "SELECT id, note FROM orders WHERE note LIKE 'tiếng%' ORDER BY id ASC",
+            "SELECT id, score FROM orders WHERE score = 0.0 ORDER BY id ASC",
+            "SELECT DISTINCT status FROM orders WHERE tenant = 0 ORDER BY status ASC",
+            "SELECT id, tenant, status, amount, dec_amt, score, tag, note FROM orders WHERE id IN (1, 2, 3, 42, 100, 240) ORDER BY id ASC",
+            "SELECT id FROM orders WHERE tenant = 4 AND status IS NOT NULL ORDER BY status DESC, id ASC LIMIT 15 OFFSET 3",
+            "WITH hi AS (SELECT tenant, SUM(amount) AS s FROM orders WHERE status > 0 GROUP BY tenant) SELECT tenant, s FROM hi ORDER BY tenant ASC",
+        ];
+        for (qi, q) in queries.iter().enumerate() {
+            let ri = exec_local_snap(s_idx, q);
+            let rp = exec_local_snap(s_pln, q);
+            assert_bit_eq(&ri.rows, &rp.rows, &format!("{label} q[{qi}]: {q}"));
+        }
+
+        let mut all_ids = exec_local_snap(s_idx, "SELECT id FROM orders").rows;
+        sort_rows_canonical(&mut all_ids);
+        let tlp_preds = [
+            "tenant = 1 AND status > 3",
+            "status != 4 OR amount < 0",
+            "status IN (3, 5) AND amount BETWEEN -500 AND 1500",
+            "tag IS NOT NULL AND note LIKE 'n_2_%'",
+            "dec_amt >= 10.00 OR score = 0.0",
+            "tenant = 2 AND status > 0 AND amount > 100",
+            "NOT (status = 3 AND tenant = 1)",
+            "amount > 0 AND status IS NULL",
+        ];
+        for pred in tlp_preds {
+            let mut r_true =
+                exec_local_snap(s_idx, &format!("SELECT id FROM orders WHERE ({pred})")).rows;
+            let mut r_false =
+                exec_local_snap(s_idx, &format!("SELECT id FROM orders WHERE NOT ({pred})")).rows;
+            let mut r_null =
+                exec_local_snap(s_idx, &format!("SELECT id FROM orders WHERE ({pred}) IS NULL"))
+                    .rows;
+            let mut combined = Vec::with_capacity(r_true.len() + r_false.len() + r_null.len());
+            combined.append(&mut r_true);
+            combined.append(&mut r_false);
+            combined.append(&mut r_null);
+            sort_rows_canonical(&mut combined);
+            assert_bit_eq(&combined, &all_ids, &format!("{label} TLP pred: {pred}"));
+        }
+    };
+
+    check_all("phase1_initial_inc_snap", &snap_idx, &snap_pln);
+
+    let mut_sqls = [
+        "UPDATE orders SET tenant = 1, status = 5, amount = 2222 WHERE id = 10",
+        "UPDATE orders SET status = NULL, tag = NULL WHERE id = 20",
+        "UPDATE orders SET status = 4, tag = 'u_tag_new_30' WHERE id = 30",
+        "UPDATE orders SET tenant = 2, note = 'n_2_updated' WHERE id = 40",
+        "DELETE FROM orders WHERE id IN (5, 15, 25, 35, 45)",
+        "BEGIN",
+        "UPDATE orders SET status = 6, amount = 9999 WHERE id = 50",
+        "SAVEPOINT sp1",
+        "UPDATE orders SET status = -1, tenant = 5 WHERE id = 60",
+        "DELETE FROM orders WHERE id = 70",
+        "INSERT INTO orders VALUES (999, 1, 5, 100, 1.00, 1.0, 'u_sp_rolled', 'n_1_sp')",
+        "ROLLBACK TO SAVEPOINT sp1",
+        "COMMIT",
+        "BEGIN",
+        "DELETE FROM orders WHERE id = 80",
+        "UPDATE orders SET status = 9 WHERE id = 90",
+        "ROLLBACK",
+    ];
+    for sql in mut_sqls {
+        apply_sync_with_snap(&mut idx, &mut snap_idx, &mut si, sql);
+        apply_sync_with_snap(&mut pln, &mut snap_pln, &mut sp, sql);
+    }
+    check_all("phase2_mutations_savepoint_inc_snap", &snap_idx, &snap_pln);
+
+    let fresh_idx = idx.build_read_snapshot();
+    check_all("phase2_fresh_vs_inc_snap", &fresh_idx, &snap_pln);
+
+    assert!(idx.seal_table("orders").unwrap() >= 1);
+    assert!(pln.seal_table("orders").unwrap() >= 1);
+    snap_idx = idx.build_read_snapshot();
+    snap_pln = pln.build_read_snapshot();
+    check_all("phase3_sealed_cold_pax", &snap_idx, &snap_pln);
+
+    for sql in [
+        "UPDATE orders SET status = 5, amount = 4321 WHERE id = 11",
+        "DELETE FROM orders WHERE id = 12",
+        "INSERT INTO orders VALUES (241, 1, 5, 777, 7.77, -0.0, 'u_tag_241', 'n_1_241')",
+    ] {
+        apply_sync_with_snap(&mut idx, &mut snap_idx, &mut si, sql);
+        apply_sync_with_snap(&mut pln, &mut snap_pln, &mut sp, sql);
+    }
+    check_all("phase4_hot_over_cold_pax", &snap_idx, &snap_pln);
+
+    for sql in [
+        "ALTER TABLE orders ADD COLUMN extra INT8 DEFAULT 7",
+        "INSERT INTO orders (id, tenant, status, amount, dec_amt, score, tag, note, extra) VALUES (242, 1, 6, 888, 8.88, 0.0, 'u_tag_242', 'n_1_242', 99)",
+        "UPDATE orders SET id = 500, status = 4 WHERE id = 10",
+    ] {
+        apply_sync_with_snap(&mut idx, &mut snap_idx, &mut si, sql);
+        apply_sync_with_snap(&mut pln, &mut snap_pln, &mut sp, sql);
+    }
+    check_all("phase5_alter_table_and_pk_update", &snap_idx, &snap_pln);
+    let extra_idx = exec_local_snap(&snap_idx, "SELECT id, extra FROM orders WHERE id IN (1, 242, 500) ORDER BY id");
+    let extra_pln = exec_local_snap(&snap_pln, "SELECT id, extra FROM orders WHERE id IN (1, 242, 500) ORDER BY id");
+    assert_bit_eq(&extra_idx.rows, &extra_pln.rows, "phase5_extra_col");
+
+    exec_ok(
+        &mut idx,
+        &mut si,
+        "INSERT INTO orders (id, tenant, status, amount, dec_amt, score, tag, note, extra) VALUES (900, 9, 1, -9223372036854775807, 92233720368547758.07, 0.0, 'u_math', 'm', 1)",
+    );
+    exec_ok(
+        &mut idx,
+        &mut si,
+        "UPDATE orders SET amount = amount - 1 WHERE id = 900",
+    );
+    for bad_math in [
+        "SELECT (-9223372036854775807 - 1) / -1",
+        "SELECT (-9223372036854775807 - 1) % -1",
+        "SELECT 9223372036854775807 + 1",
+        "SELECT -9223372036854775807 - 2",
+        "SELECT 1 / 0",
+        "SELECT 1 % 0",
+        "SELECT amount / -1 FROM orders WHERE id = 900",
+        "SELECT amount % -1 FROM orders WHERE id = 900",
+        "SELECT amount - 1 FROM orders WHERE id = 900",
+        "SELECT dec_amt + 0.01 FROM orders WHERE id = 900",
+    ] {
+        assert!(
+            idx.execute_sql_statement(&mut si, bad_math, &[]).is_err(),
+            "expected arithmetic error, got Ok for: {bad_math}"
+        );
+    }
 }

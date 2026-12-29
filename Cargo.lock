@@ -636,7 +636,6 @@ dependencies = [
 name = "zenon-lock"
 version = "0.1.0"
 dependencies = [
- "hashbrown",
  "zenon-core",
 ]
 
@@ -696,6 +695,7 @@ dependencies = [
  "zenon-observability",
  "zenon-planner",
  "zenon-pool",
+ "zenon-sim",
  "zenon-storage",
  "zenon-stream",
  "zenon-tls",
@@ -709,6 +709,7 @@ dependencies = [
 name = "zenon-sim"
 version = "0.1.0"
 dependencies = [
+ "hashbrown",
  "rustls-pemfile",
  "serde_json",
  "zenon-backup",
@@ -716,6 +717,7 @@ dependencies = [
  "zenon-core",
  "zenon-engine",
  "zenon-identity",
+ "zenon-observability",
  "zenon-planner",
  "zenon-pool",
  "zenon-server",

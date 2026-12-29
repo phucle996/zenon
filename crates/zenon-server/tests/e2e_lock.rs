@@ -106,6 +106,7 @@ impl LockClient {
             match self.sock.read(&mut tmp) {
                 Ok(0) => return None,
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -256,8 +257,9 @@ fn start_lock_server(tag: &str) -> (ZenonServer, SocketAddr, std::path::PathBuf)
     (server, addr, dir)
 }
 
+/// Guards row-lock modes (FOR UPDATE / FOR SHARE), NOWAIT conflict, and SKIP LOCKED behavior.
 #[test]
-fn row_lock_modes_skip_locked_and_nowait() {
+fn row_lock_modes() {
     let (server, addr, dir) = start_lock_server("lock_modes");
     let mut admin = Znw1Client::connect_trust(addr);
     assert!(
@@ -334,8 +336,10 @@ fn row_lock_modes_skip_locked_and_nowait() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Guards row-lock waiter wakeup on commit/rollback, SI first-committer-wins conflict after unlock,
+/// deadlock cycle detection, and lock wait timeout enforcement.
 #[test]
-fn row_lock_wait_rollback_si_conflict_deadlock_and_timeout() {
+fn row_lock_deadlock() {
     let (server, addr, dir) = start_lock_server("lock_wait");
     let mut admin = Znw1Client::connect_trust(addr);
     assert!(
@@ -434,8 +438,10 @@ fn row_lock_wait_rollback_si_conflict_deadlock_and_timeout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Guards producer-scoped advisory locks across reconnects, ZNW1 streaming lock events,
+/// and namespace isolation for identical advisory lock keys.
 #[test]
-fn producer_advisory_lock_cross_conn_streaming_and_ns_isolation() {
+fn advisory_lock_producer() {
     let (server, addr, dir) = start_lock_server("lock_producer");
     let mut sys = LockClient::connect(addr, "system", "admin");
     sys.query_tx(0, "CREATE NAMESPACE tenant_a").unwrap();

@@ -1,108 +1,18 @@
-use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
-use std::thread;
+#[path = "common/raft.rs"]
+mod raft_harness;
+
 use std::time::{Duration, Instant};
 
+use raft_harness::start_3node_quorum_cluster;
 use zenon_client::{ClientConfig, WireValue, ZenonConn, ZenonPool};
 use zenon_core::{NamespaceId, TableId, encode_shard_tablet_id};
-use zenon_server::{
-    AuthMode, FailureDomain, NodeId, PeerSpec, RaftConfig, ReplicaRole, ServerConfig, TopologyMode,
-    ZenonServer,
-};
+use zenon_sim::wire::wait_until;
 
-fn pick_free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "zenon_e2e_mr_{tag}_{}_{}",
-        std::process::id(),
-        zenon_core::CoreClock::now_ns()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut pred: F) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if pred() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    false
-}
-
-fn start_3node_cluster(tag: &str, writer_cores: usize) -> (Vec<ZenonServer>, Vec<PathBuf>) {
-    let mut client_addrs = Vec::new();
-    let mut peer_addrs = Vec::new();
-    for _ in 0..3 {
-        client_addrs.push(SocketAddr::from(([127, 0, 0, 1], pick_free_port())));
-        peer_addrs.push(SocketAddr::from(([127, 0, 0, 1], pick_free_port())));
-    }
-    let peers: Vec<PeerSpec> = (0..3)
-        .map(|i| PeerSpec {
-            node_id: NodeId((i + 1) as u32),
-            peer_addr: peer_addrs[i],
-            client_addr: client_addrs[i],
-            role: ReplicaRole::Voter,
-            domain: FailureDomain {
-                region: "r1".into(),
-                zone: format!("az-{}", i + 1),
-                rack: format!("rack-{}", i + 1),
-            },
-        })
-        .collect();
-
-    let mut dirs = Vec::new();
-    let mut servers = Vec::new();
-    for i in 0..3 {
-        let dir = temp_dir(&format!("{tag}_n{}", i + 1));
-        let cfg = ServerConfig {
-            listen_addr: client_addrs[i],
-            data_dir: dir.clone(),
-            cores: 2,
-            writer_cores,
-            default_ns_shards: 4,
-            default_ns_replicas: 3,
-            auth: AuthMode::Trust,
-            topology_mode: TopologyMode::Quorum,
-            node_id: NodeId((i + 1) as u32),
-            peer_listen_addr: Some(peer_addrs[i]),
-            peers: peers.clone(),
-            raft_config: RaftConfig {
-                heartbeat_interval_ns: 30_000_000,
-                standby_election_timeout_ns: 120_000_000,
-                election_timeout_ns: 220_000_000,
-                lease_duration_ns: 90_000_000,
-                max_clock_skew_ns: 5_000_000,
-                quiescent_idle_ticks: 0,
-                max_inflight_msgs: 64,
-            },
-            shadow_interval: Duration::from_secs(30),
-            ..ServerConfig::default()
-        };
-        dirs.push(dir);
-        servers.push(ZenonServer::start(cfg).unwrap());
-    }
-    assert!(wait_until(Duration::from_secs(8), || {
-        servers.iter().any(|s| {
-            let snap = s.topology_snapshot();
-            snap.tablet(zenon_server::DATA_TABLET_ID)
-                .and_then(|t| t.leader)
-                .is_some()
-        })
-    }));
-    (servers, dirs)
-}
-
+/// Guards Multi-Raft namespace sharding, metadata fetch routing, intra-node 2PC,
+/// and exactly-once idempotent write retry across leader failover and live shard sync.
 #[test]
-fn multiraft_namespace_sharding_fetch_metadata_2pc_and_idempotent_failover() {
-    let (mut servers, dirs) = start_3node_cluster("mr_full", 2);
+fn multiraft_sharding_failover() {
+    let (mut servers, dirs) = start_3node_quorum_cluster("mr_full", 2);
     assert_eq!(servers[0].writer_core_count(), 2);
 
     let seed_list = servers

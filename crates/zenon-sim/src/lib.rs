@@ -1,6 +1,7 @@
 pub mod cluster_dst;
 pub mod env;
 pub mod wal_dst;
+pub mod wire;
 
 pub use cluster_dst::{
     ClusterChaosConfig, ClusterChaosReport, ElleTxRecord, SimNetwork, SimNetworkConfig, SimNode,

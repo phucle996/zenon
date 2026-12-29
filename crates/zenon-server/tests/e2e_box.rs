@@ -38,8 +38,10 @@ fn connect_sdk(addr: SocketAddr, ns_name: &str, producer_id: &str) -> ZenonConn 
     ZenonConn::connect(&cfg).expect("sdk connect")
 }
 
+/// Guards many-to-many Box rules, DAG cycle rejection, DEDUP key idempotency,
+/// transaction rollback atomicity, CTE POP/INSERT, prepared PUSH, and AS JSON debug view.
 #[test]
-fn box_rules_many_to_many_cte_dedup_and_debug_json() {
+fn box_rules_cte() {
     let dir = temp_data_dir("box_rules");
     let (server, addr) = start_box_server(dir.clone());
     let mut c = connect_sdk(addr, "", "admin");
@@ -182,8 +184,10 @@ fn box_rules_many_to_many_cte_dedup_and_debug_json() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Guards exclusive 1-of-N Box watch delivery (zero fan-out), normal query multiplexing
+/// on active watch connections, and automatic redelivery of unacked entries on watcher disconnect.
 #[test]
-fn box_watch_exclusive_1_of_n_multiplex_and_redelivery() {
+fn box_watch_redelivery() {
     let dir = temp_data_dir("box_watch");
     let (server, addr) = start_box_server(dir.clone());
 
@@ -258,8 +262,9 @@ fn box_watch_exclusive_1_of_n_multiplex_and_redelivery() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Guards Box WAL durability across full server restart and strict cross-namespace Box isolation.
 #[test]
-fn box_wal_durability_across_restart_and_ns_isolation() {
+fn box_wal_durability() {
     let dir = temp_data_dir("box_durability");
     {
         let (server, addr) = start_box_server(dir.clone());
