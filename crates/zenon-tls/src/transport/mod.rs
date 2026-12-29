@@ -1,10 +1,12 @@
+pub(crate) mod ktls;
+
 use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Duration;
 
-use crate::x509::{CertSerial, ParsedPeerCert};
+use crate::cert::{CertSerial, ParsedPeerCert};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
