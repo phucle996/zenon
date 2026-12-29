@@ -297,9 +297,12 @@ fn backup_zbk_dr_restore() {
     assert_eq!(st, CtlStatus::Ok, "{}", String::from_utf8_lossy(&bk_body));
     let bk_json: JsonValue = serde_json::from_slice(&bk_body).unwrap();
     let archive_name = bk_json["archive_name"].as_str().unwrap().to_owned();
-    assert!(archive_name.ends_with(".zbk"));
+    assert!(archive_name.starts_with("backup_"));
     assert!(bk_json["total_chunks"].as_u64().unwrap() >= 4);
-    assert!(backup_dir.join(&archive_name).is_file());
+    let archive_dir = backup_dir.join(&archive_name);
+    assert!(archive_dir.is_dir());
+    assert!(archive_dir.join("manifest.zbm").is_file());
+    assert!(archive_dir.join("chunk_000000.zbc").is_file());
 
     let verify_req = serde_json::json!({
         "profile": "nightly",
@@ -313,14 +316,21 @@ fn backup_zbk_dr_restore() {
     let vjson: JsonValue = serde_json::from_slice(&vbody).unwrap();
     assert_eq!(vjson["master_sha256_hex"], bk_json["master_sha256_hex"]);
 
-    let mut tampered = fs::read(backup_dir.join(&archive_name)).unwrap();
+    let tampered_dir = backup_dir.join("tampered_backup");
+    fs::create_dir_all(&tampered_dir).unwrap();
+    for entry in fs::read_dir(&archive_dir).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), tampered_dir.join(entry.file_name())).unwrap();
+    }
+    let tampered_chunk = tampered_dir.join("chunk_000000.zbc");
+    let mut tampered = fs::read(&tampered_chunk).unwrap();
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0x01;
-    fs::write(backup_dir.join("tampered.zbk"), &tampered).unwrap();
+    fs::write(&tampered_chunk, &tampered).unwrap();
     let (tst, _) = ctl
         .request(
             CtlOp::BackupVerify,
-            br#"{"profile":"nightly","archive":"tampered.zbk"}"#,
+            br#"{"profile":"nightly","archive":"tampered_backup"}"#,
         )
         .unwrap();
     assert_ne!(tst, CtlStatus::Ok);
@@ -411,13 +421,9 @@ fn backup_zbk_dr_restore() {
 #[derive(Default)]
 struct MockS3State {
     objects: HashMap<String, Vec<u8>>,
-    uploads: HashMap<String, (String, HashMap<usize, Vec<u8>>)>,
     sigv4_seen: usize,
-    create_mpu_calls: usize,
-    upload_part_calls: usize,
-    complete_mpu_calls: usize,
-    range_get_calls: usize,
-    full_get_calls: usize,
+    put_calls: usize,
+    get_calls: usize,
 }
 
 fn spawn_mock_s3() -> (
@@ -494,12 +500,7 @@ fn handle_mock_s3_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockS3State>>) 
         let _ = stream.read_exact(&mut body[have..content_len]);
     }
 
-    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
-    let mut query = HashMap::new();
-    for pair in query_str.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        query.insert(k.to_string(), v.to_string());
-    }
+    let (path, _query_str) = target.split_once('?').unwrap_or((target, ""));
 
     let mut guard = state.lock().unwrap();
     if headers
@@ -510,50 +511,8 @@ fn handle_mock_s3_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockS3State>>) 
     }
 
     let (status, resp_headers, resp_body): (&str, Vec<(&str, String)>, Vec<u8>) = match method {
-        "POST" if query.contains_key("uploads") => {
-            guard.create_mpu_calls += 1;
-            let uid = format!("uid-{}", guard.create_mpu_calls);
-            guard
-                .uploads
-                .insert(uid.clone(), (path.to_string(), HashMap::new()));
-            (
-                "200 OK",
-                vec![],
-                format!(
-                    "<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
-                )
-                .into_bytes(),
-            )
-        }
-        "PUT" if query.contains_key("uploadId") => {
-            guard.upload_part_calls += 1;
-            let uid = query.get("uploadId").unwrap();
-            let pnum: usize = query.get("partNumber").unwrap().parse().unwrap();
-            if let Some((_, map)) = guard.uploads.get_mut(uid) {
-                map.insert(pnum, body);
-            }
-            let etag = format!("\"etag-{pnum}\"");
-            ("200 OK", vec![("ETag", etag)], Vec::new())
-        }
-        "POST" if query.contains_key("uploadId") => {
-            guard.complete_mpu_calls += 1;
-            let uid = query.get("uploadId").unwrap();
-            if let Some((obj_path, map)) = guard.uploads.remove(uid) {
-                let mut pnums: Vec<usize> = map.keys().copied().collect();
-                pnums.sort();
-                let mut assembled = Vec::new();
-                for p in pnums {
-                    assembled.extend_from_slice(&map[&p]);
-                }
-                guard.objects.insert(obj_path, assembled);
-            }
-            (
-                "200 OK",
-                vec![],
-                b"<CompleteMultipartUploadResult/>".to_vec(),
-            )
-        }
         "PUT" => {
+            guard.put_calls += 1;
             guard.objects.insert(path.to_string(), body);
             ("200 OK", vec![], Vec::new())
         }
@@ -567,17 +526,8 @@ fn handle_mock_s3_conn(stream: &mut TcpStream, state: &Arc<Mutex<MockS3State>>) 
         },
         "GET" => match guard.objects.get(path).cloned() {
             Some(obj) => {
-                if let Some(range) = headers.get("range") {
-                    guard.range_get_calls += 1;
-                    let spec = range.strip_prefix("bytes=").unwrap();
-                    let (s, e) = spec.split_once('-').unwrap();
-                    let start: usize = s.parse().unwrap();
-                    let end: usize = e.parse().unwrap();
-                    ("206 Partial Content", vec![], obj[start..=end].to_vec())
-                } else {
-                    guard.full_get_calls += 1;
-                    ("200 OK", vec![], obj)
-                }
+                guard.get_calls += 1;
+                ("200 OK", vec![], obj)
             }
             None => ("404 Not Found", vec![], Vec::new()),
         },
@@ -679,13 +629,18 @@ fn s3_mpu_selective_restore() {
     let bk_json: JsonValue = serde_json::from_slice(&bk_body).unwrap();
     let archive_name = bk_json["archive_name"].as_str().unwrap().to_owned();
 
+    let total_chunks = bk_json["total_chunks"].as_u64().unwrap() as usize;
     {
         let st_guard = s3_state.lock().unwrap();
-        assert_eq!(st_guard.create_mpu_calls, 1);
-        assert!(st_guard.upload_part_calls >= 1);
-        assert_eq!(st_guard.complete_mpu_calls, 1);
-        assert!(st_guard.sigv4_seen >= 3);
-        assert_eq!(st_guard.objects.len(), 1);
+        assert!(st_guard.put_calls > total_chunks);
+        assert!(st_guard.sigv4_seen > total_chunks);
+        assert!(st_guard.objects.len() > total_chunks);
+        assert!(
+            st_guard
+                .objects
+                .keys()
+                .any(|k| k.ends_with("/manifest.zbm"))
+        );
     }
 
     assert_ok(
@@ -764,8 +719,8 @@ fn s3_mpu_selective_restore() {
 
     {
         let st_guard = s3_state.lock().unwrap();
-        assert_eq!(st_guard.full_get_calls, 0);
-        assert!(st_guard.range_get_calls >= 4);
+        assert!(st_guard.get_calls >= 3);
+        assert!(st_guard.get_calls < st_guard.objects.len());
     }
 
     beta_cli.close();

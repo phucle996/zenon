@@ -4,11 +4,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use zenon_core::{Result, ZenonError, crc32c};
+use zenon_core::{CronSpec, Result, ZenonError, crc32c};
 use zenon_storage::{SYSTEM_NS_ID, namespace_dir};
 
 pub const ZBP_MAGIC: [u8; 4] = *b"ZBP1";
-pub const ZBP_VERSION: u8 = 1;
+pub const ZBP_VERSION: u8 = 2;
 pub const DEFAULT_CHUNK_SIZE_BYTES: usize = 5 * 1024 * 1024;
 pub const DEFAULT_ARCHIVE_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_ARCHIVE_MAX_RAM_BYTES: usize = 128 * 1024 * 1024;
@@ -46,6 +46,7 @@ pub struct BackupProfile {
     pub pitr_enabled: bool,
     pub archive_timeout_ms: u64,
     pub archive_max_ram_bytes: usize,
+    pub cron_schedule: Option<String>,
     pub created_at_ms: u64,
 }
 
@@ -60,6 +61,7 @@ pub struct RedactedBackupProfile {
     pub pitr_enabled: bool,
     pub archive_timeout_ms: u64,
     pub archive_max_ram_bytes: usize,
+    pub cron_schedule: Option<String>,
     pub created_at_ms: u64,
 }
 
@@ -122,6 +124,9 @@ impl BackupProfile {
                 }
             }
         }
+        if let Some(expr) = self.cron_schedule.as_deref() {
+            let _ = CronSpec::parse(expr)?;
+        }
         Ok(())
     }
 
@@ -156,6 +161,7 @@ impl BackupProfile {
             pitr_enabled: self.pitr_enabled,
             archive_timeout_ms: self.archive_timeout_ms,
             archive_max_ram_bytes: self.archive_max_ram_bytes,
+            cron_schedule: self.cron_schedule.clone(),
             created_at_ms: self.created_at_ms,
         }
     }
@@ -272,6 +278,13 @@ pub fn encode_profiles_bin(profiles: &[BackupProfile]) -> Result<Vec<u8>> {
         out.extend_from_slice(&profile.archive_timeout_ms.to_le_bytes());
         out.extend_from_slice(&(profile.archive_max_ram_bytes as u64).to_le_bytes());
         out.extend_from_slice(&profile.created_at_ms.to_le_bytes());
+        match profile.cron_schedule.as_deref() {
+            Some(expr) => {
+                out.push(1);
+                put_str(&mut out, expr)?;
+            }
+            None => out.push(0),
+        }
     }
 
     let crc = crc32c(&out);
@@ -288,7 +301,8 @@ pub fn decode_profiles_bin(bytes: &[u8]) -> Result<Vec<BackupProfile>> {
     if bytes[0..4] != ZBP_MAGIC {
         return Err(ZenonError::Corruption("invalid ZBP1 magic".into()));
     }
-    if bytes[4] != ZBP_VERSION {
+    let version = bytes[4];
+    if version != 1 && version != ZBP_VERSION {
         return Err(ZenonError::Corruption("unsupported ZBP1 version".into()));
     }
     if bytes[5..8] != [0u8; 3] {
@@ -349,6 +363,15 @@ pub fn decode_profiles_bin(bytes: &[u8]) -> Result<Vec<BackupProfile>> {
         let archive_max_ram_bytes =
             u64::from_le_bytes(read_exact(body, &mut pos, 8)?.try_into().unwrap()) as usize;
         let created_at_ms = u64::from_le_bytes(read_exact(body, &mut pos, 8)?.try_into().unwrap());
+        let cron_schedule = if version >= 2 {
+            if read_bool(body, &mut pos)? {
+                Some(read_str(body, &mut pos)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let profile = BackupProfile {
             name,
@@ -359,6 +382,7 @@ pub fn decode_profiles_bin(bytes: &[u8]) -> Result<Vec<BackupProfile>> {
             pitr_enabled,
             archive_timeout_ms,
             archive_max_ram_bytes,
+            cron_schedule,
             created_at_ms,
         };
         profile.validate()?;

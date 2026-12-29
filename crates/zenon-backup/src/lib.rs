@@ -8,8 +8,9 @@ pub mod target;
 mod tests;
 
 pub use engine::{
-    BackupReport, BackupRequest, RestoreReport, RestoreRequest, VerifyReport, run_parallel_backup,
-    run_parallel_restore, verify_backup,
+    BackupReport, BackupRequest, MANIFEST_FILE_NAME, RestoreReport, RestoreRequest, VerifyReport,
+    chunk_object_path, manifest_object_path, run_parallel_backup, run_parallel_restore,
+    verify_backup,
 };
 pub use format::{
     AlignedChunkSlab, BackupChunkKind, ChunkFrameSpec, ChunkIndexEntry, ZBK_END_MAGIC,

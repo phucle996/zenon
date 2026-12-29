@@ -350,6 +350,7 @@ pub(crate) fn exec_snapshot_backup_ddl<E: StorageEnv>(
                 pitr_enabled: *pitr_enabled,
                 archive_timeout_ms: timeout_ms.unwrap_or(DEFAULT_ARCHIVE_TIMEOUT_MS),
                 archive_max_ram_bytes: DEFAULT_ARCHIVE_MAX_RAM_BYTES,
+                cron_schedule: None,
                 created_at_ms: CoreClock::wall_ms(),
             };
             let mut reg = backup_profiles.lock().unwrap_or_else(|e| e.into_inner());

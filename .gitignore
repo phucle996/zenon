@@ -1,5 +1,7 @@
 /target/
 **/target/
+!crates/*/src/target/
+!crates/*/src/target/**
 zenon_data/
 *.s
 *.o

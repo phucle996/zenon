@@ -18,6 +18,18 @@ pub use backup::run_parallel_backup;
 pub use restore::run_parallel_restore;
 pub use verify::verify_backup;
 
+pub const MANIFEST_FILE_NAME: &str = "manifest.zbm";
+
+#[inline]
+pub fn manifest_object_path(archive_dir: &str) -> String {
+    format!("{archive_dir}/{MANIFEST_FILE_NAME}")
+}
+
+#[inline]
+pub fn chunk_object_path(archive_dir: &str, chunk_id: u32) -> String {
+    format!("{archive_dir}/chunk_{chunk_id:06}.zbc")
+}
+
 #[derive(Debug, Clone)]
 pub struct BackupRequest {
     pub data_dir: PathBuf,
@@ -78,63 +90,57 @@ pub struct RestoreReport {
     pub pitr_records: Vec<WalRecord>,
 }
 
-struct SourceFile {
-    abs_path: PathBuf,
-    rel_path: String,
-    ns_id: u32,
-    kind: BackupChunkKind,
-    file_len: u64,
+pub(crate) struct SourceFile {
+    pub(crate) rel_path: String,
+    pub(crate) ns_id: u32,
+    pub(crate) kind: BackupChunkKind,
+    pub(crate) file_len: u64,
 }
 
-struct ArchiveMeta {
-    header: ZbkHeader,
-    footer: ZbkFooter,
-    entries: Vec<ChunkIndexEntry>,
+pub(crate) struct ArchiveMeta {
+    pub(crate) header: ZbkHeader,
+    pub(crate) footer: ZbkFooter,
+    pub(crate) entries: Vec<ChunkIndexEntry>,
 }
 
-fn read_archive_index(archive_name: &str, target: &dyn BackupTarget) -> Result<ArchiveMeta> {
-    let total_len = target.object_len(archive_name)?;
-    if total_len < (ZBK_HEADER_LEN + ZBK_FOOTER_LEN) as u64 {
+pub(crate) fn read_manifest(archive_dir: &str, target: &dyn BackupTarget) -> Result<ArchiveMeta> {
+    let manifest_raw = target.get_object(&manifest_object_path(archive_dir))?;
+    if manifest_raw.len() < ZBK_HEADER_LEN + ZBK_FOOTER_LEN {
         return Err(ZenonError::Corruption(
-            "archive too small to contain ZBK1 header and footer".into(),
+            "backup manifest too small to contain header and footer".into(),
         ));
     }
 
-    let footer_raw = target.read_range(
-        archive_name,
-        total_len - ZBK_FOOTER_LEN as u64,
-        ZBK_FOOTER_LEN,
-    )?;
-    let footer = decode_footer(&footer_raw)?;
-
+    let footer_start = manifest_raw.len() - ZBK_FOOTER_LEN;
+    let footer = decode_footer(&manifest_raw[footer_start..])?;
     let index_end = footer
         .index_offset
         .checked_add(footer.index_len)
-        .ok_or_else(|| ZenonError::Corruption("ZBK1 index offset overflow".into()))?;
-    if footer.index_offset < ZBK_HEADER_LEN as u64 || index_end != total_len - ZBK_FOOTER_LEN as u64
-    {
+        .ok_or_else(|| ZenonError::Corruption("manifest index offset overflow".into()))?;
+    if footer.index_offset != ZBK_HEADER_LEN as u64 || index_end != footer_start as u64 {
         return Err(ZenonError::Corruption(
-            "ZBK1 footer index bounds mismatch".into(),
+            "manifest footer index bounds mismatch".into(),
         ));
     }
 
-    let header_raw = target.read_range(archive_name, 0, ZBK_HEADER_LEN)?;
-    let header = decode_header(&header_raw)?;
-    let header_arr: [u8; ZBK_HEADER_LEN] = header_raw.as_slice().try_into().unwrap();
+    let header_slice = &manifest_raw[..ZBK_HEADER_LEN];
+    let header = decode_header(header_slice)?;
+    let header_arr: [u8; ZBK_HEADER_LEN] = header_slice
+        .try_into()
+        .map_err(|_| ZenonError::Corruption("invalid manifest header length".into()))?;
 
-    let index_raw =
-        target.read_range(archive_name, footer.index_offset, footer.index_len as usize)?;
-    let calc_master = compute_master_sha256(&header_arr, &index_raw);
+    let index_raw = &manifest_raw[ZBK_HEADER_LEN..footer_start];
+    let calc_master = compute_master_sha256(&header_arr, index_raw);
     if calc_master != footer.master_sha256 {
         return Err(ZenonError::Corruption(
-            "ZBK1 master SHA-256 mismatch".into(),
+            "manifest master SHA-256 mismatch".into(),
         ));
     }
 
-    let entries = decode_chunk_index(&index_raw)?;
+    let entries = decode_chunk_index(index_raw)?;
     if entries.len() != footer.chunk_count as usize {
         return Err(ZenonError::Corruption(
-            "ZBK1 chunk count mismatch between footer and index".into(),
+            "manifest chunk count mismatch between footer and index".into(),
         ));
     }
 
@@ -145,7 +151,7 @@ fn read_archive_index(archive_name: &str, target: &dyn BackupTarget) -> Result<A
     })
 }
 
-fn collect_source_files(
+pub(crate) fn collect_source_files(
     data_dir: &Path,
     namespace_filter: Option<NamespaceId>,
 ) -> Result<Vec<SourceFile>> {
@@ -271,7 +277,6 @@ fn collect_namespace_pax_files(
                 .replace('\\', "/");
             let file_len = entry.metadata()?.len();
             out.push(SourceFile {
-                abs_path: path,
                 rel_path: rel,
                 ns_id,
                 kind,
@@ -293,7 +298,6 @@ fn maybe_push_file(
     if abs_path.is_file() {
         let file_len = std::fs::metadata(&abs_path)?.len();
         out.push(SourceFile {
-            abs_path,
             rel_path: rel_path.to_string(),
             ns_id,
             kind,
@@ -303,7 +307,7 @@ fn maybe_push_file(
     Ok(())
 }
 
-fn set_sched_idle() {
+pub(crate) fn set_sched_idle() {
     #[cfg(target_os = "linux")]
     // SAFETY: sched_param is zero-initialized and valid for SCHED_IDLE on current thread (pid 0).
     unsafe {

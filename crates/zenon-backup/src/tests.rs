@@ -71,27 +71,22 @@ fn seed_multi_ns_data_dir(root: &std::path::Path) {
 
 struct RangeCountingTarget {
     inner: LocalFsTarget,
-    range_bytes: AtomicUsize,
-    read_all_calls: AtomicUsize,
+    read_bytes: AtomicUsize,
 }
 
 impl BackupTarget for RangeCountingTarget {
-    fn write_single_archive(&self, name: &str, parts: &[Vec<u8>]) -> Result<String> {
-        self.inner.write_single_archive(name, parts)
+    fn put_object(&self, rel_path: &str, data: &[u8]) -> Result<String> {
+        self.inner.put_object(rel_path, data)
     }
 
-    fn read_range(&self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.range_bytes.fetch_add(len, Ordering::Relaxed);
-        self.inner.read_range(name, offset, len)
+    fn get_object(&self, rel_path: &str) -> Result<Vec<u8>> {
+        let bytes = self.inner.get_object(rel_path)?;
+        self.read_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+        Ok(bytes)
     }
 
-    fn read_all(&self, name: &str) -> Result<Vec<u8>> {
-        self.read_all_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.read_all(name)
-    }
-
-    fn object_len(&self, name: &str) -> Result<u64> {
-        self.inner.object_len(name)
+    fn object_len(&self, rel_path: &str) -> Result<u64> {
+        self.inner.object_len(rel_path)
     }
 
     fn put_wal_archive(&self, name: &str, data: &[u8]) -> Result<()> {
@@ -132,6 +127,7 @@ fn zbp1_profile_roundtrip_and_redaction() {
         pitr_enabled: true,
         archive_timeout_ms: 45_000,
         archive_max_ram_bytes: 64 * 1024 * 1024,
+        cron_schedule: Some("0 */6 * * *".into()),
         created_at_ms: 1_700_000_000_000,
     })
     .unwrap();
@@ -146,6 +142,7 @@ fn zbp1_profile_roundtrip_and_redaction() {
         pitr_enabled: false,
         archive_timeout_ms: 10_000,
         archive_max_ram_bytes: 8 * 1024 * 1024,
+        cron_schedule: None,
         created_at_ms: 1_700_000_001_000,
     })
     .unwrap();
@@ -194,8 +191,7 @@ fn zbk1_parallel_backup_verify_restore_and_selective_ns() {
     let key = [0x9Au8; 32];
     let target = RangeCountingTarget {
         inner: LocalFsTarget::new(bk.0.clone()),
-        range_bytes: AtomicUsize::new(0),
-        read_all_calls: AtomicUsize::new(0),
+        read_bytes: AtomicUsize::new(0),
     };
 
     let report = run_parallel_backup(
@@ -220,13 +216,19 @@ fn zbk1_parallel_backup_verify_restore_and_selective_ns() {
     assert_eq!(verify.verified_chunks, report.total_chunks);
     assert_eq!(verify.master_sha256_hex, report.master_sha256_hex);
 
-    let archive_path = bk.0.join(&report.archive_name);
-    let mut tampered = std::fs::read(&archive_path).unwrap();
+    let tampered_dir = bk.0.join("tampered_backup");
+    std::fs::create_dir_all(&tampered_dir).unwrap();
+    for entry in std::fs::read_dir(bk.0.join(&report.archive_name)).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), tampered_dir.join(entry.file_name())).unwrap();
+    }
+    let chunk0_path = tampered_dir.join("chunk_000000.zbc");
+    let mut tampered = std::fs::read(&chunk0_path).unwrap();
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0x01;
-    std::fs::write(bk.0.join("tampered.zbk"), &tampered).unwrap();
+    std::fs::write(&chunk0_path, &tampered).unwrap();
     assert!(matches!(
-        verify_backup("tampered.zbk", Some(key), &target, 4),
+        verify_backup("tampered_backup", Some(key), &target, 4),
         Err(ZenonError::Corruption(_))
     ));
 
@@ -263,8 +265,7 @@ fn zbk1_parallel_backup_verify_restore_and_selective_ns() {
         .join("namespaces/00/01/ns_00000001/pax/keep.marker");
     std::fs::create_dir_all(ns1_sibling_marker.parent().unwrap()).unwrap();
     std::fs::write(&ns1_sibling_marker, b"UNTOUCHED").unwrap();
-    target.range_bytes.store(0, Ordering::Relaxed);
-    target.read_all_calls.store(0, Ordering::Relaxed);
+    target.read_bytes.store(0, Ordering::Relaxed);
 
     let sel_res = run_parallel_restore(
         &RestoreRequest {
@@ -280,8 +281,7 @@ fn zbk1_parallel_backup_verify_restore_and_selective_ns() {
         &target,
     )
     .unwrap();
-    assert_eq!(target.read_all_calls.load(Ordering::Relaxed), 0);
-    assert!(target.range_bytes.load(Ordering::Relaxed) < report.archive_bytes as usize);
+    assert!(target.read_bytes.load(Ordering::Relaxed) < report.archive_bytes as usize);
     assert!(sel_res.restored_files >= 3);
     assert_eq!(std::fs::read(&ns1_sibling_marker).unwrap(), b"UNTOUCHED");
     assert!(!sel_dst.0.join("identity.bin").exists());
@@ -645,10 +645,7 @@ fn s3_multipart_sigv4_and_range_restore() {
 
     let st = state.lock().unwrap();
     assert!(st.sigv4_seen >= 6);
-    assert_eq!(st.create_mpu_calls, 1);
-    assert!(st.upload_part_calls >= 4);
-    assert_eq!(st.complete_mpu_calls, 1);
-    assert!(st.range_get_calls >= 4);
+    assert!(st.objects.len() > report.total_chunks as usize);
 }
 
 struct FlakyTarget {
@@ -657,20 +654,16 @@ struct FlakyTarget {
 }
 
 impl BackupTarget for FlakyTarget {
-    fn write_single_archive(&self, name: &str, parts: &[Vec<u8>]) -> Result<String> {
-        self.inner.write_single_archive(name, parts)
+    fn put_object(&self, rel_path: &str, data: &[u8]) -> Result<String> {
+        self.inner.put_object(rel_path, data)
     }
 
-    fn read_range(&self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.inner.read_range(name, offset, len)
+    fn get_object(&self, rel_path: &str) -> Result<Vec<u8>> {
+        self.inner.get_object(rel_path)
     }
 
-    fn read_all(&self, name: &str) -> Result<Vec<u8>> {
-        self.inner.read_all(name)
-    }
-
-    fn object_len(&self, name: &str) -> Result<u64> {
-        self.inner.object_len(name)
+    fn object_len(&self, rel_path: &str) -> Result<u64> {
+        self.inner.object_len(rel_path)
     }
 
     fn put_wal_archive(&self, name: &str, data: &[u8]) -> Result<()> {

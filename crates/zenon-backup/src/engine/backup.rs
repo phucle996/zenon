@@ -1,10 +1,13 @@
-use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use zenon_core::{CoreClock, Result, ZenonError};
+use zenon_core::{CoreClock, Result, SubTaskDesc, ZenonError};
+use zenon_planner::{
+    BackupSourceDesc, BackupTaskInput, BaseChunkRef, TaskColdMeta, plan_backup,
+};
+use zenon_worker::{DEFAULT_FUEL_QUANTUM, FuelScheduler, FuelStepOutcome};
 
 use crate::format::{
     AlignedChunkSlab, BackupChunkKind, ChunkFrameSpec, ChunkIndexEntry, ZBK_FLAG_AES256GCM,
@@ -15,22 +18,9 @@ use crate::format::{
 use crate::target::BackupTarget;
 
 use super::{
-    BackupReport, BackupRequest, collect_source_files, read_archive_index, set_sched_idle,
+    BackupReport, BackupRequest, chunk_object_path, collect_source_files, manifest_object_path,
+    read_manifest, set_sched_idle,
 };
-
-struct ChunkJob {
-    chunk_id: u32,
-    ns_id: u32,
-    kind: BackupChunkKind,
-    part_index: u32,
-    part_count: u32,
-    abs_path: PathBuf,
-    rel_path: String,
-    file_offset: u64,
-    len: usize,
-}
-
-type BaseReuseMap = HashMap<(String, u32, u32), ([u8; 32], u32)>;
 
 pub fn run_parallel_backup(req: &BackupRequest, target: &dyn BackupTarget) -> Result<BackupReport> {
     if req.chunk_size_bytes == 0 {
@@ -41,113 +31,138 @@ pub fn run_parallel_backup(req: &BackupRequest, target: &dyn BackupTarget) -> Re
     let started_ns = CoreClock::coarse_ns();
     let workers = req.worker_threads.max(1);
 
-    let (base_backup_id, base_reuse): (u64, BaseReuseMap) = match &req.base_archive {
-        Some(base_name) => {
-            let meta = read_archive_index(base_name, target)?;
-            let mut map = HashMap::with_capacity(meta.entries.len());
+    let (base_backup_id, base_chunks) = match &req.base_archive {
+        Some(base_dir) => {
+            let meta = read_manifest(base_dir, target)?;
+            let mut refs = Vec::with_capacity(meta.entries.len());
             for entry in &meta.entries {
                 if entry.kind == BackupChunkKind::PaxSegment {
-                    map.insert(
-                        (entry.rel_path.clone(), entry.part_index, entry.part_count),
-                        (entry.raw_sha256, entry.raw_len),
-                    );
+                    refs.push(BaseChunkRef {
+                        rel_path: entry.rel_path.clone().into_boxed_str(),
+                        part_index: entry.part_index,
+                        part_count: entry.part_count,
+                        raw_sha256: entry.raw_sha256,
+                        raw_len: entry.raw_len,
+                        source_backup_id: meta.header.backup_id,
+                        source_chunk_id: entry.chunk_id,
+                    });
                 }
             }
-            (meta.header.backup_id, map)
+            (meta.header.backup_id, refs)
         }
-        None => (0, HashMap::new()),
+        None => (0, Vec::new()),
     };
 
-    let sources = collect_source_files(&req.data_dir, req.namespace_filter)?;
-    let mut jobs = Vec::new();
-    let mut next_chunk_id = 0u32;
-    let mut total_raw_bytes = 0u64;
+    let source_files = collect_source_files(&req.data_dir, req.namespace_filter)?;
+    let sources: Vec<BackupSourceDesc> = source_files
+        .iter()
+        .map(|s| BackupSourceDesc {
+            ns_id: s.ns_id,
+            kind_tag: s.kind as u8,
+            rel_path: s.rel_path.clone().into_boxed_str(),
+            file_len: s.file_len,
+        })
+        .collect();
 
-    for src in sources {
-        total_raw_bytes += src.file_len;
-        let part_count_u64 = if src.file_len == 0 {
-            1
-        } else {
-            src.file_len.div_ceil(req.chunk_size_bytes as u64)
-        };
-        let part_count = u32::try_from(part_count_u64)
-            .map_err(|_| ZenonError::InvalidArg("file chunk count exceeds u32".into()))?;
-        for part_idx in 0..part_count {
-            let offset = (part_idx as u64) * (req.chunk_size_bytes as u64);
-            let rem = src.file_len.saturating_sub(offset);
-            let len = rem.min(req.chunk_size_bytes as u64) as usize;
-            jobs.push(ChunkJob {
-                chunk_id: next_chunk_id,
-                ns_id: src.ns_id,
-                kind: src.kind,
-                part_index: part_idx,
-                part_count,
-                abs_path: src.abs_path.clone(),
-                rel_path: src.rel_path.clone(),
-                file_offset: offset,
-                len,
-            });
-            next_chunk_id = next_chunk_id
-                .checked_add(1)
-                .ok_or_else(|| ZenonError::InvalidArg("backup chunk count exceeds u32".into()))?;
-        }
-    }
+    let plan = plan_backup(BackupTaskInput {
+        task_id: req.backup_id,
+        backup_id: req.backup_id,
+        base_backup_id,
+        chunk_size_bytes: req.chunk_size_bytes,
+        worker_lanes: u16::try_from(workers).unwrap_or(u16::MAX),
+        sources,
+        base_chunks,
+    })?;
 
-    let lane_count = workers.min(jobs.len().max(1));
-    let produced: Mutex<Vec<(ChunkIndexEntry, Option<Vec<u8>>)>> =
-        Mutex::new(Vec::with_capacity(jobs.len()));
+    let TaskColdMeta::Backup(cold) = &plan.cold else {
+        return Err(ZenonError::InvalidArg("expected BackupPlanCold".into()));
+    };
+
+    let archive_name = format!("backup_{:016x}", req.backup_id);
+    let lane_count = workers.min(plan.sub_tasks.len().max(1));
+    let entries_out: Mutex<Vec<ChunkIndexEntry>> =
+        Mutex::new(Vec::with_capacity(plan.sub_tasks.len()));
     let first_err: Mutex<Option<ZenonError>> = Mutex::new(None);
+    let aborted = AtomicBool::new(false);
+    let uploaded_chunk_bytes = AtomicU64::new(0);
 
     std::thread::scope(|scope| {
         for lane in 0..lane_count {
-            let jobs_ref = &jobs;
-            let base_ref = &base_reuse;
-            let out_ref = &produced;
+            let sub_tasks = &plan.sub_tasks;
+            let cold_ref = cold;
+            let data_dir = &req.data_dir;
+            let archive_dir = &archive_name;
+            let out_ref = &entries_out;
             let err_ref = &first_err;
+            let aborted_ref = &aborted;
+            let uploaded_ref = &uploaded_chunk_bytes;
             scope.spawn(move || {
                 set_sched_idle();
+                let mut sched = FuelScheduler::with_capacity(
+                    sub_tasks.len().div_ceil(lane_count).max(8),
+                    DEFAULT_FUEL_QUANTUM,
+                );
+                for (idx, desc) in sub_tasks.iter().enumerate() {
+                    if idx % lane_count == lane {
+                        sched.enqueue(0, idx as u32, desc);
+                    }
+                }
                 let mut slab = AlignedChunkSlab::new(req.chunk_size_bytes + 4096);
                 let mut raw_buf = Vec::with_capacity(req.chunk_size_bytes);
-                let mut local_results = Vec::new();
+                let mut local_entries = Vec::new();
 
-                for job in jobs_ref {
-                    if (job.chunk_id as usize) % lane_count != lane {
-                        continue;
+                while sched.step_next(Some(sub_tasks), |slot, _quantum| {
+                    if aborted_ref.load(Ordering::Acquire) {
+                        return FuelStepOutcome::Completed { fuel_used: 0 };
                     }
-                    if err_ref.lock().unwrap().is_some() {
-                        return;
-                    }
-                    let res = process_backup_job(
-                        job,
-                        base_ref,
-                        req.zstd_level,
-                        req.aead_key,
-                        req.backup_id,
+                    let desc = &sub_tasks[slot.sub_idx as usize];
+                    let res = stream_backup_chunk(
+                        StreamChunkCtx {
+                            desc,
+                            cold: cold_ref,
+                            data_dir,
+                            archive_dir,
+                            req,
+                            target,
+                        },
                         &mut raw_buf,
                         &mut slab,
                     );
                     match res {
-                        Ok(item) => local_results.push(item),
+                        Ok((entry, written_bytes)) => {
+                            if written_bytes > 0 {
+                                uploaded_ref.fetch_add(written_bytes, Ordering::Relaxed);
+                            }
+                            local_entries.push(entry);
+                        }
                         Err(e) => {
-                            let mut guard = err_ref.lock().unwrap();
+                            aborted_ref.store(true, Ordering::Release);
+                            let mut guard = err_ref.lock().unwrap_or_else(|p| p.into_inner());
                             if guard.is_none() {
                                 *guard = Some(e);
                             }
-                            return;
                         }
                     }
-                }
-                out_ref.lock().unwrap().extend(local_results);
+                    FuelStepOutcome::Completed {
+                        fuel_used: desc.fuel_cost,
+                    }
+                }) {}
+
+                out_ref
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend(local_entries);
             });
         }
     });
 
-    if let Some(err) = first_err.into_inner().unwrap() {
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(err);
     }
 
-    let mut items = produced.into_inner().unwrap();
-    items.sort_by_key(|(entry, _)| entry.chunk_id);
+    let mut entries = entries_out.into_inner().unwrap_or_else(|p| p.into_inner());
+    entries.sort_unstable_by_key(|e| e.chunk_id);
+    let reused_chunks = entries.iter().filter(|e| e.reused_from_base).count() as u32;
 
     let mut flags = ZBK_FLAG_ZSTD;
     if req.aead_key.is_some() {
@@ -157,141 +172,116 @@ pub fn run_parallel_backup(req: &BackupRequest, target: &dyn BackupTarget) -> Re
         flags |= ZBK_FLAG_INCREMENTAL;
     }
 
-    let created_at_ms = CoreClock::wall_ms();
     let header = ZbkHeader {
         magic: ZBK_MAGIC,
         version: ZBK_VERSION,
         flags,
         backup_id: req.backup_id,
         base_backup_id,
-        created_at_ms,
+        created_at_ms: CoreClock::wall_ms(),
         checkpoint_lsn: req.checkpoint_lsn,
         source_cores: u16::try_from(workers).unwrap_or(u16::MAX),
     };
     let header_bytes = encode_header(&header);
-
-    let mut entries = Vec::with_capacity(items.len());
-    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(items.len());
-    let mut cursor = ZBK_HEADER_LEN as u64;
-    let mut reused_chunks = 0u32;
-
-    for (mut entry, frame_opt) in items {
-        if let Some(frame) = frame_opt {
-            entry.file_offset = cursor;
-            cursor += frame.len() as u64;
-            frames.push(frame);
-        } else {
-            reused_chunks += 1;
-        }
-        entries.push(entry);
-    }
-
-    let index_offset = cursor;
     let index_bytes = encode_chunk_index(&entries)?;
     let master_sha256 = compute_master_sha256(&header_bytes, &index_bytes);
     let (footer_bytes, _footer) = encode_footer(
-        index_offset,
+        ZBK_HEADER_LEN as u64,
         index_bytes.len() as u64,
         entries.len() as u32,
         master_sha256,
     );
 
-    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(frames.len() + 2);
-    if frames.is_empty() {
-        let mut single = Vec::with_capacity(ZBK_HEADER_LEN + index_bytes.len() + ZBK_FOOTER_LEN);
-        single.extend_from_slice(&header_bytes);
-        single.extend_from_slice(&index_bytes);
-        single.extend_from_slice(&footer_bytes);
-        parts.push(single);
-    } else {
-        let mut iter = frames.into_iter();
-        let first_frame = iter.next().unwrap();
-        let mut p0 = Vec::with_capacity(ZBK_HEADER_LEN + first_frame.len());
-        p0.extend_from_slice(&header_bytes);
-        p0.extend_from_slice(&first_frame);
-        parts.push(p0);
-        for frame in iter {
-            parts.push(frame);
-        }
-        let mut tail = Vec::with_capacity(index_bytes.len() + ZBK_FOOTER_LEN);
-        tail.extend_from_slice(&index_bytes);
-        tail.extend_from_slice(&footer_bytes);
-        parts.push(tail);
-    }
+    let mut manifest = Vec::with_capacity(ZBK_HEADER_LEN + index_bytes.len() + ZBK_FOOTER_LEN);
+    manifest.extend_from_slice(&header_bytes);
+    manifest.extend_from_slice(&index_bytes);
+    manifest.extend_from_slice(&footer_bytes);
+    let manifest_len = manifest.len() as u64;
 
-    let archive_bytes: u64 = parts.iter().map(|p| p.len() as u64).sum();
-    let archive_name = format!("backup_{:016x}.zbk", req.backup_id);
-    target.write_single_archive(&archive_name, &parts)?;
+    target.put_object(&manifest_object_path(&archive_name), &manifest)?;
 
     Ok(BackupReport {
         backup_id: req.backup_id,
         archive_name,
         total_chunks: entries.len() as u32,
         reused_chunks,
-        raw_bytes: total_raw_bytes,
-        archive_bytes,
+        raw_bytes: cold.total_raw_bytes,
+        archive_bytes: uploaded_chunk_bytes.load(Ordering::Relaxed) + manifest_len,
         elapsed_ms: CoreClock::coarse_ns().saturating_sub(started_ns) / 1_000_000,
         worker_threads: workers,
         master_sha256_hex: hex_encode(&master_sha256),
     })
 }
 
-fn process_backup_job(
-    job: &ChunkJob,
-    base_reuse: &BaseReuseMap,
-    zstd_level: i32,
-    aead_key: Option<[u8; 32]>,
-    backup_id: u64,
+struct StreamChunkCtx<'a> {
+    desc: &'a SubTaskDesc,
+    cold: &'a zenon_planner::BackupPlanCold,
+    data_dir: &'a std::path::Path,
+    archive_dir: &'a str,
+    req: &'a BackupRequest,
+    target: &'a dyn BackupTarget,
+}
+
+fn stream_backup_chunk(
+    ctx: StreamChunkCtx<'_>,
     raw_buf: &mut Vec<u8>,
     slab: &mut AlignedChunkSlab,
-) -> Result<(ChunkIndexEntry, Option<Vec<u8>>)> {
-    raw_buf.resize(job.len, 0);
-    if job.len > 0 {
-        let file = File::open(&job.abs_path)?;
-        file.read_exact_at(raw_buf, job.file_offset)?;
+) -> Result<(ChunkIndexEntry, u64)> {
+    let desc = ctx.desc;
+    let src = &ctx.cold.sources[desc.source_idx as usize];
+    let kind = BackupChunkKind::from_u8(desc.arg0 as u8)?;
+    let len = desc.payload_len as usize;
+
+    raw_buf.resize(len, 0);
+    if len > 0 {
+        let abs_path = ctx.data_dir.join(src.rel_path.as_ref());
+        let file = File::open(&abs_path)?;
+        file.read_exact_at(raw_buf, desc.offset)?;
     }
 
-    if job.kind == BackupChunkKind::PaxSegment
-        && let Some((base_sha, base_len)) =
-            base_reuse.get(&(job.rel_path.clone(), job.part_index, job.part_count))
-        && *base_len as usize == job.len
+    if kind == BackupChunkKind::PaxSegment
+        && let Some(base_ref) = &ctx.cold.base_candidates[desc.sub_id as usize]
+        && base_ref.raw_len as usize == len
     {
         let raw_sha = sha256_bytes(raw_buf);
-        if raw_sha == *base_sha {
+        if raw_sha == base_ref.raw_sha256 {
             let entry = ChunkIndexEntry {
-                chunk_id: job.chunk_id,
-                ns_id: job.ns_id,
-                kind: job.kind,
-                part_index: job.part_index,
-                part_count: job.part_count,
-                file_offset: 0,
+                chunk_id: desc.sub_id,
+                ns_id: desc.ns_id,
+                kind,
+                part_index: desc.part_index,
+                part_count: desc.part_count,
+                file_offset: base_ref.source_chunk_id as u64,
                 frame_len: 0,
-                raw_len: job.len as u32,
+                raw_len: desc.payload_len,
                 zstd_len: 0,
                 cipher_len: 0,
                 raw_sha256: raw_sha,
                 nonce: [0u8; 12],
-                rel_path: job.rel_path.clone(),
+                rel_path: src.rel_path.to_string(),
                 reused_from_base: true,
             };
-            return Ok((entry, None));
+            return Ok((entry, 0));
         }
     }
 
     let (entry, framed) = encode_chunk_frame(
         ChunkFrameSpec {
-            chunk_id: job.chunk_id,
-            ns_id: job.ns_id,
-            kind: job.kind,
-            part_index: job.part_index,
-            part_count: job.part_count,
-            rel_path: job.rel_path.clone(),
-            zstd_level,
-            aead_key,
-            backup_id,
+            chunk_id: desc.sub_id,
+            ns_id: desc.ns_id,
+            kind,
+            part_index: desc.part_index,
+            part_count: desc.part_count,
+            rel_path: src.rel_path.to_string(),
+            zstd_level: ctx.req.zstd_level,
+            aead_key: ctx.req.aead_key,
+            backup_id: ctx.req.backup_id,
         },
         raw_buf,
         slab,
     )?;
-    Ok((entry, Some(framed)))
+    let frame_len = framed.len() as u64;
+    let obj_path = chunk_object_path(ctx.archive_dir, entry.chunk_id);
+    ctx.target.put_object(&obj_path, &framed)?;
+    Ok((entry, frame_len))
 }

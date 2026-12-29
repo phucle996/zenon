@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use zenon_backup::{
-    BackupProfileRegistry, CoreWalArchiveQueue, DEFAULT_ARCHIVE_MAX_RAM_BYTES,
+    BackupProfileRegistry, BackupRequest, CoreWalArchiveQueue, DEFAULT_ARCHIVE_MAX_RAM_BYTES,
     DEFAULT_ARCHIVE_TIMEOUT_MS, RedactedBackupProfile, TargetBackend, WalArchiveEntry,
+    run_parallel_backup,
 };
 use zenon_core::{
-    AlignedBuf, CoreClock, LogisticsLaneInbox, LogisticsTask, Result, SECTOR_SIZE, ZenonError,
-    align_up, configure_logistics_thread,
+    AlignedBuf, CoreClock, CronSpec, LogisticsLaneInbox, LogisticsTask, Result, SECTOR_SIZE,
+    ZenonError, align_up, configure_logistics_thread,
 };
 use zenon_identity::IdentityEngine;
 use zenon_observability::LogConsumer;
@@ -93,6 +94,7 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
     let mut pitr_seen_segs: hashbrown::HashSet<u64> = hashbrown::HashSet::new();
     let mut pitr_reported_archived = 0u64;
     let mut pitr_reported_gaps = 0usize;
+    let mut cron_last_minute: Vec<(String, u64)> = Vec::new();
     let wake_fd = wake_efd.as_raw_fd();
     let mut pollfds = [libc::pollfd {
         fd: -1,
@@ -199,6 +201,12 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
                 archive_gaps: &pitr_archive_gaps,
             });
             if lane_id == 0 {
+                poll_cron_backup_tick(
+                    &data_dir,
+                    &backup_profiles,
+                    &backup_profiles_redacted,
+                    &mut cron_last_minute,
+                );
                 if cmd_tx
                     .send(EngineCmd::ShadowTick { seal_threshold })
                     .is_err()
@@ -323,6 +331,62 @@ pub(crate) fn max_tls_epoch(client_tls: Option<&TlsEngine>, peer_tls: Option<&Tl
     let e1 = client_tls.map_or(0, TlsEngine::epoch);
     let e2 = peer_tls.map_or(0, TlsEngine::epoch);
     e1.max(e2)
+}
+
+fn poll_cron_backup_tick(
+    data_dir: &Path,
+    backup_profiles: &Mutex<BackupProfileRegistry>,
+    backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
+    last_minute: &mut Vec<(String, u64)>,
+) {
+    let redacted = backup_profiles_redacted.load();
+    if !redacted.iter().any(|p| p.cron_schedule.is_some()) {
+        return;
+    }
+    let now_ms = CoreClock::wall_ms();
+    let now_secs = now_ms / 1_000;
+    let minute_bucket = now_secs / 60;
+
+    for r in redacted.iter() {
+        let Some(expr) = r.cron_schedule.as_deref() else {
+            continue;
+        };
+        let Ok(spec) = CronSpec::parse(expr) else {
+            continue;
+        };
+        if !spec.matches_unix_secs(now_secs) {
+            continue;
+        }
+        if let Some((_, prev_min)) = last_minute.iter_mut().find(|(n, _)| n == &r.name) {
+            if *prev_min == minute_bucket {
+                continue;
+            }
+            *prev_min = minute_bucket;
+        } else {
+            last_minute.push((r.name.clone(), minute_bucket));
+        }
+
+        let profile = {
+            let reg = backup_profiles.lock().unwrap_or_else(|e| e.into_inner());
+            reg.get(&r.name).cloned()
+        };
+        let Some(profile) = profile else {
+            continue;
+        };
+        let target = TargetBackend::from_kind(&profile.target, 2);
+        let req = BackupRequest {
+            data_dir: data_dir.to_path_buf(),
+            backup_id: now_ms.max(1),
+            base_archive: None,
+            namespace_filter: None,
+            worker_threads: 2,
+            zstd_level: profile.zstd_level,
+            chunk_size_bytes: profile.chunk_size_bytes,
+            aead_key: profile.aead_key,
+            checkpoint_lsn: 0,
+        };
+        let _ = run_parallel_backup(&req, &target);
+    }
 }
 
 struct PitrTickState<'a> {

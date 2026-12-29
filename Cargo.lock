@@ -538,13 +538,15 @@ dependencies = [
  "libc",
  "ring",
  "rustls",
+ "rustls-pemfile",
  "rustls-pki-types",
  "serde",
  "serde_json",
  "zenon-core",
+ "zenon-planner",
  "zenon-storage",
- "zenon-tls",
  "zenon-wal",
+ "zenon-worker",
  "zstd",
 ]
 
@@ -655,6 +657,7 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "hashbrown",
+ "libc",
  "serde",
  "serde_json",
  "zenon-core",
@@ -759,7 +762,6 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "base64",
- "hashbrown",
  "libc",
  "ring",
  "rustls",

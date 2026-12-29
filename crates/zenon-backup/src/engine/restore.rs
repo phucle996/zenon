@@ -1,20 +1,37 @@
-use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use zenon_core::{CoreClock, Result, ZenonError};
+use zenon_core::{
+    CoreClock, Result, SubTaskDesc, SubTaskKind, TARGET_CORE_ANY, TASK_FLAG_NEEDS_IO_LANE,
+    ZenonError,
+};
+use zenon_worker::{DEFAULT_FUEL_QUANTUM, FuelScheduler, FuelStepOutcome};
 
 use crate::format::{BackupChunkKind, ChunkIndexEntry, decode_chunk_frame};
 use crate::pitr::replay_archived_wal;
 use crate::target::BackupTarget;
 
-use super::{RestoreReport, RestoreRequest, read_archive_index, set_sched_idle};
+use super::{
+    RestoreReport, RestoreRequest, chunk_object_path, read_manifest, set_sched_idle,
+};
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct RestoreChunkSpec<'a> {
+    archive_dir: &'a str,
+    backup_id: u64,
+    entry: &'a ChunkIndexEntry,
+}
+
+struct RestoreFilePlan<'a> {
+    rel_path: &'a str,
+    kind: BackupChunkKind,
+    parts: Vec<RestoreChunkSpec<'a>>,
+}
 
 pub fn run_parallel_restore(
     req: &RestoreRequest,
@@ -22,7 +39,7 @@ pub fn run_parallel_restore(
 ) -> Result<RestoreReport> {
     let started_ns = CoreClock::coarse_ns();
     let workers = req.worker_threads.max(1);
-    let meta = read_archive_index(&req.archive_name, target)?;
+    let meta = read_manifest(&req.archive_name, target)?;
 
     let selected: Vec<ChunkIndexEntry> = meta
         .entries
@@ -45,125 +62,94 @@ pub fn run_parallel_restore(
                 "incremental restore requires base_archive for reused chunks".into(),
             )
         })?;
-        Some((
-            base_name.to_string(),
-            read_archive_index(base_name, target)?,
-        ))
+        Some((base_name.to_string(), read_manifest(base_name, target)?))
     } else {
         None
     };
 
-    let mut base_lookup: HashMap<(String, u32, u32), &ChunkIndexEntry> = HashMap::new();
-    if let Some((_, ref bm)) = base_meta {
-        for e in &bm.entries {
-            if !e.reused_from_base {
-                base_lookup.insert((e.rel_path.clone(), e.part_index, e.part_count), e);
-            }
-        }
-    }
-
-    struct DecodeTask<'a> {
-        index: usize,
-        archive_name: &'a str,
-        backup_id: u64,
-        entry: &'a ChunkIndexEntry,
-    }
-
-    let mut tasks = Vec::with_capacity(selected.len());
-    for (idx, entry) in selected.iter().enumerate() {
-        if entry.reused_from_base {
-            let (base_name, bm) = base_meta.as_ref().unwrap();
-            let base_entry = base_lookup
-                .get(&(entry.rel_path.clone(), entry.part_index, entry.part_count))
-                .copied()
-                .ok_or_else(|| {
-                    ZenonError::NotFound(format!(
-                        "reused chunk missing from base archive: {} part {}",
-                        entry.rel_path, entry.part_index
-                    ))
-                })?;
-            if base_entry.raw_sha256 != entry.raw_sha256 || base_entry.raw_len != entry.raw_len {
-                return Err(ZenonError::Corruption(
-                    "base archive chunk hash mismatch for incremental restore".into(),
-                ));
-            }
-            tasks.push(DecodeTask {
-                index: idx,
-                archive_name: base_name.as_str(),
-                backup_id: bm.header.backup_id,
-                entry: base_entry,
-            });
-        } else {
-            tasks.push(DecodeTask {
-                index: idx,
-                archive_name: req.archive_name.as_str(),
-                backup_id: meta.header.backup_id,
-                entry,
-            });
-        }
-    }
-
-    let lane_count = workers.min(tasks.len().max(1));
-    let decoded_chunks: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::with_capacity(tasks.len()));
-    let first_err: Mutex<Option<ZenonError>> = Mutex::new(None);
-
-    std::thread::scope(|scope| {
-        for lane in 0..lane_count {
-            let tasks_ref = &tasks;
-            let out_ref = &decoded_chunks;
-            let err_ref = &first_err;
-            scope.spawn(move || {
-                set_sched_idle();
-                let mut local = Vec::new();
-                for (pos, task) in tasks_ref.iter().enumerate() {
-                    if pos % lane_count != lane {
-                        continue;
-                    }
-                    if err_ref.lock().unwrap().is_some() {
-                        return;
-                    }
-                    let res = target
-                        .read_range(
-                            task.archive_name,
-                            task.entry.file_offset,
-                            task.entry.frame_len as usize,
-                        )
-                        .and_then(|frame| {
-                            decode_chunk_frame(&frame, task.entry, task.backup_id, req.aead_key)
-                        });
-                    match res {
-                        Ok(raw) => local.push((task.index, raw)),
-                        Err(e) => {
-                            let mut guard = err_ref.lock().unwrap();
-                            if guard.is_none() {
-                                *guard = Some(e);
-                            }
-                            return;
-                        }
-                    }
-                }
-                out_ref.lock().unwrap().extend(local);
-            });
-        }
+    let mut base_sorted: Vec<&ChunkIndexEntry> = match &base_meta {
+        Some((_, bm)) => bm.entries.iter().filter(|e| !e.reused_from_base).collect(),
+        None => Vec::new(),
+    };
+    base_sorted.sort_unstable_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.part_index.cmp(&b.part_index))
+            .then_with(|| a.part_count.cmp(&b.part_count))
     });
 
-    if let Some(err) = first_err.into_inner().unwrap() {
-        return Err(err);
-    }
+    let mut indexed: Vec<(usize, &ChunkIndexEntry)> = selected.iter().enumerate().collect();
+    indexed.sort_unstable_by(|(_, a), (_, b)| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.part_index.cmp(&b.part_index))
+    });
 
-    let mut payloads: Vec<Option<Vec<u8>>> = vec![None; selected.len()];
-    for (idx, raw) in decoded_chunks.into_inner().unwrap() {
-        payloads[idx] = Some(raw);
-    }
+    let mut file_plans: Vec<RestoreFilePlan<'_>> = Vec::new();
+    let mut pos = 0usize;
+    while pos < indexed.len() {
+        let rel = indexed[pos].1.rel_path.as_str();
+        let kind = indexed[pos].1.kind;
+        let expected_count = indexed[pos].1.part_count;
+        let mut parts = Vec::with_capacity(expected_count as usize);
 
-    let mut grouped: HashMap<&str, Vec<(u32, u32, usize, BackupChunkKind)>> = HashMap::new();
-    for (idx, entry) in selected.iter().enumerate() {
-        grouped.entry(entry.rel_path.as_str()).or_default().push((
-            entry.part_index,
-            entry.part_count,
-            idx,
-            entry.kind,
-        ));
+        while pos < indexed.len() && indexed[pos].1.rel_path == rel {
+            let entry = indexed[pos].1;
+            let expected_part_idx = parts.len() as u32;
+            if entry.part_index != expected_part_idx || entry.part_count != expected_count {
+                return Err(ZenonError::Corruption(format!(
+                    "discontiguous part index for {rel}"
+                )));
+            }
+            if entry.reused_from_base {
+                let (base_dir, bm) = base_meta.as_ref().ok_or_else(|| {
+                    ZenonError::InvalidArg("missing base archive metadata".into())
+                })?;
+                let found_idx = base_sorted
+                    .binary_search_by(|b| {
+                        b.rel_path
+                            .cmp(&entry.rel_path)
+                            .then_with(|| b.part_index.cmp(&entry.part_index))
+                            .then_with(|| b.part_count.cmp(&entry.part_count))
+                    })
+                    .map_err(|_| {
+                        ZenonError::NotFound(format!(
+                            "reused chunk missing from base archive: {} part {}",
+                            entry.rel_path, entry.part_index
+                        ))
+                    })?;
+                let base_entry = base_sorted[found_idx];
+                if base_entry.raw_sha256 != entry.raw_sha256 || base_entry.raw_len != entry.raw_len
+                {
+                    return Err(ZenonError::Corruption(
+                        "base archive chunk hash mismatch for incremental restore".into(),
+                    ));
+                }
+                parts.push(RestoreChunkSpec {
+                    archive_dir: base_dir.as_str(),
+                    backup_id: bm.header.backup_id,
+                    entry: base_entry,
+                });
+            } else {
+                parts.push(RestoreChunkSpec {
+                    archive_dir: req.archive_name.as_str(),
+                    backup_id: meta.header.backup_id,
+                    entry,
+                });
+            }
+            pos += 1;
+        }
+        if parts.len() != expected_count as usize {
+            return Err(ZenonError::Corruption(format!(
+                "missing chunk parts for {rel}: expected {expected_count}, found {}",
+                parts.len()
+            )));
+        }
+        file_plans.push(RestoreFilePlan {
+            rel_path: rel,
+            kind,
+            parts,
+        });
     }
 
     std::fs::create_dir_all(&req.target_data_dir)?;
@@ -173,62 +159,128 @@ pub fn run_parallel_restore(
         .join(format!(".zenon_restore_stage_{}_{seq}", std::process::id()));
     std::fs::create_dir_all(&stage_dir)?;
 
-    let mut staged_files: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(grouped.len());
-    let mut bytes_written = 0u64;
+    let sub_tasks: Vec<SubTaskDesc> = file_plans
+        .iter()
+        .enumerate()
+        .map(|(idx, fp)| SubTaskDesc {
+            task_id: meta.header.backup_id,
+            offset: 0,
+            arg0: fp.kind as u64,
+            arg1: 0,
+            sub_id: idx as u32,
+            ns_id: 0,
+            fuel_cost: (fp.parts.len() as u32).max(1),
+            payload_len: fp.parts.len() as u32,
+            source_idx: idx as u32,
+            part_index: 0,
+            part_count: fp.parts.len() as u32,
+            kind: SubTaskKind::BackupChunk as u8,
+            flags: TASK_FLAG_NEEDS_IO_LANE,
+            target_core: TARGET_CORE_ANY,
+        })
+        .collect();
 
-    let stage_res: Result<()> = (|| {
-        let mut sorted_paths: Vec<&str> = grouped.keys().copied().collect();
-        sorted_paths.sort();
+    let lane_count = workers.min(file_plans.len().max(1));
+    let staged_files: Mutex<Vec<(PathBuf, PathBuf)>> =
+        Mutex::new(Vec::with_capacity(file_plans.len()));
+    let bytes_written = AtomicU64::new(0);
+    let first_err: Mutex<Option<ZenonError>> = Mutex::new(None);
+    let aborted = AtomicBool::new(false);
 
-        for rel in sorted_paths {
-            let parts = grouped.get_mut(rel).unwrap();
-            parts.sort_by_key(|(pidx, _, _, _)| *pidx);
-            let expected_count = parts[0].1;
-            if parts.len() != expected_count as usize {
-                return Err(ZenonError::Corruption(format!(
-                    "missing chunk parts for {rel}: expected {expected_count}, found {}",
-                    parts.len()
-                )));
-            }
-            let kind = parts[0].3;
-            let stage_path = stage_dir.join(rel);
-            if let Some(parent) = stage_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mode = match kind {
-                BackupChunkKind::Identity | BackupChunkKind::BackupProfile => 0o600,
-                _ => 0o644,
-            };
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(mode)
-                .open(&stage_path)?;
-            for (expected_idx, (part_idx, part_count, payload_idx, _)) in parts.iter().enumerate() {
-                if *part_idx != expected_idx as u32 || *part_count != expected_count {
-                    return Err(ZenonError::Corruption(format!(
-                        "discontiguous part index for {rel}"
-                    )));
+    std::thread::scope(|scope| {
+        for lane in 0..lane_count {
+            let plans_ref = &file_plans;
+            let tasks_ref = &sub_tasks;
+            let stage_ref = &stage_dir;
+            let dst_root = &req.target_data_dir;
+            let staged_ref = &staged_files;
+            let bytes_ref = &bytes_written;
+            let err_ref = &first_err;
+            let aborted_ref = &aborted;
+            scope.spawn(move || {
+                set_sched_idle();
+                let mut sched = FuelScheduler::with_capacity(
+                    plans_ref.len().div_ceil(lane_count).max(8),
+                    DEFAULT_FUEL_QUANTUM,
+                );
+                for (idx, desc) in tasks_ref.iter().enumerate() {
+                    if idx % lane_count == lane {
+                        sched.enqueue(0, idx as u32, desc);
+                    }
                 }
-                let raw = payloads[*payload_idx].as_ref().ok_or_else(|| {
-                    ZenonError::Corruption("missing decoded chunk payload".into())
-                })?;
-                file.write_all(raw)?;
-                bytes_written += raw.len() as u64;
-            }
-            file.sync_all()?;
-            staged_files.push((stage_path, req.target_data_dir.join(rel)));
+                let mut local_staged = Vec::new();
+                while sched.step_next(Some(tasks_ref), |slot, _quantum| {
+                    if aborted_ref.load(Ordering::Acquire) {
+                        return FuelStepOutcome::Completed { fuel_used: 0 };
+                    }
+                    let fp = &plans_ref[slot.sub_idx as usize];
+                    let res = (|| -> Result<(PathBuf, PathBuf, u64)> {
+                        let stage_path = stage_ref.join(fp.rel_path);
+                        if let Some(parent) = stage_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        let mode = match fp.kind {
+                            BackupChunkKind::Identity | BackupChunkKind::BackupProfile => 0o600,
+                            _ => 0o644,
+                        };
+                        let mut file = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .mode(mode)
+                            .open(&stage_path)?;
+                        let mut written = 0u64;
+                        for part in &fp.parts {
+                            let obj = chunk_object_path(part.archive_dir, part.entry.chunk_id);
+                            let frame = target.get_object(&obj)?;
+                            let raw = decode_chunk_frame(
+                                &frame,
+                                part.entry,
+                                part.backup_id,
+                                req.aead_key,
+                            )?;
+                            file.write_all(&raw)?;
+                            written += raw.len() as u64;
+                        }
+                        file.sync_all()?;
+                        Ok((stage_path, dst_root.join(fp.rel_path), written))
+                    })();
+                    match res {
+                        Ok((s_path, d_path, w)) => {
+                            bytes_ref.fetch_add(w, Ordering::Relaxed);
+                            local_staged.push((s_path, d_path));
+                        }
+                        Err(e) => {
+                            aborted_ref.store(true, Ordering::Release);
+                            let mut guard = err_ref.lock().unwrap_or_else(|p| p.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                        }
+                    }
+                    FuelStepOutcome::Completed {
+                        fuel_used: tasks_ref[slot.sub_idx as usize].fuel_cost,
+                    }
+                }) {}
+                staged_ref
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend(local_staged);
+            });
         }
-        Ok(())
-    })();
+    });
 
-    if let Err(err) = stage_res {
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
         let _ = std::fs::remove_dir_all(&stage_dir);
         return Err(err);
     }
 
-    for (src, dst) in &staged_files {
+    let mut staged = staged_files
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
+    staged.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+
+    for (src, dst) in &staged {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -245,9 +297,9 @@ pub fn run_parallel_restore(
 
     Ok(RestoreReport {
         archive_name: req.archive_name.clone(),
-        restored_files: staged_files.len(),
+        restored_files: staged.len(),
         restored_chunks: selected.len() as u32,
-        bytes_written,
+        bytes_written: bytes_written.load(Ordering::Relaxed),
         elapsed_ms: CoreClock::coarse_ns().saturating_sub(started_ns) / 1_000_000,
         pitr_wal_segments,
         pitr_records,
@@ -257,7 +309,7 @@ pub fn run_parallel_restore(
 fn validate_rel_path(rel: &str) -> Result<()> {
     if rel.is_empty() || rel.starts_with('/') || rel.contains("..") || rel.contains('\\') {
         return Err(ZenonError::Corruption(format!(
-            "invalid relative path in ZBK1 archive: {rel}"
+            "invalid relative path in backup manifest: {rel}"
         )));
     }
     Ok(())

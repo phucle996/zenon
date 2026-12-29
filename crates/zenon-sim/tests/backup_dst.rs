@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use zenon_backup::{
     BackupProfile, BackupProfileRegistry, BackupRequest, BackupTarget, BackupTargetKind,
     CoreWalArchiveQueue, LocalFsTarget, PitrGapReason, RestoreRequest, WalArchiveEntry,
-    ZBK_FOOTER_LEN, ZBK_HEADER_LEN, decode_chunk_index, decode_footer, decode_profiles_bin,
-    decode_wal_archive_segment, encode_profiles_bin, run_parallel_backup, run_parallel_restore,
-    verify_backup,
+    ZBK_FOOTER_LEN, ZBK_HEADER_LEN, chunk_object_path, decode_chunk_index, decode_footer,
+    decode_profiles_bin, decode_wal_archive_segment, encode_profiles_bin, manifest_object_path,
+    run_parallel_backup, run_parallel_restore, verify_backup,
 };
 use zenon_core::{
     ColDef, ColType, DbId, Lsn, NamespaceId, Result, TableId, TableSchema, TabletId, TxId, Value,
@@ -47,42 +47,35 @@ impl Drop for TempDirGuard {
 
 struct RangeCountingTarget {
     inner: LocalFsTarget,
-    range_bytes: AtomicUsize,
-    read_all_calls: AtomicUsize,
+    read_bytes: AtomicUsize,
 }
 
 impl RangeCountingTarget {
     fn new(dir: &Path) -> Self {
         Self {
             inner: LocalFsTarget::new(dir.to_path_buf()),
-            range_bytes: AtomicUsize::new(0),
-            read_all_calls: AtomicUsize::new(0),
+            read_bytes: AtomicUsize::new(0),
         }
     }
 
     fn reset_counters(&self) {
-        self.range_bytes.store(0, Ordering::Relaxed);
-        self.read_all_calls.store(0, Ordering::Relaxed);
+        self.read_bytes.store(0, Ordering::Relaxed);
     }
 }
 
 impl BackupTarget for RangeCountingTarget {
-    fn write_single_archive(&self, name: &str, parts: &[Vec<u8>]) -> Result<String> {
-        self.inner.write_single_archive(name, parts)
+    fn put_object(&self, rel_path: &str, data: &[u8]) -> Result<String> {
+        self.inner.put_object(rel_path, data)
     }
 
-    fn read_range(&self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.range_bytes.fetch_add(len, Ordering::Relaxed);
-        self.inner.read_range(name, offset, len)
+    fn get_object(&self, rel_path: &str) -> Result<Vec<u8>> {
+        let bytes = self.inner.get_object(rel_path)?;
+        self.read_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+        Ok(bytes)
     }
 
-    fn read_all(&self, name: &str) -> Result<Vec<u8>> {
-        self.read_all_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.read_all(name)
-    }
-
-    fn object_len(&self, name: &str) -> Result<u64> {
-        self.inner.object_len(name)
+    fn object_len(&self, rel_path: &str) -> Result<u64> {
+        self.inner.object_len(rel_path)
     }
 
     fn put_wal_archive(&self, name: &str, data: &[u8]) -> Result<()> {
@@ -117,20 +110,16 @@ impl FaultyWalTarget {
 }
 
 impl BackupTarget for FaultyWalTarget {
-    fn write_single_archive(&self, name: &str, parts: &[Vec<u8>]) -> Result<String> {
-        self.inner.write_single_archive(name, parts)
+    fn put_object(&self, rel_path: &str, data: &[u8]) -> Result<String> {
+        self.inner.put_object(rel_path, data)
     }
 
-    fn read_range(&self, name: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        self.inner.read_range(name, offset, len)
+    fn get_object(&self, rel_path: &str) -> Result<Vec<u8>> {
+        self.inner.get_object(rel_path)
     }
 
-    fn read_all(&self, name: &str) -> Result<Vec<u8>> {
-        self.inner.read_all(name)
-    }
-
-    fn object_len(&self, name: &str) -> Result<u64> {
-        self.inner.object_len(name)
+    fn object_len(&self, rel_path: &str) -> Result<u64> {
+        self.inner.object_len(rel_path)
     }
 
     fn put_wal_archive(&self, name: &str, data: &[u8]) -> Result<()> {
@@ -177,6 +166,7 @@ fn seed_multi_ns_source(root: &Path, rng: &mut SimRng) {
             pitr_enabled: true,
             archive_timeout_ms: 30_000,
             archive_max_ram_bytes: 8 * 1024 * 1024,
+            cron_schedule: Some("0 2 * * *".into()),
             created_at_ms: 1_700_000_000_000,
         })
         .unwrap();
@@ -375,11 +365,11 @@ fn zbk1_tamper_restore_dst() {
         full_archive_bytes = report.archive_bytes;
     }
 
-    let orig_bytes = fs::read(target_dir.join(&full_archive_name)).unwrap();
-    let footer = decode_footer(&orig_bytes[orig_bytes.len() - ZBK_FOOTER_LEN..]).unwrap();
+    let orig_manifest = fs::read(target_dir.join(manifest_object_path(&full_archive_name))).unwrap();
+    let footer = decode_footer(&orig_manifest[orig_manifest.len() - ZBK_FOOTER_LEN..]).unwrap();
     let idx_start = footer.index_offset as usize;
     let idx_end = idx_start + footer.index_len as usize;
-    let index_entries = decode_chunk_index(&orig_bytes[idx_start..idx_end]).unwrap();
+    let index_entries = decode_chunk_index(&orig_manifest[idx_start..idx_end]).unwrap();
     assert!(index_entries.len() >= 4);
 
     let live_dir = guard.path().join("live_protected");
@@ -393,30 +383,51 @@ fn zbk1_tamper_restore_dst() {
 
     const TAMPER_CASES: usize = 200;
     for case in 0..TAMPER_CASES {
-        let mut mutated = orig_bytes.clone();
+        let name = format!("tampered_{case:03}");
+        let case_dir = tamper_dir.join(&name);
+        fs::create_dir_all(&case_dir).unwrap();
+        for entry in fs::read_dir(target_dir.join(&full_archive_name)).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), case_dir.join(entry.file_name())).unwrap();
+        }
         let mut test_key = Some(aead_key);
 
         match case % 6 {
             0 => {
+                let m_path = tamper_dir.join(manifest_object_path(&name));
+                let mut m = orig_manifest.clone();
                 let pos = (rng.next_u64() as usize) % ZBK_HEADER_LEN;
-                mutated[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                m[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                fs::write(&m_path, &m).unwrap();
             }
             1 => {
-                let body_len = idx_start - ZBK_HEADER_LEN;
-                let pos = ZBK_HEADER_LEN + ((rng.next_u64() as usize) % body_len);
-                mutated[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                let pick = (rng.next_u64() as usize) % index_entries.len();
+                let c_path = tamper_dir.join(chunk_object_path(&name, index_entries[pick].chunk_id));
+                let mut c = fs::read(&c_path).unwrap();
+                let pos = (rng.next_u64() as usize) % c.len();
+                c[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                fs::write(&c_path, &c).unwrap();
             }
             2 => {
+                let m_path = tamper_dir.join(manifest_object_path(&name));
+                let mut m = orig_manifest.clone();
                 let pos = idx_start + ((rng.next_u64() as usize) % (idx_end - idx_start));
-                mutated[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                m[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                fs::write(&m_path, &m).unwrap();
             }
             3 => {
+                let m_path = tamper_dir.join(manifest_object_path(&name));
+                let mut m = orig_manifest.clone();
                 let pos = idx_end + ((rng.next_u64() as usize) % ZBK_FOOTER_LEN);
-                mutated[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                m[pos] ^= 1u8 << ((rng.next_u64() % 8) as u8);
+                fs::write(&m_path, &m).unwrap();
             }
             4 => {
-                let cut = (rng.next_u64() as usize) % mutated.len();
-                mutated.truncate(cut);
+                let m_path = tamper_dir.join(manifest_object_path(&name));
+                let mut m = orig_manifest.clone();
+                let cut = (rng.next_u64() as usize) % m.len();
+                m.truncate(cut);
+                fs::write(&m_path, &m).unwrap();
             }
             _ => {
                 if case % 12 == 5 {
@@ -424,25 +435,22 @@ fn zbk1_tamper_restore_dst() {
                 } else if case % 18 == 11 {
                     test_key = None;
                 } else {
-                    let a = &index_entries[0];
-                    let b = &index_entries[index_entries.len() - 1];
-                    let min_len = (a.frame_len as usize).min(b.frame_len as usize);
-                    let a_off = a.file_offset as usize;
-                    let b_off = b.file_offset as usize;
-                    let slice_a = mutated[a_off..a_off + min_len].to_vec();
-                    let slice_b = mutated[b_off..b_off + min_len].to_vec();
-                    mutated[a_off..a_off + min_len].copy_from_slice(&slice_b);
-                    mutated[b_off..b_off + min_len].copy_from_slice(&slice_a);
+                    let a_path = tamper_dir.join(chunk_object_path(&name, index_entries[0].chunk_id));
+                    let b_path = tamper_dir.join(chunk_object_path(
+                        &name,
+                        index_entries[index_entries.len() - 1].chunk_id,
+                    ));
+                    let bytes_a = fs::read(&a_path).unwrap();
+                    let bytes_b = fs::read(&b_path).unwrap();
+                    fs::write(&a_path, &bytes_b).unwrap();
+                    fs::write(&b_path, &bytes_a).unwrap();
                 }
             }
         }
 
-        let name = format!("tampered_{case:03}.zbk");
-        fs::write(tamper_dir.join(&name), &mutated).unwrap();
-
         assert!(
             verify_backup(&name, test_key, &tamper_target, 2).is_err(),
-            "verify_backup accepted tampered ZBK1 case {case}"
+            "verify_backup accepted tampered backup case {case}"
         );
         assert!(
             run_parallel_restore(
@@ -459,13 +467,13 @@ fn zbk1_tamper_restore_dst() {
                 &tamper_target,
             )
             .is_err(),
-            "run_parallel_restore accepted tampered ZBK1 case {case}"
+            "run_parallel_restore accepted tampered backup case {case}"
         );
         assert_eq!(
             fs::read(&sentinel_path).unwrap(),
             b"MUST_NEVER_BE_CORRUPTED"
         );
-        let _ = fs::remove_file(tamper_dir.join(&name));
+        let _ = fs::remove_dir_all(&case_dir);
     }
 
     let valid_profiles = encode_profiles_bin(&[BackupProfile {
@@ -479,6 +487,7 @@ fn zbk1_tamper_restore_dst() {
         pitr_enabled: true,
         archive_timeout_ms: 15_000,
         archive_max_ram_bytes: 4 * 1024 * 1024,
+        cron_schedule: Some("*/30 * * * *".into()),
         created_at_ms: 42,
     }])
     .unwrap();
@@ -567,8 +576,7 @@ fn zbk1_tamper_restore_dst() {
     )
     .unwrap();
 
-    assert_eq!(target.read_all_calls.load(Ordering::Relaxed), 0);
-    assert!(target.range_bytes.load(Ordering::Relaxed) < full_archive_bytes as usize);
+    assert!(target.read_bytes.load(Ordering::Relaxed) < full_archive_bytes as usize);
     assert_eq!(fs::read(&ns1_keep).unwrap(), b"NS1_UNTOUCHED");
     assert_eq!(fs::read(&ns3_keep).unwrap(), b"NS3_UNTOUCHED");
 
@@ -580,9 +588,9 @@ fn zbk1_tamper_restore_dst() {
     }
 
     println!(
-        "[phase11_zbk1_fuzz_dst] tamper_cases={TAMPER_CASES} zbp_fuzz={ZBP_FUZZ_CASES} reused_inc_chunks={} selective_range_bytes={}/{}",
+        "[phase11_zbk1_fuzz_dst] tamper_cases={TAMPER_CASES} zbp_fuzz={ZBP_FUZZ_CASES} reused_inc_chunks={} selective_read_bytes={}/{}",
         inc_report.reused_chunks,
-        target.range_bytes.load(Ordering::Relaxed),
+        target.read_bytes.load(Ordering::Relaxed),
         full_archive_bytes
     );
 }

@@ -6,11 +6,13 @@ rust-version.workspace = true
 
 [dependencies]
 zenon-core = { workspace = true }
+zenon-planner = { workspace = true }
 zenon-storage = { workspace = true }
-zenon-tls = { workspace = true }
 zenon-wal = { workspace = true }
+zenon-worker = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 zstd = { workspace = true }
 serde = { workspace = true }
