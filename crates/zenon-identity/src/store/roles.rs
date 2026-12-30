@@ -1,25 +1,24 @@
 use zenon_core::{Result, ZenonError};
 
 use crate::codec::{IdentityOp, encode_identity_op};
-use crate::types::{ActorContext, PermMask, RoleId};
+use crate::context::ActorContext;
+use crate::perm::{PermMask, RoleId};
 
 use super::{
-    IdentityEngine, IdentitySnapshot, VisibleRoleSummary, is_target_role_visible,
+    IdentityEngine, IdentitySnapshot, NsNameRef, VisibleRoleSummary, is_target_role_visible,
     validate_identifier,
 };
 
 impl IdentitySnapshot {
     #[inline]
     pub fn resolve_role_id(&self, ns_id: u32, role_name: &str) -> Option<RoleId> {
-        self.role_names.get(&(ns_id, role_name.to_owned())).copied()
+        self.role_names.get(&NsNameRef(ns_id, role_name)).copied()
     }
 
     pub(super) fn role_name_for(&self, role_id: RoleId, tenant_id: u32) -> &str {
-        self.role_id_to_name
+        self.namespaces
             .get(&tenant_id)
-            .and_then(|v| v.get(role_id.slot_index()))
-            .and_then(|s| s.as_deref())
-            .unwrap_or("")
+            .map_or("", |ns| ns.role_name(role_id))
     }
 
     pub fn get_visible_role(
@@ -28,8 +27,12 @@ impl IdentitySnapshot {
         role_id: RoleId,
         tenant_id: u32,
     ) -> Result<VisibleRoleSummary> {
-        let slot = self
-            .role_slot(role_id, tenant_id)
+        let ns = self
+            .namespaces
+            .get(&tenant_id)
+            .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
+        let slot = ns
+            .role_slot(role_id)
             .ok_or_else(|| ZenonError::NotFound("role not found".into()))?;
         if !is_target_role_visible(actor, &slot) {
             return Err(ZenonError::NotFound("role not found".into()));
@@ -37,20 +40,20 @@ impl IdentitySnapshot {
         Ok(VisibleRoleSummary {
             role_id: slot.role_id,
             tenant_id: slot.tenant_id,
-            role_name: self.role_name_for(slot.role_id, slot.tenant_id).to_owned(),
+            role_name: ns.role_name(slot.role_id).to_owned(),
             base_mask: slot.base_mask,
         })
     }
 
     pub fn list_visible_roles(&self, actor: &ActorContext) -> Vec<VisibleRoleSummary> {
         let mut out = Vec::new();
-        if let Some(slots) = self.roles.get(&actor.tenant_id) {
-            for slot in slots.iter().flatten() {
+        if let Some(ns) = self.namespaces.get(&actor.tenant_id) {
+            for slot in ns.roles.iter().flatten() {
                 if is_target_role_visible(actor, slot) {
                     out.push(VisibleRoleSummary {
                         role_id: slot.role_id,
                         tenant_id: actor.tenant_id,
-                        role_name: self.role_name_for(slot.role_id, actor.tenant_id).to_owned(),
+                        role_name: ns.role_name(slot.role_id).to_owned(),
                         base_mask: slot.base_mask,
                     });
                 }
@@ -92,7 +95,7 @@ impl IdentityEngine {
         role_name: &str,
         requested_level: Option<u16>,
         base_mask: PermMask,
-    ) -> Result<IdentityOp> {
+    ) -> Result<(RoleId, IdentityOp)> {
         let live = snap.resolve_live_actor(actor)?;
         if !live.base_mask.contains_all(PermMask::CREATE_ROLE) {
             return Err(ZenonError::AuthFailed(
@@ -125,25 +128,28 @@ impl IdentityEngine {
         }
 
         let tenant_id = live.tenant_id;
-        if snap
-            .role_names
-            .contains_key(&(tenant_id, role_name.to_owned()))
-        {
+        if snap.role_names.contains_key(&NsNameRef(tenant_id, role_name)) {
             return Err(ZenonError::DuplicateKey("role already exists".into()));
         }
-        let idx = snap.next_role_idx.get(&tenant_id).copied().unwrap_or(0);
+        let idx = snap
+            .namespaces
+            .get(&tenant_id)
+            .map_or(0, |ns| ns.next_role_idx);
         if idx == u16::MAX {
             return Err(ZenonError::Full("namespace role capacity exhausted".into()));
         }
         let role_id = RoleId(idx);
 
-        Ok(IdentityOp::CreateRole {
+        Ok((
             role_id,
-            tenant_id,
-            role_level: new_level,
-            base_mask,
-            role_name: role_name.to_owned(),
-        })
+            IdentityOp::CreateRole {
+                role_id,
+                tenant_id,
+                role_level: new_level,
+                base_mask,
+                role_name: role_name.to_owned(),
+            },
+        ))
     }
 
     fn build_drop_role_op(
@@ -258,10 +264,8 @@ impl IdentityEngine {
         base_mask: PermMask,
     ) -> Result<(RoleId, Vec<u8>)> {
         let snap = self.snap.load();
-        let op = Self::build_create_role_op(&snap, actor, role_name, requested_level, base_mask)?;
-        let IdentityOp::CreateRole { role_id, .. } = op else {
-            unreachable!();
-        };
+        let (role_id, op) =
+            Self::build_create_role_op(&snap, actor, role_name, requested_level, base_mask)?;
         Ok((role_id, encode_identity_op(&op)))
     }
 
@@ -304,10 +308,8 @@ impl IdentityEngine {
     ) -> Result<(RoleId, u64)> {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let snap = self.snap.load();
-        let op = Self::build_create_role_op(&snap, actor, role_name, requested_level, base_mask)?;
-        let IdentityOp::CreateRole { role_id, .. } = op else {
-            unreachable!();
-        };
+        let (role_id, op) =
+            Self::build_create_role_op(&snap, actor, role_name, requested_level, base_mask)?;
         drop(snap);
         let epoch = self.commit_locked(op)?;
         Ok((role_id, epoch))

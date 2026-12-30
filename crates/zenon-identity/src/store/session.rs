@@ -1,9 +1,10 @@
 use zenon_core::{Result, ZenonError};
 
 use crate::auth::ScramCredentialRecord;
-use crate::types::{ActorContext, PermMask, RoleId, SessionIdentityCache, UserId};
+use crate::context::{ActorContext, SessionIdentityCache};
+use crate::perm::{PermMask, RoleId, UserId};
 
-use super::IdentitySnapshot;
+use super::{IdentitySnapshot, NsNameRef};
 
 #[inline(always)]
 pub const fn check_base_perm_fast(
@@ -96,11 +97,15 @@ impl IdentitySnapshot {
             Some(ns) => ns,
             None => user.tenant_id,
         };
-        if self.is_ns_suspended(ns_id) {
+        let ns = self
+            .namespaces
+            .get(&ns_id)
+            .ok_or_else(|| missing("role revoked"))?;
+        if ns.is_suspended(ns_id) {
             return Err(ZenonError::AuthFailed("namespace suspended".into()));
         }
-        let role = self
-            .role_slot(user.role_id, ns_id)
+        let role = ns
+            .role_slot(user.role_id)
             .ok_or_else(|| missing("role revoked"))?;
         Ok(SessionIdentityCache {
             user_id: user.user_id,
@@ -109,7 +114,7 @@ impl IdentitySnapshot {
             role_level: role.role_level,
             _pad: 0,
             cached_epoch: self.epoch,
-            base_mask: role.base_mask & self.ns_owner_ceiling(ns_id),
+            base_mask: role.base_mask & ns.owner_ceiling(ns_id),
         })
     }
 
@@ -130,16 +135,17 @@ impl IdentitySnapshot {
         ns_id: u32,
         username: &str,
     ) -> Option<(UserId, u32, RoleId, u16, PermMask, &ScramCredentialRecord)> {
-        if self.is_ns_suspended(ns_id) {
+        let ns = self.namespaces.get(&ns_id)?;
+        if ns.is_suspended(ns_id) {
             return None;
         }
-        let &user_id = self.username_to_id.get(&(ns_id, username.to_owned()))?;
+        let &user_id = self.username_to_id.get(&NsNameRef(ns_id, username))?;
         let user = self.user_slot(user_id)?;
         if user.tenant_id != ns_id {
             return None;
         }
-        let role = self.role_slot(user.role_id, ns_id)?;
-        let clamped_mask = role.base_mask & self.ns_owner_ceiling(ns_id);
+        let role = ns.role_slot(user.role_id)?;
+        let clamped_mask = role.base_mask & ns.owner_ceiling(ns_id);
         Some((
             user.user_id,
             user.tenant_id,

@@ -795,3 +795,64 @@ fn feudal_governance_clamp_and_reassign() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// Verifies ZID1 header count / sparse user_id OOM bomb rejection and O(1) bounded AuthRateLimiter flood eviction.
+#[test]
+fn zid1_oom_and_dos_evict() {
+    let mut bomb = Vec::with_capacity(44);
+    bomb.extend_from_slice(&IDENTITY_MAGIC);
+    bomb.push(IDENTITY_FORMAT_VERSION);
+    bomb.extend_from_slice(&[0u8; 3]);
+    bomb.extend_from_slice(&1u64.to_le_bytes());
+    bomb.extend_from_slice(&1u32.to_le_bytes());
+    bomb.extend_from_slice(&0u32.to_le_bytes());
+    bomb.extend_from_slice(&u32::MAX.to_le_bytes());
+    bomb.extend_from_slice(&0u32.to_le_bytes());
+    bomb.extend_from_slice(&0u32.to_le_bytes());
+    bomb.extend_from_slice(&0u32.to_le_bytes());
+    let crc = zenon_core::crc32c(&bomb);
+    bomb.extend_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        decode_snapshot_bin(&bomb),
+        Err(ZenonError::Corruption(_))
+    ));
+
+    let mut sparse = Vec::with_capacity(160);
+    sparse.extend_from_slice(&IDENTITY_MAGIC);
+    sparse.push(IDENTITY_FORMAT_VERSION);
+    sparse.extend_from_slice(&[0u8; 3]);
+    sparse.extend_from_slice(&1u64.to_le_bytes());
+    sparse.extend_from_slice(&2u32.to_le_bytes());
+    sparse.extend_from_slice(&0u32.to_le_bytes());
+    sparse.extend_from_slice(&0u32.to_le_bytes());
+    sparse.extend_from_slice(&1u32.to_le_bytes());
+    sparse.extend_from_slice(&0u32.to_le_bytes());
+    sparse.extend_from_slice(&(u32::MAX - 1).to_le_bytes());
+    sparse.extend_from_slice(&0u32.to_le_bytes());
+    sparse.extend_from_slice(&0u16.to_le_bytes());
+    sparse.push(1);
+    sparse.extend_from_slice(&[0u8; 16 + 4 + 32 + 32]);
+    sparse.extend_from_slice(&1u16.to_le_bytes());
+    sparse.push(b'x');
+    sparse.extend_from_slice(&0u32.to_le_bytes());
+    let crc2 = zenon_core::crc32c(&sparse);
+    sparse.extend_from_slice(&crc2.to_le_bytes());
+    assert!(matches!(
+        decode_snapshot_bin(&sparse),
+        Err(ZenonError::Corruption(_))
+    ));
+
+    let mut rl = AuthRateLimiter::with_config(2, 100, 1_000);
+    for i in 0..8_192u32 {
+        let ip = IpAddr::V4(Ipv4Addr::from(0x0A00_0000 | i));
+        let name = format!("u{i}");
+        rl.record_failure(&name, ip, 10_000 + u64::from(i));
+    }
+    let hot_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99));
+    assert_eq!(rl.record_failure("victim", hot_ip, 50_000), 0);
+    assert_eq!(rl.record_failure("victim", hot_ip, 50_001), 0);
+    let until = rl.record_failure("victim", hot_ip, 50_002);
+    assert_eq!(until, 50_102);
+    assert!(rl.check_allowed("victim", hot_ip, 50_101).is_err());
+    assert!(rl.check_allowed("victim", hot_ip, 50_102).is_ok());
+}

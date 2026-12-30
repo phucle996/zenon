@@ -1,15 +1,11 @@
-use std::num::NonZeroU32;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ring::digest::{SHA256, digest};
 use ring::hmac;
-use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use zenon_core::{Result, ZenonError};
 
-pub use crate::auth::DEFAULT_SCRAM_ITERATIONS;
-use crate::auth::{ScramCredentialRecord, ct_eq_32};
+use super::{ScramCredentialRecord, ct_eq_32, derive_scram_keys};
 
 pub const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
 
@@ -31,41 +27,12 @@ pub struct ScramCredentials {
 
 impl ScramCredentials {
     pub fn from_password(password: &str, salt: &[u8], iterations: u32) -> Result<Self> {
-        let iters = NonZeroU32::new(iterations)
-            .ok_or_else(|| ZenonError::InvalidArg("SCRAM iterations must be > 0".into()))?;
-        if salt.is_empty() {
-            return Err(ZenonError::InvalidArg(
-                "SCRAM salt must be non-empty".into(),
-            ));
-        }
-
-        let mut salted_password = [0u8; 32];
-        pbkdf2::derive(
-            pbkdf2::PBKDF2_HMAC_SHA256,
-            iters,
-            salt,
-            password.as_bytes(),
-            &mut salted_password,
-        );
-
-        let sp_key = hmac::Key::new(hmac::HMAC_SHA256, &salted_password);
-        let client_key = hmac::sign(&sp_key, b"Client Key");
-        let server_key_tag = hmac::sign(&sp_key, b"Server Key");
-        let stored_key_digest = digest(&SHA256, client_key.as_ref());
-
-        salted_password.fill(0);
-        std::hint::black_box(&salted_password);
-
-        let mut stored_key = [0u8; 32];
-        stored_key.copy_from_slice(stored_key_digest.as_ref());
-        let mut server_key = [0u8; 32];
-        server_key.copy_from_slice(server_key_tag.as_ref());
-
+        let keys = derive_scram_keys(password, salt, iterations)?;
         Ok(Self {
             salt: salt.to_vec(),
             iterations,
-            stored_key,
-            server_key,
+            stored_key: keys.stored_key,
+            server_key: keys.server_key,
         })
     }
 
@@ -129,16 +96,16 @@ impl ScramServer {
                 )));
             }
             let len_start = mech_end + 1;
-            if len_start + 4 > payload.len() {
+            let Some(len_bytes) = payload.get(len_start..len_start + 4) else {
                 return Err(ZenonError::AuthFailed(
                     "truncated SASLInitialResponse length".into(),
                 ));
-            }
+            };
             let resp_len = i32::from_be_bytes([
-                payload[len_start],
-                payload[len_start + 1],
-                payload[len_start + 2],
-                payload[len_start + 3],
+                len_bytes[0],
+                len_bytes[1],
+                len_bytes[2],
+                len_bytes[3],
             ]);
             let inner = &payload[len_start + 4..];
             if resp_len < 0 || inner.len() != resp_len as usize {
@@ -262,6 +229,9 @@ impl ScramServer {
             *dst = p ^ s;
         }
         let recovered_stored_key = digest(&SHA256, &client_key);
+        client_key.fill(0);
+        std::hint::black_box(&client_key);
+
         if !ct_eq_slice_32(recovered_stored_key.as_ref(), &self.creds.stored_key) {
             return Err(ZenonError::AuthFailed(
                 "SCRAM-SHA-256 authentication failed".into(),
@@ -283,6 +253,17 @@ pub struct ScramClient {
     client_nonce: String,
     client_first_bare: String,
     expected_server_sig: [u8; 32],
+}
+
+impl Drop for ScramClient {
+    fn drop(&mut self) {
+        // SAFETY: Zeroing the underlying UTF-8 buffer preserves valid UTF-8 (all NUL bytes)
+        // immediately before `self.password` is dropped.
+        unsafe {
+            self.password.as_bytes_mut().fill(0);
+        }
+        std::hint::black_box(self.password.as_bytes());
+    }
 }
 
 impl ScramClient {
@@ -330,42 +311,27 @@ impl ScramClient {
         if !full_nonce.starts_with(&self.client_nonce) {
             return Err(ZenonError::AuthFailed("SCRAM server nonce mismatch".into()));
         }
-        let iters = NonZeroU32::new(iterations)
-            .ok_or_else(|| ZenonError::AuthFailed("SCRAM iterations must be > 0".into()))?;
         let salt = B64
             .decode(salt_b64)
             .map_err(|_| ZenonError::AuthFailed("invalid SCRAM salt base64".into()))?;
 
-        let mut salted_password = [0u8; 32];
-        pbkdf2::derive(
-            pbkdf2::PBKDF2_HMAC_SHA256,
-            iters,
-            &salt,
-            self.password.as_bytes(),
-            &mut salted_password,
-        );
-        let sp_key = hmac::Key::new(hmac::HMAC_SHA256, &salted_password);
-        let client_key = hmac::sign(&sp_key, b"Client Key");
-        let server_key = hmac::sign(&sp_key, b"Server Key");
-        let stored_key = digest(&SHA256, client_key.as_ref());
-
-        salted_password.fill(0);
-        std::hint::black_box(&salted_password);
+        let keys = derive_scram_keys(&self.password, &salt, iterations)
+            .map_err(|_| ZenonError::AuthFailed("invalid SCRAM parameters".into()))?;
 
         let without_proof = format!("c=biws,r={full_nonce}");
         let auth_message = format!("{},{server_first},{without_proof}", self.client_first_bare);
 
-        let sk_hmac = hmac::Key::new(hmac::HMAC_SHA256, stored_key.as_ref());
+        let sk_hmac = hmac::Key::new(hmac::HMAC_SHA256, &keys.stored_key);
         let client_sig = hmac::sign(&sk_hmac, auth_message.as_bytes());
         let mut proof = [0u8; 32];
         for (dst, (&ck, &cs)) in proof
             .iter_mut()
-            .zip(client_key.as_ref().iter().zip(client_sig.as_ref().iter()))
+            .zip(keys.client_key.iter().zip(client_sig.as_ref().iter()))
         {
             *dst = ck ^ cs;
         }
 
-        let srv_hmac = hmac::Key::new(hmac::HMAC_SHA256, server_key.as_ref());
+        let srv_hmac = hmac::Key::new(hmac::HMAC_SHA256, &keys.server_key);
         let expected_srv = hmac::sign(&srv_hmac, auth_message.as_bytes());
         self.expected_server_sig
             .copy_from_slice(expected_srv.as_ref());
