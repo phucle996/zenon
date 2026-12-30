@@ -1,14 +1,11 @@
+mod http;
+
 use std::fmt::Write as _;
-use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener};
-use std::os::fd::AsRawFd;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use zenon_core::{Result, ZenonError};
+
+pub use http::spawn_metrics_http_server;
 
 pub const LATENCY_BUCKETS: usize = 16;
 
@@ -60,6 +57,9 @@ pub struct CoreMetricsShard {
     pub latency_hist: [AtomicU64; LATENCY_BUCKETS],
 }
 
+const _: () = assert!(std::mem::size_of::<CoreMetricsShard>() == 256);
+const _: () = assert!(std::mem::align_of::<CoreMetricsShard>() == 64);
+
 impl CoreMetricsShard {
     #[inline]
     pub fn record_latency_us(&self, elapsed_us: u64) {
@@ -69,47 +69,67 @@ impl CoreMetricsShard {
     }
 }
 
-pub struct MetricsRegistry {
+#[repr(align(64))]
+struct ReadOnlyShards {
     shards: Box<[CoreMetricsShard]>,
-    pub active_conns: AtomicU64,
-    pub wal_sync_barriers: AtomicU64,
-    pub pax_seals: AtomicU64,
+    logical_cores: usize,
 }
+
+#[repr(C)]
+pub struct MetricsRegistry {
+    ro: ReadOnlyShards,
+    pub active_conns: AtomicU64,
+    _pad_conns: [u8; 56],
+    pub wal_sync_barriers: AtomicU64,
+    _pad_wal: [u8; 56],
+    pub pax_seals: AtomicU64,
+    _pad_pax: [u8; 56],
+}
+
+const _: () = assert!(std::mem::offset_of!(MetricsRegistry, active_conns) == 64);
+const _: () = assert!(std::mem::offset_of!(MetricsRegistry, wal_sync_barriers) == 128);
+const _: () = assert!(std::mem::offset_of!(MetricsRegistry, pax_seals) == 192);
 
 impl MetricsRegistry {
     pub fn new(cores: usize) -> Self {
-        let count = cores.max(1);
-        let mut shards = Vec::with_capacity(count);
-        for _ in 0..count {
+        let logical_cores = cores.max(1);
+        let slot_count = logical_cores.next_power_of_two();
+        let mut shards = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
             shards.push(CoreMetricsShard::default());
         }
         Self {
-            shards: shards.into_boxed_slice(),
+            ro: ReadOnlyShards {
+                shards: shards.into_boxed_slice(),
+                logical_cores,
+            },
             active_conns: AtomicU64::new(0),
+            _pad_conns: [0; 56],
             wal_sync_barriers: AtomicU64::new(0),
+            _pad_wal: [0; 56],
             pax_seals: AtomicU64::new(0),
+            _pad_pax: [0; 56],
         }
     }
 
     #[inline(always)]
     pub fn shard(&self, core_id: usize) -> &CoreMetricsShard {
-        let idx = if core_id < self.shards.len() {
-            core_id
-        } else {
-            core_id % self.shards.len()
-        };
-        &self.shards[idx]
+        let mask = self.ro.shards.len().wrapping_sub(1);
+        let idx = core_id & mask;
+        // SAFETY: `MetricsRegistry::new` constructs `ro.shards` with a non-zero power-of-two
+        // length and never mutates it, so `core_id & (len - 1) < len` for every `core_id`.
+        unsafe { self.ro.shards.get_unchecked(idx) }
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         let mut snap = MetricsSnapshot {
-            cores: self.shards.len() as u64,
+            cores: self.ro.logical_cores as u64,
             active_conns: self.active_conns.load(Ordering::Relaxed),
             wal_sync_barriers: self.wal_sync_barriers.load(Ordering::Relaxed),
             pax_seals: self.pax_seals.load(Ordering::Relaxed),
             ..MetricsSnapshot::default()
         };
-        for s in self.shards.iter() {
+        for s in self.ro.shards.iter() {
             snap.queries_total += s.queries_total.load(Ordering::Relaxed);
             snap.queries_point += s.queries_point.load(Ordering::Relaxed);
             snap.queries_scan += s.queries_scan.load(Ordering::Relaxed);
@@ -219,78 +239,4 @@ impl MetricsSnapshot {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_else(|_| "{}".into())
     }
-}
-
-pub fn spawn_metrics_http_server(
-    addr: SocketAddr,
-    registry: Arc<MetricsRegistry>,
-    shutdown: Arc<AtomicBool>,
-) -> Result<(SocketAddr, JoinHandle<()>)> {
-    let listener = TcpListener::bind(addr).map_err(ZenonError::Io)?;
-    listener.set_nonblocking(true).map_err(ZenonError::Io)?;
-    let bound = listener.local_addr().map_err(ZenonError::Io)?;
-
-    let handle = thread::Builder::new()
-        .name("zenon-metrics-http".into())
-        .spawn(move || {
-            let fd = listener.as_raw_fd();
-            while !shutdown.load(Ordering::Acquire) {
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: pfd points to a valid pollfd on stack.
-                let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
-                if rc <= 0 || shutdown.load(Ordering::Acquire) {
-                    continue;
-                }
-                let Ok((mut stream, _)) = listener.accept() else {
-                    continue;
-                };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-
-                let mut req_buf = [0u8; 1024];
-                let Ok(n) = stream.read(&mut req_buf) else {
-                    continue;
-                };
-                if n == 0 {
-                    continue;
-                }
-                let req = String::from_utf8_lossy(&req_buf[..n]);
-                let mut parts = req.lines().next().unwrap_or("").split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let path = parts.next().unwrap_or("");
-
-                let (status, content_type, body) = match (method, path) {
-                    ("GET", "/metrics") => (
-                        "200 OK",
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        registry.snapshot().format_prometheus(),
-                    ),
-                    ("GET", "/metrics.json") => (
-                        "200 OK",
-                        "application/json",
-                        registry.snapshot().to_json(),
-                    ),
-                    ("GET", "/health") => ("200 OK", "application/json", "{\"status\":\"ok\"}".into()),
-                    _ => (
-                        "404 Not Found",
-                        "text/plain; charset=utf-8",
-                        "not found\n".into(),
-                    ),
-                };
-
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        })
-        .map_err(ZenonError::Io)?;
-
-    Ok((bound, handle))
 }

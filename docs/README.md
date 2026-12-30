@@ -28,6 +28,7 @@ Core refactored subsystems maintain dedicated `README.md`, `ARCHITECTURE.md` (wi
 
 - [`crates/zenon-core`](../crates/zenon-core/README.md) — Minimal shared foundation (`datum/`, `record/`, `algo/`, `mem/`, `sys/`)
 - [`crates/zenon-config`](../crates/zenon-config/README.md) — Strict `zenon.toml` parser, `0600` `ZCF1` LKG, and MMU-isolated `PROT_NONE` `ConfigVault`
+- [`crates/zenon-observability`](../crates/zenon-observability/README.md) — SPSC per-core logging, 64B-isolated Po2 metrics & HTTP exporter, slow-query ring, and Linux PMU profiler
 - [`crates/zenon-wal`](../crates/zenon-wal/README.md) — Localized direct I/O WAL (`CoreWal`, `PartitionedWalCluster`, `WalRingBroker`)
 - [`crates/zenon-storage`](../crates/zenon-storage/README.md) — Hybrid Hot-Row B-Tree, Cold-Sealed-PAX, Buffer Pool, and 100k-NS isolation
 - [`crates/zenon-lock`](../crates/zenon-lock/README.md) — Zero-`HashMap` row & advisory lock manager
@@ -37,6 +38,7 @@ Core refactored subsystems maintain dedicated `README.md`, `ARCHITECTURE.md` (wi
 - [`crates/zenon-pool`](../crates/zenon-pool/README.md) — 2-tier (`cluster/` & `ingress/`) L1d bitmask connection pool
 - [`crates/zenon-planner`](../crates/zenon-planner/README.md) — 3-stage compiler (`sql/` → `plan/` → `jit/`) with W^X native Micro-JIT
 - [`crates/zenon-worker`](../crates/zenon-worker/README.md) — Per-core cooperative `FuelScheduler` and vectorized execution
+- [`crates/zenon-engine`](../crates/zenon-engine/README.md) — Unified transactional engine core, `ReadSnapshot`, Cold-PAX agg, boxes, locks, and Raft state machine
 - [`crates/zenon-backup`](../crates/zenon-backup/README.md) — Streaming Folder-of-Chunks backup, S3 SigV4, Shadow Cron, and PITR
 
 ## Project Standards

@@ -1,12 +1,3 @@
-use zenon_core::CoreClock;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnalyzeMode {
-    Off,
-    Shallow,
-    Perf,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PmuMode {
     HardwarePmu,
@@ -128,6 +119,8 @@ struct PerfEventAttr {
     __reserved_3: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<PerfEventAttr>() == 120);
+
 impl PerfEventAttr {
     fn new(type_: u32, config: u64, disabled: bool) -> Self {
         // QUIRK: Bit 0 = disabled, bit 5 = exclude_kernel, bit 6 = exclude_hv.
@@ -186,7 +179,7 @@ const PERF_IOC_FLAG_GROUP: libc::c_ulong = 1;
 
 fn open_perf_fd(type_: u32, config: u64, group_fd: i32, disabled: bool) -> i32 {
     let mut attr = PerfEventAttr::new(type_, config, disabled);
-    // SAFETY: Linux perf_event_open syscall with valid attr struct, pid=0 (current thread), cpu=-1.
+    // SAFETY: Linux perf_event_open syscall with valid 120-byte PerfEventAttr (PERF_ATTR_SIZE_VER6), pid=0, cpu=-1.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_perf_event_open,
@@ -205,15 +198,15 @@ fn read_perf_fd(fd: i32) -> u64 {
         return 0;
     }
     let mut val = 0u64;
-    // SAFETY: Reading 8 bytes from a valid perf_event_open file descriptor.
+    // SAFETY: Reading 8 bytes from a valid perf_event_open file descriptor into stack `val`.
     let rc = unsafe { libc::read(fd, (&mut val as *mut u64).cast::<libc::c_void>(), 8) };
     if rc == 8 { val } else { 0 }
 }
 
 fn thread_rusage() -> libc::rusage {
-    // SAFETY: Zero-initialized rusage struct passed to Linux getrusage(RUSAGE_THREAD).
+    // SAFETY: Zero-initialized `libc::rusage` passed to Linux `getrusage(RUSAGE_THREAD)`.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: ru points to valid writable libc::rusage.
+    // SAFETY: `ru` points to valid writable `libc::rusage`.
     let _ = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
     ru
 }
@@ -285,25 +278,25 @@ impl PmuSession {
                 leader_fd,
                 false,
             ),
-            open_perf_fd(PERF_TYPE_HW_CACHE, PERF_HW_CACHE_L1D_READ_MISS, -1, false),
-            open_perf_fd(PERF_TYPE_HW_CACHE, PERF_HW_CACHE_DTLB_READ_MISS, -1, false),
+            open_perf_fd(PERF_TYPE_HW_CACHE, PERF_HW_CACHE_L1D_READ_MISS, -1, true),
+            open_perf_fd(PERF_TYPE_HW_CACHE, PERF_HW_CACHE_DTLB_READ_MISS, -1, true),
             open_perf_fd(
                 PERF_TYPE_SOFTWARE,
                 PERF_COUNT_SW_CONTEXT_SWITCHES,
                 -1,
-                false,
+                true,
             ),
-            open_perf_fd(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS, -1, false),
+            open_perf_fd(PERF_TYPE_SOFTWARE, PERF_COUNT_SW_PAGE_FAULTS, -1, true),
         ];
 
-        // SAFETY: leader_fd is a valid perf group leader FD.
+        // SAFETY: `leader_fd` is a valid perf group leader FD.
         unsafe {
             libc::ioctl(leader_fd, PERF_EVENT_IOC_RESET, PERF_IOC_FLAG_GROUP);
             libc::ioctl(leader_fd, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP);
         }
         for &fd in &fds[5..] {
             if fd >= 0 {
-                // SAFETY: fd is a valid standalone perf_event_open FD.
+                // SAFETY: `fd` is a valid standalone perf_event_open FD.
                 unsafe {
                     libc::ioctl(fd, PERF_EVENT_IOC_RESET, 0 as libc::c_ulong);
                     libc::ioctl(fd, PERF_EVENT_IOC_ENABLE, 0 as libc::c_ulong);
@@ -324,11 +317,15 @@ impl PmuSession {
         let user_us =
             timeval_us(end_ru.ru_utime).saturating_sub(timeval_us(self.start_ru.ru_utime));
         let sys_us = timeval_us(end_ru.ru_stime).saturating_sub(timeval_us(self.start_ru.ru_stime));
-        let ru_ctx = (end_ru.ru_nvcsw + end_ru.ru_nivcsw)
-            .saturating_sub(self.start_ru.ru_nvcsw + self.start_ru.ru_nivcsw)
+        let ru_ctx = end_ru
+            .ru_nvcsw
+            .saturating_add(end_ru.ru_nivcsw)
+            .saturating_sub(self.start_ru.ru_nvcsw.saturating_add(self.start_ru.ru_nivcsw))
             .max(0) as u64;
-        let ru_faults = (end_ru.ru_minflt + end_ru.ru_majflt)
-            .saturating_sub(self.start_ru.ru_minflt + self.start_ru.ru_majflt)
+        let ru_faults = end_ru
+            .ru_minflt
+            .saturating_add(end_ru.ru_majflt)
+            .saturating_sub(self.start_ru.ru_minflt.saturating_add(self.start_ru.ru_majflt))
             .max(0) as u64;
 
         if self.mode != PmuMode::HardwarePmu {
@@ -342,13 +339,13 @@ impl PmuSession {
             };
         }
 
-        // SAFETY: leader_fd is valid when mode == HardwarePmu.
+        // SAFETY: `leader_fd` is valid when `mode == PmuMode::HardwarePmu`.
         unsafe {
             libc::ioctl(self.leader_fd, PERF_EVENT_IOC_DISABLE, PERF_IOC_FLAG_GROUP);
         }
         for &fd in &self.fds[5..] {
             if fd >= 0 {
-                // SAFETY: fd is a valid standalone perf_event_open FD.
+                // SAFETY: `fd` is a valid standalone perf_event_open FD.
                 unsafe {
                     libc::ioctl(fd, PERF_EVENT_IOC_DISABLE, 0 as libc::c_ulong);
                 }
@@ -400,223 +397,5 @@ impl Drop for PmuSession {
                 libc::close(self.leader_fd);
             }
         }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct OpTiming {
-    pub op_name: &'static str,
-    pub batches: u64,
-    pub rows_in: u64,
-    pub rows_out: u64,
-    pub elapsed_ns: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorkerAnalyzeStats {
-    pub worker_id: u16,
-    pub batches: u64,
-    pub rows_scanned: u64,
-    pub elapsed_ns: u64,
-    pub op_stats: Vec<OpTiming>,
-    pub pmu: Option<PmuCounters>,
-}
-
-pub trait TapeProbe {
-    fn on_scan_batch(&mut self, rows: usize);
-    fn on_op_start(&mut self, op_idx: usize) -> u64;
-    fn on_op_end(
-        &mut self,
-        op_idx: usize,
-        op_name: &'static str,
-        rows_in: usize,
-        rows_out: usize,
-        t0: u64,
-    );
-}
-
-#[derive(Default)]
-pub struct NoopProbe;
-
-impl TapeProbe for NoopProbe {
-    #[inline(always)]
-    fn on_scan_batch(&mut self, _rows: usize) {}
-
-    #[inline(always)]
-    fn on_op_start(&mut self, _op_idx: usize) -> u64 {
-        0
-    }
-
-    #[inline(always)]
-    fn on_op_end(
-        &mut self,
-        _op_idx: usize,
-        _op_name: &'static str,
-        _rows_in: usize,
-        _rows_out: usize,
-        _t0: u64,
-    ) {
-    }
-}
-
-pub struct ActiveTapeProbe {
-    worker_id: u16,
-    start_ns: u64,
-    batches: u64,
-    rows_scanned: u64,
-    op_stats: Vec<OpTiming>,
-    pmu: Option<PmuSession>,
-}
-
-impl ActiveTapeProbe {
-    pub fn start(worker_id: u16, op_count: usize, mode: AnalyzeMode) -> Self {
-        let pmu = if mode == AnalyzeMode::Perf {
-            Some(PmuSession::start(true))
-        } else {
-            None
-        };
-        Self {
-            worker_id,
-            start_ns: CoreClock::now_ns(),
-            batches: 0,
-            rows_scanned: 0,
-            op_stats: vec![OpTiming::default(); op_count],
-            pmu,
-        }
-    }
-
-    pub fn finish(self) -> WorkerAnalyzeStats {
-        let elapsed_ns = CoreClock::now_ns().saturating_sub(self.start_ns);
-        let pmu = self.pmu.map(PmuSession::finish);
-        WorkerAnalyzeStats {
-            worker_id: self.worker_id,
-            batches: self.batches,
-            rows_scanned: self.rows_scanned,
-            elapsed_ns,
-            op_stats: self.op_stats,
-            pmu,
-        }
-    }
-}
-
-impl TapeProbe for ActiveTapeProbe {
-    #[inline]
-    fn on_scan_batch(&mut self, rows: usize) {
-        self.batches += 1;
-        self.rows_scanned += rows as u64;
-    }
-
-    #[inline]
-    fn on_op_start(&mut self, _op_idx: usize) -> u64 {
-        CoreClock::now_ns()
-    }
-
-    #[inline]
-    fn on_op_end(
-        &mut self,
-        op_idx: usize,
-        op_name: &'static str,
-        rows_in: usize,
-        rows_out: usize,
-        t0: u64,
-    ) {
-        let dt = CoreClock::now_ns().saturating_sub(t0);
-        if let Some(st) = self.op_stats.get_mut(op_idx) {
-            st.op_name = op_name;
-            st.batches += 1;
-            st.rows_in += rows_in as u64;
-            st.rows_out += rows_out as u64;
-            st.elapsed_ns += dt;
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct QueryAnalyzeReport {
-    pub mode: AnalyzeMode,
-    pub total_us: u64,
-    pub build_arena_us: u64,
-    pub worker_exec_us: u64,
-    pub finalize_us: u64,
-    pub dop: usize,
-    pub arena_bytes: usize,
-    pub rows_returned: usize,
-    pub batches_yielded: u64,
-    pub workers: Vec<WorkerAnalyzeStats>,
-    pub coordinator_pmu: Option<PmuCounters>,
-}
-
-impl QueryAnalyzeReport {
-    pub fn format_lines(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(8 + self.workers.len() * 2);
-        let mode_str = match self.mode {
-            AnalyzeMode::Off => "off",
-            AnalyzeMode::Shallow => "shallow",
-            AnalyzeMode::Perf => "perf",
-        };
-        out.push(format!(
-            "Execution: mode={mode_str}, rows={}, batches_yielded={}, dop={}, arena_bytes={}, total={}us (build={}us, worker={}us, finalize={}us)",
-            self.rows_returned,
-            self.batches_yielded,
-            self.dop,
-            self.arena_bytes,
-            self.total_us,
-            self.build_arena_us,
-            self.worker_exec_us,
-            self.finalize_us
-        ));
-
-        if !self.workers.is_empty() {
-            let op_count = self.workers[0].op_stats.len();
-            for oi in 0..op_count {
-                let mut name = "";
-                let mut batches = 0u64;
-                let mut rows_in = 0u64;
-                let mut rows_out = 0u64;
-                let mut elapsed_ns = 0u64;
-                for w in &self.workers {
-                    if let Some(st) = w.op_stats.get(oi) {
-                        if !st.op_name.is_empty() {
-                            name = st.op_name;
-                        }
-                        batches += st.batches;
-                        rows_in += st.rows_in;
-                        rows_out += st.rows_out;
-                        elapsed_ns += st.elapsed_ns;
-                    }
-                }
-                if !name.is_empty() {
-                    out.push(format!(
-                        "  Op[{oi}] {name}: batches={batches}, rows_in={rows_in}, rows_out={rows_out}, time={}us",
-                        elapsed_ns / 1000
-                    ));
-                }
-            }
-        }
-
-        if self.mode == AnalyzeMode::Perf {
-            let mut total_pmu = PmuCounters::default();
-            if let Some(c) = &self.coordinator_pmu {
-                total_pmu.merge_from(c);
-            }
-            for w in &self.workers {
-                if let Some(p) = &w.pmu {
-                    total_pmu.merge_from(p);
-                }
-            }
-            out.push(total_pmu.format_line("  Perf [total]: "));
-            for w in &self.workers {
-                if let Some(p) = &w.pmu {
-                    out.push(p.format_line(&format!(
-                        "  Perf [worker={} scanned={} time={}us]: ",
-                        w.worker_id,
-                        w.rows_scanned,
-                        w.elapsed_ns / 1000
-                    )));
-                }
-            }
-        }
-
-        out
     }
 }

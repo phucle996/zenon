@@ -16,30 +16,42 @@ pub struct SlowQueryEntry {
     pub fingerprint: String,
 }
 
+#[repr(align(64))]
+struct AlignedThreshold(AtomicU64);
+
+#[repr(C)]
 pub struct SlowQueryRing {
-    threshold_us: AtomicU64,
+    threshold_us: AlignedThreshold,
     entries: Mutex<VecDeque<SlowQueryEntry>>,
 }
+
+const _: () = assert!(std::mem::offset_of!(SlowQueryRing, entries) == 64);
 
 impl SlowQueryRing {
     pub fn new(threshold_ms: u64) -> Self {
         Self {
-            threshold_us: AtomicU64::new(threshold_ms.saturating_mul(1_000)),
+            threshold_us: AlignedThreshold(AtomicU64::new(threshold_ms.saturating_mul(1_000))),
             entries: Mutex::new(VecDeque::with_capacity(SLOW_LOG_CAP)),
         }
     }
 
     #[inline(always)]
     pub fn threshold_us(&self) -> u64 {
-        self.threshold_us.load(Ordering::Relaxed)
+        self.threshold_us.0.load(Ordering::Relaxed)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn maybe_record(&self, elapsed_us: u64, rows: u64, ns_id: u32, fingerprint: &str) -> bool {
-        let th = self.threshold_us.load(Ordering::Relaxed);
+        let th = self.threshold_us.0.load(Ordering::Relaxed);
         if th == 0 || elapsed_us < th {
             return false;
         }
+        self.record_cold(elapsed_us, rows, ns_id, fingerprint)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_cold(&self, elapsed_us: u64, rows: u64, ns_id: u32, fingerprint: &str) -> bool {
         if let Ok(mut guard) = self.entries.lock() {
             if guard.len() >= SLOW_LOG_CAP {
                 guard.pop_front();
