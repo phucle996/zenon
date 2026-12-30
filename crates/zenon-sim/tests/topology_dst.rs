@@ -9,7 +9,7 @@ use zenon_sim::{
     check_elle_snapshot_isolation, run_quorum_chaos_seed,
 };
 use zenon_storage::{ColdPaxTablet, HotSealRow, RowVersionMeta};
-use zenon_topology::{
+use zenon_raft::{
     ConfChangeOp, EntryPayload, FailureDomain, META_TABLET_ID, MetaCommand, MetaState, NodeId,
     NodeInfo, PlacementDriver, RaftConfig, RebalanceStep, ReplicaDesc, ReplicaRole, TopologyEpoch,
     TopologyMode, TopologySnapshot, TopologyWatch,
@@ -225,7 +225,7 @@ fn topology_raft_rebalance() {
         cluster.tick(15_000_000).unwrap();
         for id in 1..=3u32 {
             let nid = NodeId(id);
-            let applied_entries: Vec<zenon_topology::LogEntry> = cluster
+            let applied_entries: Vec<zenon_raft::LogEntry> = cluster
                 .node(nid)
                 .unwrap()
                 .applied_log
@@ -457,7 +457,7 @@ fn topology_raft_rebalance() {
     }
     for id in 1..=3u32 {
         let nid = NodeId(id);
-        let applied: Vec<zenon_topology::LogEntry> = cluster
+        let applied: Vec<zenon_raft::LogEntry> = cluster
             .node(nid)
             .unwrap()
             .applied_log
@@ -758,7 +758,7 @@ fn raft_fsync_fail_gate() {
     let mut wal = zenon_wal::CoreWal::open(env, &dir, wal_cfg).unwrap();
 
     let cfg = RaftConfig::default();
-    let mut core = zenon_topology::MultiRaftCore::new(NodeId(1), cfg).unwrap();
+    let mut core = zenon_raft::MultiRaftCore::new(NodeId(1), cfg).unwrap();
     let reps = vec![
         mk_replica(1, ReplicaRole::Voter),
         mk_replica(2, ReplicaRole::Voter),
@@ -794,7 +794,7 @@ fn raft_fsync_fail_gate() {
     let mut env_after = wal.into_env();
     env_after.crash_power_loss();
     let (mut rec_wal, _) = zenon_wal::CoreWal::recover(env_after, &dir, wal_cfg).unwrap();
-    let mut rec_core = zenon_topology::MultiRaftCore::new(NodeId(1), cfg).unwrap();
+    let mut rec_core = zenon_raft::MultiRaftCore::new(NodeId(1), cfg).unwrap();
     rec_core
         .register_tablet(tid, TopologyMode::Quorum, reps, None, 3_000)
         .unwrap();

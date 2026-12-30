@@ -668,7 +668,22 @@ name = "zenon-pool"
 version = "0.1.0"
 dependencies = [
  "zenon-core",
- "zenon-topology",
+ "zenon-raft",
+]
+
+[[package]]
+name = "zenon-raft"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "hashbrown",
+ "serde",
+ "serde_json",
+ "zenon-core",
+ "zenon-sim",
+ "zenon-storage",
+ "zenon-transport",
+ "zenon-wal",
 ]
 
 [[package]]
@@ -682,11 +697,9 @@ dependencies = [
  "libc",
  "ring",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "zenon-backup",
- "zenon-box",
  "zenon-client",
  "zenon-config",
  "zenon-core",
@@ -696,11 +709,11 @@ dependencies = [
  "zenon-observability",
  "zenon-planner",
  "zenon-pool",
+ "zenon-raft",
  "zenon-sim",
  "zenon-storage",
  "zenon-stream",
  "zenon-tls",
- "zenon-topology",
  "zenon-transport",
  "zenon-wal",
  "zenon-worker",
@@ -721,11 +734,11 @@ dependencies = [
  "zenon-observability",
  "zenon-planner",
  "zenon-pool",
+ "zenon-raft",
  "zenon-server",
  "zenon-storage",
  "zenon-stream",
  "zenon-tls",
- "zenon-topology",
  "zenon-transport",
  "zenon-wal",
  "zenon-worker",
@@ -769,31 +782,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "zenon-topology"
+name = "zenon-transport"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "hashbrown",
- "io-uring",
  "libc",
  "rustls",
  "rustls-pki-types",
  "serde",
- "serde_json",
  "zenon-core",
- "zenon-sim",
- "zenon-storage",
  "zenon-tls",
- "zenon-wal",
-]
-
-[[package]]
-name = "zenon-transport"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "zenon-core",
 ]
 
 [[package]]
@@ -821,7 +819,6 @@ dependencies = [
  "zenon-planner",
  "zenon-sim",
  "zenon-storage",
- "zenon-topology",
  "zenon-wal",
 ]
 

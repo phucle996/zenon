@@ -33,6 +33,20 @@ impl ProducerId {
         }
     };
 
+    pub const ZENON: Self = {
+        let mut bytes = [0u8; MAX_PRODUCER_ID_LEN];
+        bytes[0] = b'z';
+        bytes[1] = b'e';
+        bytes[2] = b'n';
+        bytes[3] = b'o';
+        bytes[4] = b'n';
+        Self {
+            len: 5,
+            bytes,
+            hash: fnv1a_64(b"zenon"),
+        }
+    };
+
     pub fn new(raw: &str) -> Result<Self> {
         let b = raw.as_bytes();
         if b.is_empty() || b.len() > MAX_PRODUCER_ID_LEN {

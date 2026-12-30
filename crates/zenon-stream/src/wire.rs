@@ -233,8 +233,12 @@ impl WireWatchGap {
         }
         Ok(Self {
             table_id: TableId(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
-            missed_from_lsn: u64::from_le_bytes(buf[4..12].try_into().unwrap()),
-            resume_lsn: u64::from_le_bytes(buf[12..20].try_into().unwrap()),
+            missed_from_lsn: u64::from_le_bytes([
+                buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            ]),
+            resume_lsn: u64::from_le_bytes([
+                buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+            ]),
         })
     }
 }
@@ -346,9 +350,15 @@ impl WireNotifyPush {
         if buf.len() < 28 {
             return Err(ZenonError::WireProtocol("truncated NotifyPush".into()));
         }
-        let channel_hash = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let lsn = Lsn(u64::from_le_bytes(buf[8..16].try_into().unwrap()));
-        let hlc_ts = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let channel_hash = u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        let lsn = Lsn(u64::from_le_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]));
+        let hlc_ts = u64::from_le_bytes([
+            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+        ]);
         let prod_len = buf[24] as usize;
         let pay_len = u16::from_le_bytes([buf[26], buf[27]]) as usize;
         if buf.len() != 28 + prod_len + pay_len {

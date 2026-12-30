@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zenon_core::{Result, ZenonError};
 
-use super::append_slices;
+use super::{append_slices, read_le_u32, read_le_u64};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxPushReq {
@@ -35,8 +35,12 @@ impl BoxPushReq {
         }
         let name_len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
         let key_len = u16::from_le_bytes([buf[2], buf[3]]) as usize;
-        let pay_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-        if 8 + name_len + key_len + pay_len != buf.len() {
+        let pay_len = read_le_u32(buf, 4) as usize;
+        let expected = 8usize
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(key_len))
+            .and_then(|v| v.checked_add(pay_len));
+        if expected != Some(buf.len()) {
             return Err(ZenonError::Corruption("BoxPushReq length mismatch".into()));
         }
         let box_name = std::str::from_utf8(&buf[8..8 + name_len])
@@ -76,9 +80,9 @@ impl BoxWatchOpenReq {
             return Err(ZenonError::Corruption("truncated BoxWatchOpenReq".into()));
         }
         let name_len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-        let max_inflight = u32::from_le_bytes(buf[2..6].try_into().unwrap());
-        let lease_ms = u64::from_le_bytes(buf[6..14].try_into().unwrap());
-        if 14 + name_len != buf.len() {
+        let max_inflight = read_le_u32(buf, 2);
+        let lease_ms = read_le_u64(buf, 6);
+        if 14usize.checked_add(name_len) != Some(buf.len()) {
             return Err(ZenonError::Corruption(
                 "BoxWatchOpenReq length mismatch".into(),
             ));
@@ -124,14 +128,17 @@ impl BoxEventPayload {
         if buf.len() < 31 {
             return Err(ZenonError::Corruption("truncated BoxEventPayload".into()));
         }
-        let box_id = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        let seq = u64::from_le_bytes(buf[4..12].try_into().unwrap());
-        let created_ms = u64::from_le_bytes(buf[12..20].try_into().unwrap());
-        let source_table = u32::from_le_bytes(buf[20..24].try_into().unwrap());
+        let box_id = read_le_u32(buf, 0);
+        let seq = read_le_u64(buf, 4);
+        let created_ms = read_le_u64(buf, 12);
+        let source_table = read_le_u32(buf, 20);
         let op_flags = buf[24];
         let key_len = u16::from_le_bytes([buf[25], buf[26]]) as usize;
-        let pay_len = u32::from_le_bytes(buf[27..31].try_into().unwrap()) as usize;
-        if 31 + key_len + pay_len != buf.len() {
+        let pay_len = read_le_u32(buf, 27) as usize;
+        let expected = 31usize
+            .checked_add(key_len)
+            .and_then(|v| v.checked_add(pay_len));
+        if expected != Some(buf.len()) {
             return Err(ZenonError::Corruption(
                 "BoxEventPayload length mismatch".into(),
             ));
@@ -186,7 +193,7 @@ impl BoxAckReq {
         if buf.len() < 7 {
             return Err(ZenonError::Corruption("truncated BoxAckReq".into()));
         }
-        let box_id = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        let box_id = read_le_u32(buf, 0);
         let nack = match buf[4] {
             0 => false,
             1 => true,
@@ -197,15 +204,13 @@ impl BoxAckReq {
             }
         };
         let count = u16::from_le_bytes([buf[5], buf[6]]) as usize;
-        if 7 + count * 8 != buf.len() {
+        if count.checked_mul(8).and_then(|v| v.checked_add(7)) != Some(buf.len()) {
             return Err(ZenonError::Corruption("BoxAckReq length mismatch".into()));
         }
         let mut seqs = Vec::with_capacity(count);
         let mut cursor = 7usize;
         for _ in 0..count {
-            seqs.push(u64::from_le_bytes(
-                buf[cursor..cursor + 8].try_into().unwrap(),
-            ));
+            seqs.push(read_le_u64(buf, cursor));
             cursor += 8;
         }
         Ok(Self { box_id, nack, seqs })
@@ -227,7 +232,7 @@ impl BoxWatchCloseReq {
             return Err(ZenonError::Corruption("invalid BoxWatchCloseReq".into()));
         }
         Ok(Self {
-            box_id: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            box_id: read_le_u32(buf, 0),
         })
     }
 }

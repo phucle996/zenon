@@ -13,8 +13,8 @@ pub use algo::{
     ShardLaneLut, compute_batch_slice, compute_batch_slice_asm, crc32c, crc32c_append,
     decode_shard_tablet_id, encode_shard_tablet_id, fast_hash_bytes, fast_hash_bytes_asm,
     fast_hash_u64, fast_hash_u64_asm, fast_range, fast_range_asm, fast_range_u16, fnv1a_64,
-    route_core_by_bytes, route_core_by_bytes_asm, route_core_by_key, route_core_by_key_asm,
-    shard_for_bytes, shard_for_u64, wyhash_bytes, wyhash_u64, wymix,
+    hex_nibble, parse_hex_32, route_core_by_bytes, route_core_by_bytes_asm, route_core_by_key,
+    route_core_by_key_asm, shard_for_bytes, shard_for_u64, wyhash_bytes, wyhash_u64, wymix,
 };
 pub use datum::{
     AutoIdKind, MAX_DEC64_SCALE, MAX_DEC128_SCALE, POW10_I64, POW10_U128, SnowflakeGen, UlidGen,

@@ -4,7 +4,7 @@ use zenon_core::{ColType, NamespaceId, Result, Value, ZenonError};
 use zenon_identity::{ActorContext, PermMask, UserId};
 use zenon_planner::{Expr, OutputCol, QueryStmt, SelectItem, Statement};
 use zenon_storage::SYSTEM_NS_ID;
-use zenon_topology::TopologyMode;
+use zenon_raft::TopologyMode;
 use zenon_worker::ExecResult;
 
 use crate::ingress::WorkerCtx;
@@ -135,117 +135,13 @@ pub(crate) fn exec_system_view_for_user(
     };
 
     let (cols, rows) = match view_name {
-        "namespaces" => {
-            let rsnap = ctx.snapshot();
-            let cols = vec![
-                OutputCol {
-                    name: "ns_id".into(),
-                    col_type: ColType::Int64,
-                },
-                OutputCol {
-                    name: "name".into(),
-                    col_type: ColType::Text,
-                },
-                OutputCol {
-                    name: "state".into(),
-                    col_type: ColType::Text,
-                },
-                OutputCol {
-                    name: "ram_bytes".into(),
-                    col_type: ColType::Int64,
-                },
-                OutputCol {
-                    name: "pax_disk_bytes".into(),
-                    col_type: ColType::Int64,
-                },
-            ];
-            let id_snap = ctx.identity.snapshot_guard();
-            let rows = rsnap
-                .namespaces
-                .iter()
-                .map(|n| {
-                    let state = if id_snap.is_ns_suspended(n.ns_id) {
-                        "Suspended".to_owned()
-                    } else {
-                        n.state.clone()
-                    };
-                    vec![
-                        Value::Int64(i64::from(n.ns_id)),
-                        Value::Text(n.name.clone()),
-                        Value::Text(state),
-                        Value::Int64(n.ram_bytes as i64),
-                        Value::Int64(n.pax_disk_bytes as i64),
-                    ]
-                })
-                .collect();
-            (cols, rows)
-        }
-        "roles" => {
-            let roles = ctx.identity.list_visible_roles(&sys_actor)?;
-            let cols = vec![
-                OutputCol {
-                    name: "role_id".into(),
-                    col_type: ColType::Int64,
-                },
-                OutputCol {
-                    name: "ns_id".into(),
-                    col_type: ColType::Int64,
-                },
-                OutputCol {
-                    name: "role_name".into(),
-                    col_type: ColType::Text,
-                },
-                OutputCol {
-                    name: "base_mask_hex".into(),
-                    col_type: ColType::Text,
-                },
-            ];
-            let rows = roles
-                .into_iter()
-                .map(|r| {
-                    vec![
-                        Value::Int64(i64::from(r.role_id.0)),
-                        Value::Int64(i64::from(r.tenant_id)),
-                        Value::Text(r.role_name),
-                        Value::Text(format!("0x{:016x}", r.base_mask.0)),
-                    ]
-                })
-                .collect();
-            (cols, rows)
-        }
-        "users" => {
-            let users = ctx.identity.list_visible_users(&sys_actor)?;
-            let cols = vec![
-                OutputCol {
-                    name: "user_id".into(),
-                    col_type: ColType::Int64,
-                },
-                OutputCol {
-                    name: "ns_id".into(),
-                    col_type: ColType::Int64,
-                },
-                OutputCol {
-                    name: "role_id".into(),
-                    col_type: ColType::Int64,
-                },
-                OutputCol {
-                    name: "username".into(),
-                    col_type: ColType::Text,
-                },
-            ];
-            let rows = users
-                .into_iter()
-                .map(|u| {
-                    vec![
-                        Value::Int64(i64::from(u.user_id.0)),
-                        Value::Int64(i64::from(u.tenant_id)),
-                        Value::Int64(i64::from(u.role_id.0)),
-                        Value::Text(u.username),
-                    ]
-                })
-                .collect();
-            (cols, rows)
-        }
+        "namespaces" => crate::sql::ddl_namespace::build_namespaces_table(
+            &ctx.snapshot().namespaces,
+            None,
+            ctx.identity,
+        ),
+        "roles" => crate::sql::ddl_rbac::build_roles_table(ctx.identity, &sys_actor)?,
+        "users" => crate::sql::ddl_rbac::build_users_table(ctx.identity, &sys_actor)?,
         "nodes" => {
             let topo = ctx.topology_watch.current();
             let mode = match ctx.cfg.topology_mode {

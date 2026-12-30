@@ -9,12 +9,11 @@ use std::time::Duration;
 
 use zenon_config::{ConfigVault, ZenonConfig};
 use zenon_core::probe::bootstrap_probe;
-use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 use zenon_server::{
-    AuthMode, NodeId, PeerSpec, ServerConfig, TopologyMode, ZenonServer, parse_peer_specs,
+    NodeId, PeerSpec, ServerConfig, TopologyMode, ZenonServer, parse_peer_specs,
     parse_topology_mode,
 };
-use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsFilePaths};
+use zenon_tls::ClientAuthMode;
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
@@ -381,20 +380,15 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
         let key_path = cli
             .tls_key
             .ok_or("--tls-key is required when --tls-cert is set")?;
-        let paths = TlsFilePaths {
+        let client_engine = zenon_server::config::build_client_tls_engine(
             cert_path,
             key_path,
-            client_ca_path: cli.tls_client_ca,
-            peer_ca_path: None,
-        };
-        let client_engine = TlsEngine::from_files(
-            paths,
+            cli.tls_client_ca,
             tls_client_auth,
-            AlpnProtocol::Native,
             enable_ktls,
         )
         .map_err(|e| format!("failed to initialize client TLS engine: {e}"))?;
-        cfg.client_tls = Some(Arc::new(client_engine));
+        cfg.client_tls = Some(client_engine);
     }
 
     if cli.peer_tls_cert.is_some() || cli.peer_tls_key.is_some() || cli.peer_tls_ca.is_some() {
@@ -407,20 +401,14 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
         let ca_path = cli
             .peer_tls_ca
             .ok_or("--peer-tls-ca is required for peer mTLS")?;
-        let paths = TlsFilePaths {
+        let peer_engine = zenon_server::config::build_peer_tls_engine(
             cert_path,
             key_path,
-            client_ca_path: Some(ca_path.clone()),
-            peer_ca_path: Some(ca_path),
-        };
-        let peer_engine = TlsEngine::from_files(
-            paths,
-            ClientAuthMode::MtlsCertIdentity,
-            AlpnProtocol::Peer,
+            ca_path,
             enable_ktls,
         )
         .map_err(|e| format!("failed to initialize peer TLS engine: {e}"))?;
-        cfg.peer_tls = Some(Arc::new(peer_engine));
+        cfg.peer_tls = Some(peer_engine);
     }
 
     if cli.config_path.is_none()
@@ -432,27 +420,13 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
         let auth_kind = cli.auth_kind.unwrap_or_else(|| String::from("trust"));
         let user = cli.user.unwrap_or_else(|| String::from("zenon"));
         let password = cli.password.unwrap_or_default();
-        cfg.auth = match auth_kind.as_str() {
-            "trust" => AuthMode::Trust,
-            "cleartext" => AuthMode::Cleartext { user, password },
-            "scram" | "scram-sha-256" => {
-                let creds = ScramCredentials::from_password_random_salt(
-                    &password,
-                    DEFAULT_SCRAM_ITERATIONS,
-                )
-                .map_err(|e| format!("failed to derive SCRAM credentials: {e}"))?;
-                AuthMode::ScramSha256 { user, creds }
-            }
-            "identity" => {
-                let pw = cli
-                    .root_password
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| (!password.is_empty()).then_some(password))
-                    .unwrap_or_else(|| String::from("zenon"));
-                AuthMode::Identity { root_password: pw }
-            }
-            other => return Err(format!("unsupported --auth mode '{other}'")),
-        };
+        cfg.auth = zenon_server::config::parse_auth_mode(
+            &auth_kind,
+            user,
+            password,
+            cli.root_password,
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     Ok(cfg)

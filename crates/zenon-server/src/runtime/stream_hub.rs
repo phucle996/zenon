@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hashbrown::HashMap;
 use zenon_config::StreamConfig;
@@ -32,6 +32,7 @@ pub(crate) struct StreamPushMsg {
 }
 
 const STREAM_PUSH_RING_CAP: usize = 512;
+const MAX_OVERFLOW_QUEUE: usize = 4096;
 
 #[repr(align(64))]
 struct WorkerPushSlot {
@@ -63,6 +64,7 @@ struct StreamHubInner {
     notify: NotifyEngine,
     conn_routes: HashMap<u64, (usize, ConnHandle)>,
     producer_conns: HashMap<(NamespaceId, ProducerId), Vec<ProducerConnRoute>>,
+    conn_producers: HashMap<u64, Vec<(NamespaceId, ProducerId)>>,
     coalesce_interval_ns: u64,
     last_flush_ns: u64,
     watch_out_scratch: Vec<WatchOutbound>,
@@ -73,6 +75,7 @@ struct StreamHubInner {
 pub(crate) struct StreamHub {
     enabled: bool,
     watch_reader: Option<WalReaderId>,
+    staged_notify_count: AtomicUsize,
     inner: Mutex<StreamHubInner>,
     worker_slots: Vec<WorkerPushSlot>,
 }
@@ -115,11 +118,13 @@ impl StreamHub {
         Self {
             enabled: cfg.enabled,
             watch_reader,
+            staged_notify_count: AtomicUsize::new(0),
             inner: Mutex::new(StreamHubInner {
                 watch: WatchEngine::new(watch_cfg),
                 notify: NotifyEngine::new(watch_cfg.resume_ttl_ns),
                 conn_routes: HashMap::new(),
                 producer_conns: HashMap::new(),
+                conn_producers: HashMap::new(),
                 coalesce_interval_ns: cfg.coalesce_interval_ms.saturating_mul(1_000_000),
                 last_flush_ns: 0,
                 watch_out_scratch: Vec::with_capacity(32),
@@ -150,7 +155,10 @@ impl StreamHub {
             out.push(msg);
         }
         if slot.has_overflow.load(Ordering::Acquire) {
-            let mut q = slot.overflow_queue.lock().unwrap();
+            let mut q = slot
+                .overflow_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             while let Some(msg) = q.pop_front() {
                 out.push(msg);
             }
@@ -165,7 +173,7 @@ impl StreamHub {
         req: WatchOpenReq,
         snap: &IdentitySnapshot,
     ) -> Result<WatchOpenStatus> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.conn_routes
             .insert(req.target.conn_id, (worker_id, handle));
         let mut replay = Vec::new();
@@ -181,12 +189,12 @@ impl StreamHub {
         mode: WatchDeliveryMode,
         lsn: u64,
     ) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.watch.ack_lsn(session, table_id, mode, lsn)
     }
 
     pub(crate) fn watch_close(&self, target: ConnStreamTarget) -> usize {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.watch.close_stream(target)
     }
 
@@ -197,10 +205,15 @@ impl StreamHub {
         req: ListenOpenReq<'_>,
         snap: &IdentitySnapshot,
     ) -> Result<u64> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.conn_routes
             .insert(req.target.conn_id, (worker_id, handle));
         g.notify.open_or_resume_listener(req, snap)
+    }
+
+    pub(crate) fn listen_close(&self, target: ConnStreamTarget) -> usize {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.notify.close_stream(target)
     }
 
     pub(crate) fn notify_stage_tx(
@@ -208,8 +221,10 @@ impl StreamHub {
         req: StageNotifyReq<'_>,
         snap: &IdentitySnapshot,
     ) -> Result<()> {
-        let mut g = self.inner.lock().unwrap();
-        g.notify.stage_tx_notify(req, snap)
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        g.notify.stage_tx_notify(req, snap)?;
+        self.staged_notify_count.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn notify_send_autocommit(
@@ -219,7 +234,7 @@ impl StreamHub {
         hlc_ts: u64,
         snap: &IdentitySnapshot,
     ) -> Result<usize> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let tx_id = req.tx_id;
         g.notify.stage_tx_notify(req, snap)?;
         let mut out = Vec::new();
@@ -228,6 +243,7 @@ impl StreamHub {
         Ok(delivered)
     }
 
+    #[inline]
     pub(crate) fn notify_commit_tx(
         &self,
         tx_id: TxId,
@@ -235,17 +251,38 @@ impl StreamHub {
         hlc_ts: u64,
         snap: &IdentitySnapshot,
     ) {
-        let mut g = self.inner.lock().unwrap();
+        if self.staged_notify_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
-        g.notify.commit_tx(tx_id, lsn, hlc_ts, snap, &mut out);
+        let delivered = g.notify.commit_tx(tx_id, lsn, hlc_ts, snap, &mut out);
+        if delivered > 0 {
+            self.staged_notify_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(1))
+                })
+                .ok();
+        }
         if !out.is_empty() {
             self.dispatch_notify_outbound(&g.conn_routes, &out);
         }
     }
 
+    #[inline]
     pub(crate) fn notify_rollback_tx(&self, tx_id: TxId) {
-        let mut g = self.inner.lock().unwrap();
-        let _ = g.notify.rollback_tx(tx_id);
+        if self.staged_notify_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = g.notify.rollback_tx(tx_id);
+        if removed > 0 {
+            self.staged_notify_count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                    Some(c.saturating_sub(removed))
+                })
+                .ok();
+        }
     }
 
     pub(crate) fn register_producer_conn(
@@ -256,21 +293,23 @@ impl StreamHub {
         handle: ConnHandle,
         session_id: u64,
     ) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.conn_routes.insert(session_id, (worker_id, handle));
-        let list = g.producer_conns.entry((ns_id, producer)).or_default();
+        let key = (ns_id, producer);
+        let list = g.producer_conns.entry(key).or_default();
         if !list.iter().any(|r| r.session_id == session_id) {
             list.push(ProducerConnRoute {
                 worker_id,
                 handle,
                 session_id,
             });
+            g.conn_producers.entry(session_id).or_default().push(key);
         }
     }
 
     pub(crate) fn push_to_producer(&self, msg: ProducerPush) -> bool {
         let target = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(list) = g.producer_conns.get(&(msg.ns_id, msg.producer)) else {
                 return false;
             };
@@ -301,14 +340,23 @@ impl StreamHub {
     }
 
     pub(crate) fn detach_connection(&self, conn_id: u64, now_ns: u64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = g.watch.detach_connection(conn_id, now_ns);
         let _ = g.notify.detach_connection(conn_id, now_ns);
         g.conn_routes.remove(&conn_id);
-        g.producer_conns.retain(|_, list| {
-            list.retain(|r| r.session_id != conn_id);
-            !list.is_empty()
-        });
+        if let Some(keys) = g.conn_producers.remove(&conn_id) {
+            for key in keys {
+                let empty = if let Some(list) = g.producer_conns.get_mut(&key) {
+                    list.retain(|r| r.session_id != conn_id);
+                    list.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    g.producer_conns.remove(&key);
+                }
+            }
+        }
     }
 
     pub(crate) fn drain_wal_and_tick(
@@ -320,7 +368,7 @@ impl StreamHub {
         if !self.enabled {
             return;
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let inner = &mut *g;
         inner.watch_out_scratch.clear();
         inner.notify_out_scratch.clear();
@@ -367,6 +415,7 @@ impl StreamHub {
         routes: &HashMap<u64, (usize, ConnHandle)>,
         items: &[WatchOutbound],
     ) {
+        let mut wake_mask = 0u128;
         for item in items {
             match item {
                 WatchOutbound::Event {
@@ -398,7 +447,7 @@ impl StreamHub {
                     if *coalesced_count > 1 {
                         flags |= NativeFlags::COALESCED;
                     }
-                    self.push_to_worker(
+                    self.push_to_worker_nosig(
                         worker_id,
                         StreamPushMsg {
                             handle,
@@ -410,6 +459,7 @@ impl StreamHub {
                             flags,
                             payload,
                         },
+                        &mut wake_mask,
                     );
                 }
                 WatchOutbound::GapDetected {
@@ -429,7 +479,7 @@ impl StreamHub {
                         resume_lsn: *resume_lsn,
                     }
                     .encode_into(&mut payload);
-                    self.push_to_worker(
+                    self.push_to_worker_nosig(
                         worker_id,
                         StreamPushMsg {
                             handle,
@@ -441,6 +491,7 @@ impl StreamHub {
                             flags: NativeFlags::PUSH | NativeFlags::GAP,
                             payload,
                         },
+                        &mut wake_mask,
                     );
                 }
                 WatchOutbound::Revoked {
@@ -452,7 +503,7 @@ impl StreamHub {
                         continue;
                     };
                     let msg = format!("watch revoked on table {}", table_id.0);
-                    self.push_to_worker(
+                    self.push_to_worker_nosig(
                         worker_id,
                         StreamPushMsg {
                             handle,
@@ -464,10 +515,12 @@ impl StreamHub {
                             flags: NativeFlags::PUSH | NativeFlags::EOS | NativeFlags::ERROR,
                             payload: msg.into_bytes(),
                         },
+                        &mut wake_mask,
                     );
                 }
             }
         }
+        self.flush_wake_mask(wake_mask);
     }
 
     fn dispatch_notify_outbound(
@@ -475,6 +528,7 @@ impl StreamHub {
         routes: &HashMap<u64, (usize, ConnHandle)>,
         items: &[NotifyOutbound],
     ) {
+        let mut wake_mask = 0u128;
         for item in items {
             match item {
                 NotifyOutbound::Push {
@@ -498,7 +552,7 @@ impl StreamHub {
                         payload: payload.clone(),
                     }
                     .encode_into(&mut encoded);
-                    self.push_to_worker(
+                    self.push_to_worker_nosig(
                         worker_id,
                         StreamPushMsg {
                             handle,
@@ -510,13 +564,14 @@ impl StreamHub {
                             flags: NativeFlags::PUSH,
                             payload: encoded,
                         },
+                        &mut wake_mask,
                     );
                 }
                 NotifyOutbound::Revoked { target, ns_id, .. } => {
                     let Some(&(worker_id, handle)) = routes.get(&target.conn_id) else {
                         continue;
                     };
-                    self.push_to_worker(
+                    self.push_to_worker_nosig(
                         worker_id,
                         StreamPushMsg {
                             handle,
@@ -528,10 +583,12 @@ impl StreamHub {
                             flags: NativeFlags::PUSH | NativeFlags::EOS | NativeFlags::ERROR,
                             payload: b"listen revoked".to_vec(),
                         },
+                        &mut wake_mask,
                     );
                 }
             }
         }
+        self.flush_wake_mask(wake_mask);
     }
 
     pub(crate) fn push_to_conn(&self, worker_id: usize, msg: StreamPushMsg) {
@@ -543,23 +600,47 @@ impl StreamHub {
             return;
         };
         if let Err(returned) = slot.writer_ring.try_push(msg) {
-            let mut q = slot.overflow_queue.lock().unwrap();
-            q.push_back(returned);
-            slot.has_overflow.store(true, Ordering::Release);
+            let mut q = slot
+                .overflow_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if q.len() < MAX_OVERFLOW_QUEUE {
+                q.push_back(returned);
+                slot.has_overflow.store(true, Ordering::Release);
+            }
         }
         slot.efd.signal();
     }
 
-    fn push_to_worker(&self, worker_id: usize, msg: StreamPushMsg) {
+    fn push_to_worker_nosig(&self, worker_id: usize, msg: StreamPushMsg, wake_mask: &mut u128) {
         let Some(slot) = self.worker_slots.get(worker_id) else {
             return;
         };
         {
-            let mut q = slot.overflow_queue.lock().unwrap();
-            q.push_back(msg);
-            slot.has_overflow.store(true, Ordering::Release);
+            let mut q = slot
+                .overflow_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if q.len() < MAX_OVERFLOW_QUEUE {
+                q.push_back(msg);
+                slot.has_overflow.store(true, Ordering::Release);
+            }
         }
-        slot.efd.signal();
+        if worker_id < 128 {
+            *wake_mask |= 1u128 << worker_id;
+        } else {
+            slot.efd.signal();
+        }
+    }
+
+    fn flush_wake_mask(&self, mut mask: u128) {
+        while mask != 0 {
+            let w = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(slot) = self.worker_slots.get(w) {
+                slot.efd.signal();
+            }
+        }
     }
 }
 

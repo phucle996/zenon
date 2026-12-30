@@ -19,7 +19,7 @@ pub use format::{
     TX_FLAG_DURABLE, TxDurabilityBits, WAL_BATCH_MAGIC, WAL_RECORD_MAGIC, WAL_VERSION, WalRecord,
     WalRecordKind, decode_record, encode_record_into, encoded_record_len,
 };
-pub use io::{BlockIoPath, LinuxIoUringEnv, LinuxKernelEnv, LinuxPosixEnv};
+pub use io::{BlockIoPath, LinuxIoUringEnv, LinuxKernelEnv, LinuxPosixEnv, preconvert_wal_slot};
 
 #[cfg(test)]
 mod tests {

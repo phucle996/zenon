@@ -541,7 +541,7 @@ fn cluster_mtls_peer_revoke() {
         let read_res = rogue_conn.stream.read(&mut buf);
         assert!(
             matches!(read_res, Ok(0) | Err(_)),
-            "rogue node-99 must be dropped by LinuxPeerMesh, got {read_res:?}"
+            "rogue node-99 must be dropped by CorePeerMesh, got {read_res:?}"
         );
     }
 

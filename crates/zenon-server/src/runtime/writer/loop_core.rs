@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, mpsc};
 
 use arc_swap::ArcSwap;
@@ -14,28 +14,28 @@ use zenon_core::{
 use crate::runtime::lanes::{FrontlineLaneHandle, LogisticsTask};
 use zenon_identity::IdentityEngine;
 use zenon_pool::ZenonPoolManager;
-use zenon_topology::{TopologyMode, TopologyWatch};
+use zenon_raft::{TopologyMode, TopologyWatch};
 use zenon_wal::{
     LinuxIoUringEnv, LinuxPosixEnv, TX_FLAG_ABORTED, TX_FLAG_DURABLE, WalChangeRecord,
     WalRingBroker,
 };
 
+use crate::cluster::{
+    ClusterRuntime, DATA_TABLET_ID, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn,
+};
 use crate::config::ServerConfig;
 use crate::runtime::server::{
     CLUSTER_POLL_TIMEOUT_MS, EventFd, MAX_GROUP_COMMIT_BATCH, POLL_TIMEOUT_MS,
 };
 use crate::runtime::snapshot_bus::SnapshotPublisher;
 use crate::runtime::stream_hub::StreamHub;
-use crate::topology_runtime::{
-    ClusterRuntime, ForwardReq, ForwardedReply, LocalRaftView, NativeForwardConn,
-};
 use zenon_engine::{EngineOpenOptions, WorkerReadMetrics, ZenonEngine};
 
 use super::apply::{
     ClusterApplyCtx, CmdCtx, StandaloneBatchBufs, apply_committed_cluster_entries,
     apply_standalone_batch, handle_engine_cmd, rebuild_and_publish,
 };
-use super::boxes::BoxWatchHub;
+use super::boxes::{BoxWatchHub, PendingBoxAck, deliver_pending_box_acks};
 use super::lanes::IntraLaneMesh;
 use super::cluster::{
     ClusterBatchState, complete_pending_reads, fail_lost_leadership_proposals,
@@ -192,6 +192,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let mut rr_cursor = 0usize;
     let mut batch: Vec<WriteReq> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
     let mut pending_replies: Vec<PendingReply> = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
+    let mut pending_box_acks: Vec<PendingBoxAck> = Vec::with_capacity(32);
     let mut batch_dirty_keys: Vec<(TableId, Vec<u8>)> = Vec::with_capacity(256);
     let mut batch_wal_changes: Vec<WalChangeRecord> = Vec::with_capacity(256);
     let saved_cdc_lsn = WalRingBroker::load_checkpoints(&cfg.data_dir.join("wal_readers.ckpt"))
@@ -271,10 +272,6 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             };
             let mut cmd_ctx = CmdCtx {
                 svc: &svc,
-                logistics: LogisticsHandle {
-                    tx: &logistics_tx,
-                    wake: &logistics_wake,
-                },
                 telemetry: &mut telemetry,
                 snap: &mut snap,
             };
@@ -318,6 +315,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
         if let Some(cl) = cluster.as_mut() {
             if !batch.is_empty() {
                 did_work = true;
+                pending_box_acks.clear();
                 let local_wal_dirty = {
                     let mut snap = SnapshotSlot {
                         current: &mut current_snap,
@@ -340,40 +338,42 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                         reply_bus: &mut reply_bus,
                         lock_waiters: &mut lock_waiters,
                         box_hub: &mut box_hub,
+                        pending_box_acks: &mut pending_box_acks,
                         stream_hub: &stream_hub,
                     };
                     submit_cluster_batch(cl, &mut engine, &svc, &mut batch, &mut state)
                 };
-                if local_wal_dirty || !batch_dirty_keys.is_empty() {
+                if local_wal_dirty || !batch_dirty_keys.is_empty() || !pending_box_acks.is_empty()
+                {
                     pending_replies.clear();
                     batch_wal_changes.clear();
-                    let mut snap = SnapshotSlot {
-                        current: &mut current_snap,
-                        published: &read_snapshot,
-                    };
-                    let mut reply_bus = WorkerReplyBus {
-                        out_rings: &out_rings,
-                        out_efds: &out_efds,
-                        notify_workers: &mut notify_workers,
-                    };
-                    let mut flush_ctx = FlushCtx {
-                        wal_dirty: local_wal_dirty,
-                        sync_engine_wal: true,
-                        full_snapshot_rebuild: false,
-                        dirty_keys: &batch_dirty_keys,
-                        wal_changes: &mut batch_wal_changes,
-                        wal_broker: &wal_broker,
-                        wal_lsn_seq: &mut wal_lsn_seq,
-                        snap: &mut snap,
-                        logistics: LogisticsHandle {
-                            tx: &logistics_tx,
-                            wake: &logistics_wake,
+                    flush_wal_and_publish(
+                        &mut engine,
+                        FlushFlags {
+                            wal_dirty: local_wal_dirty,
+                            sync_engine_wal: true,
+                            full_snapshot_rebuild: false,
                         },
-                        last_preconvert_path: &mut last_preconvert_path,
-                        pending_replies: &mut pending_replies,
-                        reply_bus: &mut reply_bus,
-                    };
-                    flush_wal_and_publish(&mut engine, &mut flush_ctx);
+                        &mut FlushEnv {
+                            dirty_keys: &batch_dirty_keys,
+                            wal_changes: &mut batch_wal_changes,
+                            wal_broker: &wal_broker,
+                            wal_lsn_seq: &mut wal_lsn_seq,
+                            current_snap: &mut current_snap,
+                            read_snapshot: &read_snapshot,
+                            logistics: LogisticsHandle {
+                                tx: &logistics_tx,
+                                wake: &logistics_wake,
+                            },
+                            last_preconvert_path: &mut last_preconvert_path,
+                            pending_replies: &mut pending_replies,
+                            pending_box_acks: &mut pending_box_acks,
+                            stream_hub: &stream_hub,
+                            out_rings: &out_rings,
+                            out_efds: &out_efds,
+                            notify_workers: &mut notify_workers,
+                        },
+                    );
                     box_hub.dispatch_ready_boxes(&mut engine, &stream_hub);
                 }
             }
@@ -382,12 +382,8 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             if !committed.is_empty() {
                 did_work = true;
                 for entry in &committed {
-                    if let zenon_topology::EntryPayload::Data(bytes) = &entry.payload {
-                        cl.feed_live_sync_delta(
-                            crate::topology_runtime::DATA_TABLET_ID,
-                            entry.index,
-                            bytes,
-                        );
+                    if let zenon_raft::EntryPayload::Data(bytes) = &entry.payload {
+                        cl.feed_live_sync_delta(DATA_TABLET_ID, entry.index, bytes);
                     }
                 }
                 let mut apply_ctx = ClusterApplyCtx {
@@ -400,33 +396,33 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 };
                 let (wal_dirty, full_snapshot_rebuild) =
                     apply_committed_cluster_entries(committed, &mut engine, &mut apply_ctx);
-                let mut snap = SnapshotSlot {
-                    current: &mut current_snap,
-                    published: &read_snapshot,
-                };
-                let mut reply_bus = WorkerReplyBus {
-                    out_rings: &out_rings,
-                    out_efds: &out_efds,
-                    notify_workers: &mut notify_workers,
-                };
-                let mut flush_ctx = FlushCtx {
-                    wal_dirty,
-                    sync_engine_wal: false,
-                    full_snapshot_rebuild,
-                    dirty_keys: &batch_dirty_keys,
-                    wal_changes: &mut batch_wal_changes,
-                    wal_broker: &wal_broker,
-                    wal_lsn_seq: &mut wal_lsn_seq,
-                    snap: &mut snap,
-                    logistics: LogisticsHandle {
-                        tx: &logistics_tx,
-                        wake: &logistics_wake,
+                flush_wal_and_publish(
+                    &mut engine,
+                    FlushFlags {
+                        wal_dirty,
+                        sync_engine_wal: false,
+                        full_snapshot_rebuild,
                     },
-                    last_preconvert_path: &mut last_preconvert_path,
-                    pending_replies: &mut pending_replies,
-                    reply_bus: &mut reply_bus,
-                };
-                flush_wal_and_publish(&mut engine, &mut flush_ctx);
+                    &mut FlushEnv {
+                        dirty_keys: &batch_dirty_keys,
+                        wal_changes: &mut batch_wal_changes,
+                        wal_broker: &wal_broker,
+                        wal_lsn_seq: &mut wal_lsn_seq,
+                        current_snap: &mut current_snap,
+                        read_snapshot: &read_snapshot,
+                        logistics: LogisticsHandle {
+                            tx: &logistics_tx,
+                            wake: &logistics_wake,
+                        },
+                        last_preconvert_path: &mut last_preconvert_path,
+                        pending_replies: &mut pending_replies,
+                        pending_box_acks: &mut pending_box_acks,
+                        stream_hub: &stream_hub,
+                        out_rings: &out_rings,
+                        out_efds: &out_efds,
+                        notify_workers: &mut notify_workers,
+                    },
+                );
             }
 
             if cl.drive_auto_heal(&mut engine, CoreClock::now_ns()) {
@@ -438,67 +434,51 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
                 rebuild_and_publish(&engine, &mut snap);
             }
 
-            if !pending_reads.is_empty()
-                && complete_pending_reads(
-                    cl,
-                    &mut engine,
-                    &mut pending_reads,
-                    &out_rings,
-                    &out_efds,
-                    &mut notify_workers,
-                )
-            {
-                did_work = true;
+            if !pending_reads.is_empty() {
+                let mut reply_bus = WorkerReplyBus {
+                    out_rings: &out_rings,
+                    out_efds: &out_efds,
+                    notify_workers: &mut notify_workers,
+                };
+                if complete_pending_reads(cl, &mut engine, &mut pending_reads, &mut reply_bus) {
+                    did_work = true;
+                }
             }
 
             if !cl.is_data_leader() {
+                let mut reply_bus = WorkerReplyBus {
+                    out_rings: &out_rings,
+                    out_efds: &out_efds,
+                    notify_workers: &mut notify_workers,
+                };
                 if !pending_proposals.is_empty() {
                     did_work = true;
                     fail_lost_leadership_proposals(
                         &mut engine,
                         &mut pending_proposals,
                         &mut in_flight_raft_keys,
-                        &out_rings,
-                        &out_efds,
-                        &mut notify_workers,
+                        &mut reply_bus,
                     );
                 }
-                if !lock_waiters.sql_waiters.is_empty() {
-                    let mut wakeup_bus = WorkerReplyBus {
-                        out_rings: &out_rings,
-                        out_efds: &out_efds,
-                        notify_workers: &mut notify_workers,
-                    };
-                    if lock_waiters.fail_all_sql_waiters(
+                if !lock_waiters.sql_waiters.is_empty()
+                    && lock_waiters.fail_all_sql_waiters(
                         &mut engine,
                         "leadership lost",
-                        &mut wakeup_bus,
-                    ) {
-                        did_work = true;
-                    }
-                }
-            }
-
-            if !engine.lock_manager().is_empty()
-                || lock_waiters.has_waiters()
-                || engine.has_boxes()
-                || box_hub.has_watchers()
-            {
-                let now_ns = CoreClock::coarse_ns();
-                engine.sweep_expired_locks(now_ns);
-                engine.sweep_expired_boxes(now_ns, CoreClock::wall_ms());
-                box_hub.sweep_expired_claims(now_ns);
-                box_hub.dispatch_ready_boxes(&mut engine, &stream_hub);
-                let mut wakeup_bus = WorkerReplyBus {
-                    out_rings: &out_rings,
-                    out_efds: &out_efds,
-                    notify_workers: &mut notify_workers,
-                };
-                if lock_waiters.process_wakeups(&mut engine, &stream_hub, &mut wakeup_bus) {
+                        &mut reply_bus,
+                    )
+                {
                     did_work = true;
                 }
             }
-            if !lock_waiters.ready_sql_retries.is_empty() {
+
+            let mut wakeup_bus = WorkerReplyBus {
+                out_rings: &out_rings,
+                out_efds: &out_efds,
+                notify_workers: &mut notify_workers,
+            };
+            if sweep_locks_and_boxes(&mut engine, &mut lock_waiters, &mut box_hub, &stream_hub, &mut wakeup_bus)
+                || !lock_waiters.ready_sql_retries.is_empty()
+            {
                 did_work = true;
             }
 
@@ -516,6 +496,7 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             let mut bufs = StandaloneBatchBufs {
                 batch: &mut batch,
                 pending_replies: &mut pending_replies,
+                pending_box_acks: &mut pending_box_acks,
                 dirty_keys: &mut batch_dirty_keys,
                 wal_changes: &mut batch_wal_changes,
                 lock_waiters: &mut lock_waiters,
@@ -524,33 +505,33 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             };
             let (wal_dirty, full_snapshot_rebuild) =
                 apply_standalone_batch(&mut engine, &svc, &mut bufs);
-            let mut snap = SnapshotSlot {
-                current: &mut current_snap,
-                published: &read_snapshot,
-            };
-            let mut reply_bus = WorkerReplyBus {
-                out_rings: &out_rings,
-                out_efds: &out_efds,
-                notify_workers: &mut notify_workers,
-            };
-            let mut flush_ctx = FlushCtx {
-                wal_dirty,
-                sync_engine_wal: true,
-                full_snapshot_rebuild,
-                dirty_keys: &batch_dirty_keys,
-                wal_changes: &mut batch_wal_changes,
-                wal_broker: &wal_broker,
-                wal_lsn_seq: &mut wal_lsn_seq,
-                snap: &mut snap,
-                logistics: LogisticsHandle {
-                    tx: &logistics_tx,
-                    wake: &logistics_wake,
+            flush_wal_and_publish(
+                &mut engine,
+                FlushFlags {
+                    wal_dirty,
+                    sync_engine_wal: true,
+                    full_snapshot_rebuild,
                 },
-                last_preconvert_path: &mut last_preconvert_path,
-                pending_replies: &mut pending_replies,
-                reply_bus: &mut reply_bus,
-            };
-            flush_wal_and_publish(&mut engine, &mut flush_ctx);
+                &mut FlushEnv {
+                    dirty_keys: &batch_dirty_keys,
+                    wal_changes: &mut batch_wal_changes,
+                    wal_broker: &wal_broker,
+                    wal_lsn_seq: &mut wal_lsn_seq,
+                    current_snap: &mut current_snap,
+                    read_snapshot: &read_snapshot,
+                    logistics: LogisticsHandle {
+                        tx: &logistics_tx,
+                        wake: &logistics_wake,
+                    },
+                    last_preconvert_path: &mut last_preconvert_path,
+                    pending_replies: &mut pending_replies,
+                    pending_box_acks: &mut pending_box_acks,
+                    stream_hub: &stream_hub,
+                    out_rings: &out_rings,
+                    out_efds: &out_efds,
+                    notify_workers: &mut notify_workers,
+                },
+            );
             let mut wakeup_bus = WorkerReplyBus {
                 out_rings: &out_rings,
                 out_efds: &out_efds,
@@ -561,24 +542,13 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
             continue;
         }
 
-        if !engine.lock_manager().is_empty()
-            || lock_waiters.has_waiters()
-            || engine.has_boxes()
-            || box_hub.has_watchers()
-        {
-            let now_ns = CoreClock::coarse_ns();
-            engine.sweep_expired_locks(now_ns);
-            engine.sweep_expired_boxes(now_ns, CoreClock::wall_ms());
-            box_hub.sweep_expired_claims(now_ns);
-            box_hub.dispatch_ready_boxes(&mut engine, &stream_hub);
-            let mut wakeup_bus = WorkerReplyBus {
-                out_rings: &out_rings,
-                out_efds: &out_efds,
-                notify_workers: &mut notify_workers,
-            };
-            if lock_waiters.process_wakeups(&mut engine, &stream_hub, &mut wakeup_bus) {
-                continue;
-            }
+        let mut wakeup_bus = WorkerReplyBus {
+            out_rings: &out_rings,
+            out_efds: &out_efds,
+            notify_workers: &mut notify_workers,
+        };
+        if sweep_locks_and_boxes(&mut engine, &mut lock_waiters, &mut box_hub, &stream_hub, &mut wakeup_bus) {
+            continue;
         }
 
         if stop {
@@ -604,25 +574,60 @@ fn run_writer_core_typed<E: StorageEnv + Send>(
     let _ = engine.close();
 }
 
-struct FlushCtx<'a> {
+fn sweep_locks_and_boxes<E: StorageEnv>(
+    engine: &mut ZenonEngine<E>,
+    lock_waiters: &mut LockWaiterTable,
+    box_hub: &mut BoxWatchHub,
+    stream_hub: &StreamHub,
+    reply_bus: &mut WorkerReplyBus<'_>,
+) -> bool {
+    if engine.lock_manager().is_empty()
+        && !lock_waiters.has_waiters()
+        && !engine.has_boxes()
+        && !box_hub.has_watchers()
+    {
+        return false;
+    }
+    let now_ns = CoreClock::coarse_ns();
+    engine.sweep_expired_locks(now_ns);
+    engine.sweep_expired_boxes(now_ns, CoreClock::wall_ms());
+    box_hub.sweep_expired_claims(now_ns);
+    box_hub.dispatch_ready_boxes(engine, stream_hub);
+    lock_waiters.process_wakeups(engine, stream_hub, reply_bus)
+}
+
+#[derive(Clone, Copy)]
+struct FlushFlags {
     wal_dirty: bool,
     sync_engine_wal: bool,
     full_snapshot_rebuild: bool,
+}
+
+struct FlushEnv<'a> {
     dirty_keys: &'a [(TableId, Vec<u8>)],
     wal_changes: &'a mut Vec<WalChangeRecord>,
     wal_broker: &'a WalRingBroker,
     wal_lsn_seq: &'a mut u64,
-    snap: &'a mut SnapshotSlot<'a>,
+    current_snap: &'a mut Arc<zenon_engine::ReadSnapshot>,
+    read_snapshot: &'a Arc<SnapshotPublisher>,
     logistics: LogisticsHandle<'a>,
     last_preconvert_path: &'a mut Option<PathBuf>,
     pending_replies: &'a mut Vec<PendingReply>,
-    reply_bus: &'a mut WorkerReplyBus<'a>,
+    pending_box_acks: &'a mut Vec<PendingBoxAck>,
+    stream_hub: &'a StreamHub,
+    out_rings: &'a [Arc<SpscRing<WriteReply>>],
+    out_efds: &'a [Arc<EventFd>],
+    notify_workers: &'a mut [bool],
 }
 
-fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut FlushCtx<'_>) {
-    let wal_dirty = ctx.wal_dirty;
-    let sync_engine_wal = ctx.sync_engine_wal;
-    let full_snapshot_rebuild = ctx.full_snapshot_rebuild;
+fn flush_wal_and_publish<E: StorageEnv>(
+    engine: &mut ZenonEngine<E>,
+    flags: FlushFlags,
+    ctx: &mut FlushEnv<'_>,
+) {
+    let wal_dirty = flags.wal_dirty;
+    let sync_engine_wal = flags.sync_engine_wal;
+    let full_snapshot_rebuild = flags.full_snapshot_rebuild;
     let batch_dirty_keys = ctx.dirty_keys;
     let wal_changes = &mut *ctx.wal_changes;
     let wal_broker = ctx.wal_broker;
@@ -631,10 +636,13 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
     let logistics_wake = ctx.logistics.wake;
     let last_preconvert_path = &mut *ctx.last_preconvert_path;
     let pending_replies = &mut *ctx.pending_replies;
-    let out_rings = ctx.reply_bus.out_rings;
-    let out_efds = ctx.reply_bus.out_efds;
-    let notify_workers = &mut *ctx.reply_bus.notify_workers;
+    let pending_box_acks = &mut *ctx.pending_box_acks;
+    let stream_hub = ctx.stream_hub;
+    let out_rings = ctx.out_rings;
+    let out_efds = ctx.out_efds;
+    let notify_workers = &mut *ctx.notify_workers;
     let mut wal_committed_ok = !wal_dirty;
+    let mut wal_err_msg: Option<String> = None;
     if wal_dirty {
         match engine.flush_wal_group_commit_with_sync(sync_engine_wal) {
             Ok(_) => {
@@ -661,16 +669,21 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
                         item.reply.result = Err(ZenonError::Io(std::io::Error::other(msg.clone())));
                     }
                 }
+                wal_err_msg = Some(msg);
             }
         }
     }
 
     if full_snapshot_rebuild {
-        rebuild_and_publish(engine, ctx.snap);
+        let mut snap = SnapshotSlot {
+            current: ctx.current_snap,
+            published: ctx.read_snapshot,
+        };
+        rebuild_and_publish(engine, &mut snap);
     } else if !batch_dirty_keys.is_empty() {
-        *ctx.snap.current =
-            Arc::new(engine.apply_dirty_keys_to_snapshot(ctx.snap.current, batch_dirty_keys));
-        ctx.snap.published.publish(Arc::clone(ctx.snap.current));
+        *ctx.current_snap =
+            Arc::new(engine.apply_dirty_keys_to_snapshot(ctx.current_snap, batch_dirty_keys));
+        ctx.read_snapshot.publish(Arc::clone(ctx.current_snap));
     }
 
     if wal_committed_ok && !wal_changes.is_empty() {
@@ -685,6 +698,15 @@ fn flush_wal_and_publish<E: StorageEnv>(engine: &mut ZenonEngine<E>, ctx: &mut F
         logistics_wake.signal();
     } else {
         wal_changes.clear();
+    }
+
+    if !pending_box_acks.is_empty() {
+        deliver_pending_box_acks(
+            pending_box_acks,
+            stream_hub,
+            wal_committed_ok,
+            wal_err_msg.as_deref(),
+        );
     }
 
     for item in pending_replies.drain(..) {
@@ -705,18 +727,5 @@ fn sleep_writer_until_event(
     in_rings: &[Arc<SpscRing<WriteReq>>],
     timeout_ms: i32,
 ) {
-    writer_wake.sleeping.0.store(true, Ordering::SeqCst);
-    if in_rings.iter().any(|r| !r.is_empty()) {
-        writer_wake.sleeping.0.store(false, Ordering::Release);
-        return;
-    }
-    let mut pfd = libc::pollfd {
-        fd: writer_wake.efd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: pfd points to a single valid pollfd struct for writer_wake.efd.
-    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    writer_wake.efd.drain();
-    writer_wake.sleeping.0.store(false, Ordering::Release);
+    writer_wake.sleep_poll_if_empty(timeout_ms, || in_rings.iter().any(|r| !r.is_empty()));
 }

@@ -58,6 +58,23 @@ fn next_backup_id() -> u64 {
     (CoreClock::wall_ms() << 12) | seq
 }
 
+fn lookup_backup_profile(
+    ctl: &UdsCtlServer,
+    name: &str,
+) -> std::result::Result<zenon_backup::BackupProfile, (CtlStatus, Vec<u8>, bool)> {
+    let reg = ctl
+        .backup_profiles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.get(&name.to_ascii_lowercase()).cloned().ok_or_else(|| {
+        (
+            CtlStatus::NotFound,
+            ctl_error_json(&format!("backup profile '{name}' not found")),
+            false,
+        )
+    })
+}
+
 pub(super) fn handle_uds_backup(
     payload: &[u8],
     ctl: &UdsCtlServer,
@@ -74,19 +91,9 @@ pub(super) fn handle_uds_backup(
             );
         }
     };
-    let profile = {
-        let reg = ctl
-            .backup_profiles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reg.get(&req.profile.to_ascii_lowercase()).cloned()
-    };
-    let Some(profile) = profile else {
-        return (
-            CtlStatus::NotFound,
-            ctl_error_json(&format!("backup profile '{}' not found", req.profile)),
-            false,
-        );
+    let profile = match lookup_backup_profile(ctl, &req.profile) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let ns_filter = match req.namespace.as_deref() {
@@ -101,29 +108,22 @@ pub(super) fn handle_uds_backup(
     };
 
     let backup_id = next_backup_id();
-    let (tx, rx) = mpsc::sync_channel(1);
-    if cmd_tx
-        .send(EngineCmd::PrepareBackupSnapshot {
+    let view = match crate::runtime::writer::call_writer_timeout(
+        cmd_tx,
+        writer_wake,
+        Duration::from_secs(30),
+        |reply| EngineCmd::PrepareBackupSnapshot {
             backup_id,
             namespace_filter: ns_filter,
-            reply: tx,
-        })
-        .is_err()
-    {
-        return (
-            CtlStatus::InternalError,
-            ctl_error_json("backup snapshot dispatch failed"),
-            false,
-        );
-    }
-    writer_wake.notify_always();
-    let view = match rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return map_zenon_err_to_ctl(e),
-        Err(_) => {
+            reply,
+        },
+    ) {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => return map_zenon_err_to_ctl(e),
+        None => {
             return (
                 CtlStatus::InternalError,
-                ctl_error_json("backup snapshot preparation timed out"),
+                ctl_error_json("backup snapshot preparation failed or timed out"),
                 false,
             );
         }
@@ -187,19 +187,9 @@ pub(super) fn handle_uds_backup_verify(
             );
         }
     };
-    let profile = {
-        let reg = ctl
-            .backup_profiles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reg.get(&req.profile.to_ascii_lowercase()).cloned()
-    };
-    let Some(profile) = profile else {
-        return (
-            CtlStatus::NotFound,
-            ctl_error_json(&format!("backup profile '{}' not found", req.profile)),
-            false,
-        );
+    let profile = match lookup_backup_profile(ctl, &req.profile) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     let target = TargetBackend::from_kind(&profile.target, ctl.cores);
@@ -253,24 +243,17 @@ pub(super) fn handle_uds_namespace_snapshot(
                     false,
                 );
             };
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx
-                .send(EngineCmd::SnapshotNamespaceHardlink {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(10),
+                |reply| EngineCmd::SnapshotNamespaceHardlink {
                     ns_id,
                     name: snap_name.clone(),
-                    reply: tx,
-                })
-                .is_err()
-            {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("snapshot dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Ok(path)) => {
+                    reply,
+                },
+            ) {
+                Some(Ok(path)) => {
                     let body = serde_json::json!({
                         "action": "create",
                         "namespace": req.namespace,
@@ -282,29 +265,22 @@ pub(super) fn handle_uds_namespace_snapshot(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Ok(Err(e)) => map_zenon_err_to_ctl(e),
-                Err(_) => (
+                Some(Err(e)) => map_zenon_err_to_ctl(e),
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("snapshot create timed out"),
+                    ctl_error_json("snapshot create failed or timed out"),
                     false,
                 ),
             }
         }
         "list" => {
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx
-                .send(EngineCmd::ListNamespaceSnapshots { ns_id, reply: tx })
-                .is_err()
-            {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("snapshot list dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(snaps)) => {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(5),
+                |reply| EngineCmd::ListNamespaceSnapshots { ns_id, reply },
+            ) {
+                Some(Ok(snaps)) => {
                     let list: Vec<serde_json::Value> = snaps
                         .into_iter()
                         .map(|s| {
@@ -326,10 +302,10 @@ pub(super) fn handle_uds_namespace_snapshot(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Ok(Err(e)) => map_zenon_err_to_ctl(e),
-                Err(_) => (
+                Some(Err(e)) => map_zenon_err_to_ctl(e),
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("snapshot list timed out"),
+                    ctl_error_json("snapshot list failed or timed out"),
                     false,
                 ),
             }
@@ -342,24 +318,17 @@ pub(super) fn handle_uds_namespace_snapshot(
                     false,
                 );
             };
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx
-                .send(EngineCmd::RollbackNamespaceSnapshot {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(10),
+                |reply| EngineCmd::RollbackNamespaceSnapshot {
                     ns_id,
                     name: snap_name.clone(),
-                    reply: tx,
-                })
-                .is_err()
-            {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("snapshot rollback dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Ok(manifest_gen)) => {
+                    reply,
+                },
+            ) {
+                Some(Ok(manifest_gen)) => {
                     let body = serde_json::json!({
                         "action": "rollback",
                         "namespace": req.namespace,
@@ -371,10 +340,10 @@ pub(super) fn handle_uds_namespace_snapshot(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Ok(Err(e)) => map_zenon_err_to_ctl(e),
-                Err(_) => (
+                Some(Err(e)) => map_zenon_err_to_ctl(e),
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("snapshot rollback timed out"),
+                    ctl_error_json("snapshot rollback failed or timed out"),
                     false,
                 ),
             }
@@ -394,25 +363,18 @@ pub(super) fn handle_uds_namespace_snapshot(
                     false,
                 );
             };
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx
-                .send(EngineCmd::CloneNamespaceSnapshot {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(10),
+                |reply| EngineCmd::CloneNamespaceSnapshot {
                     src_ns_id: ns_id,
                     snap_name: snap_name.clone(),
                     dst_ns_name: dst_ns.clone(),
-                    reply: tx,
-                })
-                .is_err()
-            {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("snapshot clone dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Ok(dst_ns_id)) => {
+                    reply,
+                },
+            ) {
+                Some(Ok(dst_ns_id)) => {
                     let body = serde_json::json!({
                         "action": "clone",
                         "namespace": req.namespace,
@@ -424,10 +386,10 @@ pub(super) fn handle_uds_namespace_snapshot(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Ok(Err(e)) => map_zenon_err_to_ctl(e),
-                Err(_) => (
+                Some(Err(e)) => map_zenon_err_to_ctl(e),
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("snapshot clone timed out"),
+                    ctl_error_json("snapshot clone failed or timed out"),
                     false,
                 ),
             }
@@ -440,24 +402,17 @@ pub(super) fn handle_uds_namespace_snapshot(
                     false,
                 );
             };
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx
-                .send(EngineCmd::DropNamespaceSnapshot {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(5),
+                |reply| EngineCmd::DropNamespaceSnapshot {
                     ns_id,
                     name: snap_name.clone(),
-                    reply: tx,
-                })
-                .is_err()
-            {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("snapshot drop dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(())) => {
+                    reply,
+                },
+            ) {
+                Some(Ok(())) => {
                     let body = serde_json::json!({
                         "action": "drop",
                         "namespace": req.namespace,
@@ -469,10 +424,10 @@ pub(super) fn handle_uds_namespace_snapshot(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Ok(Err(e)) => map_zenon_err_to_ctl(e),
-                Err(_) => (
+                Some(Err(e)) => map_zenon_err_to_ctl(e),
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("snapshot drop timed out"),
+                    ctl_error_json("snapshot drop failed or timed out"),
                     false,
                 ),
             }
@@ -503,19 +458,9 @@ pub(super) fn handle_uds_restore_namespace(
             );
         }
     };
-    let profile = {
-        let reg = ctl
-            .backup_profiles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        reg.get(&req.profile.to_ascii_lowercase()).cloned()
-    };
-    let Some(profile) = profile else {
-        return (
-            CtlStatus::NotFound,
-            ctl_error_json(&format!("backup profile '{}' not found", req.profile)),
-            false,
-        );
+    let profile = match lookup_backup_profile(ctl, &req.profile) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
     if let Some(owner) = req.owner.as_deref()
         && let Err(e) = ctl
@@ -607,30 +552,22 @@ pub(super) fn handle_uds_restore_namespace(
     };
 
     let staged_ns_dir = namespace_dir(&ns_stage, archived_ns_id);
-    let (tx, rx) = mpsc::sync_channel(1);
-    if cmd_tx
-        .send(EngineCmd::MountRestoredNamespace {
+    let mount_res = crate::runtime::writer::call_writer_timeout(
+        cmd_tx,
+        writer_wake,
+        Duration::from_secs(30),
+        |reply| EngineCmd::MountRestoredNamespace {
             ns_name: resolved_name.clone(),
             archived_ns_id,
             quota,
             staged_ns_dir,
-            reply: tx,
-        })
-        .is_err()
-    {
-        let _ = std::fs::remove_dir_all(&stage_root);
-        return (
-            CtlStatus::InternalError,
-            ctl_error_json("restore-namespace mount dispatch failed"),
-            false,
-        );
-    }
-    writer_wake.notify_always();
-    let mount_res = rx.recv_timeout(Duration::from_secs(30));
+            reply,
+        },
+    );
     let _ = std::fs::remove_dir_all(&stage_root);
 
     match mount_res {
-        Ok(Ok(mounted_ns_id)) => {
+        Some(Ok(mounted_ns_id)) => {
             if let Some(owner) = req.owner.as_deref()
                 && let Err(e) = ctl.identity.transfer_namespace_owner(
                     &ActorContext::root(),
@@ -653,10 +590,10 @@ pub(super) fn handle_uds_restore_namespace(
             .into_bytes();
             (CtlStatus::Ok, body, false)
         }
-        Ok(Err(e)) => map_zenon_err_to_ctl(e),
-        Err(_) => (
+        Some(Err(e)) => map_zenon_err_to_ctl(e),
+        None => (
             CtlStatus::InternalError,
-            ctl_error_json("restore-namespace mount timed out"),
+            ctl_error_json("restore-namespace mount failed or timed out"),
             false,
         ),
     }

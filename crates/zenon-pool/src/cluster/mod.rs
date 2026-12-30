@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use zenon_core::{NamespaceId, Result, ZenonError};
-use zenon_topology::{ReplicaRole, TopologyEpoch, TopologyWatch};
+use zenon_raft::{ReplicaRole, TopologyEpoch, TopologyWatch};
 
 use crate::bitmask::{CoreLoadBalancer, DEFAULT_CONN_IDLE_TIMEOUT_MS, DEFAULT_MAX_CONNS_PER_CORE};
 use crate::ingress::{CorePool, PeerStreamLease, TenantPermit, TxLease};

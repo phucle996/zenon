@@ -1,9 +1,7 @@
-use std::ffi::CString;
-use std::io::ErrorKind;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -13,22 +11,23 @@ use zenon_backup::{
     run_parallel_backup,
 };
 use zenon_core::{
-    AlignedBuf, CoreClock, CronSpec, Result, SECTOR_SIZE, ZenonError, align_up,
-    configure_logistics_thread,
+    AlignedBuf, CoreClock, CronSpec, SECTOR_SIZE, ZenonError, configure_logistics_thread,
 };
-use crate::runtime::lanes::{LogisticsLaneInbox, LogisticsTask};
 use zenon_identity::IdentityEngine;
 use zenon_observability::LogConsumer;
 use zenon_pool::ZenonPoolManager;
 use zenon_tls::TlsEngine;
 use zenon_transport::{read_ctl_frame, write_ctl_frame};
-use zenon_wal::WalRingBroker;
+use zenon_wal::{WalRingBroker, preconvert_wal_slot};
 
+use crate::cluster::NativeForwardConn;
 use crate::control::uds::{UdsCtlServer, handle_uds_ctl_op};
+use crate::runtime::lanes::{LogisticsLaneInbox, LogisticsTask};
 use crate::runtime::server::{EventFd, MAX_LOGISTICS_POLLFDS, MAX_UDS_CTL_CONNS, POLL_TIMEOUT_MS};
 use crate::runtime::stream_hub::StreamHub;
 use crate::runtime::writer::{EngineCmd, WriterWake};
-use crate::topology_runtime::NativeForwardConn;
+
+use std::os::fd::AsRawFd;
 
 const PRECONVERT_CHUNK_BYTES: usize = 512 * 1024;
 
@@ -54,6 +53,46 @@ pub(crate) struct LogisticsLaneArgs {
     pub(crate) identity: Arc<IdentityEngine>,
     pub(crate) stream_hub: Arc<StreamHub>,
     pub(crate) wal_broker: Option<Arc<WalRingBroker>>,
+}
+
+struct ColdCronJob {
+    data_dir: PathBuf,
+    profile_name: String,
+    backup_id: u64,
+}
+
+fn spawn_cron_backup_worker(
+    backup_profiles: Arc<Mutex<BackupProfileRegistry>>,
+) -> (mpsc::SyncSender<ColdCronJob>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<ColdCronJob>(4);
+    let handle = thread::Builder::new()
+        .name("zenon-cron-backup".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let profile = {
+                    let reg = backup_profiles.lock().unwrap_or_else(|e| e.into_inner());
+                    reg.get(&job.profile_name).cloned()
+                };
+                let Some(profile) = profile else {
+                    continue;
+                };
+                let target = TargetBackend::from_kind(&profile.target, 2);
+                let req = BackupRequest {
+                    data_dir: job.data_dir,
+                    backup_id: job.backup_id,
+                    base_archive: None,
+                    namespace_filter: None,
+                    worker_threads: 2,
+                    zstd_level: profile.zstd_level,
+                    chunk_size_bytes: profile.chunk_size_bytes,
+                    aead_key: profile.aead_key,
+                    checkpoint_lsn: 0,
+                };
+                let _ = run_parallel_backup(&req, &target);
+            }
+        })
+        .expect("spawn zenon-cron-backup thread");
+    (tx, handle)
 }
 
 pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
@@ -96,6 +135,11 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
     let mut pitr_reported_archived = 0u64;
     let mut pitr_reported_gaps = 0usize;
     let mut cron_last_minute: Vec<(String, u64)> = Vec::new();
+    let cron_worker = if lane_id == 0 {
+        Some(spawn_cron_backup_worker(Arc::clone(&backup_profiles)))
+    } else {
+        None
+    };
     let wake_fd = wake_efd.as_raw_fd();
     let mut pollfds = [libc::pollfd {
         fd: -1,
@@ -202,12 +246,14 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
                 archive_gaps: &pitr_archive_gaps,
             });
             if lane_id == 0 {
-                poll_cron_backup_tick(
-                    &data_dir,
-                    &backup_profiles,
-                    &backup_profiles_redacted,
-                    &mut cron_last_minute,
-                );
+                if let Some((cron_tx, _)) = cron_worker.as_ref() {
+                    schedule_cron_backups(
+                        &data_dir,
+                        &backup_profiles_redacted,
+                        &mut cron_last_minute,
+                        cron_tx,
+                    );
+                }
                 if cmd_tx
                     .send(EngineCmd::ShadowTick { seal_threshold })
                     .is_err()
@@ -320,11 +366,17 @@ pub(crate) fn run_logistics_lane(args: LogisticsLaneArgs) {
                             }
                         }
                         Ok(None) => break,
-                        Err(_) => continue,
+                        Err(ZenonError::AuthFailed(_)) => continue,
+                        Err(_) => break,
                     }
                 }
             }
         }
+    }
+
+    if let Some((cron_tx, cron_handle)) = cron_worker {
+        drop(cron_tx);
+        let _ = cron_handle.join();
     }
 }
 
@@ -334,11 +386,11 @@ pub(crate) fn max_tls_epoch(client_tls: Option<&TlsEngine>, peer_tls: Option<&Tl
     e1.max(e2)
 }
 
-fn poll_cron_backup_tick(
+fn schedule_cron_backups(
     data_dir: &Path,
-    backup_profiles: &Mutex<BackupProfileRegistry>,
     backup_profiles_redacted: &ArcSwap<Vec<RedactedBackupProfile>>,
     last_minute: &mut Vec<(String, u64)>,
+    cron_tx: &mpsc::SyncSender<ColdCronJob>,
 ) {
     let redacted = backup_profiles_redacted.load();
     if !redacted.iter().any(|p| p.cron_schedule.is_some()) {
@@ -367,26 +419,11 @@ fn poll_cron_backup_tick(
             last_minute.push((r.name.clone(), minute_bucket));
         }
 
-        let profile = {
-            let reg = backup_profiles.lock().unwrap_or_else(|e| e.into_inner());
-            reg.get(&r.name).cloned()
-        };
-        let Some(profile) = profile else {
-            continue;
-        };
-        let target = TargetBackend::from_kind(&profile.target, 2);
-        let req = BackupRequest {
+        let _ = cron_tx.try_send(ColdCronJob {
             data_dir: data_dir.to_path_buf(),
+            profile_name: r.name.clone(),
             backup_id: now_ms.max(1),
-            base_archive: None,
-            namespace_filter: None,
-            worker_threads: 2,
-            zstd_level: profile.zstd_level,
-            chunk_size_bytes: profile.chunk_size_bytes,
-            aead_key: profile.aead_key,
-            checkpoint_lsn: 0,
-        };
-        let _ = run_parallel_backup(&req, &target);
+        });
     }
 }
 
@@ -496,167 +533,5 @@ fn poll_pitr_archive_tick(state: &mut PitrTickState<'_>) {
         let delta = (pitr_queue.gaps.len() - *reported_gaps) as u64;
         *reported_gaps = pitr_queue.gaps.len();
         pitr_archive_gaps.fetch_add(delta, Ordering::Release);
-    }
-}
-
-fn preconvert_wal_slot(
-    path: &Path,
-    target_bytes: u64,
-    prezero_buf: &mut AlignedBuf,
-) -> Result<bool> {
-    if target_bytes == 0 {
-        return Ok(false);
-    }
-    if let Ok(meta) = std::fs::metadata(path)
-        && meta.len() >= target_bytes
-    {
-        return Ok(false);
-    }
-
-    let tmp_path = path.with_extension("seg.prealloc");
-    let c_tmp = CString::new(tmp_path.as_os_str().as_encoded_bytes())
-        .map_err(|_| ZenonError::InvalidArg("nul byte in wal prealloc path".into()))?;
-    let c_dst = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| ZenonError::InvalidArg("nul byte in wal segment path".into()))?;
-
-    // SAFETY: c_tmp is NUL-terminated; O_DIRECT avoids polluting OS page cache with pre-zeroed WAL extents.
-    let mut fd = unsafe {
-        libc::open(
-            c_tmp.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_DIRECT | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        // QUIRK: tmpfs/overlayfs reject O_DIRECT with EINVAL/EOPNOTSUPP; fall back to buffered pre-zero + fdatasync.
-        if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
-            // SAFETY: c_tmp is NUL-terminated.
-            fd = unsafe {
-                libc::open(
-                    c_tmp.as_ptr(),
-                    libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-                    0o600,
-                )
-            };
-            if fd < 0 {
-                return Err(ZenonError::Io(std::io::Error::last_os_error()));
-            }
-        } else {
-            return Err(ZenonError::Io(err));
-        }
-    }
-    // SAFETY: fd is a freshly opened uniquely owned file descriptor.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-
-    let target_size = align_up(target_bytes as usize, SECTOR_SIZE) as u64;
-    // SAFETY: owned holds a valid open fd; mode 0 allocates physical extents and sets i_size.
-    let rc = unsafe { libc::fallocate(owned.as_raw_fd(), 0, 0, target_size as libc::off_t) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) {
-            // SAFETY: fallback to ftruncate when filesystem rejects fallocate.
-            if unsafe { libc::ftruncate(owned.as_raw_fd(), target_size as libc::off_t) } != 0 {
-                let terr = std::io::Error::last_os_error();
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(ZenonError::Io(terr));
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ZenonError::Io(err));
-        }
-    }
-
-    let chunk_cap = prezero_buf.len().min(PRECONVERT_CHUNK_BYTES);
-    let mut off = 0u64;
-    while off < target_size {
-        let chunk = ((target_size - off) as usize).min(chunk_cap);
-        // SAFETY: owned is open and prezero_buf is 4 KiB-aligned with chunk <= prezero_buf.len().
-        let n = unsafe {
-            libc::pwrite(
-                owned.as_raw_fd(),
-                prezero_buf.as_ptr().cast::<libc::c_void>(),
-                chunk,
-                off as libc::off_t,
-            )
-        };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ZenonError::Io(err));
-        }
-        if n == 0 {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ZenonError::Io(std::io::Error::new(
-                ErrorKind::WriteZero,
-                "short preconvert wal write",
-            )));
-        }
-        off += n as u64;
-    }
-
-    loop {
-        // SAFETY: owned is a valid open fd.
-        if unsafe { libc::fdatasync(owned.as_raw_fd()) } == 0 {
-            break;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != ErrorKind::Interrupted {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ZenonError::Io(err));
-        }
-    }
-    drop(owned);
-
-    // QUIRK: link(2) fails atomically with EEXIST if CoreWal already opened & populated `path`, preventing rename from clobbering a live WAL segment.
-    // SAFETY: c_tmp and c_dst are valid NUL-terminated paths.
-    let link_rc = unsafe { libc::link(c_tmp.as_ptr(), c_dst.as_ptr()) };
-    let link_err = if link_rc != 0 {
-        Some(std::io::Error::last_os_error())
-    } else {
-        None
-    };
-    let _ = std::fs::remove_file(&tmp_path);
-
-    if let Some(err) = link_err {
-        if err.kind() == ErrorKind::AlreadyExists {
-            return Ok(false);
-        }
-        return Err(ZenonError::Io(err));
-    }
-
-    if let Some(parent) = path.parent() {
-        let _ = fsync_parent_dir(parent);
-    }
-    Ok(true)
-}
-
-fn fsync_parent_dir(dir: &Path) -> Result<()> {
-    let c_path = CString::new(dir.as_os_str().as_encoded_bytes())
-        .map_err(|_| ZenonError::InvalidArg("nul byte in dir path".into()))?;
-    // SAFETY: c_path is NUL-terminated.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(ZenonError::Io(std::io::Error::last_os_error()));
-    }
-    // SAFETY: fd is a freshly opened directory descriptor.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    loop {
-        // SAFETY: owned holds a valid directory fd.
-        if unsafe { libc::fsync(owned.as_raw_fd()) } == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != ErrorKind::Interrupted {
-            return Err(ZenonError::Io(err));
-        }
     }
 }

@@ -2,7 +2,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use zenon_core::Result;
+use zenon_core::{Result, ZenonError};
 
 use super::proto::{CtlOp, CtlStatus, read_ctl_frame, write_ctl_frame};
 
@@ -24,6 +24,12 @@ impl UdsClient {
         })
     }
 
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) -> Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        self.stream.set_write_timeout(timeout)?;
+        Ok(())
+    }
+
     pub fn request(&mut self, op: CtlOp, payload: &[u8]) -> Result<(CtlStatus, Vec<u8>)> {
         write_ctl_frame(
             &mut self.stream,
@@ -34,6 +40,13 @@ impl UdsClient {
         )?;
         let mut resp = Vec::new();
         let hdr = read_ctl_frame(&mut self.stream, &mut resp)?;
+        if hdr.op != op {
+            return Err(ZenonError::WireProtocol(format!(
+                "uds control op mismatch: expected {}, got {}",
+                op.as_str(),
+                hdr.op.as_str()
+            )));
+        }
         Ok((hdr.status, resp))
     }
 }

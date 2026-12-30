@@ -294,7 +294,7 @@ pub(super) fn send_ok_ack(
 }
 
 #[inline]
-fn sqlstate_and_code_for_error(err: &ZenonError) -> ([u8; 5], u16) {
+pub(crate) fn sqlstate_and_code_for_error(err: &ZenonError) -> ([u8; 5], u16) {
     match err {
         ZenonError::AuthFailed(_) => (*b"42501", 403),
         ZenonError::DuplicateKey(_) => (*b"23505", 409),

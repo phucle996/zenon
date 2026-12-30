@@ -7,15 +7,16 @@ use zenon_transport::{
 };
 
 use crate::ingress::ConnHandle;
+use crate::ingress::native::wire::sqlstate_and_code_for_error;
 use crate::runtime::stream_hub::{StreamHub, StreamPushMsg};
 
-#[derive(Clone, Copy)]
-pub(super) struct BoxClientTarget {
-    pub(super) worker_id: usize,
-    pub(super) handle: ConnHandle,
-    pub(super) ns_id: NamespaceId,
-    pub(super) producer: ProducerId,
-    pub(super) stream_id: u32,
+use super::ClientStreamTarget;
+
+pub(super) struct PendingBoxAck {
+    pub(super) target: ClientStreamTarget,
+    pub(super) rows_affected: u64,
+    pub(super) tx_id: u64,
+    pub(super) tag: &'static str,
 }
 
 struct BoxWatcher {
@@ -46,7 +47,8 @@ impl BoxWatchHub {
         &mut self,
         engine: &mut ZenonEngine<E>,
         stream_hub: &StreamHub,
-        target: BoxClientTarget,
+        pending_box_acks: &mut Vec<PendingBoxAck>,
+        target: ClientStreamTarget,
         req: BoxPushReq,
     ) -> (bool, Vec<(TableId, Vec<u8>)>) {
         let Some(box_id) = engine.box_id_by_name(target.ns_id, &req.box_name) else {
@@ -61,13 +63,17 @@ impl BoxWatchHub {
         };
         match engine.box_push_direct(target.ns_id, box_id, &req.key, &req.payload, false) {
             Ok(outcome) => {
-                push_ok(
-                    stream_hub,
-                    target,
-                    outcome.seq.unwrap_or(0),
-                    u64::from(box_id.0),
-                    "BOX PUSH",
-                );
+                let seq = outcome.seq.unwrap_or(0);
+                if outcome.wal_dirty {
+                    pending_box_acks.push(PendingBoxAck {
+                        target,
+                        rows_affected: seq,
+                        tx_id: u64::from(box_id.0),
+                        tag: "BOX PUSH",
+                    });
+                } else {
+                    push_ok(stream_hub, target, seq, u64::from(box_id.0), "BOX PUSH");
+                }
                 (outcome.wal_dirty, outcome.dirty_keys)
             }
             Err(e) => {
@@ -81,7 +87,7 @@ impl BoxWatchHub {
         &mut self,
         engine: &mut ZenonEngine<E>,
         stream_hub: &StreamHub,
-        target: BoxClientTarget,
+        target: ClientStreamTarget,
         req: BoxWatchOpenReq,
     ) {
         let Some(box_id) = engine.box_id_by_name(target.ns_id, &req.box_name) else {
@@ -119,7 +125,8 @@ impl BoxWatchHub {
         &mut self,
         engine: &mut ZenonEngine<E>,
         stream_hub: &StreamHub,
-        target: BoxClientTarget,
+        pending_box_acks: &mut Vec<PendingBoxAck>,
+        target: ClientStreamTarget,
         req: BoxAckReq,
     ) -> bool {
         let box_id = BoxId(req.box_id);
@@ -144,8 +151,17 @@ impl BoxWatchHub {
                     }
                 }
                 let tag = if req.nack { "BOX NACK" } else { "BOX ACK" };
-                push_ok(stream_hub, target, count, u64::from(box_id.0), tag);
-                self.dispatch_box(box_id, engine, stream_hub);
+                if wal_dirty {
+                    pending_box_acks.push(PendingBoxAck {
+                        target,
+                        rows_affected: count,
+                        tx_id: u64::from(box_id.0),
+                        tag,
+                    });
+                } else {
+                    push_ok(stream_hub, target, count, u64::from(box_id.0), tag);
+                    self.dispatch_box(box_id, engine, stream_hub);
+                }
                 wal_dirty
             }
             Err(e) => {
@@ -159,50 +175,23 @@ impl BoxWatchHub {
         &mut self,
         engine: &mut ZenonEngine<E>,
         stream_hub: &StreamHub,
-        target: BoxClientTarget,
+        target: ClientStreamTarget,
         req: BoxWatchCloseReq,
     ) {
-        let mut released_boxes = Vec::new();
-        let filter_box = if req.box_id == 0 {
-            None
-        } else {
-            Some(BoxId(req.box_id))
-        };
-        self.by_box.retain(|&bid, list| {
-            if filter_box.is_some_and(|want| want != bid) {
-                return !list.is_empty();
-            }
-            let mut idx = 0usize;
-            while idx < list.len() {
-                let matches = list[idx].worker_id == target.worker_id
-                    && list[idx].handle == target.handle
-                    && (list[idx].stream_id == target.stream_id || filter_box.is_some());
-                if matches {
-                    let removed = list.swap_remove(idx);
-                    if !removed.claimed_seqs.is_empty() {
-                        let seqs: Vec<u64> = removed.claimed_seqs.iter().map(|(s, _)| *s).collect();
-                        let _ = engine.box_nack_direct(
-                            removed.ns_id,
-                            removed.box_id,
-                            &seqs,
-                            removed.producer,
-                        );
-                        released_boxes.push(removed.box_id);
-                    }
-                } else {
-                    idx += 1;
-                }
-            }
-            !list.is_empty()
+        let filter_box = (req.box_id != 0).then_some(BoxId(req.box_id));
+        let released = self.remove_watchers_matching(engine, filter_box, |w| {
+            w.worker_id == target.worker_id
+                && w.handle == target.handle
+                && (w.stream_id == target.stream_id || filter_box.is_some())
         });
         push_ok(
             stream_hub,
             target,
-            released_boxes.len() as u64,
+            released.len() as u64,
             u64::from(req.box_id),
             "BOX WATCH CLOSE",
         );
-        for bid in released_boxes {
+        for bid in released {
             self.dispatch_box(bid, engine, stream_hub);
         }
     }
@@ -214,11 +203,28 @@ impl BoxWatchHub {
         worker_id: usize,
         handle: ConnHandle,
     ) {
+        let released = self.remove_watchers_matching(engine, None, |w| {
+            w.worker_id == worker_id && w.handle == handle
+        });
+        for bid in released {
+            self.dispatch_box(bid, engine, stream_hub);
+        }
+    }
+
+    fn remove_watchers_matching<E: StorageEnv>(
+        &mut self,
+        engine: &mut ZenonEngine<E>,
+        filter_box: Option<BoxId>,
+        mut pred: impl FnMut(&BoxWatcher) -> bool,
+    ) -> Vec<BoxId> {
         let mut released_boxes = Vec::new();
-        self.by_box.retain(|_, list| {
+        self.by_box.retain(|&bid, list| {
+            if filter_box.is_some_and(|want| want != bid) {
+                return !list.is_empty();
+            }
             let mut idx = 0usize;
             while idx < list.len() {
-                if list[idx].worker_id == worker_id && list[idx].handle == handle {
+                if pred(&list[idx]) {
                     let removed = list.swap_remove(idx);
                     if !removed.claimed_seqs.is_empty() {
                         let seqs: Vec<u64> = removed.claimed_seqs.iter().map(|(s, _)| *s).collect();
@@ -236,9 +242,7 @@ impl BoxWatchHub {
             }
             !list.is_empty()
         });
-        for bid in released_boxes {
-            self.dispatch_box(bid, engine, stream_hub);
-        }
+        released_boxes
     }
 
     pub(super) fn sweep_expired_claims(&mut self, now_ns: u64) {
@@ -270,23 +274,35 @@ impl BoxWatchHub {
             let Some(list) = self.by_box.get_mut(&box_id) else {
                 return;
             };
-            if list.is_empty() {
+            let len = list.len();
+            if len == 0 {
                 return;
             }
-            let len = list.len();
-            let start = self.rr_cursor.get(&box_id).copied().unwrap_or(0) % len;
+            let mut start = self.rr_cursor.get(&box_id).copied().unwrap_or(0);
+            if start >= len {
+                start = 0;
+            }
             let mut chosen = None;
-            for off in 0..len {
-                let idx = (start + off) % len;
-                if (list[idx].claimed_seqs.len() as u32) < list[idx].max_inflight {
+            let mut idx = start;
+            for _ in 0..len {
+                let Some(w) = list.get(idx) else {
+                    break;
+                };
+                if (w.claimed_seqs.len() as u32) < w.max_inflight {
                     chosen = Some(idx);
                     break;
+                }
+                idx += 1;
+                if idx == len {
+                    idx = 0;
                 }
             }
             let Some(idx) = chosen else {
                 return;
             };
-            let w = &mut list[idx];
+            let Some(w) = list.get_mut(idx) else {
+                return;
+            };
             let Ok(mut recs) = engine.box_claim_direct(w.ns_id, box_id, w.producer, 1, w.lease_ms)
             else {
                 return;
@@ -322,14 +338,42 @@ impl BoxWatchHub {
                     payload,
                 },
             );
-            self.rr_cursor.insert(box_id, (idx + 1) % len);
+            let next = idx + 1;
+            self.rr_cursor.insert(box_id, if next == len { 0 } else { next });
+        }
+    }
+}
+
+pub(super) fn deliver_pending_box_acks(
+    pending: &mut Vec<PendingBoxAck>,
+    stream_hub: &StreamHub,
+    wal_ok: bool,
+    err_msg: Option<&str>,
+) {
+    for ack in pending.drain(..) {
+        if wal_ok {
+            push_ok(
+                stream_hub,
+                ack.target,
+                ack.rows_affected,
+                ack.tx_id,
+                ack.tag,
+            );
+        } else {
+            push_err(
+                stream_hub,
+                ack.target,
+                *b"XX000",
+                500,
+                err_msg.unwrap_or("WAL durability flush failed"),
+            );
         }
     }
 }
 
 fn push_ok(
     stream_hub: &StreamHub,
-    target: BoxClientTarget,
+    target: ClientStreamTarget,
     rows_affected: u64,
     tx_id: u64,
     tag: &str,
@@ -354,7 +398,7 @@ fn push_ok(
 
 fn push_err(
     stream_hub: &StreamHub,
-    target: BoxClientTarget,
+    target: ClientStreamTarget,
     sqlstate: [u8; 5],
     code: u16,
     msg: &str,
@@ -377,14 +421,7 @@ fn push_err(
     }
 }
 
-fn push_zenon_err(stream_hub: &StreamHub, target: BoxClientTarget, e: &ZenonError) {
-    let (sqlstate, code) = match e {
-        ZenonError::NotFound(_) => (*b"42P01", 404),
-        ZenonError::DuplicateKey(_) => (*b"23505", 409),
-        ZenonError::AuthFailed(_) => (*b"42501", 403),
-        ZenonError::InvalidSql(_) => (*b"42601", 400),
-        ZenonError::InvalidArg(_) => (*b"22023", 400),
-        _ => (*b"XX000", 500),
-    };
+fn push_zenon_err(stream_hub: &StreamHub, target: ClientStreamTarget, e: &ZenonError) {
+    let (sqlstate, code) = sqlstate_and_code_for_error(e);
     push_err(stream_hub, target, sqlstate, code, &e.to_string());
 }

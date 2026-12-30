@@ -4,26 +4,25 @@ mod exec;
 mod meta;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 
 use hashbrown::HashSet;
-use zenon_core::{CoreClock, NamespaceId, Result, SpscRing, StorageEnv, TableId, TxId, ZenonError};
+use zenon_core::{CoreClock, NamespaceId, Result, StorageEnv, TableId, TxId, ZenonError};
 use zenon_engine::ZenonEngine;
 use zenon_identity::{IdentityEngine, IdentityOp, decode_identity_op};
 use zenon_pool::ZenonPoolManager;
 use zenon_worker::ExecResult;
 
+use crate::cluster::{ClusterRuntime, ForwardReq, NativeForwardConn};
 use crate::ingress::ConnHandle;
-use crate::runtime::server::EventFd;
 use crate::runtime::stream_hub::StreamHub;
 use crate::sql::ddl_rbac::{identity_op_affected_tenant, rbac_ok_result};
-use crate::topology_runtime::{ClusterRuntime, ForwardReq, NativeForwardConn};
 
-use super::boxes::BoxWatchHub;
+use super::boxes::{BoxWatchHub, PendingBoxAck};
 use super::locks::LockWaiterTable;
 use super::{
-    PendingMetaProposal, PendingProposal, PendingProposalKind, PendingRead, ReplyMeta,
-    SnapshotSlot, WorkerReplyBus, WriteReply, flush_worker_signals, push_reply_to_worker,
+    PendingMetaProposal, PendingProposal, PendingRead, ReplyMeta, SnapshotSlot, WorkerReplyBus,
+    abort_pending_proposal,
 };
 
 pub(in crate::runtime::writer) use batch::submit_cluster_batch;
@@ -36,7 +35,7 @@ pub(super) fn send_simple_reply(
     meta: ReplyMeta,
     result: Result<ExecResult>,
 ) {
-    send_tx_reply(bus, worker_id, handle, meta, None, false, result);
+    bus.send_simple(worker_id, handle, meta, result);
 }
 
 #[inline]
@@ -49,18 +48,13 @@ pub(super) fn send_tx_reply(
     tx_still_pending: bool,
     result: Result<ExecResult>,
 ) {
-    push_reply_to_worker(
+    bus.send_tx(
         worker_id,
-        WriteReply {
-            handle,
-            meta,
-            conn_tx,
-            tx_still_pending,
-            result,
-        },
-        bus.out_rings,
-        bus.out_efds,
-        bus.notify_workers,
+        handle,
+        meta,
+        conn_tx,
+        tx_still_pending,
+        result,
     );
 }
 
@@ -112,7 +106,7 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
                 send_simple_reply(reply_bus, done.worker_id, done.handle, done.meta, reply_res);
             }
         }
-        flush_worker_signals(reply_bus.out_efds, reply_bus.notify_workers);
+        reply_bus.flush();
     }
     if !pending_meta_proposals.is_empty() {
         let now_coarse_ns = CoreClock::coarse_ns();
@@ -149,7 +143,7 @@ pub(super) fn poll_cluster_and_meta<E: StorageEnv>(
             }
             idx += 1;
         }
-        flush_worker_signals(reply_bus.out_efds, reply_bus.notify_workers);
+        reply_bus.flush();
     }
     did_work
 }
@@ -166,6 +160,7 @@ pub(super) struct ClusterBatchState<'a> {
     pub(super) reply_bus: &'a mut WorkerReplyBus<'a>,
     pub(super) lock_waiters: &'a mut LockWaiterTable,
     pub(super) box_hub: &'a mut BoxWatchHub,
+    pub(super) pending_box_acks: &'a mut Vec<PendingBoxAck>,
     pub(super) stream_hub: &'a StreamHub,
 }
 
@@ -173,60 +168,51 @@ pub(super) fn complete_pending_reads<E: StorageEnv + Send>(
     cl: &mut ClusterRuntime<E>,
     engine: &mut ZenonEngine<E>,
     pending_reads: &mut Vec<PendingRead>,
-    out_rings: &[Arc<SpscRing<WriteReply>>],
-    out_efds: &[Arc<EventFd>],
-    notify_workers: &mut [bool],
+    reply_bus: &mut WorkerReplyBus<'_>,
 ) -> bool {
     let mut did_work = false;
     let completed_reads = cl.drain_completed_reads();
     let lease_ok = cl.is_lease_valid(CoreClock::now_ns());
+    let applied_idx = cl.applied_index();
+    let commit_idx = cl.commit_index();
+    let is_leader = cl.is_data_leader();
     let now_coarse_ns = CoreClock::coarse_ns();
-    let mut remaining = Vec::new();
-    for pr in pending_reads.drain(..) {
-        let matched = completed_reads.iter().find(|r| r.req_id == pr.req_id);
-        if lease_ok || matched.is_some_and(|r| r.ok) {
+    let mut idx = 0usize;
+    while idx < pending_reads.len() {
+        let req_id = pending_reads[idx].req_id;
+        let matched = completed_reads.iter().find(|r| r.req_id == req_id);
+        if let Some(r) = matched
+            && r.ok
+        {
+            pending_reads[idx].required_lsn = Some(r.read_index);
+        }
+        let read_failed = matched.is_some_and(|r| !r.ok);
+        let ready = match pending_reads[idx].required_lsn {
+            Some(req_lsn) => applied_idx >= req_lsn,
+            None => lease_ok && applied_idx >= commit_idx,
+        };
+        if ready {
+            let pr = pending_reads.swap_remove(idx);
             did_work = true;
             let mut local_tx = None;
             let res = engine
                 .execute_sql_statement_deferred(pr.ns_id, &mut local_tx, &pr.sql, &pr.params)
                 .map(|o| o.result);
-            push_reply_to_worker(
-                pr.worker_id,
-                WriteReply {
-                    handle: pr.handle,
-                    meta: pr.meta,
-                    conn_tx: None,
-                    tx_still_pending: false,
-                    result: res,
-                },
-                out_rings,
-                out_efds,
-                notify_workers,
-            );
-        } else if matched.is_some_and(|r| !r.ok)
-            || now_coarse_ns >= pr.deadline_ns
-            || !cl.is_data_leader()
-        {
+            reply_bus.send_simple(pr.worker_id, pr.handle, pr.meta, res);
+        } else if read_failed || now_coarse_ns >= pending_reads[idx].deadline_ns || !is_leader {
+            let pr = pending_reads.swap_remove(idx);
             did_work = true;
-            push_reply_to_worker(
+            reply_bus.send_simple(
                 pr.worker_id,
-                WriteReply {
-                    handle: pr.handle,
-                    meta: pr.meta,
-                    conn_tx: None,
-                    tx_still_pending: false,
-                    result: Err(ZenonError::TxConflict("leader read index failed".into())),
-                },
-                out_rings,
-                out_efds,
-                notify_workers,
+                pr.handle,
+                pr.meta,
+                Err(ZenonError::TxConflict("leader read index failed".into())),
             );
         } else {
-            remaining.push(pr);
+            idx += 1;
         }
     }
-    *pending_reads = remaining;
-    flush_worker_signals(out_efds, notify_workers);
+    reply_bus.flush();
     did_work
 }
 
@@ -234,34 +220,16 @@ pub(super) fn fail_lost_leadership_proposals<E: StorageEnv>(
     engine: &mut ZenonEngine<E>,
     pending_proposals: &mut VecDeque<PendingProposal>,
     in_flight_raft_keys: &mut HashSet<(TableId, Vec<u8>)>,
-    out_rings: &[Arc<SpscRing<WriteReply>>],
-    out_efds: &[Arc<EventFd>],
-    notify_workers: &mut [bool],
+    reply_bus: &mut WorkerReplyBus<'_>,
 ) {
     while let Some(prop) = pending_proposals.pop_front() {
-        for k in &prop.conflict_keys {
-            in_flight_raft_keys.remove(k);
-        }
-        match prop.kind {
-            PendingProposalKind::CommitTx(tid)
-            | PendingProposalKind::AutocommitStaged { tx_id: tid, .. } => {
-                engine.abort_tx(tid);
-            }
-            PendingProposalKind::Ddl => {}
-        }
-        push_reply_to_worker(
+        abort_pending_proposal(engine, in_flight_raft_keys, &prop);
+        reply_bus.send_simple(
             prop.worker_id,
-            WriteReply {
-                handle: prop.handle,
-                meta: prop.meta,
-                conn_tx: None,
-                tx_still_pending: false,
-                result: Err(ZenonError::TxConflict("leadership lost".into())),
-            },
-            out_rings,
-            out_efds,
-            notify_workers,
+            prop.handle,
+            prop.meta,
+            Err(ZenonError::TxConflict("leadership lost".into())),
         );
     }
-    flush_worker_signals(out_efds, notify_workers);
+    reply_bus.flush();
 }

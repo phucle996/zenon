@@ -1,16 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use zenon_core::{
-    CoreClock, NamespaceId, ProducerId, StorageEnv, TableId, TxId, Value, ZenonError, wyhash_bytes,
+    CoreClock, NamespaceId, ProducerId, StorageEnv, TableId, TxId, Value, ZenonError,
 };
 use zenon_engine::{
     ExportedTxBatch, ReplicatedEntry, ReplicatedRowOp, SqlClusterKind, ZenonEngine,
 };
-use zenon_transport::ZNW1_IDEMPOTENT_SEQ_BIT;
-use zenon_worker::ExecResult;
 
+use crate::cluster::{ClusterRuntime, ForwardReq};
 use crate::ingress::ConnHandle;
-use crate::topology_runtime::{ClusterRuntime, ForwardReq};
 
 use super::super::locks::ParkedSqlWaiter;
 use super::super::{PendingProposal, PendingProposalKind, PendingRead, ReplyMeta};
@@ -413,7 +411,7 @@ fn handle_readonly_exec<E: StorageEnv + Send>(
             return;
         }
         match cl.request_read_index(now_ns) {
-            Ok((_, Some(_))) => {
+            Ok((_, Some(read_lsn))) if cl.applied_index() >= read_lsn => {
                 let res = engine
                     .execute_sql_statement_deferred(req.ns_id, &mut conn_tx, &req.sql, &req.params)
                     .map(|o| o.result);
@@ -427,9 +425,10 @@ fn handle_readonly_exec<E: StorageEnv + Send>(
                     res,
                 );
             }
-            Ok((req_id, None)) => {
+            Ok((req_id, required_lsn)) => {
                 state.pending_reads.push(PendingRead {
                     req_id,
+                    required_lsn,
                     worker_id: req.worker_id,
                     handle: req.handle,
                     ns_id: req.ns_id,
@@ -485,15 +484,26 @@ fn forward_or_reject_non_leader<E: StorageEnv>(
 ) {
     if let Some(ftx) = state.forward_tx {
         let preferred_leader = cl.leader_client_addr();
-        let _ = ftx.send(ForwardReq {
-            worker_id: req.worker_id,
-            handle: req.handle,
+        let worker_id = req.worker_id;
+        let handle = req.handle;
+        if let Err(mpsc::SendError(failed)) = ftx.send(ForwardReq {
+            worker_id,
+            handle,
+            ns_id: req.ns_id,
             producer: req.producer,
             sql: req.sql,
             params: req.params,
             meta: req.meta,
             preferred_leader,
-        });
+        }) {
+            send_simple_reply(
+                state.reply_bus,
+                failed.worker_id,
+                failed.handle,
+                failed.meta,
+                Err(ZenonError::TxConflict("leader forwarder unavailable".into())),
+            );
+        }
     } else {
         send_simple_reply(
             state.reply_bus,
@@ -559,16 +569,7 @@ fn handle_autocommit_dml<E: StorageEnv + Send>(
         forward_or_reject_non_leader(cl, req, state);
         return false;
     }
-    let idemp_key = if (req.meta.req_tx_id & ZNW1_IDEMPOTENT_SEQ_BIT) != 0 {
-        let seq = req.meta.req_tx_id & !ZNW1_IDEMPOTENT_SEQ_BIT;
-        if seq != 0 {
-            Some((wyhash_bytes(req.producer.as_bytes()), seq))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let idemp_key = super::super::extract_idemp_key(req.meta.req_tx_id, req.producer);
     if let Some((ph, seq)) = idemp_key
         && let Some(cached_rows) = engine.lookup_idempotent(ph, seq)
     {
@@ -577,13 +578,7 @@ fn handle_autocommit_dml<E: StorageEnv + Send>(
             req.worker_id,
             req.handle,
             req.meta,
-            Ok(ExecResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                rows_affected: cached_rows,
-                command_tag: format!("IDEMPOTENT OK {cached_rows}"),
-                batches_yielded: 0,
-            }),
+            Ok(super::super::idempotent_ok_result(cached_rows)),
         );
         return false;
     }

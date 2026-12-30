@@ -1,7 +1,7 @@
 use zenon_core::{CoreClock, NamespaceId, StorageEnv};
 use zenon_engine::ZenonEngine;
 
-use crate::topology_runtime::ClusterRuntime;
+use crate::cluster::ClusterRuntime;
 
 use super::super::apply::{LocalWriteState, handle_local_write_req};
 use super::super::{WriteReq, WriterServices, flush_worker_signals};
@@ -25,6 +25,7 @@ pub(in crate::runtime::writer) fn submit_cluster_batch<E: StorageEnv + Send>(
         let mut local = LocalWriteState {
             lock_waiters: state.lock_waiters,
             box_hub: state.box_hub,
+            pending_box_acks: state.pending_box_acks,
             stream_hub: state.stream_hub,
             dirty_keys: state.dirty_keys,
             wal_dirty: local_wal_dirty,

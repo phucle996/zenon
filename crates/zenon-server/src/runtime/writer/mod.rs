@@ -20,18 +20,18 @@ use zenon_planner::Statement;
 use zenon_pool::ZenonPoolManager;
 use zenon_storage::{CowSnapshotManifest, LocalSnapshotInfo, NamespaceQuota};
 use zenon_stream::ProducerId;
-use zenon_topology::{CompletedLiveSync, NodeId};
+use zenon_raft::{CompletedLiveSync, NodeId};
 use zenon_transport::{
     BoxAckReq, BoxPushReq, BoxWatchCloseReq, BoxWatchOpenReq, LockAcquireReq, LockReleaseReq,
 };
 use zenon_wal::TxDurabilityBits;
 use zenon_worker::ExecResult;
 
+use crate::cluster::NativeForwardConn;
 use crate::config::ServerConfig;
 use crate::ingress::ConnHandle;
 use crate::runtime::server::{AdminStats, EventFd};
 use crate::runtime::snapshot_bus::SnapshotPublisher;
-use crate::topology_runtime::NativeForwardConn;
 use zenon_engine::{NamespaceSnapshotEntry, PreparedBackupView, ReadSnapshot, WorkerReadMetrics};
 
 pub(crate) use loop_core::{WriterCoreArgs, run_writer_core};
@@ -66,8 +66,12 @@ impl WriterWake {
         self.efd.signal();
     }
 
-    pub(crate) fn sleep_poll(&self, timeout_ms: i32) {
+    pub(crate) fn sleep_poll_if_empty(&self, timeout_ms: i32, has_work: impl Fn() -> bool) {
         self.sleeping.0.store(true, Ordering::SeqCst);
+        if has_work() {
+            self.sleeping.0.store(false, Ordering::Release);
+            return;
+        }
         let mut pfd = libc::pollfd {
             fd: self.efd.as_raw_fd(),
             events: libc::POLLIN,
@@ -178,6 +182,15 @@ pub(crate) struct ReplyMeta {
     pub(crate) use_crc: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ClientStreamTarget {
+    pub(crate) worker_id: usize,
+    pub(crate) handle: ConnHandle,
+    pub(crate) ns_id: NamespaceId,
+    pub(crate) producer: ProducerId,
+    pub(crate) stream_id: u32,
+}
+
 pub(crate) enum WriteReq {
     Exec {
         worker_id: usize,
@@ -219,59 +232,31 @@ pub(crate) enum WriteReq {
         now_ns: u64,
     },
     LockAcquire {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        producer: ProducerId,
-        stream_id: u32,
+        target: ClientStreamTarget,
         req: LockAcquireReq,
     },
     LockRelease {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        producer: ProducerId,
-        stream_id: u32,
+        target: ClientStreamTarget,
         req: LockReleaseReq,
     },
     LockCancel {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        producer: ProducerId,
-        stream_id: u32,
+        target: ClientStreamTarget,
         waiter_id: WaiterId,
     },
     BoxPush {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        producer: ProducerId,
-        stream_id: u32,
+        target: ClientStreamTarget,
         req: BoxPushReq,
     },
     BoxWatchOpen {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        producer: ProducerId,
-        stream_id: u32,
+        target: ClientStreamTarget,
         req: BoxWatchOpenReq,
     },
     BoxAck {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        producer: ProducerId,
-        stream_id: u32,
+        target: ClientStreamTarget,
         req: BoxAckReq,
     },
     BoxWatchClose {
-        worker_id: usize,
-        handle: ConnHandle,
-        ns_id: NamespaceId,
-        producer: ProducerId,
-        stream_id: u32,
+        target: ClientStreamTarget,
         req: BoxWatchCloseReq,
     },
 }
@@ -316,6 +301,7 @@ struct PendingProposal {
 
 struct PendingRead {
     req_id: u64,
+    required_lsn: Option<Lsn>,
     worker_id: usize,
     handle: ConnHandle,
     ns_id: NamespaceId,
@@ -350,6 +336,86 @@ struct WorkerReplyBus<'a> {
     notify_workers: &'a mut [bool],
 }
 
+impl WorkerReplyBus<'_> {
+    #[inline]
+    fn send_simple(
+        &mut self,
+        worker_id: usize,
+        handle: ConnHandle,
+        meta: ReplyMeta,
+        result: Result<ExecResult>,
+    ) {
+        self.send_tx(worker_id, handle, meta, None, false, result);
+    }
+
+    #[inline]
+    fn send_tx(
+        &mut self,
+        worker_id: usize,
+        handle: ConnHandle,
+        meta: ReplyMeta,
+        conn_tx: Option<TxId>,
+        tx_still_pending: bool,
+        result: Result<ExecResult>,
+    ) {
+        push_reply_to_worker(
+            worker_id,
+            WriteReply {
+                handle,
+                meta,
+                conn_tx,
+                tx_still_pending,
+                result,
+            },
+            self.out_rings,
+            self.out_efds,
+            self.notify_workers,
+        );
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        flush_worker_signals(self.out_efds, self.notify_workers);
+    }
+}
+
+#[inline]
+fn extract_idemp_key(req_tx_id: u64, producer: ProducerId) -> Option<(u64, u64)> {
+    if (req_tx_id & zenon_transport::ZNW1_IDEMPOTENT_SEQ_BIT) == 0 {
+        return None;
+    }
+    let seq = req_tx_id & !zenon_transport::ZNW1_IDEMPOTENT_SEQ_BIT;
+    (seq != 0).then(|| (zenon_core::wyhash_bytes(producer.as_bytes()), seq))
+}
+
+#[inline]
+fn idempotent_ok_result(cached_rows: u64) -> ExecResult {
+    ExecResult {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        rows_affected: cached_rows,
+        command_tag: format!("IDEMPOTENT OK {cached_rows}"),
+        batches_yielded: 0,
+    }
+}
+
+fn abort_pending_proposal<E: zenon_core::StorageEnv>(
+    engine: &mut zenon_engine::ZenonEngine<E>,
+    in_flight_raft_keys: &mut hashbrown::HashSet<(TableId, Vec<u8>)>,
+    prop: &PendingProposal,
+) {
+    for k in &prop.conflict_keys {
+        in_flight_raft_keys.remove(k);
+    }
+    match prop.kind {
+        PendingProposalKind::CommitTx(tid)
+        | PendingProposalKind::AutocommitStaged { tx_id: tid, .. } => {
+            engine.abort_tx(tid);
+        }
+        PendingProposalKind::Ddl => {}
+    }
+}
+
 struct SnapshotSlot<'a> {
     current: &'a mut Arc<ReadSnapshot>,
     published: &'a Arc<SnapshotPublisher>,
@@ -366,6 +432,20 @@ struct WriterTelemetry<'a> {
     pitr_archived_segments: &'a AtomicU64,
     pitr_archive_gaps: &'a AtomicU64,
     shadow_stats: &'a mut ShadowCounters,
+}
+
+pub(crate) fn call_writer_timeout<T>(
+    cmd_tx: &std::sync::mpsc::Sender<EngineCmd>,
+    writer_wake: &WriterWake,
+    timeout: std::time::Duration,
+    build: impl FnOnce(std::sync::mpsc::SyncSender<T>) -> EngineCmd,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if cmd_tx.send(build(tx)).is_err() {
+        return None;
+    }
+    writer_wake.notify_always();
+    rx.recv_timeout(timeout).ok()
 }
 
 fn push_reply_to_worker(

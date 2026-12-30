@@ -275,18 +275,39 @@ pub fn run_parallel_restore(
         return Err(err);
     }
 
+    struct StageDirCleanup<'a>(&'a std::path::Path);
+    impl Drop for StageDirCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0);
+        }
+    }
+    let _stage_cleanup = StageDirCleanup(&stage_dir);
+
     let mut staged = staged_files
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
     staged.sort_unstable_by(|a, b| a.1.cmp(&b.1));
 
+    let mut synced_dirs: Vec<PathBuf> = Vec::new();
     for (src, dst) in &staged {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
+            if synced_dirs.last().is_none_or(|p| p.as_path() != parent) {
+                synced_dirs.push(parent.to_path_buf());
+            }
         }
         std::fs::rename(src, dst)?;
     }
-    let _ = std::fs::remove_dir_all(&stage_dir);
+    drop(_stage_cleanup);
+
+    synced_dirs.sort();
+    synced_dirs.dedup();
+    for dir in &synced_dirs {
+        zenon_core::fsync_dir(dir)?;
+    }
+    if req.target_data_dir.exists() {
+        zenon_core::fsync_dir(&req.target_data_dir)?;
+    }
 
     let (pitr_wal_segments, pitr_records) =
         if req.pitr_to_tx.is_some() || req.pitr_to_ts_ms.is_some() {

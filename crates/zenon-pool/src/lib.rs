@@ -26,7 +26,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use zenon_core::{BucketId, CoreId, NamespaceId, TableId, TabletId, ZenonError};
-    use zenon_topology::{
+    use zenon_raft::{
         FailureDomain, NodeId, NodeInfo, ReplicaDesc, ReplicaRole, TabletTopology, TopologyEpoch,
         TopologyMode, TopologySnapshot, TopologyWatch,
     };

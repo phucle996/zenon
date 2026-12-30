@@ -9,11 +9,11 @@ members = [
     "crates/zenon-box",
     "crates/zenon-tls",
     "crates/zenon-wal",
-    "crates/zenon-topology",
+    "crates/zenon-transport",
+    "crates/zenon-raft",
     "crates/zenon-pool",
     "crates/zenon-planner",
     "crates/zenon-worker",
-    "crates/zenon-transport",
     "crates/zenon-storage",
     "crates/zenon-stream",
     "crates/zenon-backup",
@@ -38,11 +38,11 @@ zenon-lock = { path = "crates/zenon-lock" }
 zenon-box = { path = "crates/zenon-box" }
 zenon-tls = { path = "crates/zenon-tls" }
 zenon-wal = { path = "crates/zenon-wal" }
-zenon-topology = { path = "crates/zenon-topology" }
+zenon-transport = { path = "crates/zenon-transport" }
+zenon-raft = { path = "crates/zenon-raft" }
 zenon-pool = { path = "crates/zenon-pool" }
 zenon-planner = { path = "crates/zenon-planner" }
 zenon-worker = { path = "crates/zenon-worker" }
-zenon-transport = { path = "crates/zenon-transport" }
 zenon-storage = { path = "crates/zenon-storage" }
 zenon-stream = { path = "crates/zenon-stream" }
 zenon-backup = { path = "crates/zenon-backup" }

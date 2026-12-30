@@ -6,7 +6,6 @@ use zenon_core::{
     CoreClock, CoreId, NamespaceId, Result, ShardLaneLut, SpscRing, TableId, TabletId,
     pin_thread_to_core,
 };
-use zenon_topology::{MultiRaftCore, NodeId, RaftConfig, ReplicaDesc, TopologyMode};
 
 use super::WriterWake;
 
@@ -16,9 +15,6 @@ const INTRA_LANE_RING_CAP: usize = 256;
 pub(crate) enum IntraLaneMsg {
     RegisterShard {
         tablet_id: TabletId,
-        mode: TopologyMode,
-        replicas: Vec<ReplicaDesc>,
-        leader: Option<NodeId>,
     },
     UnregisterShard {
         tablet_id: TabletId,
@@ -40,7 +36,6 @@ pub(crate) enum IntraLaneMsg {
         tablet_id: TabletId,
         commit: bool,
     },
-    Shutdown,
 }
 
 pub(crate) struct IntraLaneMesh {
@@ -48,6 +43,7 @@ pub(crate) struct IntraLaneMesh {
     lut: ShardLaneLut,
     rings: Vec<Arc<SpscRing<IntraLaneMsg>>>,
     wakes: Vec<Arc<WriterWake>>,
+    shutdown: AtomicBool,
 }
 
 impl IntraLaneMesh {
@@ -67,6 +63,7 @@ impl IntraLaneMesh {
             lut: ShardLaneLut::new(lanes),
             rings,
             wakes,
+            shutdown: AtomicBool::new(false),
         })
     }
 
@@ -99,6 +96,19 @@ impl IntraLaneMesh {
         ok
     }
 
+    #[inline]
+    pub(crate) fn has_pending(&self, dst_lane: usize) -> bool {
+        if dst_lane >= self.lane_count {
+            return false;
+        }
+        for src in 0..self.lane_count {
+            if !self.rings[self.ring_idx(src, dst_lane)].is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn drain_inbox(&self, dst_lane: usize, out: &mut Vec<IntraLaneMsg>) {
         if dst_lane >= self.lane_count {
             return;
@@ -116,8 +126,8 @@ impl IntraLaneMesh {
     }
 
     pub(crate) fn shutdown_secondary_lanes(&self) {
+        self.shutdown.store(true, Ordering::Release);
         for dst in 1..self.lane_count {
-            let _ = self.send(0, dst, IntraLaneMsg::Shutdown);
             self.wakes[dst].notify_always();
         }
     }
@@ -129,8 +139,9 @@ impl IntraLaneMesh {
         table_id: TableId,
         participants: &[TabletId],
     ) -> bool {
-        if self.lane_count <= 1 || participants.len() <= 1 {
-            return true;
+        if self.lane_count <= 1 || participants.len() <= 1 || self.shutdown.load(Ordering::Acquire)
+        {
+            return !self.shutdown.load(Ordering::Acquire);
         }
         let mut remote_lanes = Vec::with_capacity(participants.len());
         for &tid in participants {
@@ -176,6 +187,10 @@ impl IntraLaneMesh {
         let mut inbox = Vec::with_capacity(remote_lanes.len());
         let deadline = CoreClock::coarse_ns().saturating_add(500_000_000);
         while acked < remote_lanes.len() {
+            if self.shutdown.load(Ordering::Acquire) {
+                all_ok = false;
+                break;
+            }
             inbox.clear();
             self.drain_inbox(0, &mut inbox);
             for msg in inbox.drain(..) {
@@ -196,7 +211,7 @@ impl IntraLaneMesh {
                     all_ok = false;
                     break;
                 }
-                thread::yield_now();
+                self.wakes[0].sleep_poll_if_empty(1, || self.has_pending(0));
             }
         }
         for &(lane, tid) in &remote_lanes {
@@ -216,8 +231,6 @@ impl IntraLaneMesh {
 
 pub(crate) fn spawn_secondary_writer_lanes(
     writer_cores: &[CoreId],
-    local_node: NodeId,
-    raft_config: RaftConfig,
     mesh: &Arc<IntraLaneMesh>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Vec<JoinHandle<()>>> {
@@ -229,15 +242,7 @@ pub(crate) fn spawn_secondary_writer_lanes(
         let handle = thread::Builder::new()
             .name(format!("zenon-writer-{lane_idx}"))
             .spawn(move || {
-                run_secondary_writer_lane(
-                    lane_idx,
-                    core,
-                    local_node,
-                    raft_config,
-                    lane_mesh,
-                    lane_wake,
-                    lane_shutdown,
-                );
+                run_secondary_writer_lane(lane_idx, core, lane_mesh, lane_wake, lane_shutdown);
             })?;
         handles.push(handle);
     }
@@ -247,41 +252,30 @@ pub(crate) fn spawn_secondary_writer_lanes(
 fn run_secondary_writer_lane(
     lane_idx: usize,
     core: CoreId,
-    local_node: NodeId,
-    raft_config: RaftConfig,
     mesh: Arc<IntraLaneMesh>,
     wake: Arc<WriterWake>,
     shutdown: Arc<AtomicBool>,
 ) {
     let _ = pin_thread_to_core(core);
-    let Ok(mut raft) = MultiRaftCore::new(local_node, raft_config) else {
-        return;
-    };
     let mut inbox: Vec<IntraLaneMsg> = Vec::with_capacity(64);
     let mut active_intents: hashbrown::HashMap<(u64, TabletId), (NamespaceId, TableId)> =
         hashbrown::HashMap::new();
+    let mut registered_shards: hashbrown::HashSet<TabletId> = hashbrown::HashSet::new();
     let mut resolved_commits: u64 = 0;
 
     loop {
-        if shutdown.load(Ordering::Acquire) {
+        if shutdown.load(Ordering::Acquire) || mesh.shutdown.load(Ordering::Acquire) {
             break;
         }
         inbox.clear();
         mesh.drain_inbox(lane_idx, &mut inbox);
-        let now_ns = CoreClock::now_ns();
-        let mut stop = false;
         for msg in inbox.drain(..) {
             match msg {
-                IntraLaneMsg::RegisterShard {
-                    tablet_id,
-                    mode,
-                    replicas,
-                    leader,
-                } => {
-                    let _ = raft.register_tablet(tablet_id, mode, replicas, leader, now_ns);
+                IntraLaneMsg::RegisterShard { tablet_id } => {
+                    registered_shards.insert(tablet_id);
                 }
                 IntraLaneMsg::UnregisterShard { tablet_id } => {
-                    let _ = raft.unregister_tablet(tablet_id);
+                    registered_shards.remove(&tablet_id);
                 }
                 IntraLaneMsg::Prepare2pcIntent {
                     tx_id,
@@ -315,18 +309,13 @@ fn run_secondary_writer_lane(
                     }
                 }
                 IntraLaneMsg::Prepare2pcAck { .. } => {}
-                IntraLaneMsg::Shutdown => {
-                    stop = true;
-                }
             }
         }
-        if stop {
-            break;
-        }
-        if raft.active_tablet_count() > 0 {
-            raft.tick(now_ns);
-            let _ = raft.drain_outbox();
-        }
-        wake.sleep_poll(5);
+        wake.sleep_poll_if_empty(5, || {
+            mesh.has_pending(lane_idx)
+                || shutdown.load(Ordering::Acquire)
+                || mesh.shutdown.load(Ordering::Acquire)
+        });
     }
+    let _ = (registered_shards.len(), resolved_commits);
 }

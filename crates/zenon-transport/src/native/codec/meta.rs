@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zenon_core::{Result, ZenonError};
 
-use super::append_slices;
+use super::{append_slices, read_le_u32, read_le_u64};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchMetadataReq {
@@ -27,10 +27,10 @@ impl FetchMetadataReq {
         if buf.len() < 14 {
             return Err(ZenonError::Corruption("truncated FetchMetadataReq".into()));
         }
-        let ns_id = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-        let known_epoch = u64::from_le_bytes(buf[4..12].try_into().unwrap());
+        let ns_id = read_le_u32(buf, 0);
+        let known_epoch = read_le_u64(buf, 4);
         let pid_len = u16::from_le_bytes([buf[12], buf[13]]) as usize;
-        if 14 + pid_len != buf.len() {
+        if 14usize.checked_add(pid_len) != Some(buf.len()) {
             return Err(ZenonError::Corruption(
                 "FetchMetadataReq length mismatch".into(),
             ));
@@ -174,8 +174,8 @@ impl MetadataRespPayload {
                 "truncated MetadataRespPayload".into(),
             ));
         }
-        let topology_epoch = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let ns_id = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let topology_epoch = read_le_u64(buf, 0);
+        let ns_id = read_le_u32(buf, 8);
         let shards_count = u16::from_le_bytes([buf[12], buf[13]]);
         let replicas = u16::from_le_bytes([buf[14], buf[15]]);
         let node_cnt = u16::from_le_bytes([buf[16], buf[17]]) as usize;
@@ -183,6 +183,16 @@ impl MetadataRespPayload {
         let table_cnt = u16::from_le_bytes([buf[20], buf[21]]) as usize;
         let box_cnt = u16::from_le_bytes([buf[22], buf[23]]) as usize;
         let mut off = 24usize;
+        let min_body = node_cnt
+            .saturating_mul(7)
+            .saturating_add(shard_cnt.saturating_mul(8))
+            .saturating_add(table_cnt.saturating_mul(10))
+            .saturating_add(box_cnt.saturating_mul(8));
+        if min_body > buf.len() - off {
+            return Err(ZenonError::Corruption(
+                "MetadataRespPayload header counts exceed payload".into(),
+            ));
+        }
 
         let take = |off: &mut usize, n: usize| -> Result<&[u8]> {
             let end = off
@@ -201,7 +211,7 @@ impl MetadataRespPayload {
         let mut nodes = Vec::with_capacity(node_cnt.min(256));
         for _ in 0..node_cnt {
             let nh = take(&mut off, 7)?;
-            let node_id = u32::from_le_bytes(nh[0..4].try_into().unwrap());
+            let node_id = read_le_u32(nh, 0);
             let alive = nh[4] != 0;
             let alen = u16::from_le_bytes([nh[5], nh[6]]) as usize;
             let addr_bytes = take(&mut off, alen)?;
@@ -219,13 +229,13 @@ impl MetadataRespPayload {
         for _ in 0..shard_cnt {
             let sh = take(&mut off, 8)?;
             let shard_idx = u16::from_le_bytes([sh[0], sh[1]]);
-            let leader_node = u32::from_le_bytes(sh[2..6].try_into().unwrap());
+            let leader_node = read_le_u32(sh, 2);
             let writer_lane = sh[6];
             let rcnt = sh[7] as usize;
             let mut reps = Vec::with_capacity(rcnt);
             for _ in 0..rcnt {
                 let rb = take(&mut off, 4)?;
-                reps.push(u32::from_le_bytes(rb.try_into().unwrap()));
+                reps.push(read_le_u32(rb, 0));
             }
             shards.push(MetaShardInfo {
                 shard_idx,
@@ -238,7 +248,7 @@ impl MetadataRespPayload {
         let mut tables = Vec::with_capacity(table_cnt.min(256));
         for _ in 0..table_cnt {
             let th = take(&mut off, 10)?;
-            let table_id = u32::from_le_bytes(th[0..4].try_into().unwrap());
+            let table_id = read_le_u32(th, 0);
             let seq_owner_shard = u16::from_le_bytes([th[4], th[5]]);
             let part_key_is_single_i64 = th[6] != 0;
             let pcnt = th[7] as usize;
@@ -264,7 +274,7 @@ impl MetadataRespPayload {
         let mut boxes = Vec::with_capacity(box_cnt.min(256));
         for _ in 0..box_cnt {
             let bh = take(&mut off, 8)?;
-            let box_id = u32::from_le_bytes(bh[0..4].try_into().unwrap());
+            let box_id = read_le_u32(bh, 0);
             let home_shard = u16::from_le_bytes([bh[4], bh[5]]);
             let nlen = u16::from_le_bytes([bh[6], bh[7]]) as usize;
             let name_bytes = take(&mut off, nlen)?;

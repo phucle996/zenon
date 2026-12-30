@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use zenon_core::{Result, ZenonError};
 
-use super::{decode_u16_str, encode_u16_str};
+use super::{decode_u16_str, encode_u16_str, read_le_u32, read_le_u64};
 use crate::native::rows::{
     WireColDesc, WireValue, decode_col_descs, decode_params, encode_col_descs, encode_params,
 };
@@ -122,11 +122,11 @@ impl HelloAck {
         }
         Ok(Self {
             server_version: u16::from_le_bytes([buf[0], buf[1]]),
-            session_id: u64::from_le_bytes(buf[2..10].try_into().unwrap()),
-            ns_id: u32::from_le_bytes(buf[10..14].try_into().unwrap()),
+            session_id: read_le_u64(buf, 2),
+            ns_id: read_le_u32(buf, 10),
             max_streams: u16::from_le_bytes([buf[14], buf[15]]),
-            topology_epoch: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
-            identity_epoch: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            topology_epoch: read_le_u64(buf, 16),
+            identity_epoch: read_le_u64(buf, 24),
             auth_required,
         })
     }
@@ -151,11 +151,11 @@ impl PrepareReq {
         if buf.len() < 4 {
             return Err(ZenonError::Corruption("truncated PrepareReq".into()));
         }
-        let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        if buf.len() != 4 + len {
+        let len = read_le_u32(buf, 0) as usize;
+        if 4usize.checked_add(len) != Some(buf.len()) {
             return Err(ZenonError::Corruption(format!(
                 "invalid PrepareReq length: expected {}, got {}",
-                4 + len,
+                4usize.saturating_add(len),
                 buf.len()
             )));
         }
@@ -251,9 +251,9 @@ impl TopologyHintPayload {
                 "truncated TopologyHintPayload".into(),
             ));
         }
-        let topology_epoch = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let identity_epoch = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let leader_node_id = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+        let topology_epoch = read_le_u64(buf, 0);
+        let identity_epoch = read_le_u64(buf, 8);
+        let leader_node_id = read_le_u32(buf, 16);
         let mut cursor = 20usize;
         let leader_native_addr = decode_u16_str(buf, &mut cursor, "topology.leader_native_addr")?;
         if cursor != buf.len() {
@@ -298,7 +298,7 @@ impl ErrorRespPayload {
         if buf.len() < 7 {
             return Err(ZenonError::Corruption("truncated ErrorRespPayload".into()));
         }
-        let sqlstate: [u8; 5] = buf[0..5].try_into().unwrap();
+        let sqlstate = [buf[0], buf[1], buf[2], buf[3], buf[4]];
         let code = u16::from_le_bytes([buf[5], buf[6]]);
         let mut cursor = 7usize;
         let message = decode_u16_str(buf, &mut cursor, "error.message")?;
@@ -343,8 +343,8 @@ impl OkAckPayload {
         if buf.len() < 16 {
             return Err(ZenonError::Corruption("truncated OkAckPayload".into()));
         }
-        let rows_affected = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let tx_id = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let rows_affected = read_le_u64(buf, 0);
+        let tx_id = read_le_u64(buf, 8);
         let mut cursor = 16usize;
         let tag = decode_u16_str(buf, &mut cursor, "ok_ack.tag")?;
         if cursor != buf.len() {
@@ -361,13 +361,15 @@ impl OkAckPayload {
 }
 
 pub fn encode_l4_auth_payload(username: &str, password: &str, out: &mut Vec<u8>) {
-    let user_len = u16::try_from(username.len()).expect("l4 auth username exceeds u16::MAX");
-    let pass_len = u16::try_from(password.len()).expect("l4 auth password exceeds u16::MAX");
-    out.reserve(4 + username.len() + password.len());
-    out.extend_from_slice(&user_len.to_le_bytes());
-    out.extend_from_slice(username.as_bytes());
-    out.extend_from_slice(&pass_len.to_le_bytes());
-    out.extend_from_slice(password.as_bytes());
+    let user_bytes = username.as_bytes();
+    let pass_bytes = password.as_bytes();
+    let ulen = user_bytes.len().min(u16::MAX as usize);
+    let plen = pass_bytes.len().min(u16::MAX as usize);
+    out.reserve(4 + ulen + plen);
+    out.extend_from_slice(&(ulen as u16).to_le_bytes());
+    out.extend_from_slice(&user_bytes[..ulen]);
+    out.extend_from_slice(&(plen as u16).to_le_bytes());
+    out.extend_from_slice(&pass_bytes[..plen]);
 }
 
 pub fn decode_l4_auth_payload(payload: &[u8]) -> Result<(&str, &str)> {
@@ -377,15 +379,21 @@ pub fn decode_l4_auth_payload(payload: &[u8]) -> Result<(&str, &str)> {
         ));
     }
     let user_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
-    let user_end = 2 + user_len;
-    if payload.len() < user_end + 2 {
+    let Some(user_end) = 2usize.checked_add(user_len) else {
+        return Err(ZenonError::Corruption("truncated l4 auth payload".into()));
+    };
+    let Some(pass_start) = user_end.checked_add(2) else {
+        return Err(ZenonError::Corruption("truncated l4 auth payload".into()));
+    };
+    if payload.len() < pass_start {
         return Err(ZenonError::Corruption("truncated l4 auth payload".into()));
     }
     let username = std::str::from_utf8(&payload[2..user_end])
         .map_err(|_| ZenonError::Corruption("invalid UTF-8 l4 auth username".into()))?;
     let pass_len = u16::from_le_bytes([payload[user_end], payload[user_end + 1]]) as usize;
-    let pass_start = user_end + 2;
-    let pass_end = pass_start + pass_len;
+    let Some(pass_end) = pass_start.checked_add(pass_len) else {
+        return Err(ZenonError::Corruption("invalid l4 auth payload length".into()));
+    };
     if payload.len() != pass_end {
         return Err(ZenonError::Corruption(format!(
             "invalid l4 auth payload length: expected {pass_end}, got {}",

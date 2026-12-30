@@ -9,11 +9,28 @@ use zenon_pool::ZenonPoolManager;
 use zenon_storage::NamespaceQuota;
 use zenon_worker::ExecResult;
 
+use crate::cluster::NativeForwardConn;
 use crate::ingress::WorkerCtx;
 use crate::sql::ddl_rbac::rbac_ok_result;
 use crate::sql::ddl_snapshot_backup::exec_snapshot_backup_ddl;
-use crate::topology_runtime::NativeForwardConn;
 use zenon_engine::{NamespaceSnapshotEntry, ZenonEngine};
+
+#[inline]
+pub(crate) fn build_namespace_quota(
+    base: NamespaceQuota,
+    max_ram_mb: Option<u64>,
+    max_disk_mb: Option<u64>,
+    max_conns: Option<u32>,
+) -> NamespaceQuota {
+    NamespaceQuota {
+        max_ram_bytes: max_ram_mb.map_or(base.max_ram_bytes, |mb| mb.saturating_mul(1024 * 1024)),
+        max_disk_bytes: max_disk_mb
+            .map_or(base.max_disk_bytes, |mb| mb.saturating_mul(1024 * 1024)),
+        max_conns: max_conns.unwrap_or(base.max_conns),
+        _pad: 0,
+        max_wal_bytes_per_sec: base.max_wal_bytes_per_sec,
+    }
+}
 
 pub(crate) struct NamespaceDdlCtx<'a> {
     pub(crate) identity: &'a IdentityEngine,
@@ -23,6 +40,63 @@ pub(crate) struct NamespaceDdlCtx<'a> {
     pub(crate) auth_is_identity: bool,
     pub(crate) session_ns: NamespaceId,
     pub(crate) actor: &'a ActorContext,
+}
+
+pub(crate) fn validate_create_ns_owner<'a>(
+    identity: &IdentityEngine,
+    actor: &ActorContext,
+    auth_is_identity: bool,
+    owner: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    if !auth_is_identity {
+        return Ok(None);
+    }
+    let owner_name = owner.ok_or_else(|| {
+        ZenonError::InvalidSql("CREATE NAMESPACE requires OWNER <user> in identity mode".into())
+    })?;
+    identity.validate_transfer_namespace_owner(actor, owner_name)?;
+    Ok(Some(owner_name))
+}
+
+pub(crate) fn prepare_ns_governance_op(
+    identity: &IdentityEngine,
+    actor: &ActorContext,
+    auth_is_identity: bool,
+    target_ns: u32,
+    action: &AlterNamespaceAction,
+) -> Result<Vec<u8>> {
+    if !auth_is_identity {
+        return Err(ZenonError::InvalidSql(
+            "ALTER NAMESPACE governance requires identity mode".into(),
+        ));
+    }
+    match action {
+        AlterNamespaceAction::Suspend => {
+            identity.prepare_set_namespace_suspended(actor, target_ns, true)
+        }
+        AlterNamespaceAction::Resume => {
+            identity.prepare_set_namespace_suspended(actor, target_ns, false)
+        }
+        AlterNamespaceAction::GrantOwner(perms) => {
+            let mask = PermMask::parse_perm_list(perms)?;
+            identity.prepare_grant_owner_perm(actor, target_ns, mask)
+        }
+        AlterNamespaceAction::RevokeOwner(perms) => {
+            let mask = PermMask::parse_perm_list(perms)?;
+            identity.prepare_revoke_owner_perm(actor, target_ns, mask)
+        }
+        AlterNamespaceAction::ResetOwnerPassword(pw) => {
+            identity.prepare_reset_owner_password(actor, target_ns, pw)
+        }
+        AlterNamespaceAction::TransferOwner(new_owner) => {
+            identity.prepare_reassign_namespace_owner(actor, target_ns, new_owner)
+        }
+        AlterNamespaceAction::SetQuota { .. } | AlterNamespaceAction::SetReplicas(_) => {
+            Err(ZenonError::InvalidSql(
+                "unsupported namespace governance action".into(),
+            ))
+        }
+    }
 }
 
 pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
@@ -37,30 +111,18 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
                     "CREATE NAMESPACE requires system namespace (ns_id = 0)".into(),
                 ));
             }
-            let owner = if ctx.auth_is_identity {
-                let owner_name = s.owner.as_deref().ok_or_else(|| {
-                    ZenonError::InvalidSql(
-                        "CREATE NAMESPACE requires OWNER <user> in identity mode".into(),
-                    )
-                })?;
-                ctx.identity
-                    .validate_transfer_namespace_owner(ctx.actor, owner_name)?;
-                Some(owner_name)
-            } else {
-                None
-            };
-            let default_q = NamespaceQuota::default();
-            let quota = NamespaceQuota {
-                max_ram_bytes: s
-                    .max_ram_mb
-                    .map_or(default_q.max_ram_bytes, |mb| mb.saturating_mul(1024 * 1024)),
-                max_disk_bytes: s.max_disk_mb.map_or(default_q.max_disk_bytes, |mb| {
-                    mb.saturating_mul(1024 * 1024)
-                }),
-                max_conns: s.max_conns.unwrap_or(default_q.max_conns),
-                _pad: 0,
-                max_wal_bytes_per_sec: default_q.max_wal_bytes_per_sec,
-            };
+            let owner = validate_create_ns_owner(
+                ctx.identity,
+                ctx.actor,
+                ctx.auth_is_identity,
+                s.owner.as_deref(),
+            )?;
+            let quota = build_namespace_quota(
+                NamespaceQuota::default(),
+                s.max_ram_mb,
+                s.max_disk_mb,
+                s.max_conns,
+            );
             let meta = engine.create_namespace(&s.name, s.ns_id, quota)?;
             if let Some(owner_name) = owner {
                 let ep = ctx
@@ -86,31 +148,6 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
                 ));
             }
             match action {
-                AlterNamespaceAction::Suspend => {
-                    if !ctx.auth_is_identity {
-                        return Err(ZenonError::InvalidSql(
-                            "ALTER NAMESPACE SUSPEND requires identity mode".into(),
-                        ));
-                    }
-                    let ep = ctx
-                        .identity
-                        .set_namespace_suspended(ctx.actor, ns_id, true)?;
-                    ctx.pool.poison_namespace(NamespaceId(ns_id));
-                    ctx.pool.on_identity_epoch_change(ep, Some(ns_id));
-                    Ok((rbac_ok_result("ALTER NAMESPACE"), true))
-                }
-                AlterNamespaceAction::Resume => {
-                    if !ctx.auth_is_identity {
-                        return Err(ZenonError::InvalidSql(
-                            "ALTER NAMESPACE RESUME requires identity mode".into(),
-                        ));
-                    }
-                    let ep = ctx
-                        .identity
-                        .set_namespace_suspended(ctx.actor, ns_id, false)?;
-                    ctx.pool.on_identity_epoch_change(ep, Some(ns_id));
-                    Ok((rbac_ok_result("ALTER NAMESPACE"), true))
-                }
                 AlterNamespaceAction::SetQuota {
                     max_ram_mb,
                     max_disk_mb,
@@ -124,15 +161,7 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
                         )?;
                     }
                     let cur = engine.effective_ns_quota(NamespaceId(ns_id))?;
-                    let quota = NamespaceQuota {
-                        max_ram_bytes: max_ram_mb
-                            .map_or(cur.max_ram_bytes, |mb| mb.saturating_mul(1024 * 1024)),
-                        max_disk_bytes: max_disk_mb
-                            .map_or(cur.max_disk_bytes, |mb| mb.saturating_mul(1024 * 1024)),
-                        max_conns: max_conns.unwrap_or(cur.max_conns),
-                        _pad: 0,
-                        max_wal_bytes_per_sec: cur.max_wal_bytes_per_sec,
-                    };
+                    let quota = build_namespace_quota(cur, *max_ram_mb, *max_disk_mb, *max_conns);
                     engine.set_namespace_quota(NamespaceId(ns_id), quota)?;
                     Ok((rbac_ok_result("ALTER NAMESPACE"), true))
                 }
@@ -144,53 +173,30 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
                     }
                     Ok((rbac_ok_result("ALTER NAMESPACE"), false))
                 }
-                AlterNamespaceAction::GrantOwner(perms) => {
-                    if !ctx.auth_is_identity {
-                        return Err(ZenonError::InvalidSql(
-                            "ALTER NAMESPACE GRANT requires identity mode".into(),
-                        ));
+                _ => {
+                    let op = prepare_ns_governance_op(
+                        ctx.identity,
+                        ctx.actor,
+                        ctx.auth_is_identity,
+                        ns_id,
+                        action,
+                    )?;
+                    let ep = ctx.identity.apply_replicated_op(&op)?;
+                    if matches!(
+                        action,
+                        AlterNamespaceAction::Suspend | AlterNamespaceAction::TransferOwner(_)
+                    ) {
+                        ctx.pool.poison_namespace(NamespaceId(ns_id));
                     }
-                    let mask = PermMask::parse_perm_list(perms)?;
-                    let ep = ctx.identity.grant_owner_perm(ctx.actor, ns_id, mask)?;
-                    ctx.pool.on_identity_epoch_change(ep, Some(ns_id));
-                    Ok((rbac_ok_result("ALTER NAMESPACE"), false))
-                }
-                AlterNamespaceAction::RevokeOwner(perms) => {
-                    if !ctx.auth_is_identity {
-                        return Err(ZenonError::InvalidSql(
-                            "ALTER NAMESPACE REVOKE requires identity mode".into(),
-                        ));
+                    if matches!(action, AlterNamespaceAction::TransferOwner(_)) {
+                        ctx.pool.on_identity_epoch_change(ep, Some(0));
                     }
-                    let mask = PermMask::parse_perm_list(perms)?;
-                    let ep = ctx.identity.revoke_owner_perm(ctx.actor, ns_id, mask)?;
                     ctx.pool.on_identity_epoch_change(ep, Some(ns_id));
-                    Ok((rbac_ok_result("ALTER NAMESPACE"), false))
-                }
-                AlterNamespaceAction::ResetOwnerPassword(password) => {
-                    if !ctx.auth_is_identity {
-                        return Err(ZenonError::InvalidSql(
-                            "ALTER NAMESPACE RESET OWNER PASSWORD requires identity mode".into(),
-                        ));
-                    }
-                    let ep = ctx
-                        .identity
-                        .reset_owner_password(ctx.actor, ns_id, password)?;
-                    ctx.pool.on_identity_epoch_change(ep, Some(ns_id));
-                    Ok((rbac_ok_result("ALTER NAMESPACE"), false))
-                }
-                AlterNamespaceAction::TransferOwner(new_owner) => {
-                    if !ctx.auth_is_identity {
-                        return Err(ZenonError::InvalidSql(
-                            "ALTER NAMESPACE TRANSFER OWNER requires identity mode".into(),
-                        ));
-                    }
-                    let ep = ctx
-                        .identity
-                        .reassign_namespace_owner(ctx.actor, ns_id, new_owner)?;
-                    ctx.pool.poison_namespace(NamespaceId(ns_id));
-                    ctx.pool.on_identity_epoch_change(ep, Some(0));
-                    ctx.pool.on_identity_epoch_change(ep, Some(ns_id));
-                    Ok((rbac_ok_result("ALTER NAMESPACE"), false))
+                    let rebuild_snap = matches!(
+                        action,
+                        AlterNamespaceAction::Suspend | AlterNamespaceAction::Resume
+                    );
+                    Ok((rbac_ok_result("ALTER NAMESPACE"), rebuild_snap))
                 }
             }
         }
@@ -232,24 +238,52 @@ pub(crate) fn exec_namespace_ddl_standalone<E: StorageEnv>(
     }
 }
 
-pub(crate) fn exec_show_namespaces_for_user(
-    session_ns: NamespaceId,
-    ctx: &WorkerCtx<'_>,
-) -> Result<ExecResult> {
-    let rsnap = ctx.snapshot();
-    let visible: Vec<&NamespaceSnapshotEntry> = if session_ns.is_system() {
-        rsnap.namespaces.iter().collect()
-    } else {
-        rsnap
-            .namespaces
-            .iter()
-            .filter(|n| n.ns_id == session_ns.0)
-            .collect()
-    };
+pub(crate) fn resolve_ns_id_from_str(
+    rsnap: &zenon_engine::ReadSnapshot,
+    raw: &str,
+) -> Option<u32> {
+    if let Some(id) = rsnap.ns_id_by_name(raw) {
+        return Some(id);
+    }
+    if let Ok(id) = raw.parse::<u32>()
+        && rsnap.namespaces.iter().any(|n| n.ns_id == id)
+    {
+        return Some(id);
+    }
+    None
+}
 
-    let id_snap = ctx.identity.snapshot_guard();
-    let rows: Vec<Vec<Value>> = visible
-        .into_iter()
+pub(crate) fn build_namespaces_table(
+    entries: &[NamespaceSnapshotEntry],
+    filter_ns: Option<NamespaceId>,
+    identity: &IdentityEngine,
+) -> (Vec<OutputCol>, Vec<Vec<Value>>) {
+    let id_snap = identity.snapshot_guard();
+    let cols = vec![
+        OutputCol {
+            name: "ns_id".into(),
+            col_type: ColType::Int64,
+        },
+        OutputCol {
+            name: "name".into(),
+            col_type: ColType::Text,
+        },
+        OutputCol {
+            name: "state".into(),
+            col_type: ColType::Text,
+        },
+        OutputCol {
+            name: "ram_bytes".into(),
+            col_type: ColType::Int64,
+        },
+        OutputCol {
+            name: "pax_disk_bytes".into(),
+            col_type: ColType::Int64,
+        },
+    ];
+    let rows = entries
+        .iter()
+        .filter(|n| filter_ns.is_none_or(|f| n.ns_id == f.0))
         .map(|n| {
             let state = if id_snap.is_ns_suspended(n.ns_id) {
                 "Suspended".to_owned()
@@ -265,32 +299,21 @@ pub(crate) fn exec_show_namespaces_for_user(
             ]
         })
         .collect();
-    let count = rows.len() as u64;
+    (cols, rows)
+}
+
+pub(crate) fn exec_show_namespaces_for_user(
+    session_ns: NamespaceId,
+    ctx: &WorkerCtx<'_>,
+) -> Result<ExecResult> {
+    let filter = (!session_ns.is_system()).then_some(session_ns);
+    let (columns, rows) =
+        build_namespaces_table(&ctx.snapshot().namespaces, filter, ctx.identity);
+    let rows_affected = rows.len() as u64;
     Ok(ExecResult {
-        columns: vec![
-            OutputCol {
-                name: "ns_id".into(),
-                col_type: ColType::Int64,
-            },
-            OutputCol {
-                name: "name".into(),
-                col_type: ColType::Text,
-            },
-            OutputCol {
-                name: "state".into(),
-                col_type: ColType::Text,
-            },
-            OutputCol {
-                name: "ram_bytes".into(),
-                col_type: ColType::Int64,
-            },
-            OutputCol {
-                name: "pax_disk_bytes".into(),
-                col_type: ColType::Int64,
-            },
-        ],
+        columns,
         rows,
-        rows_affected: count,
+        rows_affected,
         command_tag: "SHOW NAMESPACES".into(),
         batches_yielded: 0,
     })

@@ -1,8 +1,8 @@
 use zenon_core::{CoreClock, StorageEnv};
 
-use crate::topology_runtime::ClusterRuntime;
+use crate::cluster::ClusterRuntime;
 
-use super::super::{PendingMetaProposal, WorkerReplyBus, WriteReply, push_reply_to_worker};
+use super::super::{PendingMetaProposal, WorkerReplyBus};
 
 pub(super) struct MetaProposalTarget {
     pub(super) worker_id: usize,
@@ -36,19 +36,7 @@ pub(super) fn submit_meta_identity_op<E: StorageEnv>(
                 });
             }
             Err(e) => {
-                push_reply_to_worker(
-                    target.worker_id,
-                    WriteReply {
-                        handle: target.handle,
-                        meta: target.meta,
-                        conn_tx: None,
-                        tx_still_pending: false,
-                        result: Err(e),
-                    },
-                    reply_bus.out_rings,
-                    reply_bus.out_efds,
-                    reply_bus.notify_workers,
-                );
+                reply_bus.send_simple(target.worker_id, target.handle, target.meta, Err(e));
             }
         }
     } else {

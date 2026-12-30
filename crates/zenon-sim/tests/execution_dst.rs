@@ -10,7 +10,7 @@ use zenon_pool::{
     ZenonPoolManager,
 };
 use zenon_sim::SimRng;
-use zenon_topology::{
+use zenon_raft::{
     FailureDomain, NodeId, NodeInfo, ReplicaDesc, ReplicaRole, TabletTopology, TopologyEpoch,
     TopologyMode, TopologySnapshot, TopologyWatch,
 };

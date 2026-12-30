@@ -105,6 +105,7 @@ fn spawn_mock_ctl_server(listener: UdsListener, stop: Arc<AtomicBool>) -> thread
     })
 }
 
+/// Proves `zenonctl config validate` validates valid TOML against hardware SOT and reports line-accurate errors on unknown keys.
 #[test]
 fn zenonctl_config_validate() {
     let dir = temp_dir("cfg_validate");
@@ -142,6 +143,7 @@ fn zenonctl_config_validate() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Proves one-shot UDS control commands and piped `attach` REPL frames round-trip with accurate exit codes.
 #[test]
 fn zenonctl_oneshot_and_repl_attach() {
     let dir = temp_dir("oneshot_repl");
@@ -231,6 +233,7 @@ fn zenonctl_oneshot_and_repl_attach() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Proves `zenonctl connect` executes ZNW1 SQL, `/c` namespace switch, `/dt`, `/d`, transactions, and transactional `/notify`.
 #[test]
 fn zenonctl_connect_sql_and_stream() {
     let dir = temp_dir("connect_sql");

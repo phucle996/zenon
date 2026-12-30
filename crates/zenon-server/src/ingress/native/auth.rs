@@ -20,9 +20,21 @@ use super::wire::{
     FrameBufs, WireHeader, send_error_resp, send_hello_ack, send_ok_ack, send_znw1_frame,
 };
 use super::{
-    CONN_FLAG_AUTHENTICATED, CONN_FLAG_CLOSING, CONN_FLAG_USE_CRC, NativeConn, ZNW1_MAX_STREAMS,
-    ZNW1_SERVER_VERSION,
+    CONN_FLAG_AUTHENTICATED, CONN_FLAG_CLOSING, CONN_FLAG_HELLO_DONE, CONN_FLAG_USE_CRC,
+    NativeConn, ZNW1_MAX_STREAMS, ZNW1_SERVER_VERSION,
 };
+
+#[inline]
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= ab ^ bb;
+    }
+    diff == 0
+}
 
 pub(super) fn handle_hello(
     conn: &mut NativeConn,
@@ -51,6 +63,17 @@ pub(super) fn handle_hello(
         ns_id: 0,
         ..req_target
     };
+    if conn.has_flag(CONN_FLAG_HELLO_DONE) {
+        conn.set_flag(CONN_FLAG_CLOSING, true);
+        return send_error_resp(
+            conn,
+            req_target,
+            *b"08P01",
+            400,
+            "Hello already completed on this connection",
+            &mut bufs,
+        );
+    }
     let req = match HelloReq::decode(payload) {
         Ok(r) => r,
         Err(e) => {
@@ -81,7 +104,7 @@ pub(super) fn handle_hello(
     }
 
     let rsnap = ctx.snapshot();
-    let topo_epoch = ctx.topology_watch.current().epoch.0;
+    let topo_epoch = ctx.topology_watch.epoch().0;
     let id_epoch = ctx.identity.epoch();
 
     let client_auth_mode = ctx
@@ -91,7 +114,10 @@ pub(super) fn handle_hello(
         .map_or(ClientAuthMode::None, |t| t.client_auth_mode());
     let is_mtls_cert = client_auth_mode == ClientAuthMode::MtlsCertIdentity;
 
-    if client_auth_mode == ClientAuthMode::MtlsWithScram {
+    if matches!(
+        client_auth_mode,
+        ClientAuthMode::MtlsWithScram | ClientAuthMode::MtlsCertIdentity
+    ) {
         let Some(cert_user) = conn.cold.tls_cert_user.clone() else {
             conn.set_flag(CONN_FLAG_CLOSING, true);
             return send_error_resp(
@@ -120,31 +146,7 @@ pub(super) fn handle_hello(
     }
 
     if is_mtls_cert {
-        let Some(cert_user) = conn.cold.tls_cert_user.clone() else {
-            conn.set_flag(CONN_FLAG_CLOSING, true);
-            return send_error_resp(
-                conn,
-                zero_target,
-                *b"28P01",
-                401,
-                "missing identity in client certificate",
-                &mut bufs,
-            );
-        };
-        if !conn.cold.hello_user.is_empty() && conn.cold.hello_user != cert_user {
-            conn.set_flag(CONN_FLAG_CLOSING, true);
-            return send_error_resp(
-                conn,
-                zero_target,
-                *b"28000",
-                401,
-                "certificate identity mismatch",
-                &mut bufs,
-            );
-        }
-        if conn.cold.hello_user.is_empty() {
-            conn.cold.hello_user = cert_user.clone();
-        }
+        let cert_user = conn.cold.hello_user.clone();
         if ctx.cfg.auth.is_identity() {
             let id_snap = ctx.identity.snapshot_guard();
             let resolved = resolve_identity_user_login(
@@ -164,21 +166,7 @@ pub(super) fn handle_hello(
                     conn.identity = cache;
                     conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
                 }
-                Err(ZenonError::NotFound(msg)) => {
-                    conn.set_flag(CONN_FLAG_CLOSING, true);
-                    return send_error_resp(conn, zero_target, *b"42P01", 404, &msg, &mut bufs);
-                }
-                Err(e) => {
-                    conn.set_flag(CONN_FLAG_CLOSING, true);
-                    return send_error_resp(
-                        conn,
-                        zero_target,
-                        *b"28P01",
-                        401,
-                        &e.to_string(),
-                        &mut bufs,
-                    );
-                }
+                Err(e) => return fail_identity_resolve(conn, zero_target, e, &mut bufs),
             }
         } else {
             let resolved_ns = match conn.cold.requested_ns.as_deref() {
@@ -202,6 +190,7 @@ pub(super) fn handle_hello(
             conn.identity = SessionIdentityCache::root(id_epoch);
             conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
         }
+        conn.set_flag(CONN_FLAG_HELLO_DONE, true);
         conn.last_topology_epoch = topo_epoch;
         conn.last_identity_epoch = id_epoch;
         let ack = HelloAck {
@@ -267,6 +256,7 @@ pub(super) fn handle_hello(
         }
     };
 
+    conn.set_flag(CONN_FLAG_HELLO_DONE, true);
     conn.last_topology_epoch = topo_epoch;
     conn.last_identity_epoch = id_epoch;
     let ack = HelloAck {
@@ -311,6 +301,9 @@ pub(super) fn handle_auth_password(
         ns_id: conn.ns_id.0,
         ..req_target
     };
+    if let Some(close) = check_pre_auth_state(conn, req_target, &mut bufs) {
+        return close;
+    }
     let (username, password) = if let Ok((u, p)) = decode_l4_auth_payload(payload) {
         let user = if u.is_empty() {
             conn.cold.hello_user.clone()
@@ -332,6 +325,11 @@ pub(super) fn handle_auth_password(
         );
     };
 
+    if let Some(close) = check_mtls_scram_binding(conn, ctx, &username, None, req_target, &mut bufs)
+    {
+        return close;
+    }
+
     match &ctx.cfg.auth {
         AuthMode::Trust => {
             conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
@@ -342,12 +340,31 @@ pub(super) fn handle_auth_password(
             user: exp_user,
             password: exp_pass,
         } => {
-            let user_ok = exp_user.is_empty() || username == *exp_user;
-            if user_ok && password == *exp_pass {
+            let now_ms = CoreClock::wall_ms();
+            if let Err(e) = ctx
+                .rate_limiter
+                .check_allowed(&username, conn.cold.peer_ip, now_ms)
+            {
+                conn.set_flag(CONN_FLAG_CLOSING, true);
+                return send_error_resp(
+                    conn,
+                    req_target,
+                    *b"28P01",
+                    429,
+                    &e.to_string(),
+                    &mut bufs,
+                );
+            }
+            let user_ok = exp_user.is_empty() || ct_eq_bytes(username.as_bytes(), exp_user.as_bytes());
+            if user_ok && ct_eq_bytes(password.as_bytes(), exp_pass.as_bytes()) {
+                ctx.rate_limiter
+                    .record_success(&username, conn.cold.peer_ip);
                 conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
                 conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
                 send_ok_ack(conn, conn_ns_target, 0, "AUTH OK", &mut bufs)
             } else {
+                ctx.rate_limiter
+                    .record_failure(&username, conn.cold.peer_ip, now_ms);
                 conn.set_flag(CONN_FLAG_CLOSING, true);
                 send_error_resp(
                     conn,
@@ -426,29 +443,15 @@ pub(super) fn handle_auth_password(
                     &mut bufs,
                 );
             }
-            match id_snap.resolve_session_for_namespace(uid, target_ns) {
-                Ok(cache) => {
-                    ctx.rate_limiter
-                        .record_success(&username, conn.cold.peer_ip);
-                    conn.ns_id = NamespaceId(target_ns);
-                    conn.identity = cache;
-                    conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
-                    conn.last_identity_epoch = id_snap.epoch;
-                    let ok_target = WireHeader {
-                        ns_id: target_ns,
-                        ..req_target
-                    };
-                    send_ok_ack(conn, ok_target, 0, "AUTH OK", &mut bufs)
-                }
-                Err(ZenonError::NotFound(msg)) => {
-                    conn.set_flag(CONN_FLAG_CLOSING, true);
-                    send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs)
-                }
-                Err(e) => {
-                    conn.set_flag(CONN_FLAG_CLOSING, true);
-                    send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs)
-                }
-            }
+            finish_identity_auth(
+                conn,
+                &id_snap,
+                (uid, target_ns),
+                req_target,
+                "AUTH OK",
+                Some((&username, ctx)),
+                &mut bufs,
+            )
         }
     }
 }
@@ -472,6 +475,9 @@ pub(super) fn handle_auth_scram_start(
         tx_id: 0,
         crc_flag,
     };
+    if let Some(close) = check_pre_auth_state(conn, req_target, &mut bufs) {
+        return close;
+    }
     let sasl_payload = if payload.starts_with(b"SCRAM-SHA-256\0") {
         payload.to_vec()
     } else {
@@ -483,15 +489,44 @@ pub(super) fn handle_auth_scram_start(
         wrapped
     };
 
+    let scram_user = extract_scram_user(&sasl_payload);
     let username = if !conn.cold.hello_user.is_empty() {
         conn.cold.hello_user.clone()
     } else {
-        extract_scram_user(&sasl_payload).unwrap_or_default()
+        scram_user.clone().unwrap_or_default()
     };
+
+    if let Some(close) = check_mtls_scram_binding(
+        conn,
+        ctx,
+        &username,
+        scram_user.as_deref(),
+        req_target,
+        &mut bufs,
+    ) {
+        return close;
+    }
 
     let (mut server, pending_user) = match &ctx.cfg.auth {
         AuthMode::ScramSha256 { user, creds } => {
-            if !user.is_empty() && username != *user {
+            let now_ms = CoreClock::wall_ms();
+            if let Err(e) = ctx
+                .rate_limiter
+                .check_allowed(&username, conn.cold.peer_ip, now_ms)
+            {
+                conn.set_flag(CONN_FLAG_CLOSING, true);
+                return send_error_resp(
+                    conn,
+                    req_target,
+                    *b"28P01",
+                    429,
+                    &e.to_string(),
+                    &mut bufs,
+                );
+            }
+            if !user.is_empty() && !ct_eq_bytes(username.as_bytes(), user.as_bytes()) {
+                ctx.rate_limiter
+                    .record_failure(&username, conn.cold.peer_ip, now_ms);
                 conn.set_flag(CONN_FLAG_CLOSING, true);
                 return send_error_resp(
                     conn,
@@ -502,7 +537,10 @@ pub(super) fn handle_auth_scram_start(
                     &mut bufs,
                 );
             }
-            (ScramServer::new(creds.clone()), None)
+            (
+                ScramServer::new(creds.clone()),
+                Some((UserId(0), conn.ns_id.0, username)),
+            )
         }
         AuthMode::Identity { .. } => {
             let now_ms = CoreClock::wall_ms();
@@ -645,49 +683,142 @@ pub(super) fn handle_auth_scram_continue(
 
     if let Some((uid, target_ns, uname)) = conn.cold.pending_scram_user.take() {
         ctx.rate_limiter.record_success(&uname, conn.cold.peer_ip);
-        let id_snap = ctx.identity.snapshot_guard();
-        match id_snap.resolve_session_for_namespace(uid, target_ns) {
-            Ok(cache) => {
-                conn.ns_id = NamespaceId(target_ns);
-                conn.identity = cache;
-                conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
-                conn.last_identity_epoch = id_snap.epoch;
-                let ok_target = WireHeader {
-                    ns_id: target_ns,
-                    ..req_target
-                };
-                send_ok_ack(conn, ok_target, 0, &server_final, &mut bufs)
-            }
-            Err(ZenonError::NotFound(msg)) => {
-                conn.set_flag(CONN_FLAG_CLOSING, true);
-                send_error_resp(conn, req_target, *b"42P01", 404, &msg, &mut bufs)
-            }
-            Err(e) => {
-                conn.set_flag(CONN_FLAG_CLOSING, true);
-                send_error_resp(conn, req_target, *b"28P01", 401, &e.to_string(), &mut bufs)
-            }
+        if ctx.cfg.auth.is_identity() {
+            let id_snap = ctx.identity.snapshot_guard();
+            return finish_identity_auth(
+                conn,
+                &id_snap,
+                (uid, target_ns),
+                req_target,
+                &server_final,
+                None,
+                &mut bufs,
+            );
         }
-    } else {
-        conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
-        conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
-        let ok_target = WireHeader {
-            ns_id: conn.ns_id.0,
-            ..req_target
-        };
-        send_ok_ack(conn, ok_target, 0, &server_final, &mut bufs)
+    }
+    conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
+    conn.identity = SessionIdentityCache::root(ctx.identity.epoch());
+    let ok_target = WireHeader {
+        ns_id: conn.ns_id.0,
+        ..req_target
+    };
+    send_ok_ack(conn, ok_target, 0, &server_final, &mut bufs)
+}
+
+#[cold]
+#[inline(never)]
+fn check_pre_auth_state(
+    conn: &mut NativeConn,
+    target: WireHeader,
+    bufs: &mut FrameBufs<'_>,
+) -> Option<bool> {
+    if !conn.has_flag(CONN_FLAG_HELLO_DONE) {
+        conn.set_flag(CONN_FLAG_CLOSING, true);
+        return Some(send_error_resp(
+            conn,
+            target,
+            *b"08P01",
+            400,
+            "Hello required before authentication",
+            bufs,
+        ));
+    }
+    if conn.has_flag(CONN_FLAG_AUTHENTICATED) {
+        return Some(send_error_resp(
+            conn,
+            target,
+            *b"08P01",
+            400,
+            "already authenticated",
+            bufs,
+        ));
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn check_mtls_scram_binding(
+    conn: &mut NativeConn,
+    ctx: &WorkerCtx<'_>,
+    username: &str,
+    scram_user: Option<&str>,
+    target: WireHeader,
+    bufs: &mut FrameBufs<'_>,
+) -> Option<bool> {
+    let client_auth_mode = ctx
+        .cfg
+        .client_tls
+        .as_ref()
+        .map_or(ClientAuthMode::None, |t| t.client_auth_mode());
+    if client_auth_mode != ClientAuthMode::MtlsWithScram {
+        return None;
+    }
+    let cert_ok = conn.cold.tls_cert_user.as_deref().is_some_and(|cert_u| {
+        username == cert_u && scram_user.is_none_or(|su| su == cert_u)
+    });
+    if !cert_ok {
+        conn.set_flag(CONN_FLAG_CLOSING, true);
+        return Some(send_error_resp(
+            conn,
+            target,
+            *b"28000",
+            401,
+            "certificate identity mismatch",
+            bufs,
+        ));
+    }
+    None
+}
+
+#[cold]
+#[inline(never)]
+fn fail_identity_resolve(
+    conn: &mut NativeConn,
+    target: WireHeader,
+    err: ZenonError,
+    bufs: &mut FrameBufs<'_>,
+) -> bool {
+    conn.set_flag(CONN_FLAG_CLOSING, true);
+    match err {
+        ZenonError::NotFound(msg) => send_error_resp(conn, target, *b"42P01", 404, &msg, bufs),
+        e => send_error_resp(conn, target, *b"28P01", 401, &e.to_string(), bufs),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_identity_auth(
+    conn: &mut NativeConn,
+    id_snap: &zenon_identity::IdentitySnapshot,
+    (uid, target_ns): (UserId, u32),
+    req_target: WireHeader,
+    tag: &str,
+    record_success: Option<(&str, &mut WorkerCtx<'_>)>,
+    bufs: &mut FrameBufs<'_>,
+) -> bool {
+    match id_snap.resolve_session_for_namespace(uid, target_ns) {
+        Ok(cache) => {
+            if let Some((username, ctx)) = record_success {
+                ctx.rate_limiter
+                    .record_success(username, conn.cold.peer_ip);
+            }
+            conn.ns_id = NamespaceId(target_ns);
+            conn.identity = cache;
+            conn.set_flag(CONN_FLAG_AUTHENTICATED, true);
+            conn.last_identity_epoch = id_snap.epoch;
+            let ok_target = WireHeader {
+                ns_id: target_ns,
+                ..req_target
+            };
+            send_ok_ack(conn, ok_target, 0, tag, bufs)
+        }
+        Err(e) => fail_identity_resolve(conn, req_target, e, bufs),
     }
 }
 
 pub(super) fn resolve_ns_id_from_str(rsnap: &ReadSnapshot, raw: &str) -> Option<u32> {
-    if let Some(id) = rsnap.ns_id_by_name(raw) {
-        return Some(id);
-    }
-    if let Ok(id) = raw.parse::<u32>()
-        && rsnap.namespaces.iter().any(|n| n.ns_id == id)
-    {
-        return Some(id);
-    }
-    None
+    crate::sql::ddl_namespace::resolve_ns_id_from_str(rsnap, raw)
 }
 
 fn resolve_identity_user_login<'a>(

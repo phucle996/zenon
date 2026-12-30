@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::PathBuf;
 
 use zenon_core::{Lsn, RaftTerm, Result, SECTOR_SIZE, TabletId, ZenonError};
-use zenon_topology::{
+use zenon_raft::{
     LogEntry, MultiRaftCore, NodeId, RaftConfig, RaftMessage, RaftRole, ReplicaDesc, TopologyMode,
 };
 use zenon_wal::{CoreWal, WalConfig};
@@ -921,17 +921,17 @@ pub fn run_quorum_chaos_seed(seed: u64, cfg: ClusterChaosConfig) -> Result<Clust
         ReplicaDesc {
             node_id: NodeId(1),
             core_id: zenon_core::CoreId(0),
-            role: zenon_topology::ReplicaRole::Voter,
+            role: zenon_raft::ReplicaRole::Voter,
         },
         ReplicaDesc {
             node_id: NodeId(2),
             core_id: zenon_core::CoreId(0),
-            role: zenon_topology::ReplicaRole::HotStandby,
+            role: zenon_raft::ReplicaRole::HotStandby,
         },
         ReplicaDesc {
             node_id: NodeId(3),
             core_id: zenon_core::CoreId(0),
-            role: zenon_topology::ReplicaRole::Voter,
+            role: zenon_raft::ReplicaRole::Voter,
         },
     ];
     let tid = TabletId(1);

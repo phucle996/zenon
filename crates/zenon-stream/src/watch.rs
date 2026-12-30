@@ -246,13 +246,15 @@ impl WatchEngine {
     }
 
     pub fn close_stream(&mut self, target: ConnStreamTarget) -> usize {
-        let keys: Vec<WatchSubKey> = self
-            .subs
-            .iter()
-            .filter_map(|(k, v)| (v.attach.target() == Some(target)).then_some(*k))
-            .collect();
-        let n = keys.len();
-        for key in keys {
+        self.revoked_scratch.clear();
+        for (&k, v) in &self.subs {
+            if v.attach.target() == Some(target) {
+                self.revoked_scratch.push(k);
+            }
+        }
+        let n = self.revoked_scratch.len();
+        for i in 0..n {
+            let key = self.revoked_scratch[i];
             self.remove_sub(key);
         }
         n
@@ -260,18 +262,17 @@ impl WatchEngine {
 
     pub fn expire_detached(&mut self, now_ns: u64) -> usize {
         let ttl = self.cfg.resume_ttl_ns;
-        let expired: Vec<WatchSubKey> = self
-            .subs
-            .iter()
-            .filter_map(|(k, v)| match v.attach {
-                AttachState::Detached { since_ns } if now_ns.saturating_sub(since_ns) >= ttl => {
-                    Some(*k)
-                }
-                _ => None,
-            })
-            .collect();
-        let n = expired.len();
-        for key in expired {
+        self.revoked_scratch.clear();
+        for (&k, v) in &self.subs {
+            if let AttachState::Detached { since_ns } = v.attach
+                && now_ns.saturating_sub(since_ns) >= ttl
+            {
+                self.revoked_scratch.push(k);
+            }
+        }
+        let n = self.revoked_scratch.len();
+        for i in 0..n {
+            let key = self.revoked_scratch[i];
             self.remove_sub(key);
         }
         n
@@ -396,7 +397,7 @@ impl WatchEngine {
         snap: &IdentitySnapshot,
         out: &mut Vec<WatchOutbound>,
     ) -> usize {
-        let mut to_remove = Vec::new();
+        self.revoked_scratch.clear();
         for (&key, sub) in &mut self.subs {
             if sub.bound_epoch == snap.epoch {
                 continue;
@@ -411,11 +412,12 @@ impl WatchEngine {
                         table_id: sub.table_id,
                     });
                 }
-                to_remove.push(key);
+                self.revoked_scratch.push(key);
             }
         }
-        let n = to_remove.len();
-        for key in to_remove {
+        let n = self.revoked_scratch.len();
+        for i in 0..n {
+            let key = self.revoked_scratch[i];
             self.remove_sub(key);
         }
         n
@@ -438,6 +440,7 @@ impl WatchEngine {
         };
         if after_lsn < ring.evicted_up_to_lsn() {
             let resume_lsn = ring.latest_lsn();
+            let missed_from_lsn = after_lsn.saturating_add(1);
             if let Some(sub) = self.subs.get_mut(&key) {
                 sub.last_delivered_lsn = resume_lsn;
             }
@@ -445,11 +448,11 @@ impl WatchEngine {
                 target,
                 ns_id: key.session.ns_id,
                 table_id: key.table_id,
-                missed_from_lsn: after_lsn + 1,
+                missed_from_lsn,
                 resume_lsn,
             });
             return WatchOpenStatus::ResumedWithGap {
-                missed_from_lsn: after_lsn + 1,
+                missed_from_lsn,
                 resume_lsn,
             };
         }
@@ -510,17 +513,26 @@ fn select_alive_group_member(
     if total == 0 {
         return None;
     }
-    let start = if bucket_id.0 != 0 {
+    let mut idx = if bucket_id.0 != 0 {
         (bucket_id.0 as usize) % total
     } else {
-        let s = group.rr_cursor % total;
-        group.rr_cursor = group.rr_cursor.wrapping_add(1);
+        let s = if group.rr_cursor < total {
+            group.rr_cursor
+        } else {
+            group.rr_cursor % total
+        };
+        group.rr_cursor = if s + 1 == total { 0 } else { s + 1 };
         s
     };
-    for offset in 0..total {
-        let key = group.members[(start + offset) % total];
-        if subs.get(&key).is_some_and(|s| s.attach.target().is_some()) {
+    for _ in 0..total {
+        if let Some(&key) = group.members.get(idx)
+            && subs.get(&key).is_some_and(|s| s.attach.target().is_some())
+        {
             return Some(key);
+        }
+        idx += 1;
+        if idx == total {
+            idx = 0;
         }
     }
     None

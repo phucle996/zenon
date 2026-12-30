@@ -5,7 +5,7 @@ use arc_swap::ArcSwap;
 use hashbrown::HashMap;
 use zenon_core::{NamespaceId, ShardLaneLut, encode_shard_tablet_id};
 use zenon_engine::ReadSnapshot;
-use zenon_topology::TopologySnapshot;
+use zenon_raft::TopologySnapshot;
 use zenon_transport::{
     MetaBoxRoute, MetaNodeInfo, MetaShardInfo, MetaTableRoute, MetadataRespPayload,
 };
@@ -47,6 +47,8 @@ impl SnapshotPublisher {
         self.snapshot.load_full()
     }
 }
+
+const MAX_METADATA_CACHE_ENTRIES: usize = 1024;
 
 pub(crate) struct WorkerSnapshotCache {
     cached_epoch: u64,
@@ -91,6 +93,9 @@ impl WorkerSnapshotCache {
             .get(&ns_id.0)
             .is_some_and(|(te, se, _)| *te == topo_ep && *se == snap_ep);
         if !hit {
+            if self.metadata_wire_cache.len() >= MAX_METADATA_CACHE_ENTRIES {
+                self.metadata_wire_cache.clear();
+            }
             let encoded = build_metadata_wire_payload(ns_id, &self.cached, topo, writer_cores);
             self.metadata_wire_cache
                 .insert(ns_id.0, (topo_ep, snap_ep, encoded));
@@ -145,11 +150,11 @@ fn build_metadata_wire_payload(
         (ns_topo.shards, ns_topo.replicas, svec)
     } else {
         let leader = topo
-            .tablet(crate::topology_runtime::DATA_TABLET_ID)
+            .tablet(crate::cluster::DATA_TABLET_ID)
             .and_then(|t| t.leader)
             .unwrap_or(topo.local_node);
         let reps: Vec<u32> = topo
-            .tablet(crate::topology_runtime::DATA_TABLET_ID)
+            .tablet(crate::cluster::DATA_TABLET_ID)
             .map(|t| t.replicas.iter().map(|r| r.node_id.0).collect())
             .unwrap_or_else(|| vec![leader.0]);
         let rf = reps.len().max(1) as u16;

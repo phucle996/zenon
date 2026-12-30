@@ -10,12 +10,12 @@ use zenon_pool::{
     DEFAULT_CONN_IDLE_TIMEOUT_MS, DEFAULT_MAX_CONNS_PER_CORE, HARD_MAX_CONNS_PER_CORE,
 };
 use zenon_tls::{AlpnProtocol, ClientAuthMode, TlsEngine, TlsFilePaths};
-use zenon_topology::{
-    DEFAULT_DEAD_NODE_TIMEOUT_MS, FailureDomain, NodeId, RaftConfig, ReplicaRole, TopologyMode,
+use zenon_raft::{
+    DEFAULT_DEAD_NODE_TIMEOUT_MS, FailureDomain, NodeId, RaftConfig, TopologyMode,
 };
 use zenon_wal::WalConfig;
 
-use crate::topology_runtime::PeerSpec;
+use crate::cluster::{PeerSpec, parse_replica_role, parse_topology_mode};
 
 const DEFAULT_MAX_STALENESS_MS: u64 = 5000;
 
@@ -76,10 +76,80 @@ pub struct ServerConfig {
     pub config_vault: Option<Arc<ConfigVault>>,
 }
 
+pub fn parse_auth_mode(
+    kind: &str,
+    user: String,
+    password: String,
+    root_password: Option<String>,
+) -> Result<AuthMode> {
+    match kind {
+        "trust" => Ok(AuthMode::Trust),
+        "cleartext" => Ok(AuthMode::Cleartext { user, password }),
+        "scram" | "scram-sha-256" => {
+            let creds = ScramCredentials::from_password_random_salt(
+                &password,
+                DEFAULT_SCRAM_ITERATIONS,
+            )?;
+            Ok(AuthMode::ScramSha256 { user, creds })
+        }
+        "identity" => {
+            let pw = root_password
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!password.is_empty()).then_some(password))
+                .unwrap_or_else(|| String::from("zenon"));
+            Ok(AuthMode::Identity { root_password: pw })
+        }
+        other => Err(ZenonError::InvalidArg(format!(
+            "invalid auth mode '{other}'"
+        ))),
+    }
+}
+
+pub fn build_client_tls_engine(
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    client_ca_path: Option<PathBuf>,
+    client_auth: ClientAuthMode,
+    enable_ktls: bool,
+) -> Result<Arc<TlsEngine>> {
+    let paths = TlsFilePaths {
+        cert_path,
+        key_path,
+        client_ca_path,
+        peer_ca_path: None,
+    };
+    Ok(Arc::new(TlsEngine::from_files(
+        paths,
+        client_auth,
+        AlpnProtocol::Native,
+        enable_ktls,
+    )?))
+}
+
+pub fn build_peer_tls_engine(
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    ca_path: PathBuf,
+    enable_ktls: bool,
+) -> Result<Arc<TlsEngine>> {
+    let paths = TlsFilePaths {
+        cert_path,
+        key_path,
+        client_ca_path: Some(ca_path.clone()),
+        peer_ca_path: Some(ca_path),
+    };
+    Ok(Arc::new(TlsEngine::from_files(
+        paths,
+        ClientAuthMode::MtlsCertIdentity,
+        AlpnProtocol::Peer,
+        enable_ktls,
+    )?))
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            listen_addr: "127.0.0.1:5432".parse().unwrap(),
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 5432)),
             data_dir: PathBuf::from("./zenon_data"),
             cores: 1,
             writer_cores: 1,
@@ -148,16 +218,8 @@ impl ServerConfig {
             })
             .transpose()?;
 
-        let topology_mode = match cfg.topology.mode.as_str() {
-            "standalone" => TopologyMode::Standalone,
-            "quorum" => TopologyMode::Quorum,
-            "local_async" => TopologyMode::LocalAsync,
-            other => {
-                return Err(ZenonError::InvalidArg(format!(
-                    "invalid topology.mode '{other}'"
-                )));
-            }
-        };
+        let topology_mode = parse_topology_mode(&cfg.topology.mode)
+            .map_err(ZenonError::InvalidArg)?;
 
         let mut peers = Vec::with_capacity(cfg.topology.peers.len());
         for p in &cfg.topology.peers {
@@ -167,17 +229,7 @@ impl ServerConfig {
             let client_addr = p.client_addr.parse::<SocketAddr>().map_err(|e| {
                 ZenonError::InvalidArg(format!("invalid client_addr '{}': {e}", p.client_addr))
             })?;
-            let role = match p.role.as_str() {
-                "voter" => ReplicaRole::Voter,
-                "hot_standby" => ReplicaRole::HotStandby,
-                "learner" => ReplicaRole::Learner,
-                "spare" => ReplicaRole::Spare,
-                other => {
-                    return Err(ZenonError::InvalidArg(format!(
-                        "invalid peer role '{other}'"
-                    )));
-                }
-            };
+            let role = parse_replica_role(&p.role).map_err(ZenonError::InvalidArg)?;
             peers.push(PeerSpec {
                 node_id: NodeId(p.id),
                 peer_addr,
@@ -191,36 +243,12 @@ impl ServerConfig {
             });
         }
 
-        let auth = match cfg.identity.auth_mode.as_str() {
-            "trust" => AuthMode::Trust,
-            "cleartext" => AuthMode::Cleartext {
-                user: cfg.identity.user.clone(),
-                password: cfg.identity.password.clone(),
-            },
-            "scram" => {
-                let creds = ScramCredentials::from_password_random_salt(
-                    &cfg.identity.password,
-                    DEFAULT_SCRAM_ITERATIONS,
-                )?;
-                AuthMode::ScramSha256 {
-                    user: cfg.identity.user.clone(),
-                    creds,
-                }
-            }
-            "identity" => {
-                let root_password = if cfg.identity.password.is_empty() {
-                    String::from("zenon")
-                } else {
-                    cfg.identity.password.clone()
-                };
-                AuthMode::Identity { root_password }
-            }
-            other => {
-                return Err(ZenonError::InvalidArg(format!(
-                    "invalid identity.auth_mode '{other}'"
-                )));
-            }
-        };
+        let auth = parse_auth_mode(
+            &cfg.identity.auth_mode,
+            cfg.identity.user.clone(),
+            cfg.identity.password.clone(),
+            None,
+        )?;
 
         let enable_ktls = match cfg.tls.ktls_mode.as_str() {
             "force" => true,
@@ -234,21 +262,13 @@ impl ServerConfig {
         };
 
         let client_tls = match (&cfg.tls.cert_path, &cfg.tls.key_path) {
-            (Some(cert_path), Some(key_path)) => {
-                let paths = TlsFilePaths {
-                    cert_path: cert_path.clone(),
-                    key_path: key_path.clone(),
-                    client_ca_path: cfg.tls.client_ca_path.clone(),
-                    peer_ca_path: None,
-                };
-                let eng = TlsEngine::from_files(
-                    paths,
-                    client_auth,
-                    AlpnProtocol::Native,
-                    enable_ktls,
-                )?;
-                Some(Arc::new(eng))
-            }
+            (Some(cert_path), Some(key_path)) => Some(build_client_tls_engine(
+                cert_path.clone(),
+                key_path.clone(),
+                cfg.tls.client_ca_path.clone(),
+                client_auth,
+                enable_ktls,
+            )?),
             _ => None,
         };
 
@@ -257,21 +277,12 @@ impl ServerConfig {
             &cfg.tls.peer_key_path,
             &cfg.tls.peer_ca_path,
         ) {
-            (Some(cert_path), Some(key_path), Some(ca_path)) => {
-                let paths = TlsFilePaths {
-                    cert_path: cert_path.clone(),
-                    key_path: key_path.clone(),
-                    client_ca_path: Some(ca_path.clone()),
-                    peer_ca_path: Some(ca_path.clone()),
-                };
-                let eng = TlsEngine::from_files(
-                    paths,
-                    ClientAuthMode::MtlsCertIdentity,
-                    AlpnProtocol::Peer,
-                    enable_ktls,
-                )?;
-                Some(Arc::new(eng))
-            }
+            (Some(cert_path), Some(key_path), Some(ca_path)) => Some(build_peer_tls_engine(
+                cert_path.clone(),
+                key_path.clone(),
+                ca_path.clone(),
+                enable_ktls,
+            )?),
             _ => None,
         };
 

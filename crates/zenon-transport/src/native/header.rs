@@ -198,36 +198,37 @@ pub fn encode_znw1_frame(hdr: &NativeFrameHeader, payload: &[u8], out: &mut [u8]
         )));
     }
 
-    let hdr_out: &mut [u8; ZNW1_HEADER_SIZE] = (&mut out[..ZNW1_HEADER_SIZE])
-        .try_into()
-        .expect("slice length equals ZNW1_HEADER_SIZE");
+    let Some((hdr_out, body_out)) = out.split_first_chunk_mut::<ZNW1_HEADER_SIZE>() else {
+        return Err(ZenonError::InvalidArg(format!(
+            "znw1 output buffer {} smaller than frame {}",
+            out.len(),
+            frame_len
+        )));
+    };
     encode_znw1_header_asm(hdr, payload, hdr_out);
-    out[ZNW1_HEADER_SIZE..frame_len].copy_from_slice(payload);
+    body_out[..payload.len()].copy_from_slice(payload);
     Ok(frame_len)
 }
 
 pub fn decode_znw1_frame(buf: &[u8]) -> Result<(NativeFrameHeader, &[u8])> {
-    if buf.len() < ZNW1_HEADER_SIZE {
+    let Some((hdr_bytes, rest)) = buf.split_first_chunk::<ZNW1_HEADER_SIZE>() else {
         return Err(ZenonError::Corruption(format!(
             "truncated znw1 header: {} bytes",
             buf.len()
         )));
-    }
-    let hdr_bytes: &[u8; ZNW1_HEADER_SIZE] = buf[..ZNW1_HEADER_SIZE]
-        .try_into()
-        .expect("slice length equals ZNW1_HEADER_SIZE");
+    };
     let hdr = decode_znw1_header_asm(hdr_bytes)
         .ok_or_else(|| ZenonError::Corruption("invalid znw1 frame header".into()))?;
-    let frame_len = ZNW1_HEADER_SIZE + (hdr.payload_len as usize);
-    if buf.len() < frame_len {
+    let payload_len = hdr.payload_len as usize;
+    let Some(payload) = rest.get(..payload_len) else {
         return Err(ZenonError::Corruption(format!(
-            "truncated znw1 payload: need {frame_len}, got {}",
+            "truncated znw1 payload: need {}, got {}",
+            ZNW1_HEADER_SIZE + payload_len,
             buf.len()
         )));
-    }
-    let payload = &buf[ZNW1_HEADER_SIZE..frame_len];
+    };
     if (hdr.flags & NativeFlags::CRC32C) != 0 {
-        let actual_crc = crc32c_append(crc32c(&buf[0..28]), payload);
+        let actual_crc = crc32c_append(crc32c(&hdr_bytes[0..28]), payload);
         if actual_crc != hdr.crc32c {
             return Err(ZenonError::Corruption(format!(
                 "znw1 crc32c mismatch: expected 0x{:08X}, got 0x{actual_crc:08X}",

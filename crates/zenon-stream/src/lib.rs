@@ -1,11 +1,11 @@
+pub mod cdc;
 pub mod identity;
 pub mod notify;
-pub mod record_batch;
-pub mod sink;
 pub mod tap;
 pub mod watch;
 pub mod wire;
 
+pub use cdc::{record_batch, sink};
 pub use identity::{AttachState, ClientSessionKey, ConnStreamTarget, ProducerId, fnv1a_64};
 pub use notify::{
     ListenOpenReq, MAX_NOTIFY_PAYLOAD_BYTES, NotifyDeliveryMode, NotifyEngine, NotifyOutbound,
@@ -36,7 +36,7 @@ pub use wire::{
 
 #[cfg(test)]
 mod tests {
-    use zenon_core::{BucketId, Lsn, NamespaceId, TableId, TxId};
+    use zenon_core::{BucketId, Lsn, NamespaceId, TableId, TxId, ZenonError, crc32c};
     use zenon_identity::{ActorContext, IdentityEngine, PermMask, RoleId, UserId};
 
     use super::*;
@@ -68,6 +68,7 @@ mod tests {
         (engine, u_a, u_b)
     }
 
+    /// WATCH and LISTEN/NOTIFY enforce strict namespace isolation and rollback cleans staged notices.
     #[test]
     fn namespace_isolation_watch_and_notify() {
         let (id_eng, u_a, u_b) = setup_two_ns_identity();
@@ -256,6 +257,7 @@ mod tests {
         }
     }
 
+    /// Group failover, LSN replay, and gap detection preserve delivery across reconnects.
     #[test]
     fn resumable_node_replay_gap_and_group_failover() {
         let (id_eng, u_a, _u_b) = setup_two_ns_identity();
@@ -422,6 +424,7 @@ mod tests {
         assert!(matches!(out[0], WatchOutbound::GapDetected { .. }));
     }
 
+    /// Coalesced flush, live identity-epoch revocation, and WireWatchEvent roundtrip hold.
     #[test]
     fn live_revocation_and_wire_roundtrip() {
         let (id_eng, u_a, _) = setup_two_ns_identity();
@@ -499,6 +502,7 @@ mod tests {
         assert_eq!(WireWatchEvent::decode(&buf).unwrap(), w);
     }
 
+    /// Kafka RecordBatch v2 encode/decode preserves offsets, keys, JSON values, headers, and Produce v3 framing.
     #[test]
     fn kafka_record_batch_v2() {
         use zenon_wal::{WalChangeOp, WalChangeRecord};
@@ -574,5 +578,70 @@ mod tests {
         encode_kafka_produce_v3_multi("pulse-cdc", "svc-1", 43, true, &[(3, &rb)], &mut frame);
         let frame_len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
         assert_eq!(frame_len, frame.len() - 4);
+    }
+
+    /// Forged RecordBatch v2 `rec_count` and zero-length record bodies are rejected without OOM or panic.
+    #[test]
+    fn record_batch_oom_and_zero_len_rejected() {
+        let mut forged = vec![0u8; 61];
+        forged[8..12].copy_from_slice(&49i32.to_be_bytes());
+        forged[16] = KAFKA_RECORD_BATCH_MAGIC_V2;
+        forged[57..61].copy_from_slice(&i32::MAX.to_be_bytes());
+        let crc = crc32c(&forged[21..61]);
+        forged[17..21].copy_from_slice(&crc.to_be_bytes());
+        assert!(matches!(
+            decode_record_batch_v2(&forged),
+            Err(ZenonError::Corruption(_))
+        ));
+
+        let mut zero_rec = vec![0u8; 68];
+        zero_rec[8..12].copy_from_slice(&56i32.to_be_bytes());
+        zero_rec[16] = KAFKA_RECORD_BATCH_MAGIC_V2;
+        zero_rec[57..61].copy_from_slice(&1i32.to_be_bytes());
+        zero_rec[61] = 0;
+        let crc2 = crc32c(&zero_rec[21..68]);
+        zero_rec[17..21].copy_from_slice(&crc2.to_be_bytes());
+        assert!(matches!(
+            decode_record_batch_v2(&zero_rec),
+            Err(ZenonError::Corruption(_))
+        ));
+    }
+
+    /// HTTP webhook and NATS PUB encoders strip CR/LF from headers, paths, and subjects to prevent smuggling.
+    #[test]
+    fn sink_crlf_sanitization() {
+        use zenon_wal::{WalChangeOp, WalChangeRecord};
+
+        let mut rec = WalChangeRecord {
+            lsn: Lsn(1),
+            hlc_ts: 1_000_000,
+            ns_id: NamespaceId(1),
+            table_id: TableId(1),
+            bucket_id: BucketId(0),
+            op: WalChangeOp::Insert,
+            producer_len: 0,
+            producer: [0u8; 32],
+            pk: vec![1],
+            before: None,
+            after: None,
+        };
+        rec.set_producer(b"svc\r\nX-Evil: 1");
+        let meta = CdcRecordMeta {
+            namespace: "ns\r\nInjected: yes",
+            table: "tbl\nBad",
+            schema: None,
+        };
+        let mut body = Vec::new();
+        let mut http = Vec::new();
+        encode_wal_http_webhook_into("host:80", "/hook\r\nEvil", &rec, meta, &mut body, &mut http);
+        let http_s = std::str::from_utf8(&http).unwrap();
+        assert!(!http_s.contains("\r\nInjected:"));
+        assert!(!http_s.contains("\r\nX-Evil:"));
+        assert!(http_s.starts_with("POST /hookEvil HTTP/1.1\r\n"));
+
+        let mut nats = Vec::new();
+        encode_wal_nats_pub_into("sub\r\nPUB evil 0", &rec, meta, &mut body, &mut nats);
+        let nats_s = std::str::from_utf8(&nats).unwrap();
+        assert!(nats_s.starts_with("PUB subPUB evil 0 "));
     }
 }

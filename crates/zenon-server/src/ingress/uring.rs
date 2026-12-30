@@ -50,8 +50,9 @@ impl WorkerIoUring {
         }
 
         let mut this = Self { ring, fixed_slots };
-        this.arm_reply_poll(reply_fd);
-        this.arm_listen_poll(listen_fd);
+        if !this.arm_reply_poll(reply_fd) || !this.arm_listen_poll(listen_fd) {
+            return None;
+        }
         if this.ring.submit().is_err() {
             return None;
         }
@@ -59,31 +60,32 @@ impl WorkerIoUring {
     }
 
     #[inline(always)]
-    fn push_sqe(&mut self, entry: squeue::Entry) {
+    fn push_sqe(&mut self, entry: squeue::Entry) -> bool {
         // SAFETY: caller upholds pointer/fd lifetime invariants for the submitted SQE.
-        if unsafe { self.ring.submission().push(&entry) }.is_err() {
-            let _ = self.ring.submit();
-            // SAFETY: submission queue has space after submit(); caller upholds SQE invariants.
-            let _ = unsafe { self.ring.submission().push(&entry) };
+        if unsafe { self.ring.submission().push(&entry) }.is_ok() {
+            return true;
         }
+        let _ = self.ring.submit();
+        // SAFETY: submission queue was flushed via submit(); caller upholds SQE invariants.
+        unsafe { self.ring.submission().push(&entry) }.is_ok()
     }
 
     #[inline]
-    pub(crate) fn arm_reply_poll(&mut self, reply_fd: RawFd) {
+    pub(crate) fn arm_reply_poll(&mut self, reply_fd: RawFd) -> bool {
         let sqe = opcode::PollAdd::new(types::Fd(reply_fd), libc::POLLIN as u32)
             .multi(true)
             .build()
             .user_data(URING_TAG_REPLY);
-        self.push_sqe(sqe);
+        self.push_sqe(sqe)
     }
 
     #[inline]
-    pub(crate) fn arm_listen_poll(&mut self, listen_fd: RawFd) {
+    pub(crate) fn arm_listen_poll(&mut self, listen_fd: RawFd) -> bool {
         let sqe = opcode::PollAdd::new(types::Fd(listen_fd), libc::POLLIN as u32)
             .multi(true)
             .build()
             .user_data(URING_TAG_LISTEN);
-        self.push_sqe(sqe);
+        self.push_sqe(sqe)
     }
 
     #[inline]
@@ -107,36 +109,41 @@ impl WorkerIoUring {
     }
 
     #[inline]
-    pub(crate) fn submit_recv_fixed(&mut self, handle: ConnHandle, ptr: *mut u8, len: u32) {
+    pub(crate) fn submit_recv_fixed(&mut self, handle: ConnHandle, ptr: *mut u8, len: u32) -> bool {
         let sqe = opcode::Recv::new(types::Fixed(handle.index as u32), ptr, len)
             .build()
             .user_data(encode_uring_tag(URING_OP_RECV, handle));
-        self.push_sqe(sqe);
+        self.push_sqe(sqe)
     }
 
     #[inline]
-    pub(crate) fn submit_send_fixed(&mut self, handle: ConnHandle, ptr: *const u8, len: u32) {
+    pub(crate) fn submit_send_fixed(
+        &mut self,
+        handle: ConnHandle,
+        ptr: *const u8,
+        len: u32,
+    ) -> bool {
         let sqe = opcode::Send::new(types::Fixed(handle.index as u32), ptr, len)
             .flags(libc::MSG_NOSIGNAL)
             .build()
             .user_data(encode_uring_tag(URING_OP_SEND, handle));
-        self.push_sqe(sqe);
+        self.push_sqe(sqe)
     }
 
     #[inline]
-    pub(crate) fn submit_poll_fd(&mut self, handle: ConnHandle, fd: RawFd, mask: u32) {
+    pub(crate) fn submit_poll_fd(&mut self, handle: ConnHandle, fd: RawFd, mask: u32) -> bool {
         let sqe = opcode::PollAdd::new(types::Fd(fd), mask)
             .build()
             .user_data(encode_uring_tag(URING_OP_POLL, handle));
-        self.push_sqe(sqe);
+        self.push_sqe(sqe)
     }
 
     #[inline]
-    pub(crate) fn cancel_user_data(&mut self, user_data: u64) {
+    pub(crate) fn cancel_user_data(&mut self, user_data: u64) -> bool {
         let sqe = opcode::AsyncCancel::new(user_data)
             .build()
             .user_data(URING_TAG_CANCEL);
-        self.push_sqe(sqe);
+        self.push_sqe(sqe)
     }
 
     #[inline]

@@ -14,7 +14,7 @@ use zenon_transport::{
 };
 use zenon_worker::ExecResult;
 
-use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
+use crate::ingress::{ConnHandle, WorkerCtx};
 use crate::runtime::writer::{ReplyMeta, WriteReq};
 use crate::sql::ddl_namespace::exec_show_namespaces_for_user;
 use crate::sql::ddl_rbac::{exec_show_roles, exec_show_users};
@@ -23,7 +23,10 @@ use crate::sql::system_views::{exec_system_view_for_user, match_system_view_quer
 use super::wire::{
     FrameBufs, WireHeader, send_error_resp, send_exec_result, send_zenon_error, send_znw1_frame,
 };
-use super::{CONN_FLAG_USE_CRC, NativeConn, PreparedNativeStmt, PreparedStmtKind};
+use super::{
+    CONN_FLAG_USE_CRC, MAX_PREPARED_STMTS_PER_CONN, NativeConn, PreparedNativeStmt,
+    PreparedStmtKind,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct AuthedRequest {
@@ -74,6 +77,16 @@ pub(super) fn handle_prepare(
         tx_id: hdr.tx_id,
         crc_flag,
     };
+    if conn.prepared_stmts.len() >= MAX_PREPARED_STMTS_PER_CONN {
+        return send_error_resp(
+            conn,
+            target,
+            *b"53300",
+            429,
+            "prepared statement limit exceeded on connection",
+            bufs,
+        );
+    }
     let req = match PrepareReq::decode(payload) {
         Ok(r) => r,
         Err(e) => {
@@ -113,7 +126,16 @@ pub(super) fn handle_prepare(
             bufs,
         );
     };
-    let param_count = info.param_oids.len() as u16;
+    let Ok(param_count) = u16::try_from(info.param_oids.len()) else {
+        return send_error_resp(
+            conn,
+            target,
+            *b"54000",
+            500,
+            "prepare.params exceeds u16::MAX",
+            bufs,
+        );
+    };
     let kind = match parsed_stmt.as_ref() {
         Some(stmt)
             if match_system_view_query(target_ns, stmt).is_none()
@@ -287,27 +309,25 @@ pub(super) fn handle_exec_prepared(
             }
             LocalTryResult::NeedsWriter => {
                 let params = std::mem::take(ctx.params_scratch);
-                push_to_writer_ring(
-                    ctx.to_writer,
-                    WriteReq::Exec {
-                        worker_id: ctx.worker_id,
-                        handle,
-                        ns_id: req_ctx.target_ns,
-                        conn_tx: None,
-                        producer: conn.cold.producer_id,
-                        sql,
-                        params,
-                        meta: ReplyMeta {
-                            stream_id: hdr.stream_id,
-                            ns_id: hdr.ns_id,
-                            req_tx_id: hdr.tx_id,
-                            op: hdr.op,
-                            req_flags: hdr.flags,
-                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
-                        },
+                if !ctx.push_to_writer(WriteReq::Exec {
+                    worker_id: ctx.worker_id,
+                    handle,
+                    ns_id: req_ctx.target_ns,
+                    conn_tx: None,
+                    producer: conn.cold.producer_id,
+                    sql,
+                    params,
+                    meta: ReplyMeta {
+                        stream_id: hdr.stream_id,
+                        ns_id: hdr.ns_id,
+                        req_tx_id: hdr.tx_id,
+                        op: hdr.op,
+                        req_flags: hdr.flags,
+                        use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                     },
-                );
-                ctx.pushed_to_writer = true;
+                }) {
+                    return (true, false);
+                }
                 return (false, true);
             }
         }
@@ -496,25 +516,23 @@ fn dispatch_native_sql_with(
             | Statement::DropSnapshot { .. }
             | Statement::CreateBackupProfile { .. }
             | Statement::DropBackupProfile { .. } => {
-                push_to_writer_ring(
-                    ctx.to_writer,
-                    WriteReq::NamespaceDdl {
-                        worker_id: ctx.worker_id,
-                        handle,
-                        ns_id: target_ns,
-                        actor: req_identity.to_actor(),
-                        stmt: Box::new(stmt.clone()),
-                        meta: ReplyMeta {
-                            stream_id: hdr.stream_id,
-                            ns_id: hdr.ns_id,
-                            req_tx_id: hdr.tx_id,
-                            op: hdr.op,
-                            req_flags: hdr.flags,
-                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
-                        },
+                if !ctx.push_to_writer(WriteReq::NamespaceDdl {
+                    worker_id: ctx.worker_id,
+                    handle,
+                    ns_id: target_ns,
+                    actor: req_identity.to_actor(),
+                    stmt: Box::new(stmt.clone()),
+                    meta: ReplyMeta {
+                        stream_id: hdr.stream_id,
+                        ns_id: hdr.ns_id,
+                        req_tx_id: hdr.tx_id,
+                        op: hdr.op,
+                        req_flags: hdr.flags,
+                        use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                     },
-                );
-                ctx.pushed_to_writer = true;
+                }) {
+                    return (true, false);
+                }
                 return (false, true);
             }
             Statement::CreateRole(_)
@@ -524,24 +542,22 @@ fn dispatch_native_sql_with(
             | Statement::Grant(_)
             | Statement::Revoke(_)
             | Statement::ResetPassword { .. } => {
-                push_to_writer_ring(
-                    ctx.to_writer,
-                    WriteReq::RbacDdl {
-                        worker_id: ctx.worker_id,
-                        handle,
-                        actor: req_identity.to_actor(),
-                        stmt: Box::new(stmt.clone()),
-                        meta: ReplyMeta {
-                            stream_id: hdr.stream_id,
-                            ns_id: hdr.ns_id,
-                            req_tx_id: hdr.tx_id,
-                            op: hdr.op,
-                            req_flags: hdr.flags,
-                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
-                        },
+                if !ctx.push_to_writer(WriteReq::RbacDdl {
+                    worker_id: ctx.worker_id,
+                    handle,
+                    actor: req_identity.to_actor(),
+                    stmt: Box::new(stmt.clone()),
+                    meta: ReplyMeta {
+                        stream_id: hdr.stream_id,
+                        ns_id: hdr.ns_id,
+                        req_tx_id: hdr.tx_id,
+                        op: hdr.op,
+                        req_flags: hdr.flags,
+                        use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                     },
-                );
-                ctx.pushed_to_writer = true;
+                }) {
+                    return (true, false);
+                }
                 return (false, true);
             }
             _ => {}
@@ -604,27 +620,25 @@ fn dispatch_native_sql_with(
         }
     }
 
-    push_to_writer_ring(
-        ctx.to_writer,
-        WriteReq::Exec {
-            worker_id: ctx.worker_id,
-            handle,
-            ns_id: target_ns,
-            conn_tx,
-            producer: conn.cold.producer_id,
-            sql: sql.into_arc(),
-            params,
-            meta: ReplyMeta {
-                stream_id: hdr.stream_id,
-                ns_id: hdr.ns_id,
-                req_tx_id: hdr.tx_id,
-                op: hdr.op,
-                req_flags: hdr.flags,
-                use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
-            },
+    if !ctx.push_to_writer(WriteReq::Exec {
+        worker_id: ctx.worker_id,
+        handle,
+        ns_id: target_ns,
+        conn_tx,
+        producer: conn.cold.producer_id,
+        sql: sql.into_arc(),
+        params,
+        meta: ReplyMeta {
+            stream_id: hdr.stream_id,
+            ns_id: hdr.ns_id,
+            req_tx_id: hdr.tx_id,
+            op: hdr.op,
+            req_flags: hdr.flags,
+            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
         },
-    );
-    ctx.pushed_to_writer = true;
+    }) {
+        return (true, false);
+    }
     (false, true)
 }
 

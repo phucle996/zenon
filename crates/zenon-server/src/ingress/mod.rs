@@ -20,22 +20,22 @@ use zenon_observability::{LogProducer, ObservabilityRuntime};
 use zenon_planner::PlanCache;
 use zenon_pool::{HARD_MAX_CONNS_PER_CORE, ZenonPoolManager, set_current_thread_lane};
 use zenon_tls::TlsHandshakeLimiter;
-use zenon_topology::{TopologyMode, TopologyWatch};
+use zenon_raft::{TopologyMode, TopologyWatch};
 use zenon_transport::{NativeOp, SockListener};
 use zenon_worker::{CHUNK_SLOT_BYTES, IsolatedWorkerArena};
 
+use crate::cluster::{LocalRaftView, NativeForwardConn};
 use crate::config::ServerConfig;
 use crate::runtime::server::{EventFd, POLL_TIMEOUT_MS, WORKER_PLAN_CACHE_CAP};
 use crate::runtime::snapshot_bus::{SnapshotPublisher, WorkerSnapshotCache};
 use crate::runtime::stream_hub::{StreamHub, StreamPushMsg};
 use crate::runtime::writer::{WriteReply, WriteReq, WriterWake};
-use crate::topology_runtime::{LocalRaftView, NativeForwardConn};
 
 use epoll::{EPOLL_TAG_LISTEN, EPOLL_TAG_REPLY, WorkerEpoll, decode_conn_tag};
 use native::{
     CONN_FLAG_AWAITING_WRITER, CONN_FLAG_CLOSING, CONN_FLAG_URING_MODE, CONN_FLAG_URING_POLL,
-    CONN_FLAG_URING_RECV, CONN_FLAG_URING_SEND, NativeConn, NativeConnSlab, accept_pending_native,
-    close_native_connection, deliver_stream_push, drive_native_connection,
+    CONN_FLAG_URING_RECV, CONN_FLAG_URING_SEND, CloseConnCtx, NativeConn, NativeConnSlab,
+    accept_pending_native, close_native_connection, deliver_stream_push, drive_native_connection,
     handle_native_writer_reply, monotonic_ds, process_native_frames, push_topology_hints_all,
 };
 use uring::{
@@ -74,6 +74,8 @@ pub(crate) struct WorkerCtx<'a> {
     pub(crate) stream_hub: &'a StreamHub,
     pub(crate) log_tx: &'a LogProducer,
     pub(crate) to_writer: &'a SpscRing<WriteReq>,
+    pub(crate) writer_wake: &'a WriterWake,
+    pub(crate) shutdown: &'a AtomicBool,
     pub(crate) epoll: Option<&'a WorkerEpoll>,
     pub(crate) plan_cache: &'a mut PlanCache,
     pub(crate) params_scratch: &'a mut Vec<Value>,
@@ -81,6 +83,15 @@ pub(crate) struct WorkerCtx<'a> {
 }
 
 impl WorkerCtx<'_> {
+    #[inline]
+    pub(crate) fn push_to_writer(&mut self, req: WriteReq) -> bool {
+        if push_to_writer_ring(self.to_writer, self.writer_wake, self.shutdown, req) {
+            self.pushed_to_writer = true;
+            true
+        } else {
+            false
+        }
+    }
     #[inline(always)]
     pub(crate) fn sync_snapshot(&mut self) {
         self.snap_cache.sync(self.read_snapshot);
@@ -99,7 +110,7 @@ impl WorkerCtx<'_> {
             let now_ns = CoreClock::now_ns();
             let max_staleness_ns = self.cfg.max_staleness_ms.saturating_mul(1_000_000);
             ReadGate::Cluster {
-                is_leader: self.raft_view.role() == zenon_topology::RaftRole::Leader,
+                is_leader: self.raft_view.role() == zenon_raft::RaftRole::Leader,
                 lease_valid: self.raft_view.is_lease_valid(now_ns),
                 within_staleness: self.raft_view.is_within_staleness(now_ns, max_staleness_ns),
             }
@@ -109,10 +120,8 @@ impl WorkerCtx<'_> {
 
 pub(crate) struct FrontlineWorkerArgs {
     pub(crate) worker_id: usize,
-    pub(crate) core: CoreId,
     pub(crate) listener: SockListener,
     pub(crate) bound_addr: SocketAddr,
-    pub(crate) worker_arena: IsolatedWorkerArena,
     pub(crate) cfg: ServerConfig,
     pub(crate) hardware: &'static BootstrapHardwareProfile,
     pub(crate) topology_watch: TopologyWatch,
@@ -138,35 +147,6 @@ pub(crate) struct FrontlineWorkerArgs {
     pub(crate) sighup_flag: Option<&'static AtomicBool>,
 }
 
-struct WorkerShared {
-    worker_id: usize,
-    listener: SockListener,
-    bound_addr: SocketAddr,
-    cfg: ServerConfig,
-    hardware: &'static BootstrapHardwareProfile,
-    topology_watch: TopologyWatch,
-    wal_preconverted_slots: Arc<AtomicU64>,
-    pitr_archived_segments: Arc<AtomicU64>,
-    pitr_archive_gaps: Arc<AtomicU64>,
-    backup_profiles_redacted: Arc<ArcSwap<Vec<RedactedBackupProfile>>>,
-    shutdown: Arc<AtomicBool>,
-    read_snapshot: Arc<SnapshotPublisher>,
-    raft_view: Arc<LocalRaftView>,
-    identity: Arc<IdentityEngine>,
-    forward_pool: Arc<ZenonPoolManager<NativeForwardConn>>,
-    to_writer: Arc<SpscRing<WriteReq>>,
-    reply_ring: Arc<SpscRing<WriteReply>>,
-    reply_efd: Arc<EventFd>,
-    writer_wake: Arc<WriterWake>,
-    metrics: Arc<WorkerReadMetrics>,
-    observability: Arc<ObservabilityRuntime>,
-    stream_hub: Arc<StreamHub>,
-    log_tx: LogProducer,
-    logistics_tx: FrontlineLaneHandle,
-    logistics_wake: Arc<EventFd>,
-    sighup_flag: Option<&'static AtomicBool>,
-}
-
 struct WorkerCtxState {
     snap_cache: WorkerSnapshotCache,
     plan_cache: PlanCache,
@@ -179,6 +159,8 @@ struct WorkerIoBufs {
     arena: IsolatedWorkerArena,
     slab: NativeConnSlab,
     handle_scratch: Vec<ConnHandle>,
+    accepted_scratch: Vec<ConnHandle>,
+    hint_closed_scratch: Vec<ConnHandle>,
     zombie_scratch: Vec<ConnHandle>,
     payload_scratch: Vec<u8>,
     frame_copy_scratch: Vec<u8>,
@@ -192,7 +174,7 @@ struct WorkerIoBufs {
     idle_timeout_ds: u32,
 }
 
-impl WorkerShared {
+impl FrontlineWorkerArgs {
     #[inline]
     fn make_ctx<'a>(
         &'a self,
@@ -222,6 +204,8 @@ impl WorkerShared {
             stream_hub: &self.stream_hub,
             log_tx: &self.log_tx,
             to_writer: &self.to_writer,
+            writer_wake: &self.writer_wake,
+            shutdown: &self.shutdown,
             epoll,
             plan_cache: &mut state.plan_cache,
             params_scratch: &mut state.params_scratch,
@@ -257,7 +241,7 @@ impl WorkerShared {
 }
 
 fn drain_replies_and_pushes(
-    shared: &WorkerShared,
+    shared: &FrontlineWorkerArgs,
     io: &mut WorkerIoBufs,
     epoll: Option<&WorkerEpoll>,
     ctx: &mut WorkerCtx<'_>,
@@ -312,13 +296,15 @@ fn drain_replies_and_pushes(
 }
 
 fn accept_connections(
-    shared: &WorkerShared,
+    shared: &FrontlineWorkerArgs,
     io: &mut WorkerIoBufs,
     ctx: &mut WorkerCtx<'_>,
     mut on_accept: impl FnMut(ConnHandle, &mut NativeConnSlab),
 ) {
-    let accepted = accept_pending_native(&shared.listener, &mut io.slab, ctx);
-    for h in accepted {
+    io.accepted_scratch.clear();
+    accept_pending_native(&shared.listener, &mut io.slab, ctx, &mut io.accepted_scratch);
+    for idx in 0..io.accepted_scratch.len() {
+        let h = io.accepted_scratch[idx];
         on_accept(h, &mut io.slab);
     }
     let active = io.slab.active_count();
@@ -333,7 +319,7 @@ fn accept_connections(
 }
 
 fn maybe_push_topology_hints(
-    shared: &WorkerShared,
+    shared: &FrontlineWorkerArgs,
     io: &mut WorkerIoBufs,
     ctx: &WorkerCtx<'_>,
     mut on_conn: impl FnMut(ConnHandle, bool, &mut NativeConnSlab),
@@ -341,7 +327,7 @@ fn maybe_push_topology_hints(
     if io.slab.active_count() == 0 {
         return;
     }
-    let cur_topo_epoch = shared.topology_watch.current().epoch.0;
+    let cur_topo_epoch = shared.topology_watch.epoch().0;
     let cur_id_epoch = shared.identity.epoch();
     if cur_topo_epoch == io.last_hint_topo_epoch && cur_id_epoch == io.last_hint_id_epoch {
         return;
@@ -349,18 +335,22 @@ fn maybe_push_topology_hints(
     io.last_hint_topo_epoch = cur_topo_epoch;
     io.last_hint_id_epoch = cur_id_epoch;
     io.slab.collect_active_handles(&mut io.handle_scratch);
+    io.hint_closed_scratch.clear();
     let frame_slot = io.arena.slot_mut(0).expect("native hint slot 0");
-    let hint_closed = push_topology_hints_all(
+    push_topology_hints_all(
         &mut io.slab,
         &io.handle_scratch,
         frame_slot,
         &mut io.payload_scratch,
         ctx,
+        &mut io.hint_closed_scratch,
     );
-    for h in hint_closed {
+    for idx in 0..io.hint_closed_scratch.len() {
+        let h = io.hint_closed_scratch[idx];
         on_conn(h, true, &mut io.slab);
     }
-    for &h in &io.handle_scratch {
+    for idx in 0..io.handle_scratch.len() {
+        let h = io.handle_scratch[idx];
         on_conn(h, false, &mut io.slab);
     }
 }
@@ -387,7 +377,7 @@ fn sweep_zombie_conns(
 }
 
 fn close_conn_batch(
-    shared: &WorkerShared,
+    shared: &FrontlineWorkerArgs,
     io: &mut WorkerIoBufs,
     handles: &[ConnHandle],
     epoll: Option<&WorkerEpoll>,
@@ -396,6 +386,14 @@ fn close_conn_batch(
     if handles.is_empty() {
         return;
     }
+    let close_ctx = CloseConnCtx {
+        worker_id: shared.worker_id,
+        epoll,
+        to_writer: &shared.to_writer,
+        writer_wake: &shared.writer_wake,
+        shutdown: &shared.shutdown,
+        stream_hub: &shared.stream_hub,
+    };
     let mut sent_abort = false;
     for &h in handles {
         if let Some(conn) = io.slab.get(h)
@@ -403,14 +401,7 @@ fn close_conn_batch(
         {
             continue;
         }
-        if close_native_connection(
-            shared.worker_id,
-            h,
-            &mut io.slab,
-            epoll,
-            &shared.to_writer,
-            &shared.stream_hub,
-        ) {
+        if close_native_connection(h, &mut io.slab, &close_ctx) {
             sent_abort = true;
         }
     }
@@ -429,21 +420,22 @@ fn close_conn_batch(
 }
 
 fn shutdown_worker(
-    shared: &WorkerShared,
+    shared: &FrontlineWorkerArgs,
     io: &mut WorkerIoBufs,
     epoll: Option<&WorkerEpoll>,
 ) {
+    let close_ctx = CloseConnCtx {
+        worker_id: shared.worker_id,
+        epoll,
+        to_writer: &shared.to_writer,
+        writer_wake: &shared.writer_wake,
+        shutdown: &shared.shutdown,
+        stream_hub: &shared.stream_hub,
+    };
     let mut sent_abort = false;
     io.slab.collect_active_handles(&mut io.handle_scratch);
     for h in io.handle_scratch.drain(..) {
-        if close_native_connection(
-            shared.worker_id,
-            h,
-            &mut io.slab,
-            epoll,
-            &shared.to_writer,
-            &shared.stream_hub,
-        ) {
+        if close_native_connection(h, &mut io.slab, &close_ctx) {
             sent_abort = true;
         }
     }
@@ -459,13 +451,17 @@ fn shutdown_worker(
     shared.logistics_wake.signal();
 }
 
-pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
-    let _ = configure_frontline_thread(args.core);
-    set_current_thread_lane(args.worker_id);
+pub(crate) fn run_frontline_worker(
+    core: CoreId,
+    worker_arena: IsolatedWorkerArena,
+    shared: FrontlineWorkerArgs,
+) {
+    let _ = configure_frontline_thread(core);
+    set_current_thread_lane(shared.worker_id);
 
-    let max_conns = args.cfg.max_slab_conns.clamp(16, HARD_MAX_CONNS_PER_CORE);
-    let pool_sweep_interval_ns = args.cfg.shadow_interval.as_nanos().max(1) as u64;
-    let idle_timeout_ms = args.cfg.conn_idle_timeout_ms;
+    let max_conns = shared.cfg.max_slab_conns.clamp(16, HARD_MAX_CONNS_PER_CORE);
+    let pool_sweep_interval_ns = shared.cfg.shadow_interval.as_nanos().max(1) as u64;
+    let idle_timeout_ms = shared.cfg.conn_idle_timeout_ms;
     let idle_timeout_ds = if idle_timeout_ms == 0 {
         0
     } else {
@@ -476,22 +472,24 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
     } else {
         (idle_timeout_ms / 4).clamp(50, 500).saturating_mul(1_000_000)
     };
-    let cluster_reserved = args.cfg.topology_mode != TopologyMode::Standalone;
-    let last_hint_topo_epoch = args.topology_watch.current().epoch.0;
-    let last_hint_id_epoch = args.identity.epoch();
+    let cluster_reserved = shared.cfg.topology_mode != TopologyMode::Standalone;
+    let last_hint_topo_epoch = shared.topology_watch.epoch().0;
+    let last_hint_id_epoch = shared.identity.epoch();
     let now_ns = CoreClock::coarse_ns();
 
     let mut ctx_state = WorkerCtxState {
-        snap_cache: WorkerSnapshotCache::new(&args.read_snapshot),
+        snap_cache: WorkerSnapshotCache::new(&shared.read_snapshot),
         plan_cache: PlanCache::new(WORKER_PLAN_CACHE_CAP),
         rate_limiter: AuthRateLimiter::new(),
         tls_limiter: TlsHandshakeLimiter::new(),
         params_scratch: Vec::with_capacity(8),
     };
     let mut io = WorkerIoBufs {
-        arena: args.worker_arena,
-        slab: NativeConnSlab::new(args.worker_id, max_conns, cluster_reserved),
+        arena: worker_arena,
+        slab: NativeConnSlab::new(shared.worker_id, max_conns, cluster_reserved),
         handle_scratch: Vec::with_capacity(64),
+        accepted_scratch: Vec::with_capacity(16),
+        hint_closed_scratch: Vec::with_capacity(16),
         zombie_scratch: Vec::with_capacity(16),
         payload_scratch: Vec::with_capacity(CHUNK_SLOT_BYTES),
         frame_copy_scratch: Vec::with_capacity(CHUNK_SLOT_BYTES),
@@ -503,34 +501,6 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
         last_idle_sweep_ns: now_ns,
         idle_sweep_interval_ns,
         idle_timeout_ds,
-    };
-    let shared = WorkerShared {
-        worker_id: args.worker_id,
-        listener: args.listener,
-        bound_addr: args.bound_addr,
-        cfg: args.cfg,
-        hardware: args.hardware,
-        topology_watch: args.topology_watch,
-        wal_preconverted_slots: args.wal_preconverted_slots,
-        pitr_archived_segments: args.pitr_archived_segments,
-        pitr_archive_gaps: args.pitr_archive_gaps,
-        backup_profiles_redacted: args.backup_profiles_redacted,
-        shutdown: args.shutdown,
-        read_snapshot: args.read_snapshot,
-        raft_view: args.raft_view,
-        identity: args.identity,
-        forward_pool: args.forward_pool,
-        to_writer: args.to_writer,
-        reply_ring: args.reply_ring,
-        reply_efd: args.reply_efd,
-        writer_wake: args.writer_wake,
-        metrics: args.metrics,
-        observability: args.observability,
-        stream_hub: args.stream_hub,
-        log_tx: args.log_tx,
-        logistics_tx: args.logistics_tx,
-        logistics_wake: args.logistics_wake,
-        sighup_flag: args.sighup_flag,
     };
 
     let reply_fd = shared.reply_efd.as_raw_fd();
@@ -559,7 +529,7 @@ pub(crate) fn run_frontline_worker(args: FrontlineWorkerArgs) {
 }
 
 fn run_uring_loop(
-    shared: &WorkerShared,
+    shared: &FrontlineWorkerArgs,
     ctx_state: &mut WorkerCtxState,
     io: &mut WorkerIoBufs,
     mut ring: WorkerIoUring,
@@ -639,7 +609,7 @@ fn run_uring_loop(
                 if close {
                     begin_close_uring(h, slab, &mut ring, &mut ready_to_destroy);
                 } else {
-                    arm_conn_uring(h, slab, &mut ring);
+                    arm_conn_uring(h, slab, &mut ring, &mut ready_to_destroy);
                 }
             });
         }
@@ -652,7 +622,7 @@ fn run_uring_loop(
                 {
                     conn.set_flag(CONN_FLAG_URING_MODE, true);
                 }
-                arm_conn_uring(h, slab, &mut ring);
+                arm_conn_uring(h, slab, &mut ring, &mut ready_to_destroy);
             });
         }
 
@@ -660,7 +630,7 @@ fn run_uring_loop(
             if close {
                 begin_close_uring(h, slab, &mut ring, &mut ready_to_destroy);
             } else {
-                arm_conn_uring(h, slab, &mut ring);
+                arm_conn_uring(h, slab, &mut ring, &mut ready_to_destroy);
             }
         });
 
@@ -728,10 +698,10 @@ fn handle_uring_recv(
         if closing {
             begin_close_uring(handle, &mut io.slab, ring, ready_to_destroy);
         } else {
-            arm_conn_uring(handle, &mut io.slab, ring);
+            arm_conn_uring(handle, &mut io.slab, ring, ready_to_destroy);
         }
     } else if res == -libc::EAGAIN || res == -libc::EINTR {
-        arm_conn_uring(handle, &mut io.slab, ring);
+        arm_conn_uring(handle, &mut io.slab, ring, ready_to_destroy);
     } else {
         if res == 0 && !conn.unread().is_empty() && !conn.has_flag(CONN_FLAG_AWAITING_WRITER) {
             let frame_slot = io.arena.slot_mut(0).expect("native frame slot 0");
@@ -764,8 +734,11 @@ fn handle_uring_send(
         conn.commit_uring_send(res as usize);
         let mut should_close = false;
         if let Some((ptr, len)) = conn.pending_uring_send_slice() {
-            conn.set_flag(CONN_FLAG_URING_SEND, true);
-            ring.submit_send_fixed(handle, ptr, len);
+            if ring.submit_send_fixed(handle, ptr, len) {
+                conn.set_flag(CONN_FLAG_URING_SEND, true);
+            } else {
+                should_close = true;
+            }
         } else if conn.has_flag(CONN_FLAG_CLOSING) && !conn.has_flag(CONN_FLAG_AWAITING_WRITER) {
             should_close = true;
         }
@@ -775,8 +748,11 @@ fn handle_uring_send(
         }
     } else if res == -libc::EAGAIN || res == -libc::EINTR {
         if let Some((ptr, len)) = conn.pending_uring_send_slice() {
-            conn.set_flag(CONN_FLAG_URING_SEND, true);
-            ring.submit_send_fixed(handle, ptr, len);
+            if ring.submit_send_fixed(handle, ptr, len) {
+                conn.set_flag(CONN_FLAG_URING_SEND, true);
+            } else {
+                begin_close_uring(handle, slab, ring, ready_to_destroy);
+            }
         }
     } else {
         conn.clear_pending_writes();
@@ -827,12 +803,12 @@ fn handle_uring_poll(
         {
             conn.set_flag(CONN_FLAG_URING_MODE, true);
         }
-        arm_conn_uring(handle, &mut io.slab, ring);
+        arm_conn_uring(handle, &mut io.slab, ring, ready_to_destroy);
     }
 }
 
 fn run_epoll_loop(
-    shared: &WorkerShared,
+    shared: &FrontlineWorkerArgs,
     ctx_state: &mut WorkerCtxState,
     io: &mut WorkerIoBufs,
     worker_epoll: &WorkerEpoll,
@@ -914,7 +890,12 @@ fn run_epoll_loop(
     }
 }
 
-fn arm_conn_uring(handle: ConnHandle, native_slab: &mut NativeConnSlab, ring: &mut WorkerIoUring) {
+fn arm_conn_uring(
+    handle: ConnHandle,
+    native_slab: &mut NativeConnSlab,
+    ring: &mut WorkerIoUring,
+    ready_to_destroy: &mut Vec<ConnHandle>,
+) {
     let Some(conn) = native_slab.get_mut(handle) else {
         return;
     };
@@ -922,13 +903,26 @@ fn arm_conn_uring(handle: ConnHandle, native_slab: &mut NativeConnSlab, ring: &m
         if !conn.has_flag(CONN_FLAG_URING_SEND)
             && let Some((ptr, len)) = conn.pending_uring_send_slice()
         {
-            conn.set_flag(CONN_FLAG_URING_SEND, true);
-            ring.submit_send_fixed(handle, ptr, len);
+            if ring.submit_send_fixed(handle, ptr, len) {
+                conn.set_flag(CONN_FLAG_URING_SEND, true);
+            } else {
+                begin_close_uring(handle, native_slab, ring, ready_to_destroy);
+                return;
+            }
         }
-        if !conn.has_flag(CONN_FLAG_CLOSING) && !conn.has_flag(CONN_FLAG_URING_RECV) {
-            let (ptr, len) = conn.prepare_uring_recv_buf();
-            conn.set_flag(CONN_FLAG_URING_RECV, true);
-            ring.submit_recv_fixed(handle, ptr, len);
+        if !conn.has_flag(CONN_FLAG_CLOSING)
+            && !conn.has_flag(CONN_FLAG_URING_RECV)
+            && !conn.has_flag(CONN_FLAG_AWAITING_WRITER)
+        {
+            let Some((ptr, len)) = conn.prepare_uring_recv_buf() else {
+                begin_close_uring(handle, native_slab, ring, ready_to_destroy);
+                return;
+            };
+            if ring.submit_recv_fixed(handle, ptr, len) {
+                conn.set_flag(CONN_FLAG_URING_RECV, true);
+            } else {
+                begin_close_uring(handle, native_slab, ring, ready_to_destroy);
+            }
         }
         return;
     }
@@ -940,8 +934,11 @@ fn arm_conn_uring(handle: ConnHandle, native_slab: &mut NativeConnSlab, ring: &m
             } else {
                 0
             }) as u32;
-        conn.set_flag(CONN_FLAG_URING_POLL, true);
-        ring.submit_poll_fd(handle, conn.io.as_raw_fd(), mask);
+        if ring.submit_poll_fd(handle, conn.io.as_raw_fd(), mask) {
+            conn.set_flag(CONN_FLAG_URING_POLL, true);
+        } else {
+            begin_close_uring(handle, native_slab, ring, ready_to_destroy);
+        }
     }
 }
 
@@ -959,28 +956,41 @@ fn begin_close_uring(
         && !conn.has_flag(CONN_FLAG_URING_SEND)
         && !conn.has_flag(CONN_FLAG_AWAITING_WRITER)
         && let Some((ptr, len)) = conn.pending_uring_send_slice()
+        && ring.submit_send_fixed(handle, ptr, len)
     {
         conn.set_flag(CONN_FLAG_URING_SEND, true);
-        ring.submit_send_fixed(handle, ptr, len);
     }
     if conn.uring_any_inflight() {
         if conn.has_flag(CONN_FLAG_URING_RECV) {
-            ring.cancel_user_data(encode_uring_tag(URING_OP_RECV, handle));
+            let _ = ring.cancel_user_data(encode_uring_tag(URING_OP_RECV, handle));
         }
         if conn.has_flag(CONN_FLAG_URING_POLL) {
-            ring.cancel_user_data(encode_uring_tag(URING_OP_POLL, handle));
+            let _ = ring.cancel_user_data(encode_uring_tag(URING_OP_POLL, handle));
         }
         return;
     }
     ready_to_destroy.push(handle);
 }
 
-pub(crate) fn push_to_writer_ring(ring: &SpscRing<WriteReq>, mut req: WriteReq) {
+pub(crate) fn push_to_writer_ring(
+    ring: &SpscRing<WriteReq>,
+    writer_wake: &WriterWake,
+    shutdown: &AtomicBool,
+    mut req: WriteReq,
+) -> bool {
+    let mut spins = 0u32;
     loop {
         match ring.try_push(req) {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(returned) => {
+                if shutdown.load(Ordering::Acquire) {
+                    return false;
+                }
                 req = returned;
+                if spins == 0 || (spins & 0x3f) == 0 {
+                    writer_wake.notify_always();
+                }
+                spins = spins.wrapping_add(1);
                 thread::yield_now();
             }
         }

@@ -1,4 +1,5 @@
 mod posix;
+mod preconvert;
 mod uring;
 
 #[cfg(test)]
@@ -12,6 +13,7 @@ use zenon_core::{
 };
 
 pub use posix::LinuxPosixEnv;
+pub use preconvert::preconvert_wal_slot;
 pub use uring::LinuxIoUringEnv;
 
 pub(super) const MAX_FIXED_FILES: usize = 256;

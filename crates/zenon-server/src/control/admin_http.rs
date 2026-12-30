@@ -1,5 +1,5 @@
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use zenon_core::{BootstrapHardwareProfile, ZenonError};
 use zenon_identity::IdentityEngine;
-use zenon_topology::{NodeId, TopologyWatch};
+use zenon_raft::{NodeId, TopologyWatch};
 
+use crate::cluster::{LocalRaftView, format_topology_json};
 use crate::runtime::server::POLL_TIMEOUT_MS;
 use crate::runtime::writer::{EngineCmd, WriterWake};
-use crate::topology_runtime::{LocalRaftView, format_topology_json};
+
+const MAX_ADMIN_HTTP_REQ_BYTES: usize = 64 * 1024;
 
 pub(crate) struct AdminHttpCtx {
     pub(crate) listener: TcpListener,
@@ -23,6 +25,59 @@ pub(crate) struct AdminHttpCtx {
     pub(crate) topology_watch: TopologyWatch,
     pub(crate) local_raft_view: Arc<LocalRaftView>,
     pub(crate) identity: Arc<IdentityEngine>,
+}
+
+fn json_err(msg: &str) -> String {
+    serde_json::json!({ "error": msg }).to_string()
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if buf.len() >= MAX_ADMIN_HTTP_REQ_BYTES {
+            return None;
+        }
+        let max_read = (MAX_ADMIN_HTTP_REQ_BYTES - buf.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..max_read]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_str.lines();
+    let mut req_line = lines.next()?.split_whitespace();
+    let method = req_line.next()?.to_owned();
+    let path = req_line.next()?.to_owned();
+
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse::<usize>().ok()?;
+            break;
+        }
+    }
+    let body_start = header_end + 4;
+    let total_needed = body_start.checked_add(content_len)?;
+    if total_needed > MAX_ADMIN_HTTP_REQ_BYTES {
+        return None;
+    }
+    while buf.len() < total_needed {
+        let max_read = (total_needed - buf.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..max_read]).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some((method, path, buf[body_start..total_needed].to_vec()))
 }
 
 pub(crate) fn run_admin_http(ctx: AdminHttpCtx) {
@@ -59,22 +114,18 @@ pub(crate) fn run_admin_http(ctx: AdminHttpCtx) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-        let mut req_buf = [0u8; 2048];
-        let Ok(n) = stream.read(&mut req_buf) else {
+        let Some((method, path, body_bytes)) = read_http_request(&mut stream) else {
             continue;
         };
-        if n == 0 {
-            continue;
-        }
-        let req_str = String::from_utf8_lossy(&req_buf[..n]);
-        let mut line = req_str.lines().next().unwrap_or("").split_whitespace();
-        let method = line.next().unwrap_or("");
-        let path = line.next().unwrap_or("");
 
-        let (status, body) = match (method, path) {
+        let (status, body) = match (method.as_str(), path.as_str()) {
             ("GET", "/health") => (
                 "200 OK",
-                format!("{{\"status\":\"ok\",\"listen\":\"{pg_addr}\"}}"),
+                serde_json::json!({
+                    "status": "ok",
+                    "listen": pg_addr.to_string(),
+                })
+                .to_string(),
             ),
             ("GET", "/hardware") => (
                 "200 OK",
@@ -88,119 +139,109 @@ pub(crate) fn run_admin_http(ctx: AdminHttpCtx) {
                 let snap = identity.snapshot_guard();
                 (
                     "200 OK",
-                    format!(
-                        "{{\"epoch\":{},\"users\":{},\"global_roles\":{}}}",
-                        snap.epoch,
-                        snap.active_user_count(),
-                        snap.active_role_count(0),
-                    ),
+                    serde_json::json!({
+                        "epoch": snap.epoch,
+                        "users": snap.active_user_count(),
+                        "global_roles": snap.active_role_count(0),
+                    })
+                    .to_string(),
                 )
             }
             ("POST", "/transfer-leader") => {
-                let target = req_str
-                    .split_once("\r\n\r\n")
-                    .and_then(|(_, b)| serde_json::from_str::<serde_json::Value>(b.trim()).ok())
-                    .and_then(|v| v.get("target").and_then(|t| t.as_u64()))
-                    .map(|id| NodeId(id as u32));
-                let (tx, rx) = mpsc::sync_channel(1);
-                if cmd_tx
-                    .send(EngineCmd::TransferLeader { target, reply: tx })
-                    .is_ok()
-                {
-                    writer_wake.notify_always();
-                    match rx.recv_timeout(Duration::from_secs(5)) {
-                        Ok(Ok(dst)) => (
-                            "200 OK",
-                            format!("{{\"status\":\"transfer_initiated\",\"target\":{}}}", dst.0),
-                        ),
-                        Ok(Err(ZenonError::TxConflict(msg))) => {
-                            ("409 Conflict", format!("{{\"error\":\"{msg}\"}}"))
+                let parsed_target: std::result::Result<Option<NodeId>, &'static str> =
+                    if body_bytes.iter().all(u8::is_ascii_whitespace) {
+                        Ok(None)
+                    } else {
+                        match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+                            Ok(v) => match v.get("target") {
+                                None | Some(serde_json::Value::Null) => Ok(None),
+                                Some(t) => match t.as_u64() {
+                                    Some(id) if id > 0 && id <= u64::from(u32::MAX) => {
+                                        Ok(Some(NodeId(id as u32)))
+                                    }
+                                    _ => Err("target must be an integer in 1..=u32::MAX"),
+                                },
+                            },
+                            Err(_) => Err("invalid JSON body"),
                         }
-                        Ok(Err(e)) => ("400 Bad Request", format!("{{\"error\":\"{e}\"}}")),
-                        Err(_) => (
-                            "503 Service Unavailable",
-                            "{\"error\":\"unavailable\"}".into(),
-                        ),
+                    };
+                match parsed_target {
+                    Err(msg) => ("400 Bad Request", json_err(msg)),
+                    Ok(target) => {
+                        match crate::runtime::writer::call_writer_timeout(
+                            &cmd_tx,
+                            &writer_wake,
+                            Duration::from_secs(5),
+                            |reply| EngineCmd::TransferLeader { target, reply },
+                        ) {
+                            Some(Ok(dst)) => (
+                                "200 OK",
+                                serde_json::json!({
+                                    "status": "transfer_initiated",
+                                    "target": dst.0,
+                                })
+                                .to_string(),
+                            ),
+                            Some(Err(ZenonError::TxConflict(msg))) => {
+                                ("409 Conflict", json_err(&msg))
+                            }
+                            Some(Err(e)) => ("400 Bad Request", json_err(&e.to_string())),
+                            None => ("503 Service Unavailable", json_err("unavailable")),
+                        }
                     }
-                } else {
-                    (
-                        "503 Service Unavailable",
-                        "{\"error\":\"unavailable\"}".into(),
-                    )
                 }
             }
             ("GET", "/metrics") => {
-                let (tx, rx) = mpsc::sync_channel(1);
-                if cmd_tx.send(EngineCmd::GetStats(tx)).is_ok() {
-                    writer_wake.notify_always();
-                    if let Ok(stats) = rx.recv_timeout(Duration::from_secs(2)) {
-                        let json = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".into());
-                        ("200 OK", json)
-                    } else {
-                        (
-                            "503 Service Unavailable",
-                            "{\"error\":\"unavailable\"}".into(),
-                        )
-                    }
+                if let Some(stats) = crate::runtime::writer::call_writer_timeout(
+                    &cmd_tx,
+                    &writer_wake,
+                    Duration::from_secs(2),
+                    EngineCmd::GetStats,
+                ) {
+                    let json = serde_json::to_string(&stats).unwrap_or_else(|_| "{}".into());
+                    ("200 OK", json)
                 } else {
-                    (
-                        "503 Service Unavailable",
-                        "{\"error\":\"unavailable\"}".into(),
-                    )
+                    ("503 Service Unavailable", json_err("unavailable"))
                 }
             }
             ("POST", "/seal") => {
-                let (tx, rx) = mpsc::sync_channel(1);
-                if cmd_tx.send(EngineCmd::SealAll(tx)).is_ok() {
-                    writer_wake.notify_always();
-                    if let Ok(Ok(sealed)) = rx.recv_timeout(Duration::from_secs(5)) {
-                        ("200 OK", format!("{{\"sealed_tablets\":{sealed}}}"))
-                    } else {
-                        (
-                            "500 Internal Server Error",
-                            "{\"error\":\"seal failed\"}".into(),
-                        )
-                    }
-                } else {
+                if let Some(Ok(sealed)) = crate::runtime::writer::call_writer_timeout(
+                    &cmd_tx,
+                    &writer_wake,
+                    Duration::from_secs(5),
+                    EngineCmd::SealAll,
+                ) {
                     (
-                        "500 Internal Server Error",
-                        "{\"error\":\"seal failed\"}".into(),
+                        "200 OK",
+                        serde_json::json!({ "sealed_tablets": sealed }).to_string(),
                     )
+                } else {
+                    ("500 Internal Server Error", json_err("seal failed"))
                 }
             }
             ("POST", "/snapshot") => {
-                let (tx, rx) = mpsc::sync_channel(1);
-                if cmd_tx
-                    .send(EngineCmd::CaptureSnapshot {
+                if let Some(Ok(manifest)) = crate::runtime::writer::call_writer_timeout(
+                    &cmd_tx,
+                    &writer_wake,
+                    Duration::from_secs(5),
+                    |reply| EngineCmd::CaptureSnapshot {
                         name: "admin_snapshot".into(),
-                        reply: tx,
-                    })
-                    .is_ok()
-                {
-                    writer_wake.notify_always();
-                    if let Ok(Ok(manifest)) = rx.recv_timeout(Duration::from_secs(5)) {
-                        (
-                            "200 OK",
-                            format!(
-                                "{{\"snapshot_id\":{},\"tables\":{}}}",
-                                manifest.snapshot_id,
-                                manifest.tables.len()
-                            ),
-                        )
-                    } else {
-                        (
-                            "500 Internal Server Error",
-                            "{\"error\":\"snapshot failed\"}".into(),
-                        )
-                    }
-                } else {
+                        reply,
+                    },
+                ) {
                     (
-                        "500 Internal Server Error",
-                        "{\"error\":\"snapshot failed\"}".into(),
+                        "200 OK",
+                        serde_json::json!({
+                            "snapshot_id": manifest.snapshot_id,
+                            "tables": manifest.tables.len(),
+                        })
+                        .to_string(),
                     )
+                } else {
+                    ("500 Internal Server Error", json_err("snapshot failed"))
                 }
             }
-            _ => ("404 Not Found", "{\"error\":\"not found\"}".into()),
+            _ => ("404 Not Found", json_err("not found")),
         };
 
         let resp = format!(

@@ -4,7 +4,9 @@ use zenon_backup::{
     BackupProfile, BackupTargetKind, DEFAULT_ARCHIVE_MAX_RAM_BYTES, DEFAULT_ARCHIVE_TIMEOUT_MS,
     DEFAULT_CHUNK_SIZE_BYTES,
 };
-use zenon_core::{ColType, CoreClock, NamespaceId, Result, StorageEnv, Value, ZenonError};
+use zenon_core::{
+    ColType, CoreClock, NamespaceId, Result, StorageEnv, Value, ZenonError, parse_hex_32,
+};
 use zenon_identity::{ActorContext, IdentityEngine, PermMask};
 use zenon_planner::{OutputCol, Statement};
 use zenon_storage::SYSTEM_NS_ID;
@@ -13,39 +15,6 @@ use zenon_worker::ExecResult;
 use crate::sql::ddl_namespace::NamespaceDdlCtx;
 use crate::sql::ddl_rbac::rbac_ok_result;
 use zenon_engine::ZenonEngine;
-
-fn parse_hex_32(hex: &str) -> Result<[u8; 32]> {
-    let trimmed = hex.trim();
-    let raw = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    if raw.len() != 64 {
-        return Err(ZenonError::InvalidArg(
-            "AEAD key must be exactly 64 hex characters (32 bytes)".into(),
-        ));
-    }
-    let bytes = raw.as_bytes();
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(bytes[i * 2])?;
-        let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Result<u8> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(ZenonError::InvalidArg(
-            "invalid hex character in key".into(),
-        )),
-    }
-}
 
 fn parse_backup_target_uri(
     uri: &str,

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use zenon_core::{Result, RowLockMode, RowLockPolicy, ZenonError};
 
+use super::{read_le_i64, read_le_u64};
+
 const LOCK_ACQUIRE_REQ_SIZE: usize = 26;
 const LOCK_RELEASE_REQ_SIZE: usize = 10;
 const LOCK_CANCEL_REQ_SIZE: usize = 8;
@@ -71,11 +73,11 @@ impl LockAcquireReq {
                 buf.len()
             )));
         }
-        let key = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let key = read_le_i64(buf, 0);
         let mode = decode_lock_mode(buf[8])?;
         let policy = decode_lock_policy(buf[9])?;
-        let timeout_ms = u64::from_le_bytes(buf[10..18].try_into().unwrap());
-        let lease_ms = u64::from_le_bytes(buf[18..26].try_into().unwrap());
+        let timeout_ms = read_le_u64(buf, 10);
+        let lease_ms = read_le_u64(buf, 18);
         Ok(Self {
             key,
             mode,
@@ -109,7 +111,7 @@ impl LockReleaseReq {
                 buf.len()
             )));
         }
-        let key = i64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let key = read_le_i64(buf, 0);
         let mode = match buf[8] {
             0 => None,
             raw => Some(decode_lock_mode(raw)?),
@@ -150,7 +152,7 @@ impl LockCancelReq {
             )));
         }
         Ok(Self {
-            waiter_id: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            waiter_id: read_le_u64(buf, 0),
         })
     }
 }
@@ -213,10 +215,10 @@ impl LockEventPayload {
         let status = LockEventStatus::from_u8(buf[0]).ok_or_else(|| {
             ZenonError::Corruption(format!("invalid lock event status: {}", buf[0]))
         })?;
-        let key = i64::from_le_bytes(buf[1..9].try_into().unwrap());
-        let fence_token = u64::from_le_bytes(buf[9..17].try_into().unwrap());
-        let waiter_id = u64::from_le_bytes(buf[17..25].try_into().unwrap());
-        let lease_ms = u64::from_le_bytes(buf[25..33].try_into().unwrap());
+        let key = read_le_i64(buf, 1);
+        let fence_token = read_le_u64(buf, 9);
+        let waiter_id = read_le_u64(buf, 17);
+        let lease_ms = read_le_u64(buf, 25);
         Ok(Self {
             status,
             key,

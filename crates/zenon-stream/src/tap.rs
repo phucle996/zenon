@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,6 +31,8 @@ pub struct CommitTapEvent {
     pub pk_len: u8,
     pub pk_hint: [u8; MAX_PK_HINT_LEN],
 }
+
+const _: () = assert!(std::mem::size_of::<CommitTapEvent>() <= 128);
 
 impl CommitTapEvent {
     #[inline]
@@ -64,7 +68,8 @@ impl CommitTapEvent {
 
     #[inline(always)]
     pub fn pk_hint(&self) -> &[u8] {
-        &self.pk_hint[..self.pk_len as usize]
+        let len = (self.pk_len as usize).min(MAX_PK_HINT_LEN);
+        &self.pk_hint[..len]
     }
 
     #[inline]
@@ -74,8 +79,7 @@ impl CommitTapEvent {
             WalChangeOp::Update => CommitOpKind::Update,
             WalChangeOp::Delete => CommitOpKind::Delete,
         };
-        let producer = ProducerId::new(rec.producer_str())
-            .unwrap_or_else(|_| ProducerId::new("zenon").unwrap());
+        let producer = ProducerId::new(rec.producer_str()).unwrap_or(ProducerId::ZENON);
         Self::new(
             rec.ns_id,
             rec.table_id,
@@ -89,29 +93,44 @@ impl CommitTapEvent {
     }
 }
 
+#[repr(align(64))]
+struct AlignedCounter(AtomicU64);
+
 struct CommitTapInner {
     ring: SpscRing<CommitTapEvent>,
-    dropped: AtomicU64,
+    dropped: AlignedCounter,
 }
 
 pub struct CommitTapProducer {
     inner: Arc<CommitTapInner>,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 pub struct CommitTapConsumer {
     inner: Arc<CommitTapInner>,
+    _not_sync: PhantomData<Cell<()>>,
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<CommitTapProducer>();
+    assert_send::<CommitTapConsumer>();
+};
 
 pub fn commit_tap_channel(capacity: usize) -> (CommitTapProducer, CommitTapConsumer) {
     let inner = Arc::new(CommitTapInner {
         ring: SpscRing::with_capacity(capacity),
-        dropped: AtomicU64::new(0),
+        dropped: AlignedCounter(AtomicU64::new(0)),
     });
     (
         CommitTapProducer {
             inner: Arc::clone(&inner),
+            _not_sync: PhantomData,
         },
-        CommitTapConsumer { inner },
+        CommitTapConsumer {
+            inner,
+            _not_sync: PhantomData,
+        },
     )
 }
 
@@ -119,7 +138,7 @@ impl CommitTapProducer {
     #[inline(always)]
     pub fn try_publish(&self, event: CommitTapEvent) -> bool {
         if self.inner.ring.try_push(event).is_err() {
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            self.inner.dropped.0.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         true
@@ -127,7 +146,7 @@ impl CommitTapProducer {
 
     #[inline(always)]
     pub fn dropped_count(&self) -> u64 {
-        self.inner.dropped.load(Ordering::Relaxed)
+        self.inner.dropped.0.load(Ordering::Relaxed)
     }
 }
 
@@ -147,7 +166,7 @@ impl CommitTapConsumer {
 
     #[inline(always)]
     pub fn dropped_count(&self) -> u64 {
-        self.inner.dropped.load(Ordering::Relaxed)
+        self.inner.dropped.0.load(Ordering::Relaxed)
     }
 }
 

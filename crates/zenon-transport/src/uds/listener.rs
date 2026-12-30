@@ -94,10 +94,13 @@ impl UdsListener {
     }
 
     pub fn accept_verified(&self) -> Result<Option<(UnixStream, UdsPeerCred)>> {
-        let (stream, _) = match self.listener.accept() {
-            Ok(pair) => pair,
-            Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(None),
-            Err(err) => return Err(ZenonError::Io(err)),
+        let stream = loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(None),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(ZenonError::Io(err)),
+            }
         };
 
         let cred = peer_cred(&stream)?;

@@ -265,6 +265,23 @@ impl NotifyEngine {
         delivered
     }
 
+    pub fn close_stream(&mut self, target: ConnStreamTarget) -> usize {
+        self.revoked_scratch.clear();
+        for (&k, v) in &self.listeners {
+            if let AttachState::Attached(t) = v.attach
+                && t == target
+            {
+                self.revoked_scratch.push(k);
+            }
+        }
+        let n = self.revoked_scratch.len();
+        for i in 0..n {
+            let key = self.revoked_scratch[i];
+            self.remove_listener(key);
+        }
+        n
+    }
+
     pub fn detach_connection(&mut self, conn_id: u64, now_ns: u64) -> usize {
         let mut n = 0;
         for listener in self.listeners.values_mut() {
@@ -280,18 +297,17 @@ impl NotifyEngine {
 
     pub fn expire_detached(&mut self, now_ns: u64) -> usize {
         let ttl = self.resume_ttl_ns;
-        let expired: Vec<ListenSubKey> = self
-            .listeners
-            .iter()
-            .filter_map(|(k, v)| match v.attach {
-                AttachState::Detached { since_ns } if now_ns.saturating_sub(since_ns) >= ttl => {
-                    Some(*k)
-                }
-                _ => None,
-            })
-            .collect();
-        let n = expired.len();
-        for key in expired {
+        self.revoked_scratch.clear();
+        for (&k, v) in &self.listeners {
+            if let AttachState::Detached { since_ns } = v.attach
+                && now_ns.saturating_sub(since_ns) >= ttl
+            {
+                self.revoked_scratch.push(k);
+            }
+        }
+        let n = self.revoked_scratch.len();
+        for i in 0..n {
+            let key = self.revoked_scratch[i];
             self.remove_listener(key);
         }
         n
@@ -302,7 +318,7 @@ impl NotifyEngine {
         snap: &IdentitySnapshot,
         out: &mut Vec<NotifyOutbound>,
     ) -> usize {
-        let mut to_remove = Vec::new();
+        self.revoked_scratch.clear();
         for (&key, listener) in &mut self.listeners {
             if listener.bound_epoch == snap.epoch {
                 continue;
@@ -317,11 +333,12 @@ impl NotifyEngine {
                         channel_hash: listener.channel_hash,
                     });
                 }
-                to_remove.push(key);
+                self.revoked_scratch.push(key);
             }
         }
-        let n = to_remove.len();
-        for key in to_remove {
+        let n = self.revoked_scratch.len();
+        for i in 0..n {
+            let key = self.revoked_scratch[i];
             self.remove_listener(key);
         }
         n
@@ -360,15 +377,23 @@ fn select_alive_notify_member(
     if total == 0 {
         return None;
     }
-    let start = group.rr_cursor % total;
-    group.rr_cursor = group.rr_cursor.wrapping_add(1);
-    for offset in 0..total {
-        let key = group.members[(start + offset) % total];
-        if listeners
-            .get(&key)
-            .is_some_and(|l| l.attach.target().is_some())
+    let mut idx = if group.rr_cursor < total {
+        group.rr_cursor
+    } else {
+        group.rr_cursor % total
+    };
+    group.rr_cursor = if idx + 1 == total { 0 } else { idx + 1 };
+    for _ in 0..total {
+        if let Some(&key) = group.members.get(idx)
+            && listeners
+                .get(&key)
+                .is_some_and(|l| l.attach.target().is_some())
         {
             return Some(key);
+        }
+        idx += 1;
+        if idx == total {
+            idx = 0;
         }
     }
     None

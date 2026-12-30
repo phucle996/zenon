@@ -1,18 +1,27 @@
+use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
+
+use crate::term::{TermGuard, stdin_byte_ready};
+
+const MAX_HISTORY: usize = 500;
+const ESC_POLL_MS: i32 = 25;
 
 const SLASH_CMDS: &[&str] = &[
     "/c",
+    "/connect",
     "/d",
     "/db",
     "/dl",
-    "/map",
     "/dn",
     "/dr",
     "/dt",
     "/help",
     "/listen",
+    "/map",
     "/notify",
     "/q",
+    "/quit",
     "/timing",
     "/watch",
     "/watch-box",
@@ -139,57 +148,31 @@ pub(crate) enum ReadOutcome {
     Eof,
 }
 
-struct RawTermGuard {
-    orig: libc::termios,
-    active: bool,
-}
-
-impl RawTermGuard {
-    fn enter() -> Self {
-        let fd = libc::STDIN_FILENO;
-        // SAFETY: `termios` is POD and initialized by `tcgetattr` before any reads.
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        // SAFETY: `fd` is STDIN_FILENO and `orig` is valid mutable memory.
-        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
-            return Self {
-                orig,
-                active: false,
-            };
-        }
-        let mut raw = orig;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        // SAFETY: Restored unconditionally in `Drop`.
-        let ok = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } == 0;
-        Self { orig, active: ok }
-    }
-}
-
-impl Drop for RawTermGuard {
-    fn drop(&mut self) {
-        if self.active {
-            // SAFETY: Restores original terminal attributes saved by `tcgetattr`.
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
-            }
-        }
-    }
+enum EscKey {
+    None,
+    Up,
+    Down,
+    Right,
+    Left,
+    Home,
+    End,
+    Delete,
 }
 
 pub(crate) struct LineEditor {
-    history: Vec<String>,
+    history: VecDeque<String>,
     tables: Vec<String>,
     boxes: Vec<String>,
+    render_buf: String,
 }
 
 impl LineEditor {
     pub(crate) fn new() -> Self {
         Self {
-            history: Vec::with_capacity(64),
+            history: VecDeque::with_capacity(64),
             tables: Vec::new(),
             boxes: Vec::new(),
+            render_buf: String::with_capacity(256),
         }
     }
 
@@ -210,17 +193,31 @@ impl LineEditor {
         if trimmed.is_empty() {
             return;
         }
-        if self.history.last().is_some_and(|prev| prev == trimmed) {
+        if self.history.back().is_some_and(|prev| prev == trimmed) {
             return;
         }
-        if self.history.len() >= 500 {
-            self.history.remove(0);
+        if self.history.len() >= MAX_HISTORY {
+            self.history.pop_front();
         }
-        self.history.push(trimmed.to_owned());
+        self.history.push_back(trimmed.to_owned());
     }
 
     pub(crate) fn read_line(&mut self, prompt: &str) -> io::Result<ReadOutcome> {
-        let _raw = RawTermGuard::enter();
+        let raw = TermGuard::enter_raw();
+        if !raw.is_active() {
+            let mut stdout = io::stdout().lock();
+            write!(stdout, "{prompt}")?;
+            stdout.flush()?;
+            let mut line = String::new();
+            let n = io::stdin().read_line(&mut line)?;
+            if n == 0 {
+                return Ok(ReadOutcome::Eof);
+            }
+            return Ok(ReadOutcome::Line(
+                line.trim_end_matches(&['\r', '\n'][..]).to_owned(),
+            ));
+        }
+
         let mut stdin = io::stdin().lock();
         let mut stdout = io::stdout().lock();
 
@@ -230,7 +227,7 @@ impl LineEditor {
         let mut saved_draft: Vec<char> = Vec::new();
         let mut last_was_tab = false;
 
-        redraw(&mut stdout, prompt, &chars, cursor)?;
+        redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
 
         let mut byte = [0u8; 1];
         loop {
@@ -263,126 +260,118 @@ impl LineEditor {
                     }
                     if cursor < chars.len() {
                         chars.remove(cursor);
-                        redraw(&mut stdout, prompt, &chars, cursor)?;
+                        redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                     }
                 }
                 0x7f | 0x08 => {
                     if cursor > 0 {
                         cursor -= 1;
                         chars.remove(cursor);
-                        redraw(&mut stdout, prompt, &chars, cursor)?;
+                        redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                     }
                 }
                 0x01 => {
                     cursor = 0;
-                    redraw(&mut stdout, prompt, &chars, cursor)?;
+                    redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                 }
                 0x05 => {
                     cursor = chars.len();
-                    redraw(&mut stdout, prompt, &chars, cursor)?;
+                    redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                 }
                 0x15 => {
                     chars.drain(..cursor);
                     cursor = 0;
-                    redraw(&mut stdout, prompt, &chars, cursor)?;
+                    redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                 }
                 0x0b => {
                     chars.truncate(cursor);
-                    redraw(&mut stdout, prompt, &chars, cursor)?;
+                    redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                 }
                 0x17 => {
-                    while cursor > 0 && chars[cursor - 1].is_whitespace() {
-                        cursor -= 1;
-                        chars.remove(cursor);
+                    let mut start = cursor;
+                    while start > 0 && chars[start - 1].is_whitespace() {
+                        start -= 1;
                     }
-                    while cursor > 0 && !chars[cursor - 1].is_whitespace() {
-                        cursor -= 1;
-                        chars.remove(cursor);
+                    while start > 0 && !chars[start - 1].is_whitespace() {
+                        start -= 1;
                     }
-                    redraw(&mut stdout, prompt, &chars, cursor)?;
+                    if start < cursor {
+                        chars.drain(start..cursor);
+                        cursor = start;
+                        redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
+                    }
                 }
                 0x0c => {
                     stdout.write_all(b"\x1b[2J\x1b[H")?;
-                    redraw(&mut stdout, prompt, &chars, cursor)?;
+                    redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                 }
                 b'\t' => {
                     self.handle_tab(&mut stdout, prompt, &mut chars, &mut cursor, last_was_tab)?;
                     last_was_tab = true;
                 }
-                0x1b => {
-                    let mut seq = [0u8; 2];
-                    if stdin.read_exact(&mut seq).is_err() {
-                        continue;
-                    }
-                    if seq[0] != b'[' {
-                        continue;
-                    }
-                    match seq[1] {
-                        b'A' => {
-                            if !self.history.is_empty() {
-                                let next = match hist_idx {
-                                    None => {
-                                        saved_draft = chars.clone();
-                                        self.history.len() - 1
-                                    }
-                                    Some(0) => 0,
-                                    Some(i) => i - 1,
-                                };
-                                hist_idx = Some(next);
-                                chars = self.history[next].chars().collect();
-                                cursor = chars.len();
-                                redraw(&mut stdout, prompt, &chars, cursor)?;
-                            }
-                        }
-                        b'B' => {
-                            if let Some(i) = hist_idx {
-                                if i + 1 < self.history.len() {
-                                    hist_idx = Some(i + 1);
-                                    chars = self.history[i + 1].chars().collect();
-                                } else {
-                                    hist_idx = None;
-                                    chars = saved_draft.clone();
+                0x1b => match read_escape_key(&mut stdin) {
+                    EscKey::Up => {
+                        if !self.history.is_empty() {
+                            let next = match hist_idx {
+                                None => {
+                                    saved_draft = chars.clone();
+                                    self.history.len() - 1
                                 }
-                                cursor = chars.len();
-                                redraw(&mut stdout, prompt, &chars, cursor)?;
-                            }
-                        }
-                        b'C' => {
-                            if cursor < chars.len() {
-                                cursor += 1;
-                                redraw(&mut stdout, prompt, &chars, cursor)?;
-                            }
-                        }
-                        b'D' => {
-                            if cursor > 0 {
-                                cursor -= 1;
-                                redraw(&mut stdout, prompt, &chars, cursor)?;
-                            }
-                        }
-                        b'H' => {
-                            cursor = 0;
-                            redraw(&mut stdout, prompt, &chars, cursor)?;
-                        }
-                        b'F' => {
+                                Some(0) => 0,
+                                Some(i) => i - 1,
+                            };
+                            hist_idx = Some(next);
+                            chars = self.history[next].chars().collect();
                             cursor = chars.len();
-                            redraw(&mut stdout, prompt, &chars, cursor)?;
+                            redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                         }
-                        b'3' => {
-                            let mut tilde = [0u8; 1];
-                            let _ = stdin.read_exact(&mut tilde);
-                            if tilde[0] == b'~' && cursor < chars.len() {
-                                chars.remove(cursor);
-                                redraw(&mut stdout, prompt, &chars, cursor)?;
-                            }
-                        }
-                        _ => {}
                     }
-                }
+                    EscKey::Down => {
+                        if let Some(i) = hist_idx {
+                            if i + 1 < self.history.len() {
+                                hist_idx = Some(i + 1);
+                                chars = self.history[i + 1].chars().collect();
+                            } else {
+                                hist_idx = None;
+                                chars = saved_draft.clone();
+                            }
+                            cursor = chars.len();
+                            redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
+                        }
+                    }
+                    EscKey::Right => {
+                        if cursor < chars.len() {
+                            cursor += 1;
+                            redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
+                        }
+                    }
+                    EscKey::Left => {
+                        if cursor > 0 {
+                            cursor -= 1;
+                            redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
+                        }
+                    }
+                    EscKey::Home => {
+                        cursor = 0;
+                        redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
+                    }
+                    EscKey::End => {
+                        cursor = chars.len();
+                        redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
+                    }
+                    EscKey::Delete => {
+                        if cursor < chars.len() {
+                            chars.remove(cursor);
+                            redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
+                        }
+                    }
+                    EscKey::None => {}
+                },
                 b if b >= 0x20 => {
                     if let Some(ch) = read_utf8_char(&mut stdin, b)? {
                         chars.insert(cursor, ch);
                         cursor += 1;
-                        redraw(&mut stdout, prompt, &chars, cursor)?;
+                        redraw(&mut stdout, &mut self.render_buf, prompt, &chars, cursor)?;
                     }
                 }
                 _ => {}
@@ -391,7 +380,7 @@ impl LineEditor {
     }
 
     fn handle_tab<W: Write>(
-        &self,
+        &mut self,
         out: &mut W,
         prompt: &str,
         chars: &mut Vec<char>,
@@ -406,7 +395,11 @@ impl LineEditor {
         let before: String = chars[..word_start].iter().collect();
         let before_trimmed = before.trim();
 
-        let candidates = self.complete_candidates(before_trimmed, &prefix);
+        let candidates: Vec<String> = self
+            .complete_candidates(before_trimmed, &prefix)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         if candidates.is_empty() {
             return Ok(());
         }
@@ -418,16 +411,17 @@ impl LineEditor {
             let new_cursor = word_start + replacement.len();
             chars.splice(word_start..*cursor, replacement);
             *cursor = new_cursor;
-            return redraw(out, prompt, chars, *cursor);
+            return redraw(out, &mut self.render_buf, prompt, chars, *cursor);
         }
 
-        let lcp = longest_common_prefix(&candidates);
+        let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        let lcp = longest_common_prefix(&refs);
         if lcp.len() > prefix.len() {
             let rep: Vec<char> = lcp.chars().collect();
             let new_cursor = word_start + rep.len();
             chars.splice(word_start..*cursor, rep);
             *cursor = new_cursor;
-            return redraw(out, prompt, chars, *cursor);
+            return redraw(out, &mut self.render_buf, prompt, chars, *cursor);
         }
 
         if show_list {
@@ -439,12 +433,12 @@ impl LineEditor {
                 out.write_all(c.as_bytes())?;
             }
             out.write_all(b"\r\n")?;
-            redraw(out, prompt, chars, *cursor)?;
+            redraw(out, &mut self.render_buf, prompt, chars, *cursor)?;
         }
         Ok(())
     }
 
-    fn complete_candidates<'a>(&'a self, before: &str, prefix: &str) -> Vec<&'a str> {
+    pub(crate) fn complete_candidates<'a>(&'a self, before: &str, prefix: &str) -> Vec<&'a str> {
         if before.is_empty() && prefix.starts_with('/') {
             return SLASH_CMDS
                 .iter()
@@ -508,6 +502,64 @@ impl LineEditor {
     }
 }
 
+fn read_escape_key<R: Read>(r: &mut R) -> EscKey {
+    if !stdin_byte_ready(ESC_POLL_MS) {
+        return EscKey::None;
+    }
+    let mut b1 = [0u8; 1];
+    if r.read_exact(&mut b1).is_err() {
+        return EscKey::None;
+    }
+    if b1[0] == b'O' {
+        if !stdin_byte_ready(ESC_POLL_MS) {
+            return EscKey::None;
+        }
+        let mut b2 = [0u8; 1];
+        if r.read_exact(&mut b2).is_err() {
+            return EscKey::None;
+        }
+        return match b2[0] {
+            b'H' => EscKey::Home,
+            b'F' => EscKey::End,
+            _ => EscKey::None,
+        };
+    }
+    if b1[0] != b'[' {
+        return EscKey::None;
+    }
+    let mut params = [0u8; 16];
+    let mut plen = 0usize;
+    let mut final_byte = 0u8;
+    for _ in 0..16 {
+        if !stdin_byte_ready(ESC_POLL_MS) {
+            return EscKey::None;
+        }
+        let mut ch = [0u8; 1];
+        if r.read_exact(&mut ch).is_err() {
+            return EscKey::None;
+        }
+        let c = ch[0];
+        if (0x40..=0x7E).contains(&c) {
+            final_byte = c;
+            break;
+        }
+        if plen < params.len() {
+            params[plen] = c;
+            plen += 1;
+        }
+    }
+    match (final_byte, &params[..plen]) {
+        (b'A', []) => EscKey::Up,
+        (b'B', []) => EscKey::Down,
+        (b'C', []) => EscKey::Right,
+        (b'D', []) => EscKey::Left,
+        (b'H', []) | (b'~', b"1") | (b'~', b"7") => EscKey::Home,
+        (b'F', []) | (b'~', b"4") | (b'~', b"8") => EscKey::End,
+        (b'~', b"3") => EscKey::Delete,
+        _ => EscKey::None,
+    }
+}
+
 fn is_word_sep(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, ',' | '(' | ')' | ';' | '=')
 }
@@ -552,12 +604,22 @@ fn read_utf8_char<R: Read>(r: &mut R, first: u8) -> io::Result<Option<char>> {
         .and_then(|s| s.chars().next()))
 }
 
-fn redraw<W: Write>(out: &mut W, prompt: &str, chars: &[char], cursor: usize) -> io::Result<()> {
-    let text: String = chars.iter().collect();
-    write!(out, "\r\x1b[2K{prompt}{text}")?;
+fn redraw<W: Write>(
+    out: &mut W,
+    buf: &mut String,
+    prompt: &str,
+    chars: &[char],
+    cursor: usize,
+) -> io::Result<()> {
+    buf.clear();
+    let _ = write!(buf, "\r\x1b[2K{prompt}");
+    for &ch in chars {
+        buf.push(ch);
+    }
     let back = chars.len().saturating_sub(cursor);
     if back > 0 {
-        write!(out, "\x1b[{back}D")?;
+        let _ = write!(buf, "\x1b[{back}D");
     }
+    out.write_all(buf.as_bytes())?;
     out.flush()
 }

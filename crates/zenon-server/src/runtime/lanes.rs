@@ -111,7 +111,6 @@ pub fn create_lane_pair(
 pub struct CoreTopologyPlan {
     pub frontline_bindings: Vec<LaneBinding>,
     pub writer_cores: Vec<CoreId>,
-    pub writer_logistics_cores: Vec<CoreId>,
     pub shard_lane_lut: ShardLaneLut,
 }
 
@@ -163,98 +162,15 @@ pub fn build_core_topology(
 
     let writer_count = req_w.min(MAX_NAMESPACE_SHARDS as usize);
     let mut writer_cores = Vec::with_capacity(writer_count);
-    let mut writer_logistics_cores = Vec::with_capacity(writer_count);
     for i in 0..writer_count {
-        let wc = w_pool[i % w_pool.len()];
-        let wlc = if logistics.is_empty() {
-            wc
-        } else {
-            logistics[(req_f + i) % logistics.len()]
-        };
-        writer_cores.push(wc);
-        writer_logistics_cores.push(wlc);
+        writer_cores.push(w_pool[i % w_pool.len()]);
     }
 
     CoreTopologyPlan {
         frontline_bindings,
         writer_cores,
-        writer_logistics_cores,
         shard_lane_lut: ShardLaneLut::new(writer_count),
     }
-}
-
-pub fn build_lane_bindings(requested_cores: usize, plan: &CorePlan) -> Vec<LaneBinding> {
-    let mut bindings = Vec::with_capacity(requested_cores);
-    if requested_cores == 0 {
-        return bindings;
-    }
-
-    let frontline = &plan.frontline_cores;
-    let logistics = &plan.logistics_cores;
-
-    if frontline.is_empty() {
-        let total = plan.logical_cpus.max(1) as usize;
-        for i in 0..requested_cores {
-            let fc = CoreId((i % total) as u16);
-            let lc = CoreId(((i + 1) % total) as u16);
-            bindings.push(LaneBinding {
-                lane_id: i as u16,
-                frontline_core: fc,
-                logistics_core: lc,
-            });
-        }
-        return bindings;
-    }
-
-    if requested_cores <= frontline.len() {
-        for (i, &fc) in frontline.iter().take(requested_cores).enumerate() {
-            let lc = if logistics.is_empty() {
-                fc
-            } else {
-                logistics[i % logistics.len()]
-            };
-            bindings.push(LaneBinding {
-                lane_id: i as u16,
-                frontline_core: fc,
-                logistics_core: lc,
-            });
-        }
-        return bindings;
-    }
-
-    let mut all_cores = Vec::with_capacity(frontline.len() + logistics.len());
-    for &c in frontline {
-        if !all_cores.contains(&c) {
-            all_cores.push(c);
-        }
-    }
-    for &c in logistics {
-        if !all_cores.contains(&c) {
-            all_cores.push(c);
-        }
-    }
-    let total_logical = all_cores.len();
-
-    for i in 0..requested_cores {
-        let fc = all_cores[i % total_logical];
-        let lc = if let Some(idx) = frontline.iter().position(|&c| c == fc) {
-            if logistics.is_empty() {
-                fc
-            } else {
-                logistics[idx % logistics.len()]
-            }
-        } else if let Some(idx) = logistics.iter().position(|&c| c == fc) {
-            frontline[idx % frontline.len()]
-        } else {
-            fc
-        };
-        bindings.push(LaneBinding {
-            lane_id: i as u16,
-            frontline_core: fc,
-            logistics_core: lc,
-        });
-    }
-    bindings
 }
 
 #[cfg(test)]
@@ -278,20 +194,15 @@ mod tests {
         }
     }
 
-    /// Proves SMT-aware frontline/logistics lane pairing across core counts.
+    /// Proves SMT-aware frontline/logistics lane pairing and writer-core split.
     #[test]
     fn lane_bindings() {
         let smt_plan = sample_plan(&[0, 1], &[2, 3], 4, 2);
-        let b2 = build_lane_bindings(2, &smt_plan);
-        assert_eq!(b2[0].frontline_core, CoreId(0));
-        assert_eq!(b2[0].logistics_core, CoreId(2));
-        assert_eq!(b2[1].frontline_core, CoreId(1));
-        assert_eq!(b2[1].logistics_core, CoreId(3));
-
-        let b4 = build_lane_bindings(4, &smt_plan);
-        assert_eq!(b4.len(), 4);
-        assert_eq!(b4[2].frontline_core, CoreId(2));
-        assert_eq!(b4[2].logistics_core, CoreId(0));
+        let topo = build_core_topology(2, 1, &smt_plan);
+        assert_eq!(topo.frontline_bindings.len(), 2);
+        assert_eq!(topo.frontline_bindings[0].frontline_core, CoreId(0));
+        assert_eq!(topo.frontline_bindings[0].logistics_core, CoreId(2));
+        assert_eq!(topo.writer_cores, vec![CoreId(1)]);
     }
 
     /// Proves SPSC logistics lane dispatch, backpressure when full, and batched draining.

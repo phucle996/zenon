@@ -1,5 +1,5 @@
 use zenon_core::{CoreClock, Lsn, NamespaceId, TxId};
-use zenon_identity::UserId;
+use zenon_identity::{PermMask, SessionIdentityCache, check_base_perm_fast};
 use zenon_lock::WaiterId;
 use zenon_stream::{
     ConnStreamTarget, ListenOpenReq, StageNotifyReq, WatchOpenReq, WatchOpenStatus, WireListenOpen,
@@ -10,7 +10,7 @@ use zenon_transport::{
     LockCancelReq, LockReleaseReq, NativeFlags, NativeFrameHeader, NativeOp, ZNW1_MAGIC,
 };
 
-use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
+use crate::ingress::{ConnHandle, WorkerCtx};
 use crate::runtime::stream_hub::session_key_for_conn;
 use crate::runtime::writer::WriteReq;
 
@@ -26,8 +26,18 @@ pub(super) struct StreamOpInput<'a> {
     pub(super) payload: &'a [u8],
     pub(super) target: WireHeader,
     pub(super) target_ns: NamespaceId,
-    pub(super) user_id: UserId,
+    pub(super) identity: SessionIdentityCache,
     pub(super) crc_flag: u8,
+}
+
+#[inline]
+fn has_ns_perm(identity: &SessionIdentityCache, required: PermMask, ctx: &WorkerCtx<'_>) -> bool {
+    if !ctx.cfg.auth.is_identity() {
+        return true;
+    }
+    let epoch = ctx.identity.epoch();
+    check_base_perm_fast(identity, epoch, required)
+        || check_base_perm_fast(identity, epoch, PermMask::SYSTEM_ADMIN)
 }
 
 #[cold]
@@ -45,9 +55,10 @@ pub(super) fn handle_stream_and_meta_op(
         payload,
         target,
         target_ns,
-        user_id,
+        identity,
         crc_flag,
     } = input;
+    let user_id = identity.user_id;
     match op {
         NativeOp::WatchOpen => {
             if !ctx.stream_hub.is_enabled() {
@@ -250,162 +261,85 @@ pub(super) fn handle_stream_and_meta_op(
             (close, false)
         }
         NativeOp::ListenClose => {
-            let close = send_ok_ack(conn, target, 0, "LISTEN CLOSE", bufs);
+            let closed = ctx.stream_hub.listen_close(ConnStreamTarget {
+                conn_id: conn.session_id,
+                stream_id: hdr.stream_id,
+            });
+            let close = send_ok_ack(conn, target, closed as u64, "LISTEN CLOSE", bufs);
             (close, false)
         }
-        NativeOp::LockAcquire => {
-            let req = match LockAcquireReq::decode(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let close = send_zenon_error(conn, target, &e, bufs);
-                    return (close, false);
-                }
+        NativeOp::LockAcquire
+        | NativeOp::LockRelease
+        | NativeOp::LockCancel
+        | NativeOp::BoxPush
+        | NativeOp::BoxWatchOpen
+        | NativeOp::BoxAck
+        | NativeOp::BoxWatchClose => {
+            let required_perm = match op {
+                NativeOp::LockAcquire
+                | NativeOp::LockRelease
+                | NativeOp::LockCancel
+                | NativeOp::BoxAck => Some(PermMask::UPDATE),
+                NativeOp::BoxPush => Some(PermMask::INSERT),
+                NativeOp::BoxWatchOpen => Some(PermMask::SELECT),
+                _ => None,
             };
-            push_to_writer_ring(
-                ctx.to_writer,
-                WriteReq::LockAcquire {
-                    worker_id: ctx.worker_id,
-                    handle,
-                    ns_id: target_ns,
-                    producer: conn.cold.producer_id,
-                    stream_id: hdr.stream_id,
+            if let Some(perm) = required_perm
+                && !has_ns_perm(&identity, perm, ctx)
+            {
+                let close =
+                    send_error_resp(conn, target, *b"42501", 403, "permission denied", bufs);
+                return (close, false);
+            }
+            let stream_target = crate::runtime::writer::ClientStreamTarget {
+                worker_id: ctx.worker_id,
+                handle,
+                ns_id: target_ns,
+                producer: conn.cold.producer_id,
+                stream_id: hdr.stream_id,
+            };
+            let req = match op {
+                NativeOp::LockAcquire => LockAcquireReq::decode(payload).map(|req| {
+                    WriteReq::LockAcquire {
+                        target: stream_target,
+                        req,
+                    }
+                }),
+                NativeOp::LockRelease => LockReleaseReq::decode(payload).map(|req| {
+                    WriteReq::LockRelease {
+                        target: stream_target,
+                        req,
+                    }
+                }),
+                NativeOp::LockCancel => LockCancelReq::decode(payload).map(|req| {
+                    WriteReq::LockCancel {
+                        target: stream_target,
+                        waiter_id: WaiterId(req.waiter_id),
+                    }
+                }),
+                NativeOp::BoxPush => BoxPushReq::decode(payload).map(|req| WriteReq::BoxPush {
+                    target: stream_target,
                     req,
-                },
-            );
-            ctx.pushed_to_writer = true;
-            (false, false)
-        }
-        NativeOp::LockRelease => {
-            let req = match LockReleaseReq::decode(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let close = send_zenon_error(conn, target, &e, bufs);
-                    return (close, false);
-                }
-            };
-            push_to_writer_ring(
-                ctx.to_writer,
-                WriteReq::LockRelease {
-                    worker_id: ctx.worker_id,
-                    handle,
-                    ns_id: target_ns,
-                    producer: conn.cold.producer_id,
-                    stream_id: hdr.stream_id,
+                }),
+                NativeOp::BoxWatchOpen => BoxWatchOpenReq::decode(payload).map(|req| {
+                    WriteReq::BoxWatchOpen {
+                        target: stream_target,
+                        req,
+                    }
+                }),
+                NativeOp::BoxAck => BoxAckReq::decode(payload).map(|req| WriteReq::BoxAck {
+                    target: stream_target,
                     req,
-                },
-            );
-            ctx.pushed_to_writer = true;
-            (false, false)
-        }
-        NativeOp::LockCancel => {
-            let req = match LockCancelReq::decode(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let close = send_zenon_error(conn, target, &e, bufs);
-                    return (close, false);
-                }
-            };
-            push_to_writer_ring(
-                ctx.to_writer,
-                WriteReq::LockCancel {
-                    worker_id: ctx.worker_id,
-                    handle,
-                    ns_id: target_ns,
-                    producer: conn.cold.producer_id,
-                    stream_id: hdr.stream_id,
-                    waiter_id: WaiterId(req.waiter_id),
-                },
-            );
-            ctx.pushed_to_writer = true;
-            (false, false)
-        }
-        NativeOp::BoxPush => {
-            let req = match BoxPushReq::decode(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let close = send_zenon_error(conn, target, &e, bufs);
-                    return (close, false);
-                }
-            };
-            push_to_writer_ring(
-                ctx.to_writer,
-                WriteReq::BoxPush {
-                    worker_id: ctx.worker_id,
-                    handle,
-                    ns_id: target_ns,
-                    producer: conn.cold.producer_id,
-                    stream_id: hdr.stream_id,
+                }),
+                _ => BoxWatchCloseReq::decode(payload).map(|req| WriteReq::BoxWatchClose {
+                    target: stream_target,
                     req,
-                },
-            );
-            ctx.pushed_to_writer = true;
-            (false, false)
-        }
-        NativeOp::BoxWatchOpen => {
-            let req = match BoxWatchOpenReq::decode(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let close = send_zenon_error(conn, target, &e, bufs);
-                    return (close, false);
-                }
+                }),
             };
-            push_to_writer_ring(
-                ctx.to_writer,
-                WriteReq::BoxWatchOpen {
-                    worker_id: ctx.worker_id,
-                    handle,
-                    ns_id: target_ns,
-                    producer: conn.cold.producer_id,
-                    stream_id: hdr.stream_id,
-                    req,
-                },
-            );
-            ctx.pushed_to_writer = true;
-            (false, false)
-        }
-        NativeOp::BoxAck => {
-            let req = match BoxAckReq::decode(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let close = send_zenon_error(conn, target, &e, bufs);
-                    return (close, false);
-                }
-            };
-            push_to_writer_ring(
-                ctx.to_writer,
-                WriteReq::BoxAck {
-                    worker_id: ctx.worker_id,
-                    handle,
-                    ns_id: target_ns,
-                    producer: conn.cold.producer_id,
-                    stream_id: hdr.stream_id,
-                    req,
-                },
-            );
-            ctx.pushed_to_writer = true;
-            (false, false)
-        }
-        NativeOp::BoxWatchClose => {
-            let req = match BoxWatchCloseReq::decode(payload) {
-                Ok(r) => r,
-                Err(e) => {
-                    let close = send_zenon_error(conn, target, &e, bufs);
-                    return (close, false);
-                }
-            };
-            push_to_writer_ring(
-                ctx.to_writer,
-                WriteReq::BoxWatchClose {
-                    worker_id: ctx.worker_id,
-                    handle,
-                    ns_id: target_ns,
-                    producer: conn.cold.producer_id,
-                    stream_id: hdr.stream_id,
-                    req,
-                },
-            );
-            ctx.pushed_to_writer = true;
-            (false, false)
+            match req {
+                Ok(write_req) => (!ctx.push_to_writer(write_req), false),
+                Err(e) => (send_zenon_error(conn, target, &e, bufs), false),
+            }
         }
         NativeOp::FetchMetadata => {
             let req = match FetchMetadataReq::decode(payload) {

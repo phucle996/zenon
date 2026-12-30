@@ -12,9 +12,7 @@ use zenon_transport::{
 use crate::ingress::ConnHandle;
 use crate::runtime::stream_hub::{ProducerPush, StreamHub};
 
-use super::{
-    ReplyMeta, WorkerReplyBus, WriteReply, WriteReq, flush_worker_signals, push_reply_to_worker,
-};
+use super::{ClientStreamTarget, ReplyMeta, WorkerReplyBus, WriteReq};
 
 pub(super) struct ParkedSqlWaiter {
     pub(super) worker_id: usize,
@@ -68,21 +66,16 @@ impl LockWaiterTable {
                 engine.abort_tx(atx);
             }
             let tx_still_pending = parked.conn_tx.is_some_and(|t| engine.is_tx_pending(t));
-            push_reply_to_worker(
+            reply_bus.send_tx(
                 parked.worker_id,
-                WriteReply {
-                    handle: parked.handle,
-                    meta: parked.meta,
-                    conn_tx: parked.conn_tx,
-                    tx_still_pending,
-                    result: Err(ZenonError::TxConflict(reason.into())),
-                },
-                reply_bus.out_rings,
-                reply_bus.out_efds,
-                reply_bus.notify_workers,
+                parked.handle,
+                parked.meta,
+                parked.conn_tx,
+                tx_still_pending,
+                Err(ZenonError::TxConflict(reason.into())),
             );
         }
-        flush_worker_signals(reply_bus.out_efds, reply_bus.notify_workers);
+        reply_bus.flush();
         true
     }
 
@@ -116,7 +109,7 @@ impl LockWaiterTable {
         &mut self,
         engine: &mut ZenonEngine<E>,
         stream_hub: &StreamHub,
-        target: StreamLockTarget,
+        target: ClientStreamTarget,
         req: LockAcquireReq,
     ) {
         let outcome = engine.acquire_producer_lock(ProducerLockAcquire {
@@ -215,7 +208,7 @@ impl LockWaiterTable {
         &mut self,
         engine: &mut ZenonEngine<E>,
         stream_hub: &StreamHub,
-        target: StreamLockTarget,
+        target: ClientStreamTarget,
         req: LockReleaseReq,
     ) {
         let released = engine.release_producer_lock(
@@ -250,15 +243,15 @@ impl LockWaiterTable {
         &mut self,
         engine: &mut ZenonEngine<E>,
         stream_hub: &StreamHub,
-        target: StreamLockTarget,
+        target: ClientStreamTarget,
         waiter_id: WaiterId,
     ) {
-        let allowed = self
+        let (status, key) = if self
             .stream_waiters
             .get(&waiter_id)
-            .is_some_and(|w| w.ns_id == target.ns_id && w.producer == target.producer);
-        let (status, key) = if allowed {
-            let sw = self.stream_waiters.remove(&waiter_id).unwrap();
+            .is_some_and(|w| w.ns_id == target.ns_id && w.producer == target.producer)
+            && let Some(sw) = self.stream_waiters.remove(&waiter_id)
+        {
             let _ = engine.cancel_lock_waiter(waiter_id);
             (LockEventStatus::Released, sw.key)
         } else {
@@ -326,21 +319,15 @@ impl LockWaiterTable {
                         } else {
                             let tx_still_pending =
                                 parked.conn_tx.is_some_and(|t| engine.is_tx_pending(t));
-                            push_reply_to_worker(
+                            reply_bus.send_tx(
                                 parked.worker_id,
-                                WriteReply {
-                                    handle: parked.handle,
-                                    meta: parked.meta,
-                                    conn_tx: parked.conn_tx,
-                                    tx_still_pending,
-                                    result: Err(ZenonError::TxConflict(
-                                        "could not serialize access due to concurrent update"
-                                            .into(),
-                                    )),
-                                },
-                                reply_bus.out_rings,
-                                reply_bus.out_efds,
-                                reply_bus.notify_workers,
+                                parked.handle,
+                                parked.meta,
+                                parked.conn_tx,
+                                tx_still_pending,
+                                Err(ZenonError::TxConflict(
+                                    "could not serialize access due to concurrent update".into(),
+                                )),
                             );
                             sent_reply = true;
                         }
@@ -351,20 +338,15 @@ impl LockWaiterTable {
                         }
                         let tx_still_pending =
                             parked.conn_tx.is_some_and(|t| engine.is_tx_pending(t));
-                        push_reply_to_worker(
+                        reply_bus.send_tx(
                             parked.worker_id,
-                            WriteReply {
-                                handle: parked.handle,
-                                meta: parked.meta,
-                                conn_tx: parked.conn_tx,
-                                tx_still_pending,
-                                result: Err(ZenonError::LockNotAvailable(
-                                    "canceling statement due to lock timeout".into(),
-                                )),
-                            },
-                            reply_bus.out_rings,
-                            reply_bus.out_efds,
-                            reply_bus.notify_workers,
+                            parked.handle,
+                            parked.meta,
+                            parked.conn_tx,
+                            tx_still_pending,
+                            Err(ZenonError::LockNotAvailable(
+                                "canceling statement due to lock timeout".into(),
+                            )),
                         );
                         sent_reply = true;
                     }
@@ -436,19 +418,10 @@ impl LockWaiterTable {
             }
         }
         if sent_reply {
-            flush_worker_signals(reply_bus.out_efds, reply_bus.notify_workers);
+            reply_bus.flush();
         }
         true
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct StreamLockTarget {
-    pub(super) worker_id: usize,
-    pub(super) handle: ConnHandle,
-    pub(super) ns_id: NamespaceId,
-    pub(super) producer: ProducerId,
-    pub(super) stream_id: u32,
 }
 
 fn push_lock_event(

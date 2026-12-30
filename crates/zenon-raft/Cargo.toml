@@ -1,0 +1,19 @@
+[package]
+name = "zenon-raft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zenon-core = { workspace = true }
+zenon-wal = { workspace = true }
+zenon-storage = { workspace = true }
+zenon-transport = { workspace = true }
+arc-swap = { workspace = true }
+hashbrown = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+zenon-sim = { workspace = true }

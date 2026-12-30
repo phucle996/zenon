@@ -3,6 +3,7 @@ name = "zenon-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lib]
 name = "zenon_server"
@@ -15,14 +16,13 @@ path = "src/main.rs"
 [dependencies]
 zenon-core = { workspace = true }
 zenon-lock = { workspace = true }
-zenon-box = { workspace = true }
 zenon-config = { workspace = true }
 zenon-observability = { workspace = true }
 zenon-identity = { workspace = true }
 zenon-tls = { workspace = true }
 zenon-transport = { workspace = true }
 zenon-wal = { workspace = true }
-zenon-topology = { workspace = true }
+zenon-raft = { workspace = true }
 zenon-storage = { workspace = true }
 zenon-stream = { workspace = true }
 zenon-backup = { workspace = true }
@@ -37,7 +37,6 @@ serde_json = { workspace = true }
 libc = { workspace = true }
 io-uring = { workspace = true }
 rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
 
 [dev-dependencies]
 zenon-client = { path = "../../sdk/rust" }

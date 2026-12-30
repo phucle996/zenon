@@ -7,19 +7,19 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use zenon_backup::BackupProfileRegistry;
-use zenon_core::{BootstrapHardwareProfile, NamespaceId, Result, ZenonError};
+use zenon_core::{BootstrapHardwareProfile, NamespaceId, Result, ZenonError, hex_nibble};
 use zenon_identity::IdentityEngine;
 use zenon_observability::ObservabilityRuntime;
 use zenon_pool::ZenonPoolManager;
+use zenon_raft::{NodeId, TopologyMode, TopologyWatch};
 use zenon_tls::{CertSerial, TlsEngine};
-use zenon_topology::{NodeId, TopologyMode, TopologyWatch};
 use zenon_transport::{CtlOp, CtlStatus, UdsListener};
 
+use crate::cluster::{LocalRaftView, NativeForwardConn, format_topology_json};
 use crate::runtime::logistics::max_tls_epoch;
 use crate::runtime::server::AdminStats;
 use crate::runtime::snapshot_bus::SnapshotPublisher;
 use crate::runtime::writer::{EngineCmd, WriterWake};
-use crate::topology_runtime::{LocalRaftView, NativeForwardConn, format_topology_json};
 use zenon_engine::ReadSnapshot;
 
 use ops::{
@@ -53,12 +53,25 @@ pub(crate) fn query_admin_stats(
     cmd_tx: &mpsc::Sender<EngineCmd>,
     writer_wake: &WriterWake,
 ) -> Option<AdminStats> {
-    let (tx, rx) = mpsc::sync_channel(1);
-    if cmd_tx.send(EngineCmd::GetStats(tx)).is_err() {
-        return None;
+    crate::runtime::writer::call_writer_timeout(
+        cmd_tx,
+        writer_wake,
+        Duration::from_secs(2),
+        EngineCmd::GetStats,
+    )
+}
+
+pub(crate) fn unique_tls_engines(
+    client_tls: Option<&Arc<TlsEngine>>,
+    peer_tls: Option<&Arc<TlsEngine>>,
+) -> Vec<Arc<TlsEngine>> {
+    let mut out = Vec::with_capacity(2);
+    for eng in [client_tls, peer_tls].into_iter().flatten() {
+        if !out.iter().any(|e| Arc::ptr_eq(e, eng)) {
+            out.push(Arc::clone(eng));
+        }
     }
-    writer_wake.notify_always();
-    rx.recv_timeout(Duration::from_secs(2)).ok()
+    out
 }
 
 fn parse_cert_serial_hex(raw: &str) -> Result<CertSerial> {
@@ -73,15 +86,10 @@ fn parse_cert_serial_hex(raw: &str) -> Result<CertSerial> {
         if b == b':' {
             continue;
         }
-        let nibble = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => {
-                return Err(ZenonError::InvalidArg(format!(
-                    "invalid hex digit in certificate serial '{trimmed}'"
-                )));
-            }
+        let Some(nibble) = hex_nibble(b) else {
+            return Err(ZenonError::InvalidArg(format!(
+                "invalid hex digit in certificate serial '{trimmed}'"
+            )));
         };
         if dlen >= digits.len() {
             return Err(ZenonError::InvalidArg(
@@ -129,17 +137,9 @@ fn map_zenon_err_to_ctl(err: ZenonError) -> (CtlStatus, Vec<u8>, bool) {
 }
 
 fn resolve_ctl_ns_id(snap: &ReadSnapshot, name_or_id: &str) -> Result<NamespaceId> {
-    if let Some(id) = snap.ns_id_by_name(name_or_id) {
-        return Ok(NamespaceId(id));
-    }
-    if let Ok(id) = name_or_id.parse::<u32>()
-        && snap.namespaces.iter().any(|n| n.ns_id == id)
-    {
-        return Ok(NamespaceId(id));
-    }
-    Err(ZenonError::NotFound(format!(
-        "namespace '{name_or_id}' not found"
-    )))
+    crate::sql::ddl_namespace::resolve_ns_id_from_str(snap, name_or_id)
+        .map(NamespaceId)
+        .ok_or_else(|| ZenonError::NotFound(format!("namespace '{name_or_id}' not found")))
 }
 
 pub(crate) fn handle_uds_ctl_op(
@@ -246,17 +246,13 @@ pub(crate) fn handle_uds_ctl_op(
             (CtlStatus::Ok, body, false)
         }
         CtlOp::Seal => {
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx.send(EngineCmd::SealAll(tx)).is_err() {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("seal dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(sealed_tablets)) => {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(5),
+                EngineCmd::SealAll,
+            ) {
+                Some(Ok(sealed_tablets)) => {
                     let (manifest_gen, lsn) = query_admin_stats(cmd_tx, writer_wake)
                         .map_or((0, 0), |s| (s.pax_manifest_gen, s.pax_checkpoint_lsn));
                     let body = serde_json::json!({
@@ -268,14 +264,14 @@ pub(crate) fn handle_uds_ctl_op(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Ok(Err(e)) => (
+                Some(Err(e)) => (
                     CtlStatus::InternalError,
                     ctl_error_json(&e.to_string()),
                     false,
                 ),
-                Err(_) => (
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("seal timed out"),
+                    ctl_error_json("seal failed or timed out"),
                     false,
                 ),
             }
@@ -296,23 +292,16 @@ pub(crate) fn handle_uds_ctl_op(
                     false,
                 );
             }
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx
-                .send(EngineCmd::CaptureSnapshot {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(5),
+                |reply| EngineCmd::CaptureSnapshot {
                     name: name.to_string(),
-                    reply: tx,
-                })
-                .is_err()
-            {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("snapshot dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(manifest)) => match serde_json::to_vec(&manifest) {
+                    reply,
+                },
+            ) {
+                Some(Ok(manifest)) => match serde_json::to_vec(&manifest) {
                     Ok(bytes) => (CtlStatus::Ok, bytes, false),
                     Err(e) => (
                         CtlStatus::InternalError,
@@ -320,14 +309,14 @@ pub(crate) fn handle_uds_ctl_op(
                         false,
                     ),
                 },
-                Ok(Err(e)) => (
+                Some(Err(e)) => (
                     CtlStatus::InternalError,
                     ctl_error_json(&e.to_string()),
                     false,
                 ),
-                Err(_) => (
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("snapshot timed out"),
+                    ctl_error_json("snapshot failed or timed out"),
                     false,
                 ),
             }
@@ -355,20 +344,13 @@ pub(crate) fn handle_uds_ctl_op(
                     }
                 }
             };
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx
-                .send(EngineCmd::TransferLeader { target, reply: tx })
-                .is_err()
-            {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("transfer-leader dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(dst)) => {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(5),
+                |reply| EngineCmd::TransferLeader { target, reply },
+            ) {
+                Some(Ok(dst)) => {
                     let body = serde_json::json!({
                         "status": "transfer_initiated",
                         "target": dst.0,
@@ -377,31 +359,23 @@ pub(crate) fn handle_uds_ctl_op(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Ok(Err(ZenonError::InvalidArg(msg))) => {
+                Some(Err(ZenonError::InvalidArg(msg))) => {
                     (CtlStatus::InvalidArg, ctl_error_json(&msg), false)
                 }
-                Ok(Err(e)) => (
+                Some(Err(e)) => (
                     CtlStatus::InternalError,
                     ctl_error_json(&e.to_string()),
                     false,
                 ),
-                Err(_) => (
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("transfer-leader timed out"),
+                    ctl_error_json("transfer-leader failed or timed out"),
                     false,
                 ),
             }
         }
         CtlOp::TlsReload => {
-            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(2);
-            for eng in [ctl.client_tls.as_ref(), ctl.peer_tls.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                if !engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
-                    engines.push(eng);
-                }
-            }
+            let engines = unique_tls_engines(ctl.client_tls.as_ref(), ctl.peer_tls.as_ref());
             if engines.is_empty() {
                 return (
                     CtlStatus::Unsupported,
@@ -409,7 +383,7 @@ pub(crate) fn handle_uds_ctl_op(
                     false,
                 );
             }
-            for eng in engines {
+            for eng in &engines {
                 if let Err(e) = eng.reload_from_files() {
                     return (
                         CtlStatus::InternalError,
@@ -441,15 +415,7 @@ pub(crate) fn handle_uds_ctl_op(
                     return (CtlStatus::InvalidArg, ctl_error_json(&e.to_string()), false);
                 }
             };
-            let mut engines: Vec<&Arc<TlsEngine>> = Vec::with_capacity(2);
-            for eng in [ctl.client_tls.as_ref(), ctl.peer_tls.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                if !engines.iter().any(|e| Arc::ptr_eq(e, eng)) {
-                    engines.push(eng);
-                }
-            }
+            let engines = unique_tls_engines(ctl.client_tls.as_ref(), ctl.peer_tls.as_ref());
             if engines.is_empty() {
                 return (
                     CtlStatus::Unsupported,
@@ -457,7 +423,7 @@ pub(crate) fn handle_uds_ctl_op(
                     false,
                 );
             }
-            for eng in engines {
+            for eng in &engines {
                 eng.revoke_serial(serial);
             }
             let _ = forward_pool.core().poison_matching(|_| true);
@@ -471,17 +437,13 @@ pub(crate) fn handle_uds_ctl_op(
             (CtlStatus::Ok, body, false)
         }
         CtlOp::Namespaces => {
-            let (tx, rx) = mpsc::sync_channel(1);
-            if cmd_tx.send(EngineCmd::ListNamespaces(tx)).is_err() {
-                return (
-                    CtlStatus::InternalError,
-                    ctl_error_json("namespaces dispatch failed"),
-                    false,
-                );
-            }
-            writer_wake.notify_always();
-            match rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(namespaces) => {
+            match crate::runtime::writer::call_writer_timeout(
+                cmd_tx,
+                writer_wake,
+                Duration::from_secs(2),
+                EngineCmd::ListNamespaces,
+            ) {
+                Some(namespaces) => {
                     let active_count = namespaces.iter().filter(|n| n.state == "Active").count();
                     let total_count = namespaces.len();
                     let body = serde_json::json!({
@@ -493,9 +455,9 @@ pub(crate) fn handle_uds_ctl_op(
                     .into_bytes();
                     (CtlStatus::Ok, body, false)
                 }
-                Err(_) => (
+                None => (
                     CtlStatus::InternalError,
-                    ctl_error_json("namespaces query timed out"),
+                    ctl_error_json("namespaces query failed or timed out"),
                     false,
                 ),
             }

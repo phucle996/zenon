@@ -8,7 +8,6 @@ rust-version.workspace = true
 zenon-core = { workspace = true }
 zenon-wal = { workspace = true }
 zenon-storage = { workspace = true }
-zenon-topology = { workspace = true }
 zenon-planner = { workspace = true }
 zenon-observability = { workspace = true }
 hashbrown = { workspace = true }

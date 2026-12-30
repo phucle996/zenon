@@ -3,10 +3,12 @@ use zenon_engine::{ReplicatedEntry, ZenonEngine};
 use zenon_identity::{ActorContext, PermMask};
 use zenon_planner::{AlterNamespaceAction, CreateNamespaceStmt, Statement};
 
+use crate::cluster::ClusterRuntime;
 use crate::ingress::ConnHandle;
-use crate::sql::ddl_namespace::{NamespaceDdlCtx, exec_namespace_ddl_standalone};
+use crate::sql::ddl_namespace::{
+    NamespaceDdlCtx, build_namespace_quota, exec_namespace_ddl_standalone,
+};
 use crate::sql::ddl_rbac::{prepare_rbac_ddl_op, rbac_ok_result};
-use crate::topology_runtime::ClusterRuntime;
 
 use super::super::apply::rebuild_and_publish;
 use super::super::{ReplyMeta, WriterServices};
@@ -118,21 +120,6 @@ pub(super) fn handle_cluster_namespace_ddl<E: StorageEnv + Send>(
     false
 }
 
-fn build_create_ns_quota(s: &CreateNamespaceStmt) -> zenon_storage::NamespaceQuota {
-    let default_q = zenon_storage::NamespaceQuota::default();
-    zenon_storage::NamespaceQuota {
-        max_ram_bytes: s
-            .max_ram_mb
-            .map_or(default_q.max_ram_bytes, |mb| mb.saturating_mul(1024 * 1024)),
-        max_disk_bytes: s
-            .max_disk_mb
-            .map_or(default_q.max_disk_bytes, |mb| mb.saturating_mul(1024 * 1024)),
-        max_conns: s.max_conns.unwrap_or(default_q.max_conns),
-        _pad: 0,
-        max_wal_bytes_per_sec: default_q.max_wal_bytes_per_sec,
-    }
-}
-
 fn handle_create_namespace<E: StorageEnv + Send>(
     cl: &mut ClusterRuntime<E>,
     engine: &mut ZenonEngine<E>,
@@ -148,19 +135,18 @@ fn handle_create_namespace<E: StorageEnv + Send>(
                 "CREATE NAMESPACE requires system namespace (ns_id = 0)".into(),
             ));
         }
-        let owner = if svc.cfg.auth.is_identity() {
-            let name = s.owner.as_deref().ok_or_else(|| {
-                ZenonError::InvalidSql(
-                    "CREATE NAMESPACE requires OWNER <user> in identity mode".into(),
-                )
-            })?;
-            svc.identity
-                .validate_transfer_namespace_owner(req.actor, name)?;
-            Some(name)
-        } else {
-            None
-        };
-        let quota = build_create_ns_quota(s);
+        let owner = crate::sql::ddl_namespace::validate_create_ns_owner(
+            svc.identity,
+            req.actor,
+            svc.cfg.auth.is_identity(),
+            s.owner.as_deref(),
+        )?;
+        let quota = build_namespace_quota(
+            zenon_storage::NamespaceQuota::default(),
+            s.max_ram_mb,
+            s.max_disk_mb,
+            s.max_conns,
+        );
         let ns_meta = engine.create_namespace(&s.name, s.ns_id, quota)?;
         if let Err(e) = cl.register_namespace_topology(
             NamespaceId(ns_meta.ns_id),
@@ -277,11 +263,6 @@ fn handle_alter_namespace_governance<E: StorageEnv>(
                 "ALTER NAMESPACE requires system namespace (ns_id = 0)".into(),
             ));
         }
-        if !svc.cfg.auth.is_identity() {
-            return Err(ZenonError::InvalidSql(
-                "ALTER NAMESPACE governance requires identity mode".into(),
-            ));
-        }
         let target_ns = engine
             .namespace_id_by_name(name)
             .ok_or_else(|| ZenonError::NotFound(format!("namespace '{name}' not found")))?;
@@ -290,36 +271,13 @@ fn handle_alter_namespace_governance<E: StorageEnv>(
                 "cannot alter system namespace".into(),
             ));
         }
-        match action {
-            AlterNamespaceAction::Suspend => {
-                svc.identity
-                    .prepare_set_namespace_suspended(req.actor, target_ns, true)
-            }
-            AlterNamespaceAction::Resume => {
-                svc.identity
-                    .prepare_set_namespace_suspended(req.actor, target_ns, false)
-            }
-            AlterNamespaceAction::GrantOwner(perms) => {
-                let mask = PermMask::parse_perm_list(perms)?;
-                svc.identity
-                    .prepare_grant_owner_perm(req.actor, target_ns, mask)
-            }
-            AlterNamespaceAction::RevokeOwner(perms) => {
-                let mask = PermMask::parse_perm_list(perms)?;
-                svc.identity
-                    .prepare_revoke_owner_perm(req.actor, target_ns, mask)
-            }
-            AlterNamespaceAction::ResetOwnerPassword(pw) => {
-                svc.identity
-                    .prepare_reset_owner_password(req.actor, target_ns, pw)
-            }
-            AlterNamespaceAction::TransferOwner(new_owner) => svc
-                .identity
-                .prepare_reassign_namespace_owner(req.actor, target_ns, new_owner),
-            AlterNamespaceAction::SetQuota { .. } | AlterNamespaceAction::SetReplicas(_) => {
-                unreachable!()
-            }
-        }
+        crate::sql::ddl_namespace::prepare_ns_governance_op(
+            svc.identity,
+            req.actor,
+            svc.cfg.auth.is_identity(),
+            target_ns,
+            action,
+        )
     })();
 
     match prep_res {

@@ -194,15 +194,31 @@ pub fn decode_columnar_chunk(
         hint.to_vec()
     };
 
+    const MAX_COLUMNAR_CELLS: usize = 262_144;
+
     let bitmap_len = row_count.div_ceil(8);
-    let min_bytes = col_count
-        .checked_mul(bitmap_len)
-        .ok_or_else(|| err_corruption("columnar chunk size overflow"))?;
-    if rest.len() < min_bytes {
-        return Err(err_corruption("truncated columnar chunk data"));
-    }
     if col_count == 0 && row_count > 0 {
         return Err(err_corruption("non-zero rows with zero columns"));
+    }
+    let total_cells = row_count
+        .checked_mul(col_count)
+        .ok_or_else(|| err_corruption("columnar chunk cell count overflow"))?;
+    if total_cells > MAX_COLUMNAR_CELLS {
+        return Err(err_corruption("columnar chunk exceeds max cell count"));
+    }
+    let mut min_bytes = 0usize;
+    for col in &cols {
+        let fixed = col.col_type.fixed_wire_size();
+        let col_min = row_count
+            .checked_mul(fixed)
+            .and_then(|v| v.checked_add(bitmap_len))
+            .ok_or_else(|| err_corruption("columnar chunk size overflow"))?;
+        min_bytes = min_bytes
+            .checked_add(col_min)
+            .ok_or_else(|| err_corruption("columnar chunk size overflow"))?;
+    }
+    if rest.len() < min_bytes {
+        return Err(err_corruption("truncated columnar chunk data"));
     }
 
     let mut rows: Vec<Vec<WireValue>> = (0..row_count)

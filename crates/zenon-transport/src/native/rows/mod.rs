@@ -125,6 +125,28 @@ impl WireValue {
     }
 }
 
+#[inline]
+fn format_i64_stack(v: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut i = 24usize;
+    if mag == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while mag > 0 {
+            i -= 1;
+            buf[i] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if neg {
+            i -= 1;
+            buf[i] = b'-';
+        }
+    }
+    &buf[i..24]
+}
+
 #[inline(always)]
 pub(super) fn write_len_prefixed(bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let len = u32::try_from(bytes.len())
@@ -330,12 +352,12 @@ pub(super) fn encode_core_value(wire_ty: WireColType, val: &Value, out: &mut Vec
             write_len_prefixed(s.as_bytes(), out)?;
         }
         (WireColType::Text, Value::Int32(v)) => {
-            let s = v.to_string();
-            write_len_prefixed(s.as_bytes(), out)?;
+            let mut tmp = [0u8; 24];
+            write_len_prefixed(format_i64_stack(i64::from(*v), &mut tmp), out)?;
         }
         (WireColType::Text, Value::Int64(v) | Value::Timestamp(v)) => {
-            let s = v.to_string();
-            write_len_prefixed(s.as_bytes(), out)?;
+            let mut tmp = [0u8; 24];
+            write_len_prefixed(format_i64_stack(*v, &mut tmp), out)?;
         }
         (WireColType::Text, Value::Float64(v)) => {
             let s = v.to_string();

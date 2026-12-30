@@ -3,8 +3,13 @@ name = "zenon-transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 zenon-core = { workspace = true }
+zenon-tls = { workspace = true }
+hashbrown = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }

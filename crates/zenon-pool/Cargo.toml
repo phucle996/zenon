@@ -6,4 +6,4 @@ rust-version.workspace = true
 
 [dependencies]
 zenon-core = { workspace = true }
-zenon-topology = { workspace = true }
+zenon-raft = { workspace = true }

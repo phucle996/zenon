@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
 
 use zenon_core::{CoreClock, Lsn, NamespaceId, SpscRing};
@@ -11,7 +12,7 @@ use zenon_worker::IsolatedWorkerArena;
 use crate::ingress::epoll::WorkerEpoll;
 use crate::ingress::{ConnHandle, WorkerCtx, push_to_writer_ring};
 use crate::runtime::stream_hub::{StreamHub, StreamPushMsg};
-use crate::runtime::writer::{ReplyMeta, WriteReply, WriteReq};
+use crate::runtime::writer::{ReplyMeta, WriteReply, WriteReq, WriterWake};
 
 use super::auth::{
     handle_auth_password, handle_auth_scram_continue, handle_auth_scram_start, handle_hello,
@@ -23,9 +24,9 @@ use super::wire::{
 };
 use super::{
     ActiveNativeTx, CONN_FLAG_AUTHENTICATED, CONN_FLAG_AWAITING_WRITER, CONN_FLAG_CLOSING,
-    CONN_FLAG_HAS_BATCH, CONN_FLAG_URING_MODE, CONN_FLAG_USE_CRC, NativeConn, NativeConnIo,
-    NativeConnSlab, TlsHandshakeStep, advance_tls_handshake, flush_native_conn, read_native_io,
-    send_topology_hint,
+    CONN_FLAG_HAS_BATCH, CONN_FLAG_URING_MODE, CONN_FLAG_URING_RECV, CONN_FLAG_USE_CRC,
+    MAX_ACTIVE_TXS_PER_CONN, MAX_PENDING_BATCH_FRAMES, NativeConn, NativeConnIo, NativeConnSlab,
+    TlsHandshakeStep, advance_tls_handshake, flush_native_conn, read_native_io, send_topology_hint,
 };
 
 static SQL_BEGIN: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("BEGIN"));
@@ -70,51 +71,67 @@ pub(in crate::ingress) fn deliver_stream_push(
     close
 }
 
+pub(in crate::ingress) struct CloseConnCtx<'a> {
+    pub(in crate::ingress) worker_id: usize,
+    pub(in crate::ingress) epoll: Option<&'a WorkerEpoll>,
+    pub(in crate::ingress) to_writer: &'a SpscRing<WriteReq>,
+    pub(in crate::ingress) writer_wake: &'a WriterWake,
+    pub(in crate::ingress) shutdown: &'a AtomicBool,
+    pub(in crate::ingress) stream_hub: &'a StreamHub,
+}
+
 pub(in crate::ingress) fn close_native_connection(
-    worker_id: usize,
     handle: ConnHandle,
     native_slab: &mut NativeConnSlab,
-    epoll: Option<&WorkerEpoll>,
-    to_writer: &SpscRing<WriteReq>,
-    stream_hub: &StreamHub,
+    ctx: &CloseConnCtx<'_>,
 ) -> bool {
     let Some(mut conn) = native_slab.take_release(handle) else {
         return false;
     };
-    if let Some(ep) = epoll {
+    if let Some(ep) = ctx.epoll {
         ep.del(conn.io.as_raw_fd());
     }
     let now_ns = CoreClock::coarse_ns();
-    stream_hub.detach_connection(conn.session_id, now_ns);
+    ctx.stream_hub.detach_connection(conn.session_id, now_ns);
     let mut sent_abort = false;
-    if conn.has_flag(CONN_FLAG_AUTHENTICATED) {
-        push_to_writer_ring(
-            to_writer,
+    if conn.has_flag(CONN_FLAG_AUTHENTICATED)
+        && push_to_writer_ring(
+            ctx.to_writer,
+            ctx.writer_wake,
+            ctx.shutdown,
             WriteReq::ConnClosed {
-                worker_id,
+                worker_id: ctx.worker_id,
                 handle,
                 ns_id: conn.ns_id,
                 producer: conn.cold.producer_id,
                 now_ns,
             },
-        );
+        )
+    {
         sent_abort = true;
     }
     for (_, active_tx) in conn.cold.active_txs.drain() {
-        stream_hub.notify_rollback_tx(active_tx.engine_tx_id);
-        push_to_writer_ring(
-            to_writer,
+        ctx.stream_hub.notify_rollback_tx(active_tx.engine_tx_id);
+        if push_to_writer_ring(
+            ctx.to_writer,
+            ctx.writer_wake,
+            ctx.shutdown,
             WriteReq::AbortTx {
                 tx_id: active_tx.engine_tx_id,
             },
-        );
-        sent_abort = true;
+        ) {
+            sent_abort = true;
+        }
     }
     sent_abort
 }
 
 #[inline]
-pub(super) fn register_authed_producer(handle: ConnHandle, conn: &NativeConn, ctx: &mut WorkerCtx<'_>) {
+pub(super) fn register_authed_producer(
+    handle: ConnHandle,
+    conn: &NativeConn,
+    ctx: &mut WorkerCtx<'_>,
+) {
     ctx.stream_hub.register_producer_conn(
         conn.ns_id,
         conn.cold.producer_id,
@@ -122,14 +139,10 @@ pub(super) fn register_authed_producer(handle: ConnHandle, conn: &NativeConn, ct
         handle,
         conn.session_id,
     );
-    push_to_writer_ring(
-        ctx.to_writer,
-        WriteReq::ProducerConnect {
-            ns_id: conn.ns_id,
-            producer: conn.cold.producer_id,
-        },
-    );
-    ctx.pushed_to_writer = true;
+    let _ = ctx.push_to_writer(WriteReq::ProducerConnect {
+        ns_id: conn.ns_id,
+        producer: conn.cold.producer_id,
+    });
 }
 
 pub(in crate::ingress) fn drive_native_connection(
@@ -170,8 +183,9 @@ pub(in crate::ingress) fn drive_native_connection(
         || (epoll_events & (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLRDHUP) as u32) != 0
     {
         let prev_len = conn.read_buf.len();
+        let max_read = conn.max_read_buf_bytes();
         let recv_slot = worker_arena.slot_mut(1).expect("native recv slot 1");
-        match read_native_io(&mut conn.io, recv_slot, &mut conn.read_buf) {
+        match read_native_io(&mut conn.io, recv_slot, &mut conn.read_buf, max_read) {
             Ok(eof) => {
                 peer_eof = eof;
                 if conn.read_buf.len() > prev_len {
@@ -242,19 +256,19 @@ pub(in crate::ingress) fn handle_native_writer_reply(
     } = reply.meta;
     let Some(conn) = native_slab.get_mut(reply.handle) else {
         if let Some(tx_id) = reply.conn_tx {
-            push_to_writer_ring(ctx.to_writer, WriteReq::AbortTx { tx_id });
-            ctx.pushed_to_writer = true;
+            let _ = ctx.push_to_writer(WriteReq::AbortTx { tx_id });
         }
         return false;
     };
     conn.set_flag(CONN_FLAG_AWAITING_WRITER, false);
 
     let mut close_now = false;
-    let topo_snap = ctx.topology_watch.current();
+    let cur_topo_epoch = ctx.topology_watch.epoch().0;
     let id_epoch = ctx.identity.epoch();
     if conn.has_flag(CONN_FLAG_AUTHENTICATED)
-        && (conn.last_topology_epoch != topo_snap.epoch.0 || conn.last_identity_epoch != id_epoch)
+        && (conn.last_topology_epoch != cur_topo_epoch || conn.last_identity_epoch != id_epoch)
     {
+        let topo_snap = ctx.topology_watch.current();
         close_now =
             send_topology_hint(conn, &topo_snap, id_epoch, frame_slot, payload_scratch, ctx);
     }
@@ -354,7 +368,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                     if req_tx_id == 0
                         && let Some(leaked_tx) = reply.conn_tx
                     {
-                        push_to_writer_ring(ctx.to_writer, WriteReq::AbortTx { tx_id: leaked_tx });
+                        let _ = ctx.push_to_writer(WriteReq::AbortTx { tx_id: leaked_tx });
                         let err = zenon_core::ZenonError::InvalidSql(
                             "use ZNW1 BeginTx frame to start a transaction".into(),
                         );
@@ -370,7 +384,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
                     if req_tx_id == 0
                         && let Some(leaked_tx) = reply.conn_tx
                     {
-                        push_to_writer_ring(ctx.to_writer, WriteReq::AbortTx { tx_id: leaked_tx });
+                        let _ = ctx.push_to_writer(WriteReq::AbortTx { tx_id: leaked_tx });
                     } else if req_tx_id != 0 && (!reply.tx_still_pending || reply.conn_tx.is_none())
                     {
                         conn.cold.active_txs.remove(&req_tx_id);
@@ -389,6 +403,7 @@ pub(in crate::ingress) fn handle_native_writer_reply(
 
     if !conn.has_flag(CONN_FLAG_CLOSING)
         && !conn.has_flag(CONN_FLAG_AWAITING_WRITER)
+        && !conn.has_flag(CONN_FLAG_URING_RECV)
         && process_native_frames(
             reply.handle,
             conn,
@@ -415,6 +430,19 @@ pub(in crate::ingress) fn handle_native_writer_reply(
     false
 }
 
+#[cold]
+#[inline(never)]
+fn fail_protocol_frame(conn: &mut NativeConn, msg: &str, bufs: &mut FrameBufs<'_>) {
+    let target = WireHeader {
+        stream_id: 0,
+        ns_id: conn.ns_id.0,
+        tx_id: 0,
+        crc_flag: conn.crc_flag(),
+    };
+    let _ = send_error_resp(conn, target, *b"08P01", 400, msg, bufs);
+    conn.set_flag(CONN_FLAG_CLOSING, true);
+}
+
 pub(in crate::ingress) fn process_native_frames(
     handle: ConnHandle,
     conn: &mut NativeConn,
@@ -438,21 +466,7 @@ pub(in crate::ingress) fn process_native_frames(
                 let (hdr, payload) = match decode_znw1_frame(&sub_frame) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        let target = WireHeader {
-                            stream_id: 0,
-                            ns_id: conn.ns_id.0,
-                            tx_id: 0,
-                            crc_flag: conn.crc_flag(),
-                        };
-                        let _ = send_error_resp(
-                            conn,
-                            target,
-                            *b"08P01",
-                            400,
-                            &e.to_string(),
-                            &mut bufs,
-                        );
-                        conn.set_flag(CONN_FLAG_CLOSING, true);
+                        fail_protocol_frame(conn, &e.to_string(), &mut bufs);
                         return false;
                     }
                 };
@@ -476,67 +490,32 @@ pub(in crate::ingress) fn process_native_frames(
         }
 
         let unread = conn.unread();
-        if unread.len() < ZNW1_HEADER_SIZE {
+        let Some(hdr_arr) = unread.first_chunk::<ZNW1_HEADER_SIZE>() else {
             return false;
-        }
-        let magic = u32::from_le_bytes([unread[0], unread[1], unread[2], unread[3]]);
+        };
+        let magic = u32::from_le_bytes([hdr_arr[0], hdr_arr[1], hdr_arr[2], hdr_arr[3]]);
         if magic != ZNW1_MAGIC {
-            let target = WireHeader {
-                stream_id: 0,
-                ns_id: conn.ns_id.0,
-                tx_id: 0,
-                crc_flag: conn.crc_flag(),
-            };
-            let _ = send_error_resp(
-                conn,
-                target,
-                *b"08P01",
-                400,
-                &format!("invalid znw1 magic: 0x{magic:08X}"),
-                &mut bufs,
-            );
-            conn.set_flag(CONN_FLAG_CLOSING, true);
+            fail_protocol_frame(conn, &format!("invalid znw1 magic: 0x{magic:08X}"), &mut bufs);
             return false;
         }
         let payload_len =
-            u32::from_le_bytes([unread[24], unread[25], unread[26], unread[27]]) as usize;
+            u32::from_le_bytes([hdr_arr[24], hdr_arr[25], hdr_arr[26], hdr_arr[27]]) as usize;
         if payload_len > ZNW1_MAX_PAYLOAD {
-            let target = WireHeader {
-                stream_id: 0,
-                ns_id: conn.ns_id.0,
-                tx_id: 0,
-                crc_flag: conn.crc_flag(),
-            };
-            let _ = send_error_resp(
-                conn,
-                target,
-                *b"08P01",
-                400,
-                "znw1 payload exceeds max 32 KiB frame limit",
-                &mut bufs,
-            );
-            conn.set_flag(CONN_FLAG_CLOSING, true);
+            fail_protocol_frame(conn, "znw1 payload exceeds max 32 KiB frame limit", &mut bufs);
             return false;
         }
         let frame_len = ZNW1_HEADER_SIZE + payload_len;
-        if unread.len() < frame_len {
+        let Some(frame_bytes) = unread.get(..frame_len) else {
             return false;
-        }
+        };
 
         frame_copy_scratch.clear();
-        frame_copy_scratch.extend_from_slice(&unread[..frame_len]);
+        frame_copy_scratch.extend_from_slice(frame_bytes);
         conn.consume_read(frame_len);
         let (hdr, payload) = match decode_znw1_frame(frame_copy_scratch) {
             Ok(pair) => pair,
             Err(e) => {
-                let target = WireHeader {
-                    stream_id: 0,
-                    ns_id: conn.ns_id.0,
-                    tx_id: 0,
-                    crc_flag: conn.crc_flag(),
-                };
-                let _ = send_error_resp(conn, target, *b"08P01", 400, &e.to_string(), &mut bufs);
-                conn.set_flag(CONN_FLAG_CLOSING, true);
+                fail_protocol_frame(conn, &e.to_string(), &mut bufs);
                 return false;
             }
         };
@@ -595,57 +574,45 @@ fn handle_single_frame(
     }
 
     match op {
-        NativeOp::Hello => {
+        NativeOp::Hello
+        | NativeOp::AuthPassword
+        | NativeOp::AuthScramStart
+        | NativeOp::AuthScramContinue => {
             let was_authed = conn.has_flag(CONN_FLAG_AUTHENTICATED);
-            let close = handle_hello(
-                conn,
-                hdr,
-                payload,
-                bufs.frame_slot,
-                bufs.payload_scratch,
-                ctx,
-            );
-            if !was_authed && conn.has_flag(CONN_FLAG_AUTHENTICATED) {
-                register_authed_producer(handle, conn, ctx);
-            }
-            (close, false)
-        }
-        NativeOp::AuthPassword => {
-            let was_authed = conn.has_flag(CONN_FLAG_AUTHENTICATED);
-            let close = handle_auth_password(
-                conn,
-                hdr,
-                payload,
-                bufs.frame_slot,
-                bufs.payload_scratch,
-                ctx,
-            );
-            if !was_authed && conn.has_flag(CONN_FLAG_AUTHENTICATED) {
-                register_authed_producer(handle, conn, ctx);
-            }
-            (close, false)
-        }
-        NativeOp::AuthScramStart => {
-            let close = handle_auth_scram_start(
-                conn,
-                hdr,
-                payload,
-                bufs.frame_slot,
-                bufs.payload_scratch,
-                ctx,
-            );
-            (close, false)
-        }
-        NativeOp::AuthScramContinue => {
-            let was_authed = conn.has_flag(CONN_FLAG_AUTHENTICATED);
-            let close = handle_auth_scram_continue(
-                conn,
-                hdr,
-                payload,
-                bufs.frame_slot,
-                bufs.payload_scratch,
-                ctx,
-            );
+            let close = match op {
+                NativeOp::Hello => handle_hello(
+                    conn,
+                    hdr,
+                    payload,
+                    bufs.frame_slot,
+                    bufs.payload_scratch,
+                    ctx,
+                ),
+                NativeOp::AuthPassword => handle_auth_password(
+                    conn,
+                    hdr,
+                    payload,
+                    bufs.frame_slot,
+                    bufs.payload_scratch,
+                    ctx,
+                ),
+                NativeOp::AuthScramStart => handle_auth_scram_start(
+                    conn,
+                    hdr,
+                    payload,
+                    bufs.frame_slot,
+                    bufs.payload_scratch,
+                    ctx,
+                ),
+                _ => handle_auth_scram_continue(
+                    conn,
+                    hdr,
+                    payload,
+                    bufs.frame_slot,
+                    bufs.payload_scratch,
+                    ctx,
+                ),
+            };
             if !was_authed && conn.has_flag(CONN_FLAG_AUTHENTICATED) {
                 register_authed_producer(handle, conn, ctx);
             }
@@ -727,30 +694,39 @@ fn handle_single_frame(
                     handle_exec_prepared(handle, conn, req_ctx, payload, bufs, ctx)
                 }
                 NativeOp::BeginTx => {
-                    push_to_writer_ring(
-                        ctx.to_writer,
-                        WriteReq::Exec {
-                            worker_id: ctx.worker_id,
-                            handle,
-                            ns_id: target_ns,
-                            conn_tx: None,
-                            producer: conn.cold.producer_id,
-                            sql: Arc::clone(&SQL_BEGIN),
-                            params: Vec::new(),
-                            meta: ReplyMeta {
-                                stream_id: hdr.stream_id,
-                                ns_id: hdr.ns_id,
-                                req_tx_id: 0,
-                                op: NativeOp::BeginTx as u8,
-                                req_flags: hdr.flags,
-                                use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
-                            },
+                    if conn.cold.active_txs.len() >= MAX_ACTIVE_TXS_PER_CONN {
+                        let close = send_error_resp(
+                            conn,
+                            target,
+                            *b"53300",
+                            429,
+                            "active transaction limit exceeded on connection",
+                            bufs,
+                        );
+                        return (close, false);
+                    }
+                    if !ctx.push_to_writer(WriteReq::Exec {
+                        worker_id: ctx.worker_id,
+                        handle,
+                        ns_id: target_ns,
+                        conn_tx: None,
+                        producer: conn.cold.producer_id,
+                        sql: Arc::clone(&SQL_BEGIN),
+                        params: Vec::new(),
+                        meta: ReplyMeta {
+                            stream_id: hdr.stream_id,
+                            ns_id: hdr.ns_id,
+                            req_tx_id: 0,
+                            op: NativeOp::BeginTx as u8,
+                            req_flags: hdr.flags,
+                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                         },
-                    );
-                    ctx.pushed_to_writer = true;
+                    }) {
+                        return (true, false);
+                    }
                     (false, true)
                 }
-                NativeOp::CommitTx => {
+                NativeOp::CommitTx | NativeOp::RollbackTx => {
                     let Some(active) = conn.cold.active_txs.get(&hdr.tx_id) else {
                         let close = send_error_resp(
                             conn,
@@ -762,62 +738,30 @@ fn handle_single_frame(
                         );
                         return (close, false);
                     };
-                    push_to_writer_ring(
-                        ctx.to_writer,
-                        WriteReq::Exec {
-                            worker_id: ctx.worker_id,
-                            handle,
-                            ns_id: active.ns_id,
-                            conn_tx: Some(active.engine_tx_id),
-                            producer: conn.cold.producer_id,
-                            sql: Arc::clone(&SQL_COMMIT),
-                            params: Vec::new(),
-                            meta: ReplyMeta {
-                                stream_id: hdr.stream_id,
-                                ns_id: hdr.ns_id,
-                                req_tx_id: hdr.tx_id,
-                                op: NativeOp::CommitTx as u8,
-                                req_flags: hdr.flags,
-                                use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
-                            },
-                        },
-                    );
-                    ctx.pushed_to_writer = true;
-                    (false, true)
-                }
-                NativeOp::RollbackTx => {
-                    let Some(active) = conn.cold.active_txs.get(&hdr.tx_id) else {
-                        let close = send_error_resp(
-                            conn,
-                            target,
-                            *b"25P01",
-                            400,
-                            "no active transaction for tx_id",
-                            bufs,
-                        );
-                        return (close, false);
+                    let sql = if op == NativeOp::CommitTx {
+                        Arc::clone(&SQL_COMMIT)
+                    } else {
+                        Arc::clone(&SQL_ROLLBACK)
                     };
-                    push_to_writer_ring(
-                        ctx.to_writer,
-                        WriteReq::Exec {
-                            worker_id: ctx.worker_id,
-                            handle,
-                            ns_id: active.ns_id,
-                            conn_tx: Some(active.engine_tx_id),
-                            producer: conn.cold.producer_id,
-                            sql: Arc::clone(&SQL_ROLLBACK),
-                            params: Vec::new(),
-                            meta: ReplyMeta {
-                                stream_id: hdr.stream_id,
-                                ns_id: hdr.ns_id,
-                                req_tx_id: hdr.tx_id,
-                                op: NativeOp::RollbackTx as u8,
-                                req_flags: hdr.flags,
-                                use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
-                            },
+                    if !ctx.push_to_writer(WriteReq::Exec {
+                        worker_id: ctx.worker_id,
+                        handle,
+                        ns_id: active.ns_id,
+                        conn_tx: Some(active.engine_tx_id),
+                        producer: conn.cold.producer_id,
+                        sql,
+                        params: Vec::new(),
+                        meta: ReplyMeta {
+                            stream_id: hdr.stream_id,
+                            ns_id: hdr.ns_id,
+                            req_tx_id: hdr.tx_id,
+                            op: op as u8,
+                            req_flags: hdr.flags,
+                            use_crc: conn.has_flag(CONN_FLAG_USE_CRC),
                         },
-                    );
-                    ctx.pushed_to_writer = true;
+                    }) {
+                        return (true, false);
+                    }
                     (false, true)
                 }
                 other => super::session_ops::handle_stream_and_meta_op(
@@ -829,7 +773,7 @@ fn handle_single_frame(
                         payload,
                         target,
                         target_ns,
-                        user_id: req_identity.user_id,
+                        identity: req_identity,
                         crc_flag,
                     },
                     bufs,
@@ -881,7 +825,12 @@ fn handle_batch_exec(
                 bufs,
             );
         }
-        let sub_len = u32::from_le_bytes(payload[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let sub_len = u32::from_le_bytes([
+            payload[cursor],
+            payload[cursor + 1],
+            payload[cursor + 2],
+            payload[cursor + 3],
+        ]) as usize;
         cursor += 4;
         if !(ZNW1_HEADER_SIZE..=ZNW1_MAX_FRAME_BYTES).contains(&sub_len)
             || cursor + sub_len > payload.len()
@@ -892,6 +841,16 @@ fn handle_batch_exec(
                 *b"08P01",
                 400,
                 "invalid BatchExec sub-frame bounds",
+                bufs,
+            );
+        }
+        if conn.cold.pending_batch.len() + frames.len() >= MAX_PENDING_BATCH_FRAMES {
+            return send_error_resp(
+                conn,
+                target,
+                *b"53300",
+                429,
+                "BatchExec pending frame limit exceeded",
                 bufs,
             );
         }
@@ -929,19 +888,20 @@ fn validate_authed_request(
         return Err(close);
     }
 
-    let topo_snap = ctx.topology_watch.current();
+    let cur_topo_epoch = ctx.topology_watch.epoch().0;
     let id_epoch = ctx.identity.epoch();
-    if (conn.last_topology_epoch != topo_snap.epoch.0 || conn.last_identity_epoch != id_epoch)
-        && send_topology_hint(
+    if conn.last_topology_epoch != cur_topo_epoch || conn.last_identity_epoch != id_epoch {
+        let topo_snap = ctx.topology_watch.current();
+        if send_topology_hint(
             conn,
             &topo_snap,
             id_epoch,
             bufs.frame_slot,
             bufs.payload_scratch,
             ctx,
-        )
-    {
-        return Err(true);
+        ) {
+            return Err(true);
+        }
     }
 
     let enforce = ctx.cfg.auth.is_identity();

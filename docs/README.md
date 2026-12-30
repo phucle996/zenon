@@ -35,10 +35,15 @@ Core refactored subsystems maintain dedicated `README.md`, `ARCHITECTURE.md` (wi
 - [`crates/zenon-box`](../crates/zenon-box/README.md) — Transactional Outbox / Inbox engine (`RETENTION`, bounded RAM eviction)
 - [`crates/zenon-identity`](../crates/zenon-identity/README.md) — Zero-fallback multi-namespace RBAC, SCRAM-SHA-256, and $O(1)$ auth rate limiter
 - [`crates/zenon-tls`](../crates/zenon-tls/README.md) — Pure Zenon TLS 1.2/1.3, mTLS, and Linux `kTLS` offload
+- [`crates/zenon-transport`](../crates/zenon-transport/README.md) — Two-plane wire & I/O: Client/Admin (`ZNW1`, `SO_REUSEPORT` TCP, `ZCTL` UDS) and per-core multi-lane Cluster Peering (`ZCLU`, `CorePeerMesh` mTLS/`kTLS`, `RdmaEngine`)
+- [`crates/zenon-raft`](../crates/zenon-raft/README.md) — Pure sans-I/O Multi-Raft consensus, Meta-Raft placement, `TopologyWatch`, and pipelined live sync
+- [`crates/zenon-stream`](../crates/zenon-stream/README.md) — Wait-free `CommitTap`, resumable `WATCH`, transactional `LISTEN/NOTIFY`, and CDC sinks
 - [`crates/zenon-pool`](../crates/zenon-pool/README.md) — 2-tier (`cluster/` & `ingress/`) L1d bitmask connection pool
 - [`crates/zenon-planner`](../crates/zenon-planner/README.md) — 3-stage compiler (`sql/` → `plan/` → `jit/`) with W^X native Micro-JIT
 - [`crates/zenon-worker`](../crates/zenon-worker/README.md) — Per-core cooperative `FuelScheduler` and vectorized execution
 - [`crates/zenon-engine`](../crates/zenon-engine/README.md) — Unified transactional engine core, `ReadSnapshot`, Cold-PAX agg, boxes, locks, and Raft state machine
+- [`crates/zenon-server`](../crates/zenon-server/README.md) — `zenond` multi-core runtime (`ingress/`, `cluster/`, `runtime/`, `control/`) with L4 binary Raft peering, `io_uring`/`kTLS`, and RAII rollback
+- [`crates/zenon-ctl`](../crates/zenon-ctl/README.md) — Standalone `zenonctl` ZNW1 SQL/stream shell, UDS control CLI/REPL, config validator, and offline DR restore
 - [`crates/zenon-backup`](../crates/zenon-backup/README.md) — Streaming Folder-of-Chunks backup, S3 SigV4, Shadow Cron, and PITR
 
 ## Project Standards
