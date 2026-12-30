@@ -1,17 +1,42 @@
+mod backup;
+
 use std::fs;
 
 use hashbrown::{HashMap, HashSet};
-use zenon_core::{CoreClock, NamespaceId, Result, StorageEnv, TableId, TableSchema, ZenonError};
+use zenon_core::{
+    CoreClock, IndexId, NamespaceId, Result, StorageEnv, TableId, TableSchema, ZenonError,
+};
 use zenon_storage::{
     ColdPaxTablet, DEFAULT_NS_ID, NamespaceMeta, NamespaceQuota, NamespaceState, SYSTEM_NS_ID,
     Tablet, check_quota_ram_asm, namespace_dir,
 };
 use zenon_worker::RollupDef;
 
-use super::{
+use crate::{
     NS_CATALOG_FILE_NAME, NamespaceSnapshotEntry, PersistedNamespaceCatalog, ZenonEngine,
     atomic_write_file, estimate_table_store_ram,
 };
+
+#[derive(Default)]
+pub(crate) struct NsRuntimeMeta {
+    pub(crate) ram_bytes: u64,
+    pub(crate) quota_override: Option<NamespaceQuota>,
+    pub(crate) pax_table_id_map: Vec<(u32, u32)>,
+    pub(crate) hibernated: bool,
+}
+
+impl NsRuntimeMeta {
+    #[inline]
+    pub(crate) fn map_pax_table_id(&self, tid: TableId) -> TableId {
+        for &(src, dst) in &self.pax_table_id_map {
+            if src == tid.0 {
+                return TableId(dst);
+            }
+        }
+        tid
+    }
+}
+
 
 impl<E: StorageEnv> ZenonEngine<E> {
     pub fn create_namespace(
@@ -47,14 +72,36 @@ impl<E: StorageEnv> ZenonEngine<E> {
             )));
         }
         let target_ns = NamespaceId(meta.ns_id);
-        let doomed_tables: Vec<TableId> = self
+        let _ = self.teardown_namespace_tables(target_ns);
+        self.lock_mgr.drop_namespace(target_ns);
+        self.ns_meta.remove(&meta.ns_id);
+        self.ns_mgr.drop_namespace(&lower)?;
+        self.catalog.epoch += 1;
+        self.persist_catalog()?;
+        Ok(Some(target_ns))
+    }
+
+    pub(crate) fn teardown_namespace_tables(
+        &mut self,
+        ns_id: NamespaceId,
+    ) -> (Vec<TableSchema>, Vec<RollupDef>) {
+        let schemas: Vec<TableSchema> = self
             .catalog
             .by_id
             .values()
-            .filter(|s| s.tenant_id == target_ns)
-            .map(|s| s.id)
+            .filter(|s| s.tenant_id == ns_id)
+            .map(|s| s.as_ref().clone())
             .collect();
-        for tid in doomed_tables {
+        let tids: HashSet<TableId> = schemas.iter().map(|s| s.id).collect();
+        let rollups: Vec<RollupDef> = self
+            .catalog
+            .rollups
+            .iter()
+            .filter(|r| tids.contains(&r.table_id))
+            .cloned()
+            .collect();
+
+        for &tid in &tids {
             if self.tx_mgr.table(tid).is_some() {
                 let _ = self.tx_mgr.drop_table(tid);
             }
@@ -62,24 +109,117 @@ impl<E: StorageEnv> ZenonEngine<E> {
             if let Some(removed) = self.catalog.by_id.remove(&tid) {
                 self.catalog
                     .by_name
-                    .remove(&(target_ns, removed.name.to_ascii_lowercase()));
+                    .remove(&(ns_id, removed.name.to_ascii_lowercase()));
                 for idx in &removed.indexes {
                     self.catalog
                         .index_by_name
-                        .remove(&(target_ns, idx.name.to_ascii_lowercase()));
+                        .remove(&(ns_id, idx.name.to_ascii_lowercase()));
                 }
             }
-            self.catalog.rollups.retain(|r| r.table_id != tid);
+            self.catalog.remove_rules_for_table(tid);
         }
-        self.lock_mgr.drop_namespace(target_ns);
-        self.hibernated_ns.remove(&meta.ns_id);
-        self.pax_table_id_maps.remove(&meta.ns_id);
-        self.ns_ram_bytes.remove(&meta.ns_id);
-        self.quota_overrides.remove(&meta.ns_id);
-        self.ns_mgr.drop_namespace(&lower)?;
-        self.catalog.epoch += 1;
-        self.persist_catalog()?;
-        Ok(Some(target_ns))
+        self.catalog
+            .rollups
+            .retain(|r| !tids.contains(&r.table_id));
+        (schemas, rollups)
+    }
+
+    pub(crate) fn hydrate_namespace_tables_from_pax(
+        &mut self,
+        ns_id: NamespaceId,
+        schemas: &[TableSchema],
+        pax_tablets: Vec<(TableId, ColdPaxTablet)>,
+    ) -> Result<u64> {
+        let mut pax_by_table: HashMap<TableId, Vec<ColdPaxTablet>> = HashMap::new();
+        for (tid, cold) in pax_tablets {
+            let mapped = self
+                .ns_meta
+                .get(&ns_id.0)
+                .map_or(tid, |m| m.map_pax_table_id(tid));
+            pax_by_table.entry(mapped).or_default().push(cold);
+        }
+
+        let mut restored_ram = 0u64;
+        for schema in schemas {
+            let tid = schema.id;
+            if self.tx_mgr.table(tid).is_none() {
+                let mut base_schema = schema.clone();
+                let indexes = std::mem::take(&mut base_schema.indexes);
+                self.tx_mgr.create_table(base_schema)?;
+                for idx in indexes {
+                    self.tx_mgr.create_index(idx)?;
+                }
+                if let Some(tablets) = pax_by_table.remove(&tid) {
+                    let tx_id = self.tx_mgr.begin_tx();
+                    let mut inserted_any = false;
+                    for cold in &tablets {
+                        for page in &cold.pages {
+                            for r in 0..page.row_count {
+                                let row = page.decode_row(schema, r);
+                                self.tx_mgr.tx_put(tx_id, tid, row)?;
+                                inserted_any = true;
+                            }
+                        }
+                    }
+                    if inserted_any {
+                        self.tx_mgr.commit_tx_deferred(tx_id)?;
+                        let _ = self.tx_mgr.seal_cold_tablets(tid)?;
+                    } else {
+                        let _ = self.tx_mgr.abort_tx(tx_id);
+                    }
+                }
+                for rollup in &self.catalog.rollups {
+                    if rollup.table_id == tid {
+                        let _ = self.tx_mgr.create_rollup(rollup.clone());
+                    }
+                }
+            }
+            self.seed_table_bigserial_counters(tid);
+            if let Some(store) = self.tx_mgr.table(tid) {
+                restored_ram = restored_ram.saturating_add(estimate_table_store_ram(store));
+            }
+        }
+        Ok(restored_ram)
+    }
+
+    pub(crate) fn remap_and_register_ns_catalog(
+        &mut self,
+        dst_ns: NamespaceId,
+        tables: Vec<TableSchema>,
+        rollups: Vec<RollupDef>,
+        src_pax_map: Vec<(u32, u32)>,
+    ) -> Vec<(u32, u32)> {
+        let mut old_to_new_tid: HashMap<u32, u32> = HashMap::with_capacity(tables.len());
+        let mut pax_id_map: HashMap<u32, u32> = HashMap::with_capacity(tables.len());
+        for mut schema in tables {
+            let src_tid = schema.id.0;
+            let new_tid = TableId(self.catalog.next_table_id);
+            self.catalog.next_table_id = self.catalog.next_table_id.saturating_add(1);
+            schema.id = new_tid;
+            schema.tenant_id = dst_ns;
+            for idx in &mut schema.indexes {
+                idx.id = IndexId(self.catalog.next_index_id);
+                self.catalog.next_index_id = self.catalog.next_index_id.saturating_add(1);
+                idx.table_id = new_tid;
+            }
+            old_to_new_tid.insert(src_tid, new_tid.0);
+            pax_id_map.insert(src_tid, new_tid.0);
+            self.catalog.insert_table(schema);
+        }
+        for (orig_pax_tid, intermediate_tid) in src_pax_map {
+            if let Some(&new_tid) = old_to_new_tid.get(&intermediate_tid) {
+                pax_id_map.insert(orig_pax_tid, new_tid);
+            }
+        }
+        for mut rollup in rollups {
+            if let Some(&new_tid) = old_to_new_tid.get(&rollup.table_id.0) {
+                rollup.table_id = TableId(new_tid);
+                self.catalog.rollups.push(rollup);
+            }
+        }
+        let mut flat: Vec<(u32, u32)> = pax_id_map.into_iter().collect();
+        flat.sort_unstable();
+        flat
     }
 
     pub fn list_namespaces(&self) -> Vec<NamespaceSnapshotEntry> {
@@ -134,7 +274,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 ns_id.0
             )));
         }
-        self.quota_overrides.insert(ns_id.0, quota);
+        self.ns_meta.entry(ns_id.0).or_default().quota_override = Some(quota);
         Ok(())
     }
 
@@ -144,7 +284,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 
     pub fn effective_ns_quota(&self, ns_id: NamespaceId) -> Result<NamespaceQuota> {
-        if let Some(&q) = self.quota_overrides.get(&ns_id.0) {
+        if let Some(q) = self.ns_meta.get(&ns_id.0).and_then(|m| m.quota_override) {
             return Ok(q);
         }
         self.ns_mgr
@@ -154,7 +294,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .ok_or_else(|| ZenonError::NotFound(format!("namespace {} not found", ns_id.0)))
     }
 
-    pub(super) fn check_ns_write_quota(
+    pub(crate) fn check_ns_write_quota(
         &self,
         ns_id: NamespaceId,
         add_ram_bytes: u64,
@@ -165,7 +305,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             ));
         }
         let quota = self.effective_ns_quota(ns_id)?;
-        let used_ram = self.ns_ram_bytes.get(&ns_id.0).copied().unwrap_or(0);
+        let used_ram = self.ns_meta.get(&ns_id.0).map_or(0, |m| m.ram_bytes);
         if !check_quota_ram_asm(used_ram, add_ram_bytes, quota.max_ram_bytes) {
             return Err(ZenonError::QuotaExceeded(format!(
                 "namespace {} ram quota exceeded ({used_ram} + {add_ram_bytes} > {})",
@@ -187,16 +327,16 @@ impl<E: StorageEnv> ZenonEngine<E> {
         Ok(())
     }
 
-    pub(super) fn add_ns_ram_usage(&mut self, ns_id: NamespaceId, delta: u64) {
-        let entry = self.ns_ram_bytes.entry(ns_id.0).or_insert(0);
-        *entry = entry.saturating_add(delta);
-        self.ns_mgr.record_ram_usage(ns_id.0, *entry);
+    pub(crate) fn add_ns_ram_usage(&mut self, ns_id: NamespaceId, delta: u64) {
+        let entry = self.ns_meta.entry(ns_id.0).or_default();
+        entry.ram_bytes = entry.ram_bytes.saturating_add(delta);
+        self.ns_mgr.record_ram_usage(ns_id.0, entry.ram_bytes);
     }
 
-    pub(super) fn sub_ns_ram_usage(&mut self, ns_id: NamespaceId, delta: u64) {
-        let entry = self.ns_ram_bytes.entry(ns_id.0).or_insert(0);
-        *entry = entry.saturating_sub(delta);
-        self.ns_mgr.record_ram_usage(ns_id.0, *entry);
+    pub(crate) fn sub_ns_ram_usage(&mut self, ns_id: NamespaceId, delta: u64) {
+        let entry = self.ns_meta.entry(ns_id.0).or_default();
+        entry.ram_bytes = entry.ram_bytes.saturating_sub(delta);
+        self.ns_mgr.record_ram_usage(ns_id.0, entry.ram_bytes);
     }
 
     pub fn ensure_namespace_active(&mut self, ns_id: NamespaceId) -> Result<bool> {
@@ -205,7 +345,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
         let now_ms = CoreClock::wall_ms();
         let was_active = self.ns_mgr.is_active(ns_id.0);
-        let was_hibernated = self.hibernated_ns.contains(&ns_id.0);
+        let was_hibernated = self.ns_meta.get(&ns_id.0).is_some_and(|m| m.hibernated);
         if was_active && !was_hibernated {
             let _ = self.ns_mgr.activate_lazy(ns_id.0, now_ms)?;
             self.lock_mgr.activate_namespace(ns_id);
@@ -227,59 +367,13 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .collect();
         ns_schemas.sort_by_key(|s| s.id);
 
-        let id_map = self.pax_table_id_maps.get(&ns_id.0);
-        let mut pax_by_table: HashMap<TableId, Vec<ColdPaxTablet>> = HashMap::new();
-        for (tid, cold) in pax_tablets {
-            let mapped = id_map
-                .and_then(|m| m.get(&tid.0).copied())
-                .map_or(tid, TableId);
-            pax_by_table.entry(mapped).or_default().push(cold);
-        }
+        let restored_ram =
+            self.hydrate_namespace_tables_from_pax(ns_id, &ns_schemas, pax_tablets)?;
 
-        let mut restored_ram = 0u64;
-        for schema in ns_schemas {
-            let tid = schema.id;
-            if self.tx_mgr.table(tid).is_none() {
-                let mut base_schema = schema.clone();
-                let indexes = std::mem::take(&mut base_schema.indexes);
-                self.tx_mgr.create_table(base_schema)?;
-                for idx in indexes {
-                    self.tx_mgr.create_index(idx)?;
-                }
-                if let Some(tablets) = pax_by_table.remove(&tid) {
-                    let tx_id = self.tx_mgr.begin_tx();
-                    let mut inserted_any = false;
-                    for cold in &tablets {
-                        for page in &cold.pages {
-                            for r in 0..page.row_count {
-                                let row = page.decode_row(&schema, r);
-                                self.tx_mgr.tx_put(tx_id, tid, row)?;
-                                inserted_any = true;
-                            }
-                        }
-                    }
-                    if inserted_any {
-                        self.tx_mgr.commit_tx_deferred(tx_id)?;
-                        let _ = self.tx_mgr.seal_cold_tablets(tid)?;
-                    } else {
-                        let _ = self.tx_mgr.abort_tx(tx_id);
-                    }
-                }
-                for rollup in &self.catalog.rollups {
-                    if rollup.table_id == tid {
-                        let _ = self.tx_mgr.create_rollup(rollup.clone());
-                    }
-                }
-            }
-            self.seed_table_bigserial_counters(tid);
-            if let Some(store) = self.tx_mgr.table(tid) {
-                restored_ram = restored_ram.saturating_add(estimate_table_store_ram(store));
-            }
-        }
-
-        self.hibernated_ns.remove(&ns_id.0);
+        let meta = self.ns_meta.entry(ns_id.0).or_default();
+        meta.hibernated = false;
+        meta.ram_bytes = restored_ram;
         self.lock_mgr.activate_namespace(ns_id);
-        self.ns_ram_bytes.insert(ns_id.0, restored_ram);
         self.ns_mgr.record_ram_usage(ns_id.0, restored_ram);
         if was_hibernated {
             self.persist_catalog()?;
@@ -342,12 +436,14 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 slot.disk_bytes
             }
         };
-        self.pax_table_id_maps.remove(&ns_id.0);
+        if let Some(meta) = self.ns_meta.get_mut(&ns_id.0) {
+            meta.pax_table_id_map.clear();
+        }
         self.persist_namespace_catalog(ns_id.0)?;
         Ok(disk_bytes)
     }
 
-    pub(super) fn persist_namespace_catalog(&self, ns_id: u32) -> Result<()> {
+    pub(crate) fn persist_namespace_catalog(&self, ns_id: u32) -> Result<()> {
         if ns_id == SYSTEM_NS_ID {
             return Ok(());
         }
@@ -374,12 +470,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .filter(|r| tids.contains(&r.table_id))
             .cloned()
             .collect();
-        let mut pax_table_id_map: Vec<(u32, u32)> = self
-            .pax_table_id_maps
+        let pax_table_id_map: Vec<(u32, u32)> = self
+            .ns_meta
             .get(&ns_id)
-            .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect())
+            .map(|m| m.pax_table_id_map.clone())
             .unwrap_or_default();
-        pax_table_id_map.sort_unstable();
 
         let doc = PersistedNamespaceCatalog {
             ns_id,
@@ -447,9 +542,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
             self.remove_table_bigserial_counters(tid);
         }
         self.lock_mgr.hibernate_namespace(ns_id);
-        self.hibernated_ns.insert(ns_id.0);
-        self.ns_ram_bytes.insert(ns_id.0, 0);
-        self.pax_table_id_maps.remove(&ns_id.0);
+        let meta = self.ns_meta.entry(ns_id.0).or_default();
+        meta.hibernated = true;
+        meta.ram_bytes = 0;
+        meta.pax_table_id_map.clear();
         self.persist_namespace_catalog(ns_id.0)?;
         self.persist_catalog()?;
         Ok(disk_bytes)

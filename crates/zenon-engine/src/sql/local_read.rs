@@ -9,16 +9,17 @@ use zenon_planner::{
 };
 use zenon_worker::{ExecResult, execute_compiled_plan};
 
-use super::box_ops::looks_like_box_ddl;
-use super::lock_ops::{sql_mentions_lock_builtin, sql_sets_lock_timeout};
-use super::pax::agg::try_exec_pax_hash_aggregate;
-use super::pax::scan::try_select_rollup_snapshot;
-use super::state::read_snapshot::{NsSnapshotView, ReadSnapshot};
-use super::state::snapshot_backend::SnapshotBackend;
-use super::{
-    LocalTryResult, ReadGate, WorkerReadMetrics, default_session_var, strip_trailing_semis,
-    try_lenient_set_map, try_probe_query_common,
+use crate::boxes::looks_like_box_ddl;
+use crate::locks::{sql_mentions_lock_builtin, sql_sets_lock_timeout};
+use crate::pax::agg::try_exec_pax_hash_aggregate;
+use crate::pax::scan::try_select_rollup_snapshot;
+use crate::session::{
+    default_session_var, exec_limits_from_session, strip_trailing_semis, try_lenient_set_map,
+    try_probe_query_common,
 };
+use crate::state::snapshot::backend::SnapshotBackend;
+use crate::state::snapshot::{NsSnapshotView, ReadSnapshot};
+use crate::{LocalTryResult, ReadGate, WorkerReadMetrics};
 
 pub struct LocalReadCtx<'a> {
     pub worker_id: usize,
@@ -250,7 +251,7 @@ pub fn try_execute_local(
         ns_id,
         snap,
         metrics,
-        exec_limits: super::exec_limits_from_session(session_vars),
+        exec_limits: exec_limits_from_session(session_vars),
     };
     let res = execute_compiled_plan(&mut backend, &compiled, params);
     let elapsed_us = CoreClock::now_ns().saturating_sub(t0_ns) / 1000;

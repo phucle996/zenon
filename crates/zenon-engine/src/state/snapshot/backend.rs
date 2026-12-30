@@ -16,7 +16,7 @@ use crate::pax::scan::{
     PageSelResult, decode_hot_slice_projected, pax_page_live_sel, pax_page_to_batch_projected,
 };
 use crate::state::hot_overlay::OverlayShard;
-use crate::state::read_snapshot::{ReadSnapshot, TabletSnapshot};
+use super::{ReadSnapshot, TabletSnapshot};
 use crate::{WorkerReadMetrics, ZenonScanCursor};
 
 pub struct LazyScanCursor {
@@ -494,25 +494,34 @@ impl QueryBackend for SnapshotBackend<'_> {
         let needed_mask = build_needed_mask(col_types.len(), needed_cols);
         let target_tablets = table.tablets_for_bucket_arcs(bucket);
 
-        let mut cold_buckets: Vec<Vec<(Arc<TabletSnapshot>, usize)>> =
-            (0..parts).map(|_| Vec::new()).collect();
-        let mut hot_buckets: Vec<Vec<Arc<OverlayShard>>> = (0..parts).map(|_| Vec::new()).collect();
-        let mut cold_counter = 0usize;
-        let mut hot_counter = 0usize;
+        let mut cold_buckets: Vec<Vec<(Arc<TabletSnapshot>, usize)>> = vec![Vec::new(); parts];
+        let mut hot_buckets: Vec<Vec<Arc<OverlayShard>>> = vec![Vec::new(); parts];
+        let mut cold_idx = 0usize;
+        let mut hot_idx = 0usize;
         for tablet in target_tablets {
             if let Some(cold) = tablet.cold.as_ref() {
                 for (page_idx, page) in cold.pages.iter().enumerate() {
                     if page.row_count > 0 {
-                        cold_buckets[cold_counter % parts].push((Arc::clone(&tablet), page_idx));
-                        cold_counter += 1;
+                        if let Some(bucket) = cold_buckets.get_mut(cold_idx) {
+                            bucket.push((Arc::clone(&tablet), page_idx));
+                        }
+                        cold_idx += 1;
+                        if cold_idx == parts {
+                            cold_idx = 0;
+                        }
                     }
                 }
             }
             if tablet.hot_overlay.has_live() {
                 for shard in tablet.hot_overlay.shards() {
                     if !shard.is_empty() {
-                        hot_buckets[hot_counter % parts].push(Arc::clone(shard));
-                        hot_counter += 1;
+                        if let Some(bucket) = hot_buckets.get_mut(hot_idx) {
+                            bucket.push(Arc::clone(shard));
+                        }
+                        hot_idx += 1;
+                        if hot_idx == parts {
+                            hot_idx = 0;
+                        }
                     }
                 }
             }

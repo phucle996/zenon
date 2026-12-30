@@ -1,4 +1,4 @@
-use zenon_core::{ColType, NamespaceId, Result, TableSchema, TabletId, Value, encode_key_into};
+use zenon_core::{ColType, NamespaceId, Result, TableSchema, TabletId, Value};
 use zenon_planner::{CatalogProvider, OutputCol, ZoneOp};
 use zenon_storage::{ColdPaxPage, PaxColumn, PreAggregates, TableStore};
 use zenon_worker::{
@@ -7,8 +7,8 @@ use zenon_worker::{
     simd_filter_lt_i64,
 };
 
-use crate::collapse_ws_lower;
-use crate::state::read_snapshot::ReadSnapshot;
+use crate::session::collapse_ws_lower;
+use crate::state::snapshot::ReadSnapshot;
 
 pub(crate) enum PageSelResult {
     Empty,
@@ -278,18 +278,29 @@ pub(crate) fn decode_hot_slice_projected(
                 (ColumnVector::Bool { data, nulls }, ColType::Bool) => {
                     for &raw in entries {
                         let is_null = (raw[null_byte] & null_bit) != 0;
-                        data.push(if is_null { 0 } else { raw[pos] });
+                        let val = if is_null {
+                            0
+                        } else {
+                            *raw.get(pos).ok_or_else(|| {
+                                zenon_core::ZenonError::Corruption("truncated bool column".into())
+                            })?
+                        };
+                        data.push(val);
                         nulls.push(is_null);
                     }
                 }
                 (ColumnVector::Int32 { data, nulls }, ColType::Int32) => {
                     for &raw in entries {
                         let is_null = (raw[null_byte] & null_bit) != 0;
-                        data.push(if is_null {
+                        let val = if is_null {
                             0
                         } else {
-                            i32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap())
-                        });
+                            let bytes = raw.get(pos..pos + 4).ok_or_else(|| {
+                                zenon_core::ZenonError::Corruption("truncated i32 column".into())
+                            })?;
+                            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                        };
+                        data.push(val);
                         nulls.push(is_null);
                     }
                 }
@@ -298,22 +309,36 @@ pub(crate) fn decode_hot_slice_projected(
                 | (ColumnVector::Decimal64 { data, nulls, .. }, ColType::Decimal64(_)) => {
                     for &raw in entries {
                         let is_null = (raw[null_byte] & null_bit) != 0;
-                        data.push(if is_null {
+                        let val = if is_null {
                             0
                         } else {
-                            i64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap())
-                        });
+                            let bytes = raw.get(pos..pos + 8).ok_or_else(|| {
+                                zenon_core::ZenonError::Corruption("truncated i64 column".into())
+                            })?;
+                            i64::from_le_bytes([
+                                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                                bytes[6], bytes[7],
+                            ])
+                        };
+                        data.push(val);
                         nulls.push(is_null);
                     }
                 }
                 (ColumnVector::Float64 { data, nulls }, ColType::Float64) => {
                     for &raw in entries {
                         let is_null = (raw[null_byte] & null_bit) != 0;
-                        data.push(if is_null {
+                        let val = if is_null {
                             0.0
                         } else {
-                            f64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap())
-                        });
+                            let bytes = raw.get(pos..pos + 8).ok_or_else(|| {
+                                zenon_core::ZenonError::Corruption("truncated f64 column".into())
+                            })?;
+                            f64::from_le_bytes([
+                                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                                bytes[6], bytes[7],
+                            ])
+                        };
+                        data.push(val);
                         nulls.push(is_null);
                     }
                 }
@@ -322,11 +347,19 @@ pub(crate) fn decode_hot_slice_projected(
                 | (ColumnVector::Decimal128 { data, nulls, .. }, ColType::Decimal128(_)) => {
                     for &raw in entries {
                         let is_null = (raw[null_byte] & null_bit) != 0;
-                        data.push(if is_null {
+                        let val = if is_null {
                             [0u8; 16]
                         } else {
-                            raw[pos..pos + 16].try_into().unwrap()
-                        });
+                            let bytes = raw.get(pos..pos + 16).ok_or_else(|| {
+                                zenon_core::ZenonError::Corruption(
+                                    "truncated fixed16 column".into(),
+                                )
+                            })?;
+                            let mut out = [0u8; 16];
+                            out.copy_from_slice(bytes);
+                            out
+                        };
+                        data.push(val);
                         nulls.push(is_null);
                     }
                 }
@@ -447,20 +480,24 @@ fn copy_pax_var_column(
 
 #[inline(always)]
 fn decode_var_slice(raw: &[u8], dir_pos: usize) -> Result<&[u8]> {
-    let rel_off = u32::from_le_bytes(raw[dir_pos..dir_pos + 4].try_into().unwrap()) as usize;
-    if rel_off + 4 > raw.len() {
-        return Err(zenon_core::ZenonError::Corruption(
-            "corrupt var column offset".into(),
-        ));
-    }
-    let len = u32::from_le_bytes(raw[rel_off..rel_off + 4].try_into().unwrap()) as usize;
-    let end = rel_off + 4 + len;
-    if end > raw.len() {
-        return Err(zenon_core::ZenonError::Corruption(
-            "corrupt var column length".into(),
-        ));
-    }
-    Ok(&raw[rel_off + 4..end])
+    let off_bytes = raw
+        .get(dir_pos..dir_pos + 4)
+        .ok_or_else(|| zenon_core::ZenonError::Corruption("corrupt var directory offset".into()))?;
+    let rel_off = u32::from_le_bytes([off_bytes[0], off_bytes[1], off_bytes[2], off_bytes[3]])
+        as usize;
+    let len_end = rel_off
+        .checked_add(4)
+        .ok_or_else(|| zenon_core::ZenonError::Corruption("corrupt var column offset".into()))?;
+    let len_bytes = raw
+        .get(rel_off..len_end)
+        .ok_or_else(|| zenon_core::ZenonError::Corruption("corrupt var column offset".into()))?;
+    let len =
+        u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+    let end = len_end
+        .checked_add(len)
+        .ok_or_else(|| zenon_core::ZenonError::Corruption("corrupt var column length".into()))?;
+    raw.get(len_end..end)
+        .ok_or_else(|| zenon_core::ZenonError::Corruption("corrupt var column length".into()))
 }
 
 pub(crate) fn find_tablet_for_pk(store: &TableStore, pk_bytes: &[u8]) -> Option<TabletId> {
@@ -484,12 +521,8 @@ pub(crate) fn find_tablet_for_pk(store: &TableStore, pk_bytes: &[u8]) -> Option<
 }
 
 pub(crate) fn extract_key_bytes(cols: &[u16], row: &[Value]) -> Vec<u8> {
-    let mut vals = Vec::with_capacity(cols.len());
-    for &c in cols {
-        vals.push(row.get(c as usize).cloned().unwrap_or(Value::Null));
-    }
     let mut out = Vec::with_capacity(cols.len() * 9);
-    encode_key_into(&vals, &mut out);
+    zenon_core::encode_row_cols_key_into(cols, row, &mut out);
     out
 }
 

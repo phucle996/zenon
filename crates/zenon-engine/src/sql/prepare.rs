@@ -5,8 +5,9 @@ use zenon_planner::{
     plan_sql_cached,
 };
 
-use super::state::read_snapshot::{NsSnapshotView, ReadSnapshot};
-use super::{PreparedPlanInfo, strip_trailing_semis, try_probe_query_common};
+use crate::state::snapshot::{NsSnapshotView, ReadSnapshot};
+use crate::PreparedPlanInfo;
+use crate::session::{strip_trailing_semis, try_probe_query_common};
 
 pub fn prepare_statement_on_snapshot(
     snap: &ReadSnapshot,
@@ -19,7 +20,7 @@ pub fn prepare_statement_on_snapshot(
     prepare_statement_with_catalog(&view, plan_cache, sql, client_param_oids, snap.last_tx_id)
 }
 
-pub(super) fn prepare_statement_with_catalog<C: CatalogProvider>(
+pub(crate) fn prepare_statement_with_catalog<C: CatalogProvider>(
     catalog: &C,
     plan_cache: &mut PlanCache,
     sql: &str,

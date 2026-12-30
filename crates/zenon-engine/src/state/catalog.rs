@@ -1,6 +1,7 @@
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use zenon_box::{BoxRuleAction, BoxRuleDef, BoxRuleTrigger, BoxSchema};
 use zenon_core::{
@@ -86,8 +87,7 @@ impl Catalog {
     }
 
     pub(crate) fn box_by_name_in_ns(&self, ns_id: NamespaceId, name: &str) -> Option<&BoxSchema> {
-        let lower = name.to_ascii_lowercase();
-        let id = self.box_by_name.get(&(ns_id, lower)).copied()?;
+        let id = lookup_ns_name_lower(&self.box_by_name, ns_id, name)?;
         self.boxes.get(&id)
     }
 
@@ -137,11 +137,14 @@ impl Catalog {
         self.by_id.get(&id).map(Arc::as_ref)
     }
 
-    pub(crate) fn to_persisted(&self, hibernated_ns: &HashSet<u32>) -> PersistedCatalog {
+    pub(crate) fn to_persisted(
+        &self,
+        hibernated_ns: impl IntoIterator<Item = u32>,
+    ) -> PersistedCatalog {
         let mut tables: Vec<TableSchema> =
             self.by_id.values().map(|s| s.as_ref().clone()).collect();
         tables.sort_by_key(|t| t.id);
-        let mut hibernated: Vec<u32> = hibernated_ns.iter().copied().collect();
+        let mut hibernated: Vec<u32> = hibernated_ns.into_iter().collect();
         hibernated.sort_unstable();
         let mut boxes: Vec<BoxSchema> = self.boxes.values().cloned().collect();
         boxes.sort_by_key(|b| b.id);
@@ -197,22 +200,50 @@ impl CatalogProvider for NsCatalogView<'_> {
 }
 
 #[inline]
+pub(crate) fn lookup_ns_name_lower<V: Copy>(
+    map: &HashMap<(NamespaceId, String), V>,
+    ns_id: NamespaceId,
+    name: &str,
+) -> Option<V> {
+    if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        let hash = map.hasher().hash_one((ns_id, name));
+        return map
+            .raw_entry()
+            .from_hash(hash, |(k_ns, k_name)| *k_ns == ns_id && k_name.as_str() == name)
+            .map(|(_, &v)| v);
+    }
+    if name.len() <= 128 {
+        let mut stack = [0u8; 128];
+        let bytes = name.as_bytes();
+        for (dst, &src) in stack[..bytes.len()].iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&stack[..bytes.len()]) {
+            let hash = map.hasher().hash_one((ns_id, lower));
+            return map
+                .raw_entry()
+                .from_hash(hash, |(k_ns, k_name)| {
+                    *k_ns == ns_id && k_name.as_str() == lower
+                })
+                .map(|(_, &v)| v);
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    map.get(&(ns_id, lower)).copied()
+}
+
+#[inline]
 pub(crate) fn lookup_catalog_table_id(
     by_name: &HashMap<(NamespaceId, String), TableId>,
     ns_id: NamespaceId,
     name: &str,
 ) -> Option<TableId> {
-    let lower = if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_owned()
-    };
-    by_name.get(&(ns_id, lower)).copied()
+    lookup_ns_name_lower(by_name, ns_id, name)
 }
 
 impl<E: StorageEnv> ZenonEngine<E> {
     pub(crate) fn persist_catalog(&self) -> Result<()> {
-        let payload = serde_json::to_vec_pretty(&self.catalog.to_persisted(&self.hibernated_ns))
+        let payload = serde_json::to_vec_pretty(&self.catalog.to_persisted(self.hibernated_ns_ids()))
             .map_err(|e| ZenonError::Io(std::io::Error::other(e)))?;
         atomic_write_file(&self.data_dir.join("catalog.json"), &payload)
     }
@@ -362,7 +393,14 @@ impl<E: StorageEnv> ZenonEngine<E> {
 
                 self.tx_mgr.create_table(schema)?;
                 self.add_ns_ram_usage(ns_id, CREATE_TABLE_RAM_OVERHEAD);
-                let final_schema = self.tx_mgr.table(table_id).unwrap().schema.clone();
+                let final_schema = self
+                    .tx_mgr
+                    .table(table_id)
+                    .ok_or_else(|| {
+                        ZenonError::NotFound(format!("created table {} missing", table_id.0))
+                    })?
+                    .schema
+                    .clone();
                 self.catalog.insert_table(final_schema);
                 self.seed_table_bigserial_counters(table_id);
                 self.persist_catalog()?;

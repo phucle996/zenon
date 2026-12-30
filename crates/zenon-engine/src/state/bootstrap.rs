@@ -21,20 +21,22 @@ fn read_pax_checkpoint_hlc(wal_shards_dir: &std::path::Path) -> u64 {
     let Ok(bytes) = fs::read(&path) else {
         return 0;
     };
-    if bytes.len() != 12 {
+    let Ok(raw): std::result::Result<[u8; 12], _> = bytes.try_into() else {
+        return 0;
+    };
+    let stored_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if crc32c(&raw[..8]) != stored_crc {
         return 0;
     }
-    let stored_crc = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if crc32c(&bytes[..8]) != stored_crc {
-        return 0;
-    }
-    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+    u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ])
 }
 
 use super::catalog::{Catalog, NS_CATALOG_FILE_NAME, PersistedCatalog, PersistedNamespaceCatalog};
 use crate::{
-    DEFAULT_MAX_ACTIVE_NAMESPACES, DEFAULT_MAX_NAMESPACES, DEFAULT_PLAN_CACHE_CAP, ZenonEngine,
-    default_session_vars_map, estimate_table_store_ram,
+    DEFAULT_MAX_ACTIVE_NAMESPACES, DEFAULT_MAX_NAMESPACES, DEFAULT_PLAN_CACHE_CAP, NsRuntimeMeta,
+    SessionVars, ZenonEngine, estimate_table_store_ram,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -161,8 +163,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let mut deferred_rollups: Vec<RollupDef> = Vec::new();
         let mut base_schemas: Vec<TableSchema> = Vec::new();
         let mut hibernated_schemas: Vec<TableSchema> = Vec::new();
-        let mut hibernated_ns: HashSet<u32> = HashSet::new();
-        let mut pax_table_id_maps: HashMap<u32, HashMap<u32, u32>> = HashMap::new();
+        let mut ns_meta: HashMap<u32, NsRuntimeMeta> = HashMap::new();
         let mut catalog_known_ns: HashSet<u32> = HashSet::new();
 
         let mut persisted_boxes = Vec::new();
@@ -175,11 +176,14 @@ impl<E: StorageEnv> ZenonEngine<E> {
             persisted_boxes = p.boxes;
             deferred_rollups = p.rollups;
             for ns_id in p.hibernated_ns {
-                hibernated_ns.insert(ns_id);
+                ns_meta.entry(ns_id).or_default().hibernated = true;
             }
             for mut schema in p.tables {
                 catalog_known_ns.insert(schema.tenant_id.0);
-                if hibernated_ns.contains(&schema.tenant_id.0) {
+                if ns_meta
+                    .get(&schema.tenant_id.0)
+                    .is_some_and(|m| m.hibernated)
+                {
                     hibernated_schemas.push(schema);
                 } else {
                     deferred_indexes.extend(std::mem::take(&mut schema.indexes));
@@ -201,11 +205,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 ZenonError::Corruption(format!("corrupt {NS_CATALOG_FILE_NAME}: {e}"))
             })?;
             if !ns_cat.pax_table_id_map.is_empty() {
-                let mut m = HashMap::with_capacity(ns_cat.pax_table_id_map.len());
-                for (src_id, dst_id) in ns_cat.pax_table_id_map {
-                    m.insert(src_id, dst_id);
-                }
-                pax_table_id_maps.insert(meta.ns_id, m);
+                let mut pairs = ns_cat.pax_table_id_map;
+                pairs.sort_unstable();
+                ns_meta.entry(meta.ns_id).or_default().pax_table_id_map = pairs;
             }
             if catalog_known_ns.contains(&meta.ns_id) {
                 continue;
@@ -225,7 +227,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                     deferred_rollups.push(rollup);
                 }
             }
-            hibernated_ns.insert(meta.ns_id);
+            ns_meta.entry(meta.ns_id).or_default().hibernated = true;
         }
 
         let (pax_store, mut tx_mgr) = if enable_pax {
@@ -271,7 +273,6 @@ impl<E: StorageEnv> ZenonEngine<E> {
             }
         }
 
-        let mut ns_ram_bytes: HashMap<u32, u64> = HashMap::new();
         let now_ms = CoreClock::wall_ms();
         let mut table_ids: Vec<TableId> = Vec::new();
         for id in 1..catalog.next_table_id {
@@ -284,7 +285,8 @@ impl<E: StorageEnv> ZenonEngine<E> {
             if let Some(store) = tx_mgr.table(tid) {
                 let ns_id = store.schema.tenant_id.0;
                 let est = estimate_table_store_ram(store);
-                *ns_ram_bytes.entry(ns_id).or_insert(0) += est;
+                let entry = ns_meta.entry(ns_id).or_default();
+                entry.ram_bytes = entry.ram_bytes.saturating_add(est);
                 catalog.insert_table(store.schema.clone());
             }
         }
@@ -293,10 +295,14 @@ impl<E: StorageEnv> ZenonEngine<E> {
         }
         catalog.rollups = deferred_rollups;
 
-        for (&ns_id, &ram) in &ns_ram_bytes {
-            if ns_id != SYSTEM_NS_ID && ns_mgr.registry.get_by_id(ns_id).is_some() {
+        for (&ns_id, meta) in &ns_meta {
+            if !meta.hibernated
+                && meta.ram_bytes > 0
+                && ns_id != SYSTEM_NS_ID
+                && ns_mgr.registry.get_by_id(ns_id).is_some()
+            {
                 let _ = ns_mgr.activate_lazy(ns_id, now_ms);
-                ns_mgr.record_ram_usage(ns_id, ram);
+                ns_mgr.record_ram_usage(ns_id, meta.ram_bytes);
             }
         }
 
@@ -307,7 +313,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         box_store.load_from_disk(&data_dir, &persisted_boxes)?;
         let recovered_box_wal = tx_mgr.take_recovered_box_records();
 
-        let session_vars = default_session_vars_map();
+        let session = SessionVars::new();
         let boot_recovery_ms = CoreClock::now_ns().saturating_sub(boot_start_ns) / 1_000_000;
 
         let mut engine = Self {
@@ -317,10 +323,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             pax_store,
             ns_mgr,
             active_ns: NamespaceId::DEFAULT,
-            hibernated_ns,
-            pax_table_id_maps,
-            ns_ram_bytes,
-            quota_overrides: HashMap::new(),
+            ns_meta,
             boot_recovery_ms,
             data_dir,
             catalog,
@@ -336,17 +339,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
             },
             lock_release_scratch: LockReleaseReport::default(),
             box_store,
-            tx_box_ops: HashMap::new(),
+            tx_state: HashMap::new(),
             pending_box_ready: Vec::new(),
             pending_lock_waiter: None,
             pending_lock_wakeups: Vec::new(),
-            tx_dirty_tables: HashMap::new(),
-            tx_dirty_keys: HashMap::new(),
-            tx_row_changes: HashMap::new(),
-            tx_savepoints: HashMap::new(),
-            tx_use_partitioned_wal: HashSet::new(),
             wal_broker: None,
-            session_vars,
+            session,
             active_exec_limits: zenon_worker::ExecLimits::default(),
             queries_executed: 0,
             wal_sync_barriers: 0,

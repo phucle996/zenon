@@ -612,7 +612,6 @@ dependencies = [
  "hashbrown",
  "serde",
  "serde_json",
- "zenon-backup",
  "zenon-box",
  "zenon-core",
  "zenon-lock",

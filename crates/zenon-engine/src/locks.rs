@@ -9,7 +9,8 @@ use zenon_lock::{
 use zenon_planner::OutputCol;
 use zenon_worker::ExecResult;
 
-use super::{DeferredExecOutcome, ZenonEngine, collapse_ws_lower};
+use crate::session::collapse_ws_lower;
+use crate::{DeferredExecOutcome, ZenonEngine};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProducerLockAcquire {
@@ -163,11 +164,9 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.lock_mgr.snapshot(Some(ns_id))
     }
 
+    #[inline(always)]
     pub(crate) fn lock_timeout_ms(&self) -> u64 {
-        let Some(raw) = self.session_vars.get("lock_timeout") else {
-            return 0;
-        };
-        parse_timeout_ms(raw)
+        self.session.lock_timeout_ms()
     }
 
     pub(crate) fn try_exec_lock_sql(
@@ -202,7 +201,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .active_producer
             .filter(|(p_ns, _)| *p_ns == ns_id)
             .map(|(_, pid)| pid)
-            .unwrap_or_else(|| ProducerId::new("local").unwrap());
+            .unwrap_or(ProducerId::LOCAL);
 
         if fn_name == "pg_advisory_unlock_all" {
             if !arg_str.is_empty() {
@@ -409,21 +408,6 @@ fn parse_i64_arg(tok: &str, params: &[Value]) -> Result<i64> {
     }
     tok.parse::<i64>()
         .map_err(|_| ZenonError::InvalidSql(format!("invalid integer lock key: {tok}")))
-}
-
-fn parse_timeout_ms(raw: &str) -> u64 {
-    let s = raw.trim().trim_matches('\'').trim_matches('"').trim();
-    if s.is_empty() || s == "0" {
-        return 0;
-    }
-    let lower = s.to_ascii_lowercase();
-    if let Some(ms) = lower.strip_suffix("ms") {
-        return ms.trim().parse::<u64>().unwrap_or(0);
-    }
-    if let Some(sec) = lower.strip_suffix('s') {
-        return sec.trim().parse::<u64>().unwrap_or(0).saturating_mul(1_000);
-    }
-    lower.parse::<u64>().unwrap_or(0)
 }
 
 fn single_bool_result(col_name: &str, val: bool) -> ExecResult {

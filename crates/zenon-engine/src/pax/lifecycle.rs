@@ -94,7 +94,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 .map(|m| m.ns_id)
                 .collect();
             for ns_id in active_user_ns {
-                let _ = self.seal_namespace_pax(NamespaceId(ns_id));
+                self.seal_namespace_pax(NamespaceId(ns_id))?;
             }
             ckpt
         } else {
@@ -172,7 +172,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
             return Ok(None);
         };
         let manifest = store.commit_checkpoint(&sealed_refs, checkpoint_lsn)?;
-        let _ = self.checkpoint_boxes(manifest.checkpoint_lsn);
+        self.checkpoint_boxes(manifest.checkpoint_lsn)?;
         if self.wal_cluster.is_some() {
             let wal_shards_dir = self.data_dir.join("wal_shards");
             fs::create_dir_all(&wal_shards_dir)?;

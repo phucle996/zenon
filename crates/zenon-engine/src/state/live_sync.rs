@@ -29,20 +29,34 @@ fn push_sync_row(out: &mut Vec<u8>, row: &EncodedSyncRow) {
     out.extend_from_slice(&row.tuple_bytes);
 }
 
-fn read_u32(buf: &[u8], cur: &mut usize) -> Result<u32> {
+const MIN_SYNC_ROW_LEN: usize = 16;
+
+fn read_bytes<'a>(buf: &'a [u8], cur: &mut usize, len: usize, msg: &'static str) -> Result<&'a [u8]> {
+    let end = cur
+        .checked_add(len)
+        .ok_or_else(|| ZenonError::Corruption("live sync offset overflow".into()))?;
     let slice = buf
-        .get(*cur..*cur + 4)
-        .ok_or_else(|| ZenonError::Corruption("truncated live sync u32".into()))?;
-    *cur += 4;
-    Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+        .get(*cur..end)
+        .ok_or_else(|| ZenonError::Corruption(msg.into()))?;
+    *cur = end;
+    Ok(slice)
+}
+
+fn read_u16(buf: &[u8], cur: &mut usize) -> Result<u16> {
+    let s = read_bytes(buf, cur, 2, "truncated live sync u16")?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32(buf: &[u8], cur: &mut usize) -> Result<u32> {
+    let s = read_bytes(buf, cur, 4, "truncated live sync u32")?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn read_u64(buf: &[u8], cur: &mut usize) -> Result<u64> {
-    let slice = buf
-        .get(*cur..*cur + 8)
-        .ok_or_else(|| ZenonError::Corruption("truncated live sync u64".into()))?;
-    *cur += 8;
-    Ok(u64::from_le_bytes(slice.try_into().unwrap()))
+    let s = read_bytes(buf, cur, 8, "truncated live sync u64")?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
 }
 
 fn read_sync_row(buf: &[u8], cur: &mut usize) -> Result<EncodedSyncRow> {
@@ -50,21 +64,9 @@ fn read_sync_row(buf: &[u8], cur: &mut usize) -> Result<EncodedSyncRow> {
     let part_len = read_u32(buf, cur)? as usize;
     let pk_len = read_u32(buf, cur)? as usize;
     let tuple_len = read_u32(buf, cur)? as usize;
-    let part_bytes = buf
-        .get(*cur..*cur + part_len)
-        .ok_or_else(|| ZenonError::Corruption("truncated live sync part_bytes".into()))?
-        .to_vec();
-    *cur += part_len;
-    let pk_bytes = buf
-        .get(*cur..*cur + pk_len)
-        .ok_or_else(|| ZenonError::Corruption("truncated live sync pk_bytes".into()))?
-        .to_vec();
-    *cur += pk_len;
-    let tuple_bytes = buf
-        .get(*cur..*cur + tuple_len)
-        .ok_or_else(|| ZenonError::Corruption("truncated live sync tuple_bytes".into()))?
-        .to_vec();
-    *cur += tuple_len;
+    let part_bytes = read_bytes(buf, cur, part_len, "truncated live sync part_bytes")?.to_vec();
+    let pk_bytes = read_bytes(buf, cur, pk_len, "truncated live sync pk_bytes")?.to_vec();
+    let tuple_bytes = read_bytes(buf, cur, tuple_len, "truncated live sync tuple_bytes")?.to_vec();
     Ok(EncodedSyncRow {
         table_id,
         part_bytes,
@@ -89,7 +91,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
             .collect();
         namespaces.sort_unstable_by_key(|(id, _)| *id);
 
-        let catalog_json = serde_json::to_vec(&self.catalog.to_persisted(&self.hibernated_ns))
+        let catalog_json = serde_json::to_vec(&self.catalog.to_persisted(self.hibernated_ns_ids()))
             .map_err(|e| ZenonError::Io(std::io::Error::other(e)))?;
 
         let mut table_ids: Vec<TableId> = self.catalog.by_id.keys().copied().collect();
@@ -228,28 +230,29 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         let cat_len = read_u32(pax_bytes, &mut cur)? as usize;
         let cold_count = read_u32(pax_bytes, &mut cur)? as usize;
 
+        if ns_count
+            .checked_mul(6)
+            .and_then(|v| v.checked_add(cat_len))
+            .and_then(|v| v.checked_add(cold_count.checked_mul(MIN_SYNC_ROW_LEN)?))
+            .is_none_or(|need| need > pax_bytes.len().saturating_sub(cur))
+        {
+            return Err(ZenonError::Corruption(
+                "live sync PAX header counts exceed payload".into(),
+            ));
+        }
+
         for _ in 0..ns_count {
             let ns_id = read_u32(pax_bytes, &mut cur)?;
-            let name_len_slice = pax_bytes
-                .get(cur..cur + 2)
-                .ok_or_else(|| ZenonError::Corruption("truncated ns name len".into()))?;
-            cur += 2;
-            let name_len = u16::from_le_bytes(name_len_slice.try_into().unwrap()) as usize;
-            let name_raw = pax_bytes
-                .get(cur..cur + name_len)
-                .ok_or_else(|| ZenonError::Corruption("truncated ns name".into()))?;
-            cur += name_len;
+            let name_len = read_u16(pax_bytes, &mut cur)? as usize;
+            let name_raw = read_bytes(pax_bytes, &mut cur, name_len, "truncated ns name")?;
             let name = std::str::from_utf8(name_raw)
                 .map_err(|_| ZenonError::Corruption("invalid UTF-8 ns name".into()))?;
             if self.ns_mgr.registry.get_by_id(ns_id).is_none() {
-                let _ = self.create_namespace(name, Some(ns_id), NamespaceQuota::default());
+                self.create_namespace(name, Some(ns_id), NamespaceQuota::default())?;
             }
         }
 
-        let cat_raw = pax_bytes
-            .get(cur..cur + cat_len)
-            .ok_or_else(|| ZenonError::Corruption("truncated catalog payload".into()))?;
-        cur += cat_len;
+        let cat_raw = read_bytes(pax_bytes, &mut cur, cat_len, "truncated catalog payload")?;
         let persisted: PersistedCatalog = serde_json::from_slice(cat_raw)
             .map_err(|e| ZenonError::Corruption(format!("invalid live sync catalog: {e}")))?;
 
@@ -290,6 +293,15 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
         let mut hcur = 4usize;
         let hot_count = read_u32(hot_bytes, &mut hcur)? as usize;
         let seq_count = read_u32(hot_bytes, &mut hcur)? as usize;
+        if hot_count
+            .checked_mul(MIN_SYNC_ROW_LEN)
+            .and_then(|v| v.checked_add(seq_count.checked_mul(14)?))
+            .is_none_or(|need| need > hot_bytes.len().saturating_sub(hcur))
+        {
+            return Err(ZenonError::Corruption(
+                "live sync HOT header counts exceed payload".into(),
+            ));
+        }
         all_rows.reserve(hot_count);
         for _ in 0..hot_count {
             all_rows.push(read_sync_row(hot_bytes, &mut hcur)?);
@@ -326,11 +338,7 @@ impl<E: StorageEnv + Send> ZenonEngine<E> {
 
         for _ in 0..seq_count {
             let tid = TableId(read_u32(hot_bytes, &mut hcur)?);
-            let col_slice = hot_bytes
-                .get(hcur..hcur + 2)
-                .ok_or_else(|| ZenonError::Corruption("truncated seq col_idx".into()))?;
-            hcur += 2;
-            let col = u16::from_le_bytes(col_slice.try_into().unwrap());
+            let col = read_u16(hot_bytes, &mut hcur)?;
             let val = read_u64(hot_bytes, &mut hcur)? as i64;
             self.sync_bigserial_max(tid, col, val);
         }
@@ -454,6 +462,33 @@ mod tests {
         assert_eq!(row31.rows[0][0], zenon_core::Value::Text("delta-31".into()));
 
         let _ = src.close();
+        let _ = dst.close();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Forged PAX/HOT live-sync header counts exceeding payload size must be rejected before allocation.
+    #[test]
+    fn install_oom_count_rejected() {
+        let base = std::env::temp_dir().join(format!("zenon_livesync_oom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut dst = ZenonEngine::open_with_pax(
+            LinuxPosixEnv::new(103).unwrap(),
+            base.join("dst"),
+            WalConfig::default(),
+        )
+        .unwrap();
+
+        let mut forged_pax = vec![0u8; 32];
+        forged_pax[..4].copy_from_slice(&LIVE_SYNC_PAX_MAGIC);
+        forged_pax[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut valid_hot = vec![0u8; 12];
+        valid_hot[..4].copy_from_slice(&LIVE_SYNC_HOT_MAGIC);
+
+        assert!(matches!(
+            dst.install_live_sync_snapshot(&forged_pax, &valid_hot, &[]),
+            Err(ZenonError::Corruption(_))
+        ));
+
         let _ = dst.close();
         let _ = std::fs::remove_dir_all(&base);
     }

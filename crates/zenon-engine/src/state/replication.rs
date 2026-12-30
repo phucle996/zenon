@@ -1,7 +1,7 @@
 use zenon_box::{BoxWalPush, decode_wal_box_push, encode_wal_box_push};
 use zenon_core::{
-    AutoIdKind, BoxId, BucketId, NamespaceId, Result, StorageEnv, TableId, TxId, Value, ZenonError,
-    decode_tuple, encode_tuple_into, hash_partition_bucket,
+    AutoIdKind, BoxId, NamespaceId, Result, StorageEnv, TableId, TxId, Value, ZenonError,
+    decode_tuple, encode_tuple_into,
 };
 use zenon_planner::CatalogProvider;
 use zenon_wal::WalChangeOp;
@@ -9,7 +9,7 @@ use zenon_worker::ExecResult;
 
 pub use zenon_worker::ReplicatedRowOp;
 
-use crate::box_ops::PendingBoxOp;
+use crate::boxes::PendingBoxOp;
 use crate::{DeferredExecOutcome, PendingRowChange, ZenonEngine};
 
 const TAG_ROW_BATCH: u8 = 1;
@@ -19,6 +19,29 @@ const ROW_OP_PUT: u8 = 1;
 const ROW_OP_DELETE: u8 = 2;
 const BOX_OP_PUSH: u8 = 1;
 const BOX_OP_ACK: u8 = 2;
+const MIN_ROW_OP_LEN: usize = 13;
+const MIN_BOX_OP_LEN: usize = 5;
+
+fn take_slice<'a>(buf: &'a [u8], cur: &mut usize, len: usize, msg: &'static str) -> Result<&'a [u8]> {
+    let end = cur
+        .checked_add(len)
+        .ok_or_else(|| ZenonError::Corruption("replicated entry offset overflow".into()))?;
+    let slice = buf
+        .get(*cur..end)
+        .ok_or_else(|| ZenonError::Corruption(msg.into()))?;
+    *cur = end;
+    Ok(slice)
+}
+
+#[inline(always)]
+fn read_le_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline(always)]
+fn read_le_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplicatedBoxOp {
@@ -189,13 +212,13 @@ pub fn decode_replicated_entry(buf: &[u8]) -> Result<ReplicatedEntry> {
     };
     match tag {
         TAG_DDL => {
-            if buf.len() < 17 {
+            let Some(hdr) = buf.first_chunk::<17>() else {
                 return Err(ZenonError::Corruption("truncated DDL entry".into()));
-            }
-            let commit_ts = TxId(u64::from_le_bytes(buf[1..9].try_into().unwrap()));
-            let ns_id = u32::from_le_bytes(buf[9..13].try_into().unwrap());
-            let sql_len = u32::from_le_bytes(buf[13..17].try_into().unwrap()) as usize;
-            if 17 + sql_len != buf.len() {
+            };
+            let commit_ts = TxId(read_le_u64(&hdr[1..9]));
+            let ns_id = read_le_u32(&hdr[9..13]);
+            let sql_len = read_le_u32(&hdr[13..17]) as usize;
+            if 17usize.checked_add(sql_len) != Some(buf.len()) {
                 return Err(ZenonError::Corruption("DDL entry length mismatch".into()));
             }
             let sql = std::str::from_utf8(&buf[17..])
@@ -213,52 +236,46 @@ pub fn decode_replicated_entry(buf: &[u8]) -> Result<ReplicatedEntry> {
             if buf.len() < hdr_len {
                 return Err(ZenonError::Corruption("truncated RowBatch entry".into()));
             }
-            let commit_ts = TxId(u64::from_le_bytes(buf[1..9].try_into().unwrap()));
-            let ns_id = u32::from_le_bytes(buf[9..13].try_into().unwrap());
-            let row_count = u32::from_le_bytes(buf[13..17].try_into().unwrap()) as usize;
-            let box_count = u32::from_le_bytes(buf[17..21].try_into().unwrap()) as usize;
+            let commit_ts = TxId(read_le_u64(&buf[1..9]));
+            let ns_id = read_le_u32(&buf[9..13]);
+            let row_count = read_le_u32(&buf[13..17]) as usize;
+            let box_count = read_le_u32(&buf[17..21]) as usize;
             let idempotency = if has_idemp {
-                let ph = u64::from_le_bytes(buf[21..29].try_into().unwrap());
-                let seq = u64::from_le_bytes(buf[29..37].try_into().unwrap());
-                let rows = u64::from_le_bytes(buf[37..45].try_into().unwrap());
+                let ph = read_le_u64(&buf[21..29]);
+                let seq = read_le_u64(&buf[29..37]);
+                let rows = read_le_u64(&buf[37..45]);
                 Some((ph, seq, rows))
             } else {
                 None
             };
             let mut cur = hdr_len;
+            let rem = buf.len().saturating_sub(cur);
+            if row_count
+                .checked_mul(MIN_ROW_OP_LEN)
+                .and_then(|v| v.checked_add(box_count.checked_mul(MIN_BOX_OP_LEN)?))
+                .is_none_or(|need| need > rem)
+            {
+                return Err(ZenonError::Corruption(
+                    "RowBatch counts exceed payload length".into(),
+                ));
+            }
 
             let mut row_ops = Vec::with_capacity(row_count);
             for _ in 0..row_count {
-                let kind = *buf
-                    .get(cur)
-                    .ok_or_else(|| ZenonError::Corruption("truncated row op kind".into()))?;
-                cur += 1;
+                let kind = take_slice(buf, &mut cur, 1, "truncated row op kind")?[0];
                 match kind {
                     ROW_OP_PUT => {
-                        let hdr = buf.get(cur..cur + 16).ok_or_else(|| {
-                            ZenonError::Corruption("truncated row put header".into())
-                        })?;
-                        cur += 16;
-                        let table_id = TableId(u32::from_le_bytes(hdr[0..4].try_into().unwrap()));
-                        let part_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-                        let pk_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
-                        let tuple_len =
-                            u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
-                        let part_bytes = buf
-                            .get(cur..cur + part_len)
-                            .ok_or_else(|| ZenonError::Corruption("truncated row part".into()))?
-                            .to_vec();
-                        cur += part_len;
-                        let pk_bytes = buf
-                            .get(cur..cur + pk_len)
-                            .ok_or_else(|| ZenonError::Corruption("truncated row pk".into()))?
-                            .to_vec();
-                        cur += pk_len;
-                        let tuple_bytes = buf
-                            .get(cur..cur + tuple_len)
-                            .ok_or_else(|| ZenonError::Corruption("truncated row tuple".into()))?
-                            .to_vec();
-                        cur += tuple_len;
+                        let hdr = take_slice(buf, &mut cur, 16, "truncated row put header")?;
+                        let table_id = TableId(read_le_u32(&hdr[0..4]));
+                        let part_len = read_le_u32(&hdr[4..8]) as usize;
+                        let pk_len = read_le_u32(&hdr[8..12]) as usize;
+                        let tuple_len = read_le_u32(&hdr[12..16]) as usize;
+                        let part_bytes =
+                            take_slice(buf, &mut cur, part_len, "truncated row part")?.to_vec();
+                        let pk_bytes =
+                            take_slice(buf, &mut cur, pk_len, "truncated row pk")?.to_vec();
+                        let tuple_bytes =
+                            take_slice(buf, &mut cur, tuple_len, "truncated row tuple")?.to_vec();
                         row_ops.push(ReplicatedRowOp::Put {
                             table_id,
                             part_bytes,
@@ -267,23 +284,14 @@ pub fn decode_replicated_entry(buf: &[u8]) -> Result<ReplicatedEntry> {
                         });
                     }
                     ROW_OP_DELETE => {
-                        let hdr = buf.get(cur..cur + 12).ok_or_else(|| {
-                            ZenonError::Corruption("truncated row delete header".into())
-                        })?;
-                        cur += 12;
-                        let table_id = TableId(u32::from_le_bytes(hdr[0..4].try_into().unwrap()));
-                        let part_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-                        let pk_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
-                        let part_bytes = buf
-                            .get(cur..cur + part_len)
-                            .ok_or_else(|| ZenonError::Corruption("truncated del part".into()))?
-                            .to_vec();
-                        cur += part_len;
-                        let pk_bytes = buf
-                            .get(cur..cur + pk_len)
-                            .ok_or_else(|| ZenonError::Corruption("truncated del pk".into()))?
-                            .to_vec();
-                        cur += pk_len;
+                        let hdr = take_slice(buf, &mut cur, 12, "truncated row delete header")?;
+                        let table_id = TableId(read_le_u32(&hdr[0..4]));
+                        let part_len = read_le_u32(&hdr[4..8]) as usize;
+                        let pk_len = read_le_u32(&hdr[8..12]) as usize;
+                        let part_bytes =
+                            take_slice(buf, &mut cur, part_len, "truncated del part")?.to_vec();
+                        let pk_bytes =
+                            take_slice(buf, &mut cur, pk_len, "truncated del pk")?.to_vec();
                         row_ops.push(ReplicatedRowOp::Delete {
                             table_id,
                             part_bytes,
@@ -300,30 +308,18 @@ pub fn decode_replicated_entry(buf: &[u8]) -> Result<ReplicatedEntry> {
 
             let mut box_ops = Vec::with_capacity(box_count);
             for _ in 0..box_count {
-                let kind = *buf
-                    .get(cur)
-                    .ok_or_else(|| ZenonError::Corruption("truncated box op kind".into()))?;
-                cur += 1;
+                let kind = take_slice(buf, &mut cur, 1, "truncated box op kind")?[0];
                 match kind {
                     BOX_OP_PUSH => {
-                        let len_bytes = buf.get(cur..cur + 4).ok_or_else(|| {
-                            ZenonError::Corruption("truncated box push len".into())
-                        })?;
-                        cur += 4;
-                        let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-                        let slice = buf.get(cur..cur + len).ok_or_else(|| {
-                            ZenonError::Corruption("truncated box push payload".into())
-                        })?;
-                        cur += len;
+                        let len_bytes = take_slice(buf, &mut cur, 4, "truncated box push len")?;
+                        let len = read_le_u32(len_bytes) as usize;
+                        let slice = take_slice(buf, &mut cur, len, "truncated box push payload")?;
                         box_ops.push(ReplicatedBoxOp::Push(decode_wal_box_push(slice)?));
                     }
                     BOX_OP_ACK => {
-                        let hdr = buf
-                            .get(cur..cur + 12)
-                            .ok_or_else(|| ZenonError::Corruption("truncated box ack op".into()))?;
-                        cur += 12;
-                        let box_id = BoxId(u32::from_le_bytes(hdr[0..4].try_into().unwrap()));
-                        let seq = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
+                        let hdr = take_slice(buf, &mut cur, 12, "truncated box ack op")?;
+                        let box_id = BoxId(read_le_u32(&hdr[0..4]));
+                        let seq = read_le_u64(&hdr[4..12]);
                         box_ops.push(ReplicatedBoxOp::Ack { box_id, seq });
                     }
                     _ => {
@@ -370,10 +366,11 @@ impl<E: StorageEnv> ZenonEngine<E> {
         self.tx_mgr.validate_tx_commit(tx_id)?;
         let (row_ops, conflict_keys) = self.tx_mgr.export_tx_write_set(tx_id);
         let box_ops = self
-            .tx_box_ops
+            .tx_state
             .get(&tx_id)
-            .map(|ops| {
-                ops.iter()
+            .map(|s| {
+                s.box_ops
+                    .iter()
                     .map(|op| match op {
                         PendingBoxOp::Push(p) => ReplicatedBoxOp::Push(p.clone()),
                         PendingBoxOp::Ack { box_id, seq } => ReplicatedBoxOp::Ack {
@@ -392,14 +389,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
     }
 
     pub fn commit_staged_tx_deferred(&mut self, tx_id: TxId) -> Result<DeferredExecOutcome> {
-        self.tx_dirty_tables.remove(&tx_id);
-        let dirty_keys = self.tx_dirty_keys.remove(&tx_id).unwrap_or_default();
-        let committed_changes = self.tx_row_changes.remove(&tx_id).unwrap_or_default();
-        let _ = self.tx_use_partitioned_wal.remove(&tx_id);
-        self.tx_mgr.commit_tx_deferred(tx_id)?;
-        let (_, box_dirty) = self.commit_tx_box_ops(tx_id, false)?;
-        let wal_dirty = !dirty_keys.is_empty() || box_dirty;
-        self.release_tx_locks(tx_id, &dirty_keys);
+        let c = self.commit_tx_epilogue(tx_id, false)?;
         Ok(DeferredExecOutcome {
             result: ExecResult {
                 columns: Vec::new(),
@@ -408,10 +398,10 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 command_tag: "COMMIT".into(),
                 batches_yielded: 0,
             },
-            wal_dirty,
+            wal_dirty: c.wal_dirty,
             full_snapshot_rebuild: false,
-            dirty_keys,
-            committed_changes,
+            dirty_keys: c.dirty_keys,
+            committed_changes: c.committed_changes,
             blocked_waiter: None,
             blocked_autocommit_tx: None,
         })
@@ -490,11 +480,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                             } else {
                                 WalChangeOp::Insert
                             };
-                            let bucket_id = if pk_bytes.is_empty() {
-                                BucketId(0)
-                            } else {
-                                BucketId(hash_partition_bucket(pk_bytes, 16).0)
-                            };
+                            let bucket_id = crate::cdc_bucket_id(pk_bytes);
                             self.record_tx_change(
                                 tx_id,
                                 PendingRowChange {
@@ -529,11 +515,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                             .table_by_id(*table_id)
                             .map_or(ns_id, |s| s.tenant_id);
                         if capture_changes {
-                            let bucket_id = if pk_bytes.is_empty() {
-                                BucketId(0)
-                            } else {
-                                BucketId(hash_partition_bucket(pk_bytes, 16).0)
-                            };
+                            let bucket_id = crate::cdc_bucket_id(pk_bytes);
                             self.record_tx_change(
                                 tx_id,
                                 PendingRowChange {
@@ -559,7 +541,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 }
             }
             if !box_ops.is_empty() {
-                let staged = self.tx_box_ops.entry(tx_id).or_default();
+                let staged = &mut self.tx_state.entry(tx_id).or_default().box_ops;
                 for bop in box_ops {
                     match bop {
                         ReplicatedBoxOp::Push(p) => staged.push(PendingBoxOp::Push(p.clone())),
@@ -635,5 +617,25 @@ mod tests {
         };
         let enc_ddl = encode_replicated_entry(&ddl);
         assert_eq!(decode_replicated_entry(&enc_ddl).unwrap(), ddl);
+    }
+
+    /// Forged `row_count`/`box_count` headers exceeding payload bounds must fail fast without OOM allocation.
+    #[test]
+    fn decode_oom_count_rejected() {
+        let mut forged = vec![0u8; 21];
+        forged[0] = 1;
+        forged[13..17].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_replicated_entry(&forged),
+            Err(ZenonError::Corruption(_))
+        ));
+
+        let mut forged_box = vec![0u8; 21];
+        forged_box[0] = 1;
+        forged_box[17..21].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_replicated_entry(&forged_box),
+            Err(ZenonError::Corruption(_))
+        ));
     }
 }

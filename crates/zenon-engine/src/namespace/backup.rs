@@ -1,18 +1,17 @@
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashSet;
 use zenon_core::{
-    CoreClock, IndexId, Lsn, NamespaceId, Result, StorageEnv, TableId, TableSchema, ZenonError,
+    CoreClock, Lsn, NamespaceId, Result, StorageEnv, TableId, TableSchema, ZenonError,
 };
 use zenon_storage::{
-    ColdPaxTablet, LocalSnapshotInfo, NamespaceQuota, SYSTEM_NS_ID, decode_manifest, namespace_dir,
+    LocalSnapshotInfo, NamespaceQuota, SYSTEM_NS_ID, decode_manifest, namespace_dir,
 };
 use zenon_worker::RollupDef;
 
 use crate::{
-    NS_CATALOG_FILE_NAME, PersistedNamespaceCatalog, PreparedBackupView, ZenonEngine,
-    estimate_table_store_ram, link_or_copy,
+    NS_CATALOG_FILE_NAME, PersistedNamespaceCatalog, PreparedBackupView, ZenonEngine, link_or_copy,
 };
 
 impl<E: StorageEnv> ZenonEngine<E> {
@@ -30,9 +29,8 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .create_hardlink_snapshot(ns_id.0, snap_name, now_ms)?;
         let src_cat = namespace_dir(&self.data_dir, ns_id.0).join(NS_CATALOG_FILE_NAME);
         if src_cat.is_file() {
-            let dst_cat = snap_dir.join(NS_CATALOG_FILE_NAME);
-            fs::copy(&src_cat, &dst_cat)?;
-            File::open(&dst_cat)?.sync_all()?;
+            let raw = fs::read(&src_cat)?;
+            crate::atomic_write_file(&snap_dir.join(NS_CATALOG_FILE_NAME), &raw)?;
         }
         Ok(snap_dir)
     }
@@ -80,59 +78,16 @@ impl<E: StorageEnv> ZenonEngine<E> {
             .ns_mgr
             .rollback_to_snapshot(ns_id.0, snap_name, now_ms)?;
 
-        let existing_schemas: Vec<TableSchema> = self
-            .catalog
-            .by_id
-            .values()
-            .filter(|s| s.tenant_id == ns_id)
-            .map(|s| s.as_ref().clone())
-            .collect();
-        let existing_tids: HashSet<TableId> = existing_schemas.iter().map(|s| s.id).collect();
-        let existing_rollups: Vec<RollupDef> = self
-            .catalog
-            .rollups
-            .iter()
-            .filter(|r| existing_tids.contains(&r.table_id))
-            .cloned()
-            .collect();
+        let (existing_schemas, existing_rollups) = self.teardown_namespace_tables(ns_id);
 
-        for tid in &existing_tids {
-            if self.tx_mgr.table(*tid).is_some() {
-                let _ = self.tx_mgr.drop_table(*tid);
-            }
-            self.remove_table_bigserial_counters(*tid);
-            if let Some(removed) = self.catalog.by_id.remove(tid) {
-                self.catalog
-                    .by_name
-                    .remove(&(ns_id, removed.name.to_ascii_lowercase()));
-                for idx in &removed.indexes {
-                    self.catalog
-                        .index_by_name
-                        .remove(&(ns_id, idx.name.to_ascii_lowercase()));
-                }
-            }
-        }
-        self.catalog
-            .rollups
-            .retain(|r| !existing_tids.contains(&r.table_id));
-
-        let (mut target_schemas, target_rollups, id_map) = match snap_catalog {
-            Some(sc) => {
-                let mut map = HashMap::with_capacity(sc.pax_table_id_map.len());
-                for (src_id, dst_id) in sc.pax_table_id_map {
-                    map.insert(src_id, dst_id);
-                }
-                (sc.tables, sc.rollups, map)
-            }
-            None => (existing_schemas, existing_rollups, HashMap::new()),
+        let (mut target_schemas, target_rollups, mut id_map) = match snap_catalog {
+            Some(sc) => (sc.tables, sc.rollups, sc.pax_table_id_map),
+            None => (existing_schemas, existing_rollups, Vec::new()),
         };
         target_schemas.sort_by_key(|s| s.id);
+        id_map.sort_unstable();
 
-        if id_map.is_empty() {
-            self.pax_table_id_maps.remove(&ns_id.0);
-        } else {
-            self.pax_table_id_maps.insert(ns_id.0, id_map);
-        }
+        self.ns_meta.entry(ns_id.0).or_default().pax_table_id_map = id_map;
 
         for schema in &target_schemas {
             self.catalog.next_table_id = self
@@ -154,56 +109,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
             let (_, tablets) = slot.pax_store.load_all_tablets()?;
             tablets
         };
-        let map_ref = self.pax_table_id_maps.get(&ns_id.0);
-        let mut pax_by_table: HashMap<TableId, Vec<ColdPaxTablet>> = HashMap::new();
-        for (tid, cold) in pax_tablets {
-            let mapped = map_ref
-                .and_then(|m| m.get(&tid.0).copied())
-                .map_or(tid, TableId);
-            pax_by_table.entry(mapped).or_default().push(cold);
-        }
+        let restored_ram =
+            self.hydrate_namespace_tables_from_pax(ns_id, &target_schemas, pax_tablets)?;
 
-        let mut restored_ram = 0u64;
-        for schema in &target_schemas {
-            let tid = schema.id;
-            let mut base_schema = schema.clone();
-            let indexes = std::mem::take(&mut base_schema.indexes);
-            self.tx_mgr.create_table(base_schema)?;
-            for idx in indexes {
-                self.tx_mgr.create_index(idx)?;
-            }
-            if let Some(tablets) = pax_by_table.remove(&tid) {
-                let tx_id = self.tx_mgr.begin_tx();
-                let mut inserted_any = false;
-                for cold in &tablets {
-                    for page in &cold.pages {
-                        for r in 0..page.row_count {
-                            let row = page.decode_row(schema, r);
-                            self.tx_mgr.tx_put(tx_id, tid, row)?;
-                            inserted_any = true;
-                        }
-                    }
-                }
-                if inserted_any {
-                    self.tx_mgr.commit_tx_deferred(tx_id)?;
-                    let _ = self.tx_mgr.seal_cold_tablets(tid)?;
-                } else {
-                    let _ = self.tx_mgr.abort_tx(tx_id);
-                }
-            }
-            for rollup in &self.catalog.rollups {
-                if rollup.table_id == tid {
-                    let _ = self.tx_mgr.create_rollup(rollup.clone());
-                }
-            }
-            self.seed_table_bigserial_counters(tid);
-            if let Some(store) = self.tx_mgr.table(tid) {
-                restored_ram = restored_ram.saturating_add(estimate_table_store_ram(store));
-            }
-        }
-
-        self.hibernated_ns.remove(&ns_id.0);
-        self.ns_ram_bytes.insert(ns_id.0, restored_ram);
+        let meta = self.ns_meta.entry(ns_id.0).or_default();
+        meta.hibernated = false;
+        meta.ram_bytes = restored_ram;
         self.ns_mgr.record_ram_usage(ns_id.0, restored_ram);
         self.catalog.epoch += 1;
         self.persist_namespace_catalog(ns_id.0)?;
@@ -260,40 +171,12 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 .clone_from_snapshot(src_ns_id.0, snap_name, &lower_dst, now_ms)?;
         let dst_ns = NamespaceId(dst_ns_id);
 
-        let mut old_to_new_tid: HashMap<u32, u32> = HashMap::with_capacity(src_tables.len());
-        let mut pax_id_map: HashMap<u32, u32> = HashMap::with_capacity(src_tables.len());
-        for mut schema in src_tables {
-            let src_tid = schema.id.0;
-            let new_tid = TableId(self.catalog.next_table_id);
-            self.catalog.next_table_id = self.catalog.next_table_id.saturating_add(1);
-            schema.id = new_tid;
-            schema.tenant_id = dst_ns;
-            for idx in &mut schema.indexes {
-                idx.id = IndexId(self.catalog.next_index_id);
-                self.catalog.next_index_id = self.catalog.next_index_id.saturating_add(1);
-                idx.table_id = new_tid;
-            }
-            old_to_new_tid.insert(src_tid, new_tid.0);
-            pax_id_map.insert(src_tid, new_tid.0);
-            self.catalog.insert_table(schema);
-        }
-        for (orig_pax_tid, intermediate_tid) in src_pax_map {
-            if let Some(&new_tid) = old_to_new_tid.get(&intermediate_tid) {
-                pax_id_map.insert(orig_pax_tid, new_tid);
-            }
-        }
-        for mut rollup in src_rollups {
-            if let Some(&new_tid) = old_to_new_tid.get(&rollup.table_id.0) {
-                rollup.table_id = TableId(new_tid);
-                self.catalog.rollups.push(rollup);
-            }
-        }
-
-        if !pax_id_map.is_empty() {
-            self.pax_table_id_maps.insert(dst_ns_id, pax_id_map);
-        }
-        self.hibernated_ns.insert(dst_ns_id);
-        self.ns_ram_bytes.insert(dst_ns_id, 0);
+        let pax_id_map =
+            self.remap_and_register_ns_catalog(dst_ns, src_tables, src_rollups, src_pax_map);
+        let meta = self.ns_meta.entry(dst_ns_id).or_default();
+        meta.pax_table_id_map = pax_id_map;
+        meta.hibernated = true;
+        meta.ram_bytes = 0;
         self.catalog.epoch += 1;
         self.persist_namespace_catalog(dst_ns_id)?;
         self.persist_catalog()?;
@@ -349,7 +232,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let prep_res: Result<()> = (|| {
             for &ns_id in &target_ns_ids {
                 let ns = NamespaceId(ns_id);
-                let is_hib = self.hibernated_ns.contains(&ns_id);
+                let is_hib = self.ns_meta.get(&ns_id).is_some_and(|m| m.hibernated);
                 let ns_cat = namespace_dir(&self.data_dir, ns_id).join(NS_CATALOG_FILE_NAME);
                 if !(is_hib && ns_cat.is_file()) {
                     let _ = self.seal_namespace_pax(ns)?;
@@ -464,31 +347,7 @@ impl<E: StorageEnv> ZenonEngine<E> {
         let now_ms = CoreClock::wall_ms();
         let mounted_ns_id = if let Some(existing) = self.ns_mgr.registry.get_by_name(&lower) {
             let existing_id = existing.ns_id;
-            let existing_ns = NamespaceId(existing_id);
-            let old_tids: Vec<TableId> = self
-                .catalog
-                .by_id
-                .values()
-                .filter(|s| s.tenant_id == existing_ns)
-                .map(|s| s.id)
-                .collect();
-            for tid in old_tids {
-                if self.tx_mgr.table(tid).is_some() {
-                    let _ = self.tx_mgr.drop_table(tid);
-                }
-                self.remove_table_bigserial_counters(tid);
-                if let Some(removed) = self.catalog.by_id.remove(&tid) {
-                    self.catalog
-                        .by_name
-                        .remove(&(existing_ns, removed.name.to_ascii_lowercase()));
-                    for idx in &removed.indexes {
-                        self.catalog
-                            .index_by_name
-                            .remove(&(existing_ns, idx.name.to_ascii_lowercase()));
-                    }
-                }
-                self.catalog.rollups.retain(|r| r.table_id != tid);
-            }
+            let _ = self.teardown_namespace_tables(NamespaceId(existing_id));
             let _ = self
                 .ns_mgr
                 .hibernate_namespace(existing_id, &[], Lsn(0), now_ms);
@@ -518,46 +377,23 @@ impl<E: StorageEnv> ZenonEngine<E> {
                 if src.is_file() {
                     let dst = dst_pax_dir.join(entry.file_name());
                     if fs::rename(&src, &dst).is_err() {
-                        fs::copy(&src, &dst)?;
+                        link_or_copy(&src, &dst)?;
                     }
                 }
             }
+            zenon_core::fsync_dir(&dst_pax_dir)?;
         }
 
         let mounted_ns = NamespaceId(mounted_ns_id);
-        let mut old_to_new_tid: HashMap<u32, u32> = HashMap::with_capacity(staged_cat.tables.len());
-        let mut pax_id_map: HashMap<u32, u32> = HashMap::with_capacity(staged_cat.tables.len());
-        for mut schema in staged_cat.tables {
-            let src_tid = schema.id.0;
-            let new_tid = TableId(self.catalog.next_table_id);
-            self.catalog.next_table_id = self.catalog.next_table_id.saturating_add(1);
-            schema.id = new_tid;
-            schema.tenant_id = mounted_ns;
-            for idx in &mut schema.indexes {
-                idx.id = IndexId(self.catalog.next_index_id);
-                self.catalog.next_index_id = self.catalog.next_index_id.saturating_add(1);
-                idx.table_id = new_tid;
-            }
-            old_to_new_tid.insert(src_tid, new_tid.0);
-            pax_id_map.insert(src_tid, new_tid.0);
-            self.catalog.insert_table(schema);
-        }
-        for (orig_pax_tid, intermediate_tid) in staged_cat.pax_table_id_map {
-            if let Some(&new_tid) = old_to_new_tid.get(&intermediate_tid) {
-                pax_id_map.insert(orig_pax_tid, new_tid);
-            }
-        }
-        for mut rollup in staged_cat.rollups {
-            if let Some(&new_tid) = old_to_new_tid.get(&rollup.table_id.0) {
-                rollup.table_id = TableId(new_tid);
-                self.catalog.rollups.push(rollup);
-            }
-        }
-
-        if !pax_id_map.is_empty() {
-            self.pax_table_id_maps.insert(mounted_ns_id, pax_id_map);
-        }
-        self.hibernated_ns.insert(mounted_ns_id);
+        let pax_id_map = self.remap_and_register_ns_catalog(
+            mounted_ns,
+            staged_cat.tables,
+            staged_cat.rollups,
+            staged_cat.pax_table_id_map,
+        );
+        let meta = self.ns_meta.entry(mounted_ns_id).or_default();
+        meta.pax_table_id_map = pax_id_map;
+        meta.hibernated = true;
         self.ensure_namespace_active(mounted_ns)?;
         let _ = self.seal_namespace_pax(mounted_ns)?;
         self.catalog.epoch += 1;

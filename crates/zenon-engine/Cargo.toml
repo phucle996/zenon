@@ -13,7 +13,6 @@ zenon-wal = { workspace = true }
 zenon-storage = { workspace = true }
 zenon-planner = { workspace = true }
 zenon-worker = { workspace = true }
-zenon-backup = { workspace = true }
 zenon-observability = { workspace = true }
 hashbrown = { workspace = true }
 serde = { workspace = true }
