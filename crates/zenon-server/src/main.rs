@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use zenon_config::{ZenonConfig, load_with_lkg_fallback, save_lkg};
+use zenon_config::{ConfigVault, ZenonConfig};
 use zenon_core::probe::bootstrap_probe;
 use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 use zenon_server::{
@@ -289,8 +289,8 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
             ZenonConfig::default().node.data_dir.join("config.lkg.bin")
         };
 
-        let zcfg = if cli.lkg_fallback {
-            let (loaded, used_lkg) = load_with_lkg_fallback(config_path, &lkg_path, hw)
+        let vault = if cli.lkg_fallback {
+            let (loaded, used_lkg) = ConfigVault::load_with_lkg_fallback(config_path, &lkg_path, hw)
                 .map_err(|e| format!("failed to load config '{}': {e}", config_path.display()))?;
             if used_lkg {
                 eprintln!(
@@ -301,17 +301,15 @@ fn parse_args() -> std::result::Result<ServerConfig, String> {
             }
             loaded
         } else {
-            let loaded = ZenonConfig::from_toml_file(config_path)
-                .map_err(|e| format!("failed to parse config '{}': {e}", config_path.display()))?;
+            let loaded = ConfigVault::from_toml_file(config_path, hw)
+                .map_err(|e| format!("failed to load config '{}': {e}", config_path.display()))?;
             loaded
-                .validate_against_sot(hw)
-                .map_err(|e| format!("config validation failed: {e}"))?;
-            save_lkg(&lkg_path, &loaded)
+                .save_lkg(&lkg_path)
                 .map_err(|e| format!("failed to persist LKG '{}': {e}", lkg_path.display()))?;
             loaded
         };
 
-        ServerConfig::from_zenon_config(&zcfg, hw)
+        ServerConfig::from_vault(Arc::new(vault), hw)
             .map_err(|e| format!("failed to build server config from zenon.toml: {e}"))?
     } else {
         ServerConfig::default()

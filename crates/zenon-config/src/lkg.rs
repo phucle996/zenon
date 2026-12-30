@@ -1,13 +1,13 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zenon_core::{BootstrapHardwareProfile, Result, ZenonError, crc32c};
+use zenon_core::{BootstrapHardwareProfile, Result, ZenonError, crc32c, fsync_dir};
 
-use crate::schema::ZenonConfig;
+use crate::schema::{ZenonConfig, zeroize_bytes};
 
 pub const LKG_MAGIC: [u8; 4] = *b"ZCF1";
 pub const LKG_VERSION: u8 = 1;
@@ -18,7 +18,7 @@ const LKG_CRC_LEN: usize = 4;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn encode_lkg(cfg: &ZenonConfig) -> Result<Vec<u8>> {
-    let payload = serde_json::to_vec(cfg)
+    let mut payload = serde_json::to_vec(cfg)
         .map_err(|e| ZenonError::InvalidArg(format!("failed to encode LKG config: {e}")))?;
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| ZenonError::InvalidArg("LKG config payload exceeds u32::MAX".into()))?;
@@ -28,6 +28,8 @@ pub fn encode_lkg(cfg: &ZenonConfig) -> Result<Vec<u8>> {
     out.push(LKG_VERSION);
     out.extend_from_slice(&payload_len.to_le_bytes());
     out.extend_from_slice(&payload);
+    zeroize_bytes(&mut payload);
+
     let checksum = crc32c(&out);
     out.extend_from_slice(&checksum.to_le_bytes());
     Ok(out)
@@ -93,8 +95,7 @@ fn temp_path_for(path: &Path) -> PathBuf {
     }
 }
 
-pub fn save_lkg(path: &Path, cfg: &ZenonConfig) -> Result<()> {
-    let encoded = encode_lkg(cfg)?;
+pub(crate) fn write_lkg_bytes(path: &Path, encoded: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -102,13 +103,13 @@ pub fn save_lkg(path: &Path, cfg: &ZenonConfig) -> Result<()> {
     }
 
     let tmp_path = temp_path_for(path);
-    let write_res = (|| -> std::io::Result<()> {
+    let write_res = (|| -> Result<()> {
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
         opts.mode(0o600);
         let mut file = opts.open(&tmp_path)?;
-        file.write_all(&encoded)?;
+        file.write_all(encoded)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
@@ -116,22 +117,29 @@ pub fn save_lkg(path: &Path, cfg: &ZenonConfig) -> Result<()> {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        if let Ok(dir_fd) = File::open(dir) {
-            let _ = dir_fd.sync_all();
-        }
+        fsync_dir(dir)?;
         Ok(())
     })();
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(ZenonError::Io(err));
+        return Err(err);
     }
     Ok(())
 }
 
+pub fn save_lkg(path: &Path, cfg: &ZenonConfig) -> Result<()> {
+    let mut encoded = encode_lkg(cfg)?;
+    let res = write_lkg_bytes(path, &encoded);
+    zeroize_bytes(&mut encoded);
+    res
+}
+
 pub fn load_lkg(path: &Path) -> Result<ZenonConfig> {
-    let bytes = fs::read(path)?;
-    decode_lkg(&bytes)
+    let mut bytes = fs::read(path)?;
+    let res = decode_lkg(&bytes);
+    zeroize_bytes(&mut bytes);
+    res
 }
 
 pub fn load_with_lkg_fallback(

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zenon_config::{ObservabilityConfig, StreamConfig, ZenonConfig};
+use zenon_config::{ConfigVault, ObservabilityConfig, RuntimeKnobs, StreamConfig, ZenonConfig};
 use zenon_core::{BootstrapHardwareProfile, Result, ZenonError};
 use zenon_identity::{DEFAULT_SCRAM_ITERATIONS, ScramCredentials};
 use zenon_pool::{
@@ -73,6 +73,7 @@ pub struct ServerConfig {
     pub raft_config: RaftConfig,
     pub observability: ObservabilityConfig,
     pub stream: StreamConfig,
+    pub config_vault: Option<Arc<ConfigVault>>,
 }
 
 impl Default for ServerConfig {
@@ -107,11 +108,18 @@ impl Default for ServerConfig {
             raft_config: RaftConfig::default(),
             observability: ObservabilityConfig::default(),
             stream: StreamConfig::default(),
+            config_vault: None,
         }
     }
 }
 
 impl ServerConfig {
+    pub fn from_vault(vault: Arc<ConfigVault>, hw: &BootstrapHardwareProfile) -> Result<Self> {
+        let mut srv = vault.with_config(|cfg| Self::from_zenon_config(cfg, hw))??;
+        srv.config_vault = Some(vault);
+        Ok(srv)
+    }
+
     pub fn from_zenon_config(cfg: &ZenonConfig, hw: &BootstrapHardwareProfile) -> Result<Self> {
         cfg.validate_against_sot(hw)?;
 
@@ -267,9 +275,10 @@ impl ServerConfig {
             _ => None,
         };
 
+        let knobs = RuntimeKnobs::from_config(cfg);
         let wal_config = WalConfig {
-            segment_size: cfg.wal.segment_size_mb * 1024 * 1024,
-            batch_buf_size: cfg.wal.batch_buf_kb * 1024,
+            segment_size: knobs.wal_segment_bytes,
+            batch_buf_size: knobs.wal_batch_buf_bytes,
             gc_live_ratio_threshold: 0.5,
         };
 
@@ -313,6 +322,7 @@ impl ServerConfig {
             raft_config: RaftConfig::default(),
             observability: cfg.observability.clone(),
             stream: cfg.stream.clone(),
+            config_vault: None,
         })
     }
 }

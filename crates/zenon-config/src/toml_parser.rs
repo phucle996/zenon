@@ -100,6 +100,9 @@ fn parse_quoted_string(src: &str, line: usize) -> Result<(String, &str)> {
                     }
                 }
             }
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                return Err(syntax_err(line, "unescaped control character in string"));
+            }
             other => out.push(other),
         }
     }
@@ -107,25 +110,23 @@ fn parse_quoted_string(src: &str, line: usize) -> Result<(String, &str)> {
 }
 
 fn parse_integer(token: &str, line: usize) -> Result<i64> {
-    let (sign, digits) = if let Some(rest) = token.strip_prefix('-') {
-        ("-", rest)
+    let (neg, digits) = if let Some(rest) = token.strip_prefix('-') {
+        (true, rest)
     } else if let Some(rest) = token.strip_prefix('+') {
-        ("", rest)
+        (false, rest)
     } else {
-        ("", token)
+        (false, token)
     };
 
-    if digits.is_empty() {
+    let bytes = digits.as_bytes();
+    if bytes.is_empty() {
         return Err(syntax_err(line, format!("invalid value '{token}'")));
     }
-
-    let bytes = digits.as_bytes();
     if bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
         return Err(syntax_err(line, format!("invalid integer '{token}'")));
     }
 
-    let mut cleaned = String::with_capacity(token.len());
-    cleaned.push_str(sign);
+    let mut acc: i64 = 0;
     let mut prev_underscore = false;
     for &b in bytes {
         if b == b'_' {
@@ -139,12 +140,16 @@ fn parse_integer(token: &str, line: usize) -> Result<i64> {
             return Err(syntax_err(line, format!("invalid value '{token}'")));
         }
         prev_underscore = false;
-        cleaned.push(b as char);
+        let digit = i64::from(b - b'0');
+        acc = if neg {
+            acc.checked_mul(10).and_then(|v| v.checked_sub(digit))
+        } else {
+            acc.checked_mul(10).and_then(|v| v.checked_add(digit))
+        }
+        .ok_or_else(|| syntax_err(line, format!("integer out of range '{token}'")))?;
     }
 
-    cleaned
-        .parse::<i64>()
-        .map_err(|_| syntax_err(line, format!("integer out of range '{token}'")))
+    Ok(acc)
 }
 
 fn parse_array(src: &str, line: usize, depth: usize) -> Result<(TomlValue, &str)> {
