@@ -27,10 +27,12 @@ Welcome to the Zenon documentation hub. Documents are split by audience so the r
 Core refactored subsystems maintain dedicated `README.md`, `ARCHITECTURE.md` (with Mermaid + ASCII memory layouts), and `THREAD_MODEL.md` directly inside their crate directory:
 
 - [`crates/zenon-core`](../crates/zenon-core/README.md) — Minimal shared foundation (`datum/`, `record/`, `algo/`, `mem/`, `sys/`)
+- [`crates/zenon-config`](../crates/zenon-config/README.md) — Strict `zenon.toml` parser, `0600` `ZCF1` LKG, and MMU-isolated `PROT_NONE` `ConfigVault`
 - [`crates/zenon-wal`](../crates/zenon-wal/README.md) — Localized direct I/O WAL (`CoreWal`, `PartitionedWalCluster`, `WalRingBroker`)
 - [`crates/zenon-storage`](../crates/zenon-storage/README.md) — Hybrid Hot-Row B-Tree, Cold-Sealed-PAX, Buffer Pool, and 100k-NS isolation
 - [`crates/zenon-lock`](../crates/zenon-lock/README.md) — Zero-`HashMap` row & advisory lock manager
 - [`crates/zenon-box`](../crates/zenon-box/README.md) — Transactional Outbox / Inbox engine (`RETENTION`, bounded RAM eviction)
+- [`crates/zenon-identity`](../crates/zenon-identity/README.md) — Zero-fallback multi-namespace RBAC, SCRAM-SHA-256, and $O(1)$ auth rate limiter
 - [`crates/zenon-tls`](../crates/zenon-tls/README.md) — Pure Zenon TLS 1.2/1.3, mTLS, and Linux `kTLS` offload
 - [`crates/zenon-pool`](../crates/zenon-pool/README.md) — 2-tier (`cluster/` & `ingress/`) L1d bitmask connection pool
 - [`crates/zenon-planner`](../crates/zenon-planner/README.md) — 3-stage compiler (`sql/` → `plan/` → `jit/`) with W^X native Micro-JIT
