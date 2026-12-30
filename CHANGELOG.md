@@ -18,9 +18,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - **Pure Zenon TLS (`zenon-tls`):** Flattened structs, restricted ALPNs strictly to `Native` and `Peer`, supported TLS 1.2 + 1.3 (TLS & mTLS), and replaced heap-allocated peer cert metadata with `Copy` `ParsedPeerCert`.
+- **`zenon-wal` Refactor & Cleanup:** Reorganized into 5 production modules (`format.rs`, `io/`, `core_wal/`, `cluster/`, `broker/`), removed unused `PerCoreRingWal` PoC (~1,720 lines) and migrated `zenon-sim` DST suites onto production `CoreWal`/`PartitionedWalCluster`/`WalRingBroker`, replaced nested `BTreeMap` tablet index with flat 32B `VecDeque<WalIndexEntry>`, flattened `PartitionedWalCluster` scatter via 2-pass counting sort, collapsed 64 `RwLock`s in `WalRingBroker` into 1 cold `Mutex`, cached `capacity`, and eliminated hot-path bounds panics (`poll_batch`, `format.rs`).
 - **`zenon-planner` Consolidation:** Reorganized into 3 stages (`sql/` → `plan/` → `jit/`), removing legacy `scatter.rs`, `program.rs`, and the `zenon-topology` dependency.
 - **Breaking DDL Change:** `CREATE BOX` now requires mandatory `RETENTION '<duration>'` (and optional `MAX_RAM_BYTES` / `DEDUP`); legacy `MODE QUEUE|RING|TTL` and `TTL` keywords were removed.
 
 ### Fixed
-- **Box Crash Durability (`zenon-box`):** Added missing parent-directory `fsync_dir` in `atomic_write` for `seg_w*.box` and `box.meta` checkpoints, and eliminated `namespaces/{ns_id}` hex-bucket directory collisions.
+- **Box & WAL Crash Durability (`zenon-box`, `zenon-wal`):** Added missing parent-directory `fsync_dir` in `zenon-box`'s `atomic_write` (plus eliminated `namespaces/{ns_id}` hex-bucket directory collisions) and fixed `WalRingBroker::save_checkpoints` (`WRC1`) to `File::sync_all()` + atomic `rename` + `fsync_dir(parent)`.
 - **Multi-Raft & E2E Hardening:** Added CVE/RFC adversarial E2E harness covering auth DoS, RBAC plan-cache isolation, Box savepoint fencing, and 3-node Raft failover sync.
