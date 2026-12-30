@@ -1,36 +1,31 @@
+pub mod broker;
+pub mod cluster;
+pub mod core_wal;
 pub mod format;
-pub mod linux_io;
-pub mod ring;
-pub mod wal;
+pub mod io;
 
+pub use broker::{
+    MAX_WAL_READERS, SavedWalReaderCheckpoint, WalChangeOp, WalChangeRecord, WalPollOutcome,
+    WalReaderId, WalReaderKind, WalReaderPolicy, WalReaderSpec, WalRingBroker,
+};
+pub use cluster::{
+    PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE, PART_WAL_TAG_SINGLE,
+    PartitionedWalCluster, PreparedMultiShardBatch, RecoveredPartitionedRecord, ShardWriteItem,
+    recover_partitioned_hlc,
+};
+pub use core_wal::{CoreWal, WalConfig, WalLocation};
 pub use format::{
-    BATCH_HEADER_SIZE, BatchHeader, RECORD_ALIGN, RECORD_HEADER_SIZE, WAL_BATCH_MAGIC,
-    WAL_RECORD_MAGIC, WAL_VERSION, WalRecord, WalRecordKind, decode_record, encode_record_into,
-    encoded_record_len,
+    BATCH_HEADER_SIZE, BatchHeader, RECORD_ALIGN, RECORD_HEADER_SIZE, TX_FLAG_ABORTED,
+    TX_FLAG_DURABLE, TxDurabilityBits, WAL_BATCH_MAGIC, WAL_RECORD_MAGIC, WAL_VERSION, WalRecord,
+    WalRecordKind, decode_record, encode_record_into, encoded_record_len,
 };
-pub use linux_io::{BlockIoPath, LinuxCoreRing, LinuxIoUringEnv, LinuxKernelEnv, LinuxPosixEnv};
-pub use ring::{
-    CHUNK_FLAG_CONT, CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES,
-    MAX_WAL_READERS, PART_WAL_ENV_MAGIC, PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE,
-    PART_WAL_TAG_SINGLE, PartitionedWalCluster, PendingTxHandle, PerCoreRingWal,
-    PerCoreRingWalConfig, PreparedMultiShardBatch, RING_FIXED_SLOTS, RING_SECTOR_HEADER_SIZE,
-    RING_SECTOR_MAGIC, RING_SECTOR_PAYLOAD_CAP, RING_SLOT_BUF_BYTES, RecoveredCoreWal,
-    RecoveredPartitionedRecord, RecoveredSlot, RingRecordKind, RingSlotPool, RingWalSlotState,
-    SEC_FLAG_BATCH_END, SEC_FLAG_BATCH_START, SEC_FLAG_HAS_CHUNK, SEC_FLAG_HAS_TRUNCATE,
-    SavedWalReaderCheckpoint, ShardWriteItem, TX_FLAG_ABORTED, TX_FLAG_DURABLE, TxDurabilityBits,
-    WalChangeOp, WalChangeRecord, WalPollOutcome, WalReaderId, WalReaderKind, WalReaderPolicy,
-    WalReaderSpec, WalRingBroker, batch_encoded_sectors, encode_batch_into_sectors,
-    encode_oversized_as_chunks, nt_sfence, recover_multi_core_hlc_ordered, recover_partitioned_hlc,
-    recover_ring_slot_bytes, recover_ring_slots, recover_ring_wal_dir, recover_ring_wal_multi_core,
-    stream_sector_nt, stream_sector_regular,
-};
-pub use wal::{CoreWal, WalConfig, WalLocation};
+pub use io::{BlockIoPath, LinuxIoUringEnv, LinuxKernelEnv, LinuxPosixEnv};
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use zenon_core::{Lsn, RaftTerm, SECTOR_SIZE, TabletId, TxId};
+    use zenon_core::{BucketId, Lsn, NamespaceId, RaftTerm, SECTOR_SIZE, TableId, TabletId, TxId};
     use zenon_sim::SimulatedEnv;
 
     use super::*;
@@ -46,6 +41,7 @@ mod tests {
         }
     }
 
+    /// Verifies 8-byte aligned record codec roundtrip and CRC32C tamper detection.
     #[test]
     fn record_format() {
         let rec = sample_record(7, 42, WalRecordKind::TxCommit, b"zenon-payload".to_vec());
@@ -64,6 +60,7 @@ mod tests {
         assert!(decode_record(&buf).is_err());
     }
 
+    /// Verifies segment preallocation, rollover, survivor rewrite during GC, and flat index range scan.
     #[test]
     fn rollover_and_gc() {
         let env = SimulatedEnv::new(7);
@@ -111,6 +108,7 @@ mod tests {
         assert_eq!(t2[0].payload, vec![4u8; 3000]);
     }
 
+    /// Verifies CoreWal group commit, recovery, and GC on real Linux O_DIRECT storage.
     #[test]
     fn linux_direct_wal() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_wal_linux");
@@ -159,8 +157,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Verifies zero-unlink segment recycling with sector-0 zeroing and clean post-recycle recovery.
     #[test]
-    fn zero_unlink_recycle_and_prezero_recovery() {
+    fn zero_unlink_recycle() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_wal_zero_unlink_recycle");
         let _ = std::fs::remove_dir_all(&dir);
@@ -223,11 +222,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Verifies WalRingBroker pin masks, reclaimable LSN gating against CoreWal GC, lag eviction, and durable WRC1 checkpoints.
     #[test]
-    fn wal_ring_broker_pins() {
-        use zenon_core::{BucketId, NamespaceId, TableId};
-
+    fn broker_pins_and_ckpt() {
         let broker = WalRingBroker::new(64, 0);
+        assert_eq!(broker.capacity(), 64);
+
         let crit = broker
             .register_reader(WalReaderSpec {
                 name: "replica-1".into(),
@@ -275,13 +275,24 @@ mod tests {
             make_rec(3, 2, WalChangeOp::Delete),
         ]);
         assert_eq!(broker.pin_mask_for_lsn(3), crit.bit() | cdc_ns2.bit());
+        assert_eq!(broker.critical_pin_mask_for_lsn(3), crit.bit());
         assert_eq!(broker.reclaimable_lsn(10), 0);
 
-        let mut pool = RingSlotPool::new(4).unwrap();
-        pool.record_active_progress(1, 3);
-        let _ = pool.acquire_next_slot().unwrap();
+        let env = SimulatedEnv::new(11);
+        let dir = PathBuf::from("/sim/wal_broker_gc");
+        let cfg = WalConfig {
+            segment_size: (SECTOR_SIZE as u64) * 3,
+            batch_buf_size: SECTOR_SIZE * 2,
+            gc_live_ratio_threshold: 0.5,
+        };
+        let mut wal = CoreWal::open(env, &dir, cfg).unwrap();
+        for i in 1..=4u64 {
+            wal.append_record(&sample_record(1, i, WalRecordKind::Put, vec![i as u8; 3000]));
+            wal.flush_group_commit(true).unwrap();
+        }
         assert_eq!(
-            pool.reclaim_with_pins(10, |lsn| broker.pin_mask_for_lsn(lsn)),
+            wal.gc_before(&[(TabletId(1), Lsn(broker.reclaimable_lsn(3)))])
+                .unwrap(),
             0
         );
 
@@ -304,8 +315,10 @@ mod tests {
 
         broker.ack(crit, 3);
         assert_eq!(broker.pin_mask_for_lsn(3), 0);
+        assert_eq!(broker.reclaimable_lsn(10), 3);
         assert_eq!(
-            pool.reclaim_with_pins(10, |lsn| broker.pin_mask_for_lsn(lsn)),
+            wal.gc_before(&[(TabletId(1), Lsn(broker.reclaimable_lsn(3)))])
+                .unwrap(),
             1
         );
 

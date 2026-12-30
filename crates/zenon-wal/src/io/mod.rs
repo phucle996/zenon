@@ -12,8 +12,7 @@ use zenon_core::{
 };
 
 pub use posix::LinuxPosixEnv;
-pub(crate) use uring::submit_and_wait_eintr;
-pub use uring::{LinuxCoreRing, LinuxIoUringEnv};
+pub use uring::LinuxIoUringEnv;
 
 pub(super) const MAX_FIXED_FILES: usize = 256;
 pub(super) const SCRATCH_IO_FALLBACK_BYTES: usize = 512 * 1024;

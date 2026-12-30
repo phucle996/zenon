@@ -66,6 +66,123 @@ pub struct WalLocation {
     pub len: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WalIndexEntry {
+    pub(super) lsn: Lsn,
+    pub(super) segment_id: u64,
+    pub(super) offset: u64,
+    pub(super) len: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<WalIndexEntry>() == 32);
+
+impl WalIndexEntry {
+    #[inline(always)]
+    const fn new(lsn: Lsn, loc: WalLocation) -> Self {
+        Self {
+            lsn,
+            segment_id: loc.segment_id,
+            offset: loc.offset,
+            len: loc.len,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn location(&self) -> WalLocation {
+        WalLocation {
+            segment_id: self.segment_id,
+            offset: self.offset,
+            len: self.len,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TabletIndex {
+    entries: VecDeque<WalIndexEntry>,
+}
+
+impl TabletIndex {
+    #[inline]
+    pub(super) fn upsert(&mut self, lsn: Lsn, loc: WalLocation) -> Option<WalLocation> {
+        let entry = WalIndexEntry::new(lsn, loc);
+        match self.entries.back_mut() {
+            None => {
+                self.entries.push_back(entry);
+                None
+            }
+            Some(last) if lsn > last.lsn => {
+                self.entries.push_back(entry);
+                None
+            }
+            Some(last) if lsn == last.lsn => {
+                let prev = last.location();
+                *last = entry;
+                Some(prev)
+            }
+            Some(_) => self.upsert_out_of_order(entry),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn upsert_out_of_order(&mut self, entry: WalIndexEntry) -> Option<WalLocation> {
+        let pos = self.entries.partition_point(|e| e.lsn < entry.lsn);
+        if let Some(existing) = self.entries.get_mut(pos)
+            && existing.lsn == entry.lsn
+        {
+            let prev = existing.location();
+            *existing = entry;
+            return Some(prev);
+        }
+        self.entries.insert(pos, entry);
+        None
+    }
+
+    #[inline]
+    pub(super) fn get(&self, lsn: Lsn) -> Option<WalLocation> {
+        let pos = self.entries.partition_point(|e| e.lsn < lsn);
+        self.entries
+            .get(pos)
+            .filter(|e| e.lsn == lsn)
+            .map(WalIndexEntry::location)
+    }
+
+    pub(super) fn collect_range(&self, from_lsn: Lsn, to_lsn: Lsn, out: &mut Vec<WalLocation>) {
+        let start = self.entries.partition_point(|e| e.lsn < from_lsn);
+        for entry in self.entries.range(start..) {
+            if entry.lsn > to_lsn {
+                break;
+            }
+            out.push(entry.location());
+        }
+    }
+
+    pub(super) fn prune_up_to(
+        &mut self,
+        ckpt_lsn: Lsn,
+        active: &mut ActiveSegment,
+        sealed: &mut BTreeMap<u64, SealedSegment>,
+    ) {
+        while self.entries.front().is_some_and(|e| e.lsn <= ckpt_lsn) {
+            if let Some(entry) = self.entries.pop_front() {
+                decrement_live(active, sealed, entry.segment_id, u64::from(entry.len));
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn iter(&self) -> std::collections::vec_deque::Iter<'_, WalIndexEntry> {
+        self.entries.iter()
+    }
+
+    #[inline(always)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 pub(super) struct ActiveSegment {
     pub(super) id: u64,
     pub(super) file_id: BlockFileId,
@@ -120,7 +237,7 @@ pub struct CoreWal<E: StorageEnv> {
     pub(super) batch_pos: usize,
     pub(super) pending_entries: Vec<PendingEntry>,
     pub(super) read_buf: AlignedBuf,
-    pub(super) tablet_index: BTreeMap<TabletId, BTreeMap<Lsn, WalLocation>>,
+    pub(super) tablet_index: BTreeMap<TabletId, TabletIndex>,
     pub(super) tablet_checkpoints: BTreeMap<TabletId, Lsn>,
 }
 
@@ -139,10 +256,11 @@ impl<E: StorageEnv> CoreWal<E> {
         if from_lsn > to_lsn {
             return Ok(Vec::new());
         }
-        let locs: Vec<WalLocation> = match self.tablet_index.get(&tablet) {
-            Some(map) => map.range(from_lsn..=to_lsn).map(|(_, loc)| *loc).collect(),
-            None => return Ok(Vec::new()),
+        let mut locs = Vec::new();
+        let Some(index) = self.tablet_index.get(&tablet) else {
+            return Ok(Vec::new());
         };
+        index.collect_range(from_lsn, to_lsn, &mut locs);
 
         let mut out = Vec::with_capacity(locs.len());
         let mut cache_seg = 0u64;
@@ -271,7 +389,7 @@ impl<E: StorageEnv> CoreWal<E> {
 
     #[inline]
     pub fn get_location(&self, tablet: TabletId, lsn: Lsn) -> Option<WalLocation> {
-        self.tablet_index.get(&tablet)?.get(&lsn).copied()
+        self.tablet_index.get(&tablet)?.get(lsn)
     }
 
     pub fn indexed_tablets(&self) -> Vec<TabletId> {

@@ -68,8 +68,9 @@ fn verify_core_wal_roundtrip<E: StorageEnv>(env: E, tag: &str) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Verifies O_DIRECT aligned write/read and RWF_DSYNC/fsync on both io_uring and POSIX backends.
 #[test]
-fn block_io_uring_and_posix_fallback() {
+fn block_io_uring_posix() {
     let uring_env = LinuxIoUringEnv::new(42).unwrap();
     assert_eq!(uring_env.io_path(), BlockIoPath::IoUringDirect);
     verify_block_io(uring_env, "test_wal_block_io_uring");
@@ -79,8 +80,9 @@ fn block_io_uring_and_posix_fallback() {
     verify_block_io(posix_env, "test_wal_block_io_posix");
 }
 
+/// Verifies CoreWal group commit and recovery parity across io_uring and POSIX backends.
 #[test]
-fn core_wal_uring_and_posix_recovery() {
+fn core_wal_io_parity() {
     let uring_env = LinuxKernelEnv::new(77).unwrap();
     assert_eq!(uring_env.io_path(), BlockIoPath::IoUringDirect);
     verify_core_wal_roundtrip(uring_env, "test_wal_recovery_uring");

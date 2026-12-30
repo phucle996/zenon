@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use zenon_core::{AlignedBuf, SECTOR_SIZE};
-use zenon_sim::{WalDstConfig, run_wal_dst};
+use zenon_core::{
+    BucketId, Lsn, NamespaceId, RaftTerm, SECTOR_SIZE, TableId, TabletId, TxId, ZenonError,
+};
+use zenon_sim::{SimulatedEnv, WalDstConfig, run_wal_dst};
 use zenon_wal::{
-    CHUNK_FLAG_FIRST, CHUNK_FLAG_LAST, InOrderCommitBarrier, MAX_WAL_CHUNK_BYTES, PendingTxHandle,
-    PerCoreRingWal, PerCoreRingWalConfig, RING_FIXED_SLOTS, RING_SLOT_BUF_BYTES, RingRecordKind,
-    RingSlotPool, TX_FLAG_ABORTED, TX_FLAG_DURABLE, batch_encoded_sectors,
-    encode_batch_into_sectors, encode_oversized_as_chunks, recover_multi_core_hlc_ordered,
-    recover_ring_slot_bytes, recover_ring_slots, recover_ring_wal_dir, recover_ring_wal_multi_core,
+    CoreWal, LinuxKernelEnv, PartitionedWalCluster, ShardWriteItem, WalChangeOp, WalChangeRecord,
+    WalConfig, WalPollOutcome, WalReaderKind, WalReaderPolicy, WalReaderSpec, WalRecord,
+    WalRecordKind, WalRingBroker, recover_partitioned_hlc,
 };
 
 struct SplitRng(u64);
@@ -31,24 +31,7 @@ impl SplitRng {
     }
 }
 
-fn data_rec(
-    tablet_id: u64,
-    raft_term: u64,
-    lsn: u64,
-    hlc_ts: u64,
-    tx_id: u64,
-    payload: Vec<u8>,
-) -> RingRecordKind {
-    RingRecordKind::Data {
-        tablet_id,
-        raft_term,
-        tablet_lsn: lsn,
-        hlc_ts,
-        tx_id,
-        payload,
-    }
-}
-
+/// Verifies CoreWal crash durability, torn-sector prefix recovery, GC survivor rewrite, and flat tablet index across 128 DST seeds.
 #[test]
 fn wal_recovery_dst() {
     let cfg = WalDstConfig {
@@ -64,636 +47,296 @@ fn wal_recovery_dst() {
     }
 }
 
+/// Verifies PartitionedWalCluster parallel batch commits, 2PC atomic commit/abort, and deterministic HLC recovery under power loss.
 #[test]
-fn wal_checkpoint_replay() {
-    let slot_bytes = 16 * SECTOR_SIZE;
-    let mut disk_slots: Vec<AlignedBuf> = (0..4)
-        .map(|_| AlignedBuf::new_zeroed(slot_bytes, SECTOR_SIZE))
-        .collect();
-    let mut scratch = [0u8; SECTOR_SIZE];
-    let mut pool = RingSlotPool::new(4).unwrap();
-    let mut barrier = InOrderCommitBarrier::new(4);
-
-    assert_eq!(pool.active_slot(), 0);
-    assert_eq!(pool.active_gen(), 1);
-    assert!(!pool.needs_tail_checkpoint());
-
-    let mut aborted_tx = PendingTxHandle {
-        tx_id: 9999,
-        hlc_ts: 50,
-        batch_seq: 0,
-        flags: 0,
+fn wal_cluster_dst() {
+    let cfg = WalConfig {
+        segment_size: (SECTOR_SIZE as u64) * 8,
+        batch_buf_size: SECTOR_SIZE * 4,
+        gc_live_ratio_threshold: 0.5,
     };
-    aborted_tx.mark_aborted();
-    assert!(aborted_tx.is_aborted());
-    assert!(!aborted_tx.is_durable());
-    assert_eq!(aborted_tx.flags & TX_FLAG_ABORTED, TX_FLAG_ABORTED);
 
-    let mut lsn = 1u64;
-    let mut durable_txs = Vec::new();
-    let mut freed = Vec::new();
+    for seed in 0..32u64 {
+        let mut rng = SplitRng::new(seed ^ 0x5A01_C105);
+        let num_cores = 2 + rng.range(4);
+        let dir = PathBuf::from(format!("/sim/wal_cluster_dst_{seed}"));
 
-    for slot_round in 0..3usize {
-        let cur_slot = pool.active_slot();
-        let cur_gen = pool.active_gen();
-        let mut seq = 0u32;
-
-        for batch_i in 0..4u32 {
-            let tx_id = (slot_round as u64) * 100 + (batch_i as u64) + 1;
-            let rec = data_rec(1, 1, lsn, 1000 + lsn * 10, tx_id, vec![lsn as u8; 512]);
-            let mut batch = vec![rec];
-            if batch_i == 3 {
-                batch.push(RingRecordKind::CheckpointMarker {
-                    tablet_id: 1,
-                    durable_lsn: lsn,
-                });
-            }
-            let dst_off = (seq as usize) * SECTOR_SIZE;
-            let n = encode_batch_into_sectors(
-                cur_gen,
-                seq,
-                &batch,
-                &mut scratch,
-                &mut disk_slots[cur_slot][dst_off..],
-                slot_round % 2 == 0,
-            )
-            .unwrap();
-            seq += (n / SECTOR_SIZE) as u32;
-            pool.record_active_progress(seq, lsn);
-
-            let h = PendingTxHandle {
-                tx_id,
-                hlc_ts: 1000 + lsn * 10,
-                batch_seq: 0,
-                flags: 0,
-            };
-            let bseq = barrier
-                .register_in_flight(batch_i as u8, cur_slot as u8, &[h])
-                .unwrap();
-            barrier
-                .complete_out_of_order(bseq, &mut durable_txs, &mut freed)
-                .unwrap();
-            lsn += 1;
-        }
-
-        if slot_round < 2 {
-            let (next_slot, next_gen) = pool.acquire_next_slot().unwrap();
-            assert_eq!(next_slot, slot_round + 1);
-            assert_eq!(next_gen, (slot_round as u64) + 2);
-        }
-    }
-
-    assert!(pool.needs_tail_checkpoint());
-    for h in &durable_txs {
-        assert!(h.is_durable());
-        assert_eq!(h.flags & TX_FLAG_DURABLE, TX_FLAG_DURABLE);
-    }
-
-    let reclaimed = pool.reclaim_checkpointed(8);
-    assert_eq!(reclaimed, 2);
-    assert!(!pool.needs_tail_checkpoint());
-
-    let (recycled_slot, new_gen) = pool.acquire_next_slot().unwrap();
-    assert_eq!(recycled_slot, 0);
-    assert_eq!(new_gen, 4);
-
-    let fresh_rec = data_rec(1, 2, 100, 9000, 500, b"post-recycle-fresh".to_vec());
-    let written = encode_batch_into_sectors(
-        new_gen,
-        0,
-        std::slice::from_ref(&fresh_rec),
-        &mut scratch,
-        &mut disk_slots[0][..],
-        true,
-    )
-    .unwrap();
-    assert_eq!(written, SECTOR_SIZE);
-
-    let slot0_rec = recover_ring_slot_bytes(&disk_slots[0], 1);
-    assert_eq!(slot0_rec.segment_gen, 4);
-    assert_eq!(slot0_rec.valid_sectors, 1);
-    assert_eq!(slot0_rec.records, vec![fresh_rec.clone()]);
-
-    let slot_slices: Vec<&[u8]> = disk_slots.iter().map(|b| &b[..]).collect();
-    let full = recover_ring_slots(&slot_slices);
-    assert_eq!(full.max_segment_gen, 4);
-
-    let recovered_tx_ids: BTreeSet<u64> = full
-        .records
-        .iter()
-        .filter_map(|r| match r {
-            RingRecordKind::Data { tx_id, .. } => Some(*tx_id),
-            _ => None,
+        let mut cluster = PartitionedWalCluster::open(&dir, num_cores, cfg, |c| {
+            Ok(SimulatedEnv::new(seed * 31 + c as u64 + 1))
         })
-        .collect();
-    for absent in [1u64, 2, 3, 4, 9999] {
-        assert!(!recovered_tx_ids.contains(&absent));
-    }
-    for present in [500u64, 201, 204] {
-        assert!(recovered_tx_ids.contains(&present));
-    }
-    assert!(full.checkpoints.iter().any(|&(t, l)| t == 1 && l == 12));
-}
+        .unwrap();
 
-#[test]
-fn ring_wal_ooo_512() {
-    let slot_sectors = 64usize;
-    let slot_bytes = slot_sectors * SECTOR_SIZE;
-    let mut disk = AlignedBuf::new_zeroed(slot_bytes, SECTOR_SIZE);
-    let mut staging = AlignedBuf::new_zeroed(RING_SLOT_BUF_BYTES, SECTOR_SIZE);
-    let mut scratch = [0u8; SECTOR_SIZE];
+        let mut expected_committed: BTreeMap<(u64, usize, u64), Vec<u8>> = BTreeMap::new();
+        let mut aborted_txs: BTreeSet<u64> = BTreeSet::new();
+        let mut next_tx = 1u64;
+        let mut hlc = 100u64;
 
-    struct PendingIo {
-        batch_seq: u64,
-        start_sector: usize,
-        num_sectors: usize,
-        bytes: Vec<u8>,
-        tx_ids: Vec<u64>,
-        persisted_on_media: bool,
-    }
-
-    for seed in 0..512u64 {
-        let mut rng = SplitRng::new(seed);
-        let seg_gen = (seed % 17) + 2;
-
-        if seed % 3 == 0 {
-            let stale_gen = seg_gen - 1;
-            let stale = data_rec(9, 1, 999, 1, 999_999, vec![0xEE; 128]);
-            for s in 0..slot_sectors {
-                let off = s * SECTOR_SIZE;
-                encode_batch_into_sectors(
-                    stale_gen,
-                    s as u32,
-                    std::slice::from_ref(&stale),
-                    &mut scratch,
-                    &mut disk[off..off + SECTOR_SIZE],
-                    false,
-                )
-                .unwrap();
-            }
-        } else {
-            disk.fill(0);
-        }
-
-        let mut barrier = InOrderCommitBarrier::new(RING_FIXED_SLOTS);
-        let mut inflight: Vec<PendingIo> = Vec::new();
-        let mut acked_txs: BTreeMap<u64, RingRecordKind> = BTreeMap::new();
-        let mut all_submitted: BTreeMap<u64, RingRecordKind> = BTreeMap::new();
-        let mut durable_handles = Vec::new();
-        let mut freed = Vec::new();
-
-        let mut next_sector = 0usize;
-        let mut next_tx_id = 1u64;
-        let mut buf_mask = u8::MAX;
-
-        let total_batches = 6 + rng.range(10);
-        let crash_after_submits = 2 + rng.range(total_batches - 1);
-
-        for b in 0..total_batches {
-            if b == crash_after_submits {
-                break;
-            }
-            while !barrier.can_submit() || buf_mask == 0 {
-                let pick = rng.range(inflight.len());
-                let io = inflight.remove(pick);
-                let dst_off = io.start_sector * SECTOR_SIZE;
-                disk[dst_off..dst_off + io.bytes.len()].copy_from_slice(&io.bytes);
-
-                durable_handles.clear();
-                freed.clear();
-                barrier
-                    .complete_out_of_order(io.batch_seq, &mut durable_handles, &mut freed)
-                    .unwrap();
-                for h in &durable_handles {
-                    assert!(h.is_durable());
-                    let rec = all_submitted.get(&h.tx_id).unwrap().clone();
-                    acked_txs.insert(h.tx_id, rec);
+        for _ in 0..12 {
+            let mode = rng.range(3);
+            if mode == 0 {
+                let batch_len = 1 + rng.range(6);
+                let mut items = Vec::with_capacity(batch_len);
+                for _ in 0..batch_len {
+                    let core_idx = rng.range(num_cores);
+                    let tx_id = next_tx;
+                    next_tx += 1;
+                    hlc += 1 + (rng.next_u64() % 5);
+                    let payload = vec![(tx_id & 0xFF) as u8; 32 + rng.range(128)];
+                    expected_committed.insert((hlc, core_idx, tx_id), payload.clone());
+                    items.push(ShardWriteItem {
+                        core_idx,
+                        tablet_id: TabletId(1 + core_idx as u64),
+                        tx_id: TxId(tx_id),
+                        hlc_ts: hlc,
+                        payload,
+                    });
                 }
-                for &(bs, _) in &freed {
-                    buf_mask |= 1u8 << bs;
-                }
-            }
-
-            let rec_count = 1 + rng.range(3);
-            let mut batch_recs = Vec::with_capacity(rec_count);
-            let mut batch_handles = Vec::with_capacity(rec_count);
-            let mut batch_tx_ids = Vec::with_capacity(rec_count);
-            for _ in 0..rec_count {
-                let payload_len = match rng.range(4) {
-                    0 => 64 + rng.range(256),
-                    1 => 1500 + rng.range(1500),
-                    2 => 4500 + rng.range(4000),
-                    _ => 9000 + rng.range(5000),
-                };
-                let tx_id = next_tx_id;
-                next_tx_id += 1;
-                let mut payload = vec![0u8; payload_len];
-                for (i, byte) in payload.iter_mut().enumerate() {
-                    *byte = ((tx_id as usize).wrapping_add(i).wrapping_mul(31) & 0xFF) as u8;
-                }
-                let rec = data_rec(1 + (tx_id % 3), 1, tx_id, tx_id * 100, tx_id, payload);
-                all_submitted.insert(tx_id, rec.clone());
-                batch_recs.push(rec);
-                batch_tx_ids.push(tx_id);
-                batch_handles.push(PendingTxHandle {
-                    tx_id,
-                    hlc_ts: tx_id * 100,
-                    batch_seq: 0,
-                    flags: 0,
-                });
-            }
-
-            let needed_sectors = batch_encoded_sectors(&batch_recs);
-            if next_sector + needed_sectors > slot_sectors {
-                break;
-            }
-
-            let use_nt = (seed + b as u64).is_multiple_of(2);
-            let written = encode_batch_into_sectors(
-                seg_gen,
-                next_sector as u32,
-                &batch_recs,
-                &mut scratch,
-                &mut staging[..],
-                use_nt,
-            )
-            .unwrap();
-            assert_eq!(written, needed_sectors * SECTOR_SIZE);
-
-            let bs = buf_mask.trailing_zeros() as u8;
-            buf_mask &= !(1u8 << bs);
-            let batch_seq = barrier.register_in_flight(bs, 0, &batch_handles).unwrap();
-
-            inflight.push(PendingIo {
-                batch_seq,
-                start_sector: next_sector,
-                num_sectors: needed_sectors,
-                bytes: staging[..written].to_vec(),
-                tx_ids: batch_tx_ids,
-                persisted_on_media: false,
-            });
-            next_sector += needed_sectors;
-
-            if inflight.len() >= 2 && rng.range(100) < 60 {
-                let pick = rng.range(inflight.len());
-                let io = inflight.remove(pick);
-                let dst_off = io.start_sector * SECTOR_SIZE;
-                disk[dst_off..dst_off + io.bytes.len()].copy_from_slice(&io.bytes);
-
-                durable_handles.clear();
-                freed.clear();
-                barrier
-                    .complete_out_of_order(io.batch_seq, &mut durable_handles, &mut freed)
-                    .unwrap();
-                for h in &durable_handles {
-                    assert!(h.is_durable());
-                    let rec = all_submitted.get(&h.tx_id).unwrap().clone();
-                    acked_txs.insert(h.tx_id, rec);
-                }
-                for &(bs, _) in &freed {
-                    buf_mask |= 1u8 << bs;
-                }
-            }
-        }
-
-        inflight.sort_by_key(|io| io.start_sector);
-        let mut first_hole_tx: Option<u64> = None;
-
-        let inflight_len = inflight.len();
-        for (i, io) in inflight.iter_mut().enumerate() {
-            let mode = rng.range(4);
-            let force_hole = i == 0 && inflight_len >= 2 && seed.is_multiple_of(2);
-            let dst_off = io.start_sector * SECTOR_SIZE;
-
-            if force_hole || mode == 0 {
-                if first_hole_tx.is_none() {
-                    first_hole_tx = Some(io.tx_ids[0]);
-                }
+                let lsns = cluster.commit_parallel_batch(&items).unwrap();
+                assert_eq!(lsns.len(), items.len());
             } else if mode == 1 {
-                let partial_sectors = if io.num_sectors > 1 {
-                    1 + rng.range(io.num_sectors - 1)
-                } else {
-                    1
-                };
-                disk[dst_off..dst_off + partial_sectors * SECTOR_SIZE]
-                    .copy_from_slice(&io.bytes[..partial_sectors * SECTOR_SIZE]);
-                if partial_sectors == io.num_sectors {
-                    let used =
-                        u16::from_le_bytes([disk[dst_off + 16], disk[dst_off + 17]]) as usize;
-                    let tear_off = dst_off + rng.range(24 + used);
-                    disk[tear_off] ^= 0xA5;
+                let tx_id = next_tx;
+                next_tx += 1;
+                hlc += 7;
+                let mut items = Vec::new();
+                for core_idx in 0..num_cores {
+                    if rng.range(2) == 0 || items.is_empty() {
+                        let payload = format!("atomic-{tx_id}-c{core_idx}").into_bytes();
+                        expected_committed.insert((hlc, core_idx, tx_id), payload.clone());
+                        items.push(ShardWriteItem {
+                            core_idx,
+                            tablet_id: TabletId(100 + core_idx as u64),
+                            tx_id: TxId(tx_id),
+                            hlc_ts: hlc,
+                            payload,
+                        });
+                    }
                 }
-                if first_hole_tx.is_none() {
-                    first_hole_tx = Some(io.tx_ids[0]);
-                }
-            } else if mode == 2 {
-                disk[dst_off..dst_off + io.bytes.len()].copy_from_slice(&io.bytes);
-                let tear_sec = rng.range(io.num_sectors);
-                let sec_off = dst_off + tear_sec * SECTOR_SIZE;
-                let used = u16::from_le_bytes([disk[sec_off + 16], disk[sec_off + 17]]) as usize;
-                let tear_off = sec_off + rng.range(24 + used);
-                disk[tear_off] ^= 0x5C;
-                if first_hole_tx.is_none() {
-                    first_hole_tx = Some(io.tx_ids[0]);
-                }
+                let lsns = cluster
+                    .commit_atomic_multi_shard(TxId(tx_id), hlc, &items)
+                    .unwrap();
+                assert_eq!(lsns.len(), items.len());
             } else {
-                disk[dst_off..dst_off + io.bytes.len()].copy_from_slice(&io.bytes);
-                io.persisted_on_media = true;
+                let tx_id = next_tx;
+                next_tx += 1;
+                hlc += 5;
+                aborted_txs.insert(tx_id);
+                let items: Vec<ShardWriteItem> = (0..num_cores.min(2))
+                    .map(|core_idx| ShardWriteItem {
+                        core_idx,
+                        tablet_id: TabletId(200 + core_idx as u64),
+                        tx_id: TxId(tx_id),
+                        hlc_ts: hlc,
+                        payload: b"uncommitted-prepare".to_vec(),
+                    })
+                    .collect();
+                let _ = cluster
+                    .prepare_multi_shard(TxId(tx_id), hlc, &items)
+                    .unwrap();
             }
         }
 
-        let recovered = recover_ring_slot_bytes(&disk, seg_gen);
-        let mut rec_by_tx: BTreeMap<u64, RingRecordKind> = BTreeMap::new();
-        for r in &recovered.records {
-            if let RingRecordKind::Data { tx_id, .. } = r {
-                rec_by_tx.insert(*tx_id, r.clone());
-            }
+        let mut envs = cluster.into_envs();
+        for env in &mut envs {
+            env.crash_power_loss();
         }
+        let mut iter = envs.into_iter();
+        let recovered =
+            recover_partitioned_hlc(&dir, num_cores, cfg, |_| Ok(iter.next().unwrap())).unwrap();
 
-        for (tx_id, expected_rec) in &acked_txs {
-            let got = rec_by_tx.get(tx_id).unwrap_or_else(|| {
-                panic!("seed {seed}: acknowledged TX {tx_id} lost after crash!")
-            });
-            assert_eq!(got, expected_rec, "seed {seed}: TX {tx_id} mismatch");
-        }
-
-        if let Some(hole_tx) = first_hole_tx {
-            for &tx_id in rec_by_tx.keys() {
-                assert!(
-                    tx_id < hole_tx,
-                    "seed {seed}: TX {tx_id} leaked past hole at TX {hole_tx}"
-                );
-            }
-        }
-
-        let mut prev_tx = 0u64;
-        for (&tx_id, rec) in &rec_by_tx {
-            assert!(
-                all_submitted.get(&tx_id) == Some(rec),
-                "seed {seed}: corrupted or stale TX {tx_id}"
-            );
-            assert!(
-                tx_id == prev_tx + 1,
-                "seed {seed}: non-contiguous prefix ({prev_tx} -> {tx_id})"
-            );
-            prev_tx = tx_id;
+        assert_eq!(recovered.len(), expected_committed.len());
+        for (got, ((exp_hlc, exp_core, exp_tx), exp_payload)) in
+            recovered.iter().zip(expected_committed.iter())
+        {
+            assert!(!aborted_txs.contains(&got.tx_id.0));
+            assert_eq!(got.hlc_ts, *exp_hlc);
+            assert_eq!(got.core_idx, *exp_core);
+            assert_eq!(got.tx_id.0, *exp_tx);
+            assert_eq!(&got.payload, exp_payload);
         }
     }
 }
 
+/// Verifies WalRingBroker pin safety, evictable lag gap detection, CoreWal GC gating, and durable WRC1 checkpoint tamper rejection.
 #[test]
-fn raft_truncate_and_chunk() {
-    let mut slot0 = AlignedBuf::new_zeroed(2 * 1024 * 1024, SECTOR_SIZE);
-    let mut slot1 = AlignedBuf::new_zeroed(2 * 1024 * 1024, SECTOR_SIZE);
-    let mut scratch = [0u8; SECTOR_SIZE];
-
-    let mut off0 = 0usize;
-    let mut seq0 = 0u32;
-
-    let initial_records = vec![
-        data_rec(10, 1, 1, 100, 1, b"t10-lsn1-keep".to_vec()),
-        data_rec(10, 1, 2, 110, 2, b"t10-lsn2-keep".to_vec()),
-        data_rec(20, 1, 1, 115, 3, b"t20-lsn1-keep".to_vec()),
-        data_rec(10, 1, 3, 120, 4, b"t10-lsn3-uncommitted".to_vec()),
-        data_rec(10, 1, 4, 130, 5, b"t10-lsn4-uncommitted".to_vec()),
-    ];
-    let n = encode_batch_into_sectors(
-        1,
-        seq0,
-        &initial_records,
-        &mut scratch,
-        &mut slot0[off0..],
-        true,
-    )
-    .unwrap();
-    off0 += n;
-    seq0 += (n / SECTOR_SIZE) as u32;
-
-    let oversized_len = 1_258_291usize;
-    let oversized: Vec<u8> = (0..oversized_len)
-        .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8)
-        .collect();
-    let chunks = encode_oversized_as_chunks(777, 500, &oversized);
-    assert_eq!(chunks.len(), oversized_len.div_ceil(MAX_WAL_CHUNK_BYTES));
-    for c in &chunks {
-        if let RingRecordKind::WalChunk { payload, .. } = c {
-            assert!(payload.len() <= MAX_WAL_CHUNK_BYTES);
-        }
-    }
-
-    let mut off1 = 0usize;
-    let mut seq1 = 0u32;
-
-    let trunc_and_new = vec![
-        RingRecordKind::RaftTruncate {
-            tablet_id: 10,
-            new_term: 2,
-            keep_lsn: 2,
-            hlc_ts: 200,
-        },
-        data_rec(10, 2, 3, 210, 6, b"t10-lsn3-term2-committed".to_vec()),
-    ];
-    let n = encode_batch_into_sectors(
-        2,
-        seq1,
-        &trunc_and_new,
-        &mut scratch,
-        &mut slot1[off1..],
-        true,
-    )
-    .unwrap();
-    off1 += n;
-    seq1 += (n / SECTOR_SIZE) as u32;
-
-    for (idx, chunk) in chunks.into_iter().enumerate() {
-        if idx < 2 {
-            let n = encode_batch_into_sectors(
-                1,
-                seq0,
-                &[chunk],
-                &mut scratch,
-                &mut slot0[off0..],
-                true,
-            )
-            .unwrap();
-            off0 += n;
-            seq0 += (n / SECTOR_SIZE) as u32;
-        } else {
-            let n = encode_batch_into_sectors(
-                2,
-                seq1,
-                &[chunk],
-                &mut scratch,
-                &mut slot1[off1..],
-                true,
-            )
-            .unwrap();
-            off1 += n;
-            seq1 += (n / SECTOR_SIZE) as u32;
-        }
-    }
-
-    let partial_chunks = encode_oversized_as_chunks(888, 600, &vec![0xAB; 600_000]);
-    assert_eq!(partial_chunks.len(), 3);
-    for c in partial_chunks.into_iter().take(2) {
-        let n = encode_batch_into_sectors(2, seq1, &[c], &mut scratch, &mut slot1[off1..], false)
-            .unwrap();
-        off1 += n;
-        seq1 += (n / SECTOR_SIZE) as u32;
-    }
-
-    let recovered = recover_ring_slots(&[&slot1[..], &slot0[..]]);
-    assert_eq!(recovered.max_segment_gen, 2);
-
-    let t10_entries: Vec<(u64, u64, &[u8])> = recovered
-        .records
-        .iter()
-        .filter_map(|r| match r {
-            RingRecordKind::Data {
-                tablet_id: 10,
-                raft_term,
-                tablet_lsn,
-                payload,
-                ..
-            } => Some((*raft_term, *tablet_lsn, payload.as_slice())),
-            _ => None,
+fn wal_broker_dst() {
+    let broker = WalRingBroker::new(64, 0);
+    let crit = broker
+        .register_reader(WalReaderSpec {
+            name: "replica-core".into(),
+            kind: WalReaderKind::Replication,
+            policy: WalReaderPolicy::Critical,
+            ns_filter: None,
+            start_after_lsn: 0,
+            durable: true,
         })
-        .collect();
+        .unwrap();
+    let cdc = broker
+        .register_reader(WalReaderSpec {
+            name: "cdc-ns1".into(),
+            kind: WalReaderKind::CdcSink,
+            policy: WalReaderPolicy::Evictable {
+                max_lag_entries: 16,
+            },
+            ns_filter: Some(NamespaceId(1)),
+            start_after_lsn: 0,
+            durable: true,
+        })
+        .unwrap();
+
+    let env = SimulatedEnv::new(404);
+    let dir = PathBuf::from("/sim/wal_broker_dst");
+    let cfg = WalConfig {
+        segment_size: (SECTOR_SIZE as u64) * 3,
+        batch_buf_size: SECTOR_SIZE * 2,
+        gc_live_ratio_threshold: 0.5,
+    };
+    let mut wal = CoreWal::open(env, &dir, cfg).unwrap();
+
+    for lsn in 1..=12u64 {
+        let rec = WalRecord {
+            kind: WalRecordKind::Put,
+            tablet_id: TabletId(1),
+            raft_term: RaftTerm(1),
+            tablet_lsn: Lsn(lsn),
+            tx_id: TxId(lsn),
+            payload: vec![lsn as u8; 2500],
+        };
+        wal.append_record(&rec);
+        wal.flush_group_commit(true).unwrap();
+
+        let mut ch = WalChangeRecord {
+            lsn: Lsn(lsn),
+            hlc_ts: lsn * 10,
+            ns_id: NamespaceId(if lsn % 2 == 0 { 2 } else { 1 }),
+            table_id: TableId(1),
+            bucket_id: BucketId(0),
+            op: WalChangeOp::Insert,
+            producer_len: 0,
+            producer: [0u8; 32],
+            pk: lsn.to_le_bytes().to_vec(),
+            before: None,
+            after: Some(vec![lsn as u8]),
+        };
+        ch.set_producer(b"dst");
+        broker.publish_batch([ch]);
+    }
+
+    assert_eq!(broker.reclaimable_lsn(10), 0);
     assert_eq!(
-        t10_entries,
-        vec![
-            (1, 1, b"t10-lsn1-keep".as_slice()),
-            (1, 2, b"t10-lsn2-keep".as_slice()),
-            (2, 3, b"t10-lsn3-term2-committed".as_slice()),
-        ]
+        wal.gc_before(&[(TabletId(1), Lsn(broker.reclaimable_lsn(10)))])
+            .unwrap(),
+        0
     );
 
-    assert!(recovered.records.iter().any(|r| matches!(
-        r,
-        RingRecordKind::Data {
-            tablet_id: 20,
-            tablet_lsn: 1,
+    let mut out = Vec::new();
+    let outcome = broker.poll_batch(cdc, 32, &mut out);
+    assert_eq!(
+        outcome,
+        WalPollOutcome::Records {
+            count: 6,
+            last_lsn: 12
+        }
+    );
+    broker.ack(cdc, 12);
+    broker.ack(crit, 10);
+    assert_eq!(broker.reclaimable_lsn(10), 10);
+    assert!(
+        wal.gc_before(&[(TabletId(1), Lsn(broker.reclaimable_lsn(10)))])
+            .unwrap()
+            >= 1
+    );
+
+    broker.publish_batch((13..=80).map(|lsn| WalChangeRecord {
+        lsn: Lsn(lsn),
+        hlc_ts: lsn * 10,
+        ns_id: NamespaceId(1),
+        table_id: TableId(1),
+        bucket_id: BucketId(0),
+        op: WalChangeOp::Update,
+        producer_len: 0,
+        producer: [0u8; 32],
+        pk: lsn.to_le_bytes().to_vec(),
+        before: Some(vec![0]),
+        after: Some(vec![1]),
+    }));
+    assert!(broker.reader_evictions(cdc) >= 1);
+    assert_eq!(broker.reader_evictions(crit), 0);
+    assert!(matches!(
+        broker.poll_batch(cdc, 8, &mut out),
+        WalPollOutcome::GapDetected {
+            missed_from_lsn: 13,
             ..
         }
-    )));
+    ));
 
-    let chunk_txs: Vec<(u64, u8, &[u8])> = recovered
-        .records
-        .iter()
-        .filter_map(|r| match r {
-            RingRecordKind::WalChunk {
-                tx_id,
-                chunk_flags,
-                payload,
-                ..
-            } => Some((*tx_id, *chunk_flags, payload.as_slice())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(chunk_txs.len(), 1);
-    assert_eq!(chunk_txs[0].0, 777);
-    assert_eq!(chunk_txs[0].1, CHUNK_FLAG_FIRST | CHUNK_FLAG_LAST);
-    assert_eq!(chunk_txs[0].2, oversized.as_slice());
+    let ckpt_path = std::env::temp_dir().join(format!(
+        "zenon_wal_broker_dst_{}.ckpt",
+        std::process::id()
+    ));
+    broker.save_checkpoints(&ckpt_path).unwrap();
+    let loaded = WalRingBroker::load_checkpoints(&ckpt_path).unwrap();
+    assert_eq!(loaded.len(), 2);
 
-    let mut core_slots: Vec<Vec<Vec<u8>>> = Vec::new();
-    for core in 0..4u64 {
-        let mut s = AlignedBuf::new_zeroed(4 * SECTOR_SIZE, SECTOR_SIZE);
-        let r0 = data_rec(
-            core + 1,
-            1,
-            1,
-            1000 + (3 - core) * 10,
-            core * 10 + 1,
-            vec![core as u8; 16],
-        );
-        let r1 = data_rec(
-            core + 1,
-            1,
-            2,
-            1000 + core * 10 + 5,
-            core * 10 + 2,
-            vec![core as u8; 16],
-        );
-        encode_batch_into_sectors(1, 0, &[r0, r1], &mut scratch, &mut s[..], true).unwrap();
-        core_slots.push(vec![s[..].to_vec()]);
-    }
-    let merged_a = recover_ring_wal_multi_core(&core_slots);
-    let mut rev_slots = core_slots.clone();
-    rev_slots.reverse();
-    let merged_b = recover_ring_wal_multi_core(&rev_slots);
-    assert_eq!(merged_a, merged_b);
-    assert_eq!(merged_a.len(), 8);
-
-    let keys: Vec<(u64, u64)> = merged_a
-        .iter()
-        .map(|r| match r {
-            RingRecordKind::Data { hlc_ts, tx_id, .. } => (*hlc_ts, *tx_id),
-            _ => unreachable!(),
-        })
-        .collect();
-    let mut sorted = keys.clone();
-    sorted.sort();
-    assert_eq!(keys, sorted);
-
-    let direct = recover_multi_core_hlc_ordered(vec![merged_b]);
-    assert_eq!(direct, merged_a);
+    let mut tampered = std::fs::read(&ckpt_path).unwrap();
+    tampered[6] ^= 0xFF;
+    std::fs::write(&ckpt_path, &tampered).unwrap();
+    assert!(matches!(
+        WalRingBroker::load_checkpoints(&ckpt_path),
+        Err(ZenonError::Corruption(_))
+    ));
+    let _ = std::fs::remove_file(&ckpt_path);
 }
 
+/// Verifies CoreWal rollover, zero-unlink recycle, and recovery parity on real Linux io_uring and POSIX direct I/O.
 #[test]
-fn ring_wal_io_uring() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_ring_wal_linux");
+fn wal_linux_io_dst() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test_wal_linux_io_dst");
     let _ = std::fs::remove_dir_all(&dir);
+    let cfg = WalConfig {
+        segment_size: (SECTOR_SIZE as u64) * 4,
+        batch_buf_size: SECTOR_SIZE * 2,
+        gc_live_ratio_threshold: 0.5,
+    };
 
-    for (run_idx, use_rwf_dsync) in [true, false].into_iter().enumerate() {
-        let sub_dir = dir.join(format!("run_{run_idx}"));
-        let cfg = PerCoreRingWalConfig {
-            core_id: run_idx as u16,
-            num_segments: 4,
-            segment_bytes: 32 * 1024,
-            queue_depth: RING_FIXED_SLOTS,
-            use_nt_store: true,
-            use_rwf_dsync,
+    for (idx, use_posix) in [false, true].into_iter().enumerate() {
+        let sub = dir.join(format!("backend_{idx}"));
+        let env = if use_posix {
+            LinuxKernelEnv::new_posix_fallback(900 + idx as u64).unwrap()
+        } else {
+            LinuxKernelEnv::new(900 + idx as u64).unwrap()
         };
-        let mut wal = PerCoreRingWal::open(&sub_dir, cfg).unwrap();
-        if !use_rwf_dsync {
-            assert!(!wal.rwf_dsync_active());
+        let mut wal = CoreWal::open(env, &sub, cfg).unwrap();
+        let mut expected = Vec::new();
+
+        for i in 1..=14u64 {
+            let rec = WalRecord {
+                kind: WalRecordKind::Put,
+                tablet_id: TabletId(1 + (i % 2)),
+                raft_term: RaftTerm(1),
+                tablet_lsn: Lsn(i),
+                tx_id: TxId(i),
+                payload: vec![(i as u8) ^ 0x5A; 2048],
+            };
+            wal.append_record(&rec);
+            wal.flush_group_commit(true).unwrap();
+            expected.push(rec);
         }
 
-        let mut durable_tx_ids = Vec::new();
-        let mut expected_recent: BTreeMap<u64, RingRecordKind> = BTreeMap::new();
+        let reclaimed = wal
+            .gc_before(&[(TabletId(1), Lsn(6)), (TabletId(2), Lsn(6))])
+            .unwrap();
+        assert!(reclaimed >= 1);
 
-        for i in 1..=20u64 {
-            while !wal.can_submit() {
-                durable_tx_ids.extend(wal.poll_completions(1).unwrap());
-            }
-            let rec = data_rec(
-                1 + (i % 2),
-                1,
-                i,
-                5000 + i * 10,
-                i,
-                vec![(i as u8) ^ 0x5A; 2048],
-            );
-            wal.submit_batch_async(std::slice::from_ref(&rec), &[i])
-                .unwrap();
-            expected_recent.insert(i, rec);
-            if i % 8 == 0 {
-                durable_tx_ids.extend(wal.poll_completions(4).unwrap());
-            }
+        let env = wal.close().unwrap();
+        let (wal2, recovered) = CoreWal::recover(env, &sub, cfg).unwrap();
+        let expected_live: Vec<WalRecord> = expected
+            .into_iter()
+            .filter(|r| r.tablet_lsn.0 > 6)
+            .collect();
+        for exp in &expected_live {
+            assert!(recovered.contains(exp));
         }
-        durable_tx_ids.extend(wal.flush_all().unwrap());
-        assert_eq!(durable_tx_ids, (1..=20u64).collect::<Vec<_>>());
-        assert!(wal.active_gen() >= 2);
-        drop(wal);
-
-        let recovered = recover_ring_wal_dir(&sub_dir, cfg.core_id, cfg.num_segments).unwrap();
-        assert!(!recovered.had_torn_tail);
-        assert_eq!(recovered.records.len(), 20);
-        for rec in &recovered.records {
-            if let RingRecordKind::Data { tx_id, .. } = rec {
-                assert_eq!(expected_recent.get(tx_id), Some(rec));
-            }
-        }
+        let _ = wal2.close().unwrap();
     }
 
     let _ = std::fs::remove_dir_all(&dir);

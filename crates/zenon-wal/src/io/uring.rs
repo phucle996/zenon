@@ -18,7 +18,7 @@ const MIN_MEMLOCK_FOR_4M_ARENA: u64 = 64 * 1024 * 1024;
 
 // QUIRK: Linux io_uring_enter(2) is not restarted by SA_RESTART and returns Ok(submitted) with 0 CQEs when a signal interrupts after SQE submission.
 #[inline]
-pub(crate) fn submit_and_wait_eintr(ring: &mut IoUring, want: usize) -> std::io::Result<()> {
+fn submit_and_wait_eintr(ring: &mut IoUring, want: usize) -> std::io::Result<()> {
     loop {
         match ring.submit_and_wait(want) {
             Ok(_) => {
@@ -40,8 +40,6 @@ pub struct LinuxIoUringEnv {
     rwf_dsync_supported: bool,
     rng_state: u64,
 }
-
-pub type LinuxCoreRing = LinuxIoUringEnv;
 
 impl LinuxIoUringEnv {
     pub fn new(seed: u64) -> Result<Self> {

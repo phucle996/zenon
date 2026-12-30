@@ -1,12 +1,14 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
-use zenon_core::{BucketId, Lsn, NamespaceId, Result, TableId, ZenonError, crc32c};
+use zenon_core::{BucketId, Lsn, NamespaceId, Result, TableId, ZenonError, crc32c, fsync_dir};
 
 pub const MAX_WAL_READERS: usize = 64;
+const READER_INDEX_MASK: usize = MAX_WAL_READERS - 1;
 const CKPT_MAGIC: [u8; 4] = *b"WRC1";
 const CKPT_VERSION: u8 = 1;
 const ALL_NAMESPACES_SENTINEL: u64 = u64::MAX;
@@ -160,6 +162,9 @@ struct WalReaderSlot {
     is_critical: AtomicBool,
 }
 
+const _: () = assert!(std::mem::size_of::<WalReaderSlot>() == 64);
+const _: () = assert!(std::mem::align_of::<WalReaderSlot>() == 64);
+
 impl WalReaderSlot {
     fn new() -> Self {
         Self {
@@ -180,6 +185,9 @@ struct BrokerMasks {
     critical_mask: AtomicU64,
 }
 
+const _: () = assert!(std::mem::size_of::<BrokerMasks>() == 64);
+const _: () = assert!(std::mem::align_of::<BrokerMasks>() == 64);
+
 #[repr(align(64))]
 struct BrokerPublishState {
     latest_lsn: AtomicU64,
@@ -188,9 +196,11 @@ struct BrokerPublishState {
     total_evictions: AtomicU64,
 }
 
+const _: () = assert!(std::mem::size_of::<BrokerPublishState>() == 64);
+const _: () = assert!(std::mem::align_of::<BrokerPublishState>() == 64);
+
 struct RingData {
     slots: Box<[Option<Arc<WalChangeRecord>>]>,
-    mask: usize,
     head_seq: u64,
     latest_lsn: u64,
     evicted_up_to_lsn: u64,
@@ -199,8 +209,9 @@ struct RingData {
 pub struct WalRingBroker {
     masks: BrokerMasks,
     publish: BrokerPublishState,
+    capacity: usize,
     readers: Box<[WalReaderSlot; MAX_WAL_READERS]>,
-    reader_meta: Box<[RwLock<Option<WalReaderMeta>>; MAX_WAL_READERS]>,
+    reader_meta: Mutex<Box<[Option<WalReaderMeta>; MAX_WAL_READERS]>>,
     ring: RwLock<RingData>,
     wake_mu: Mutex<u64>,
     wake_cv: Condvar,
@@ -212,8 +223,8 @@ impl WalRingBroker {
         let slots = vec![None; cap].into_boxed_slice();
         let readers: Box<[WalReaderSlot; MAX_WAL_READERS]> =
             Box::new(std::array::from_fn(|_| WalReaderSlot::new()));
-        let reader_meta: Box<[RwLock<Option<WalReaderMeta>>; MAX_WAL_READERS]> =
-            Box::new(std::array::from_fn(|_| RwLock::new(None)));
+        let reader_meta: Box<[Option<WalReaderMeta>; MAX_WAL_READERS]> =
+            Box::new(std::array::from_fn(|_| None));
         Self {
             masks: BrokerMasks {
                 active_mask: AtomicU64::new(0),
@@ -225,11 +236,11 @@ impl WalRingBroker {
                 total_published: AtomicU64::new(0),
                 total_evictions: AtomicU64::new(0),
             },
+            capacity: cap,
             readers,
-            reader_meta,
+            reader_meta: Mutex::new(reader_meta),
             ring: RwLock::new(RingData {
                 slots,
-                mask: cap - 1,
                 head_seq: 0,
                 latest_lsn: initial_lsn,
                 evicted_up_to_lsn: initial_lsn,
@@ -241,7 +252,7 @@ impl WalRingBroker {
 
     #[inline(always)]
     pub fn capacity(&self) -> usize {
-        self.ring.read().unwrap().slots.len()
+        self.capacity
     }
 
     #[inline(always)]
@@ -274,6 +285,8 @@ impl WalRingBroker {
         self.publish.total_evictions.load(Ordering::Relaxed)
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn register_reader(&self, spec: WalReaderSpec) -> Result<WalReaderId> {
         if spec.name.is_empty() || spec.name.len() > 128 {
             return Err(ZenonError::InvalidArg(
@@ -288,7 +301,7 @@ impl WalRingBroker {
                     "wal ring reader table full (max 64)".into(),
                 ));
             }
-            let idx = free.trailing_zeros() as usize;
+            let idx = (free.trailing_zeros() as usize) & READER_INDEX_MASK;
             let bit = 1u64 << idx;
             match self.masks.active_mask.compare_exchange_weak(
                 cur,
@@ -324,11 +337,14 @@ impl WalRingBroker {
         slot.max_lag_entries.store(max_lag, Ordering::Release);
         slot.ns_filter.store(ns_raw, Ordering::Release);
         slot.is_critical.store(is_crit, Ordering::Release);
-        *self.reader_meta[slot_idx].write().unwrap() = Some(WalReaderMeta {
-            name: spec.name,
-            kind: spec.kind,
-            durable: spec.durable,
-        });
+        {
+            let mut meta = self.reader_meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta[slot_idx] = Some(WalReaderMeta {
+                name: spec.name,
+                kind: spec.kind,
+                durable: spec.durable,
+            });
+        }
 
         let bit = 1u64 << slot_idx;
         if is_crit {
@@ -339,8 +355,10 @@ impl WalRingBroker {
         Ok(WalReaderId(slot_idx as u8))
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn unregister_reader(&self, id: WalReaderId) -> bool {
-        let idx = id.0 as usize;
+        let idx = usize::from(id.0);
         if idx >= MAX_WAL_READERS {
             return false;
         }
@@ -350,35 +368,32 @@ impl WalRingBroker {
         if (prev & bit) == 0 {
             return false;
         }
-        *self.reader_meta[idx].write().unwrap() = None;
+        let mut meta = self.reader_meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta[idx] = None;
         true
     }
 
     #[inline(always)]
     pub fn reader_acked_lsn(&self, id: WalReaderId) -> u64 {
-        let idx = id.0 as usize;
-        if idx >= MAX_WAL_READERS {
+        let Some(slot) = self.readers.get(usize::from(id.0)) else {
             return 0;
-        }
-        self.readers[idx].acked_lsn.load(Ordering::Acquire)
+        };
+        slot.acked_lsn.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     pub fn reader_evictions(&self, id: WalReaderId) -> u64 {
-        let idx = id.0 as usize;
-        if idx >= MAX_WAL_READERS {
+        let Some(slot) = self.readers.get(usize::from(id.0)) else {
             return 0;
-        }
-        self.readers[idx].evictions.load(Ordering::Acquire)
+        };
+        slot.evictions.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     pub fn ack(&self, id: WalReaderId, lsn: u64) {
-        let idx = id.0 as usize;
-        if idx >= MAX_WAL_READERS {
+        let Some(slot) = self.readers.get(usize::from(id.0)) else {
             return;
-        }
-        let slot = &self.readers[idx];
+        };
         slot.acked_lsn.fetch_max(lsn, Ordering::Release);
         slot.cursor_lsn.fetch_max(lsn, Ordering::Release);
     }
@@ -391,7 +406,7 @@ impl WalRingBroker {
         let mut active = self.masks.active_mask.load(Ordering::Acquire);
         let mut pins = 0u64;
         while active != 0 {
-            let idx = active.trailing_zeros() as usize;
+            let idx = (active.trailing_zeros() as usize) & READER_INDEX_MASK;
             let bit = 1u64 << idx;
             active &= !bit;
             if self.readers[idx].acked_lsn.load(Ordering::Acquire) < slot_max_lsn {
@@ -410,7 +425,7 @@ impl WalRingBroker {
             & self.masks.critical_mask.load(Ordering::Acquire);
         let mut pins = 0u64;
         while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
+            let idx = (mask.trailing_zeros() as usize) & READER_INDEX_MASK;
             let bit = 1u64 << idx;
             mask &= !bit;
             if self.readers[idx].acked_lsn.load(Ordering::Acquire) < slot_max_lsn {
@@ -425,7 +440,7 @@ impl WalRingBroker {
         let mut effective = checkpoint_lsn;
         let mut active = self.masks.active_mask.load(Ordering::Acquire);
         while active != 0 {
-            let idx = active.trailing_zeros() as usize;
+            let idx = (active.trailing_zeros() as usize) & READER_INDEX_MASK;
             let bit = 1u64 << idx;
             active &= !bit;
             let acked = self.readers[idx].acked_lsn.load(Ordering::Acquire);
@@ -442,7 +457,7 @@ impl WalRingBroker {
         let mut mask = self.masks.active_mask.load(Ordering::Acquire)
             & self.masks.critical_mask.load(Ordering::Acquire);
         while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
+            let idx = (mask.trailing_zeros() as usize) & READER_INDEX_MASK;
             let bit = 1u64 << idx;
             mask &= !bit;
             let acked = self.readers[idx].acked_lsn.load(Ordering::Acquire);
@@ -459,17 +474,22 @@ impl WalRingBroker {
     {
         let mut pushed = 0u64;
         let (latest, evicted) = {
-            let mut ring = self.ring.write().unwrap();
+            let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
+            let mask = ring.slots.len().wrapping_sub(1);
             for mut rec in records {
                 if rec.lsn.0 <= ring.latest_lsn {
                     rec.lsn = Lsn(ring.latest_lsn.saturating_add(1));
                 }
-                let idx = (ring.head_seq as usize) & ring.mask;
-                if let Some(old) = ring.slots[idx].take() {
+                let rec_lsn = rec.lsn.0;
+                let idx = (ring.head_seq as usize) & mask;
+                let old = ring
+                    .slots
+                    .get_mut(idx)
+                    .and_then(|slot| slot.replace(Arc::new(rec)));
+                if let Some(old) = old {
                     ring.evicted_up_to_lsn = ring.evicted_up_to_lsn.max(old.lsn.0);
                 }
-                ring.latest_lsn = rec.lsn.0;
-                ring.slots[idx] = Some(Arc::new(rec));
+                ring.latest_lsn = rec_lsn;
                 ring.head_seq = ring.head_seq.saturating_add(1);
                 pushed += 1;
             }
@@ -489,7 +509,7 @@ impl WalRingBroker {
             .fetch_add(pushed, Ordering::Relaxed);
         self.enforce_evictable_bounds(latest, evicted);
 
-        let mut epoch = self.wake_mu.lock().unwrap();
+        let mut epoch = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
         *epoch = epoch.saturating_add(1);
         self.wake_cv.notify_all();
         latest
@@ -499,7 +519,7 @@ impl WalRingBroker {
         let mut evictable = self.masks.active_mask.load(Ordering::Acquire)
             & !self.masks.critical_mask.load(Ordering::Acquire);
         while evictable != 0 {
-            let idx = evictable.trailing_zeros() as usize;
+            let idx = (evictable.trailing_zeros() as usize) & READER_INDEX_MASK;
             let bit = 1u64 << idx;
             evictable &= !bit;
             let slot = &self.readers[idx];
@@ -532,16 +552,19 @@ impl WalRingBroker {
     }
 
     pub fn wait_for_updates(&self, last_gen: &mut u64, timeout: Duration) {
-        let mut g = self.wake_mu.lock().unwrap();
+        let mut g = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
         if *g == *last_gen {
-            let (guard, _) = self.wake_cv.wait_timeout(g, timeout).unwrap();
+            let (guard, _) = self
+                .wake_cv
+                .wait_timeout(g, timeout)
+                .unwrap_or_else(|e| e.into_inner());
             g = guard;
         }
         *last_gen = *g;
     }
 
     pub fn wake_all(&self) {
-        let mut g = self.wake_mu.lock().unwrap();
+        let mut g = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
         *g = g.saturating_add(1);
         self.wake_cv.notify_all();
     }
@@ -553,13 +576,12 @@ impl WalRingBroker {
         out: &mut Vec<Arc<WalChangeRecord>>,
     ) -> WalPollOutcome {
         out.clear();
-        let idx = id.0 as usize;
-        if idx >= MAX_WAL_READERS
-            || (self.masks.active_mask.load(Ordering::Acquire) & id.bit()) == 0
-        {
+        let Some(slot) = self.readers.get(usize::from(id.0)) else {
+            return WalPollOutcome::Empty;
+        };
+        if (self.masks.active_mask.load(Ordering::Acquire) & id.bit()) == 0 {
             return WalPollOutcome::Empty;
         }
-        let slot = &self.readers[idx];
         let gap_from = slot.gap_from_lsn.swap(0, Ordering::AcqRel);
         if gap_from != 0 {
             let resume = slot
@@ -574,18 +596,23 @@ impl WalRingBroker {
 
         let after_lsn = slot.cursor_lsn.load(Ordering::Acquire);
         let ns_filter = slot.ns_filter.load(Ordering::Acquire);
-        let ring = self.ring.read().unwrap();
+        let ring = self.ring.read().unwrap_or_else(|e| e.into_inner());
         if ring.head_seq == 0 || ring.latest_lsn <= after_lsn {
             return WalPollOutcome::Empty;
         }
         let cap = ring.slots.len() as u64;
+        let mask = ring.slots.len().wrapping_sub(1);
         let start_seq = ring.head_seq.saturating_sub(cap);
         let mut last_seen = after_lsn;
         let mut matched = 0usize;
         let limit = max.max(1);
 
         for seq in start_seq..ring.head_seq {
-            let Some(rec) = &ring.slots[(seq as usize) & ring.mask] else {
+            let Some(rec) = ring
+                .slots
+                .get((seq as usize) & mask)
+                .and_then(|s| s.as_ref())
+            else {
                 continue;
             };
             if rec.lsn.0 <= after_lsn {
@@ -616,29 +643,30 @@ impl WalRingBroker {
     }
 
     pub fn rewind_cursor_to_acked(&self, id: WalReaderId) {
-        let idx = id.0 as usize;
-        if idx >= MAX_WAL_READERS {
+        let Some(slot) = self.readers.get(usize::from(id.0)) else {
             return;
-        }
-        let acked = self.readers[idx].acked_lsn.load(Ordering::Acquire);
-        self.readers[idx].cursor_lsn.store(acked, Ordering::Release);
+        };
+        let acked = slot.acked_lsn.load(Ordering::Acquire);
+        slot.cursor_lsn.store(acked, Ordering::Release);
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn snapshot_durable_checkpoints(&self) -> Vec<SavedWalReaderCheckpoint> {
         let mut out = Vec::new();
+        let meta_table = self.reader_meta.lock().unwrap_or_else(|e| e.into_inner());
         let mut active = self.masks.active_mask.load(Ordering::Acquire);
         while active != 0 {
-            let idx = active.trailing_zeros() as usize;
+            let idx = (active.trailing_zeros() as usize) & READER_INDEX_MASK;
             let bit = 1u64 << idx;
             active &= !bit;
-            let slot = &self.readers[idx];
-            let meta_guard = self.reader_meta[idx].read().unwrap();
-            let Some(meta) = meta_guard.as_ref() else {
+            let Some(meta) = meta_table[idx].as_ref() else {
                 continue;
             };
             if !meta.durable {
                 continue;
             }
+            let slot = &self.readers[idx];
             let ns_raw = slot.ns_filter.load(Ordering::Acquire);
             let ns_filter = if ns_raw == ALL_NAMESPACES_SENTINEL {
                 None
@@ -655,6 +683,8 @@ impl WalRingBroker {
         out
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn save_checkpoints(&self, path: &Path) -> Result<()> {
         let entries = self.snapshot_durable_checkpoints();
         let mut buf = Vec::with_capacity(16 + entries.len() * 48);
@@ -676,15 +706,28 @@ impl WalRingBroker {
         let crc = crc32c(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
 
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("ckpt.tmp");
-        fs::write(&tmp, &buf)?;
+        {
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(&buf)?;
+            file.sync_all()?;
+        }
         fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fsync_dir(parent)?;
+        }
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn load_checkpoints(path: &Path) -> Result<Vec<SavedWalReaderCheckpoint>> {
         if !path.exists() {
             return Ok(Vec::new());
@@ -696,7 +739,12 @@ impl WalRingBroker {
             ));
         }
         let body_len = data.len() - 4;
-        let stored_crc = u32::from_le_bytes(data[body_len..].try_into().unwrap());
+        let Some(crc_bytes) = data.last_chunk::<4>() else {
+            return Err(ZenonError::Corruption(
+                "truncated wal reader checkpoint crc".into(),
+            ));
+        };
+        let stored_crc = u32::from_le_bytes(*crc_bytes);
         if crc32c(&data[..body_len]) != stored_crc {
             return Err(ZenonError::Corruption(
                 "wal reader checkpoint crc mismatch".into(),
@@ -711,25 +759,30 @@ impl WalRingBroker {
         let mut cur = 8usize;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            if cur + 16 > body_len {
+            let Some(hdr) = data[..body_len]
+                .get(cur..cur + 16)
+                .and_then(|s| s.first_chunk::<16>())
+            else {
                 return Err(ZenonError::Corruption(
                     "truncated wal reader checkpoint entry".into(),
                 ));
-            }
-            let Some(kind) = WalReaderKind::from_u8(data[cur]) else {
+            };
+            let Some(kind) = WalReaderKind::from_u8(hdr[0]) else {
                 return Err(ZenonError::Corruption("invalid wal reader kind".into()));
             };
-            let has_ns = data[cur + 1] != 0;
-            let name_len = u16::from_le_bytes([data[cur + 2], data[cur + 3]]) as usize;
-            let ns_raw = u32::from_le_bytes(data[cur + 4..cur + 8].try_into().unwrap());
-            let acked_lsn = u64::from_le_bytes(data[cur + 8..cur + 16].try_into().unwrap());
+            let has_ns = hdr[1] != 0;
+            let name_len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+            let ns_raw = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let acked_lsn = u64::from_le_bytes([
+                hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+            ]);
             cur += 16;
-            if cur + name_len > body_len {
+            let Some(name_slice) = data[..body_len].get(cur..cur + name_len) else {
                 return Err(ZenonError::Corruption(
                     "truncated wal reader checkpoint name".into(),
                 ));
-            }
-            let name = String::from_utf8(data[cur..cur + name_len].to_vec())
+            };
+            let name = String::from_utf8(name_slice.to_vec())
                 .map_err(|_| ZenonError::Corruption("invalid utf8 reader name".into()))?;
             cur += name_len;
             out.push(SavedWalReaderCheckpoint {

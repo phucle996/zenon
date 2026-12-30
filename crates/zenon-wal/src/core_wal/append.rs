@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use zenon_core::{AlignedBuf, Lsn, Result, SECTOR_SIZE, StorageEnv, TabletId, align_up};
 
 use crate::format::{
@@ -44,23 +42,16 @@ impl<E: StorageEnv> CoreWal<E> {
             meta.tablet_lsn
         };
 
-        let stride = encoded_record_len(prefix.len() + payload.len());
-        if self.batch_pos + stride > self.batch_buf.len() {
-            let needed = align_up(self.batch_pos + stride, SECTOR_SIZE);
-            let new_cap = needed.max(self.batch_buf.len() * 2);
-            let mut grown = AlignedBuf::new_zeroed(new_cap, SECTOR_SIZE);
-            grown[..self.batch_pos].copy_from_slice(&self.batch_buf[..self.batch_pos]);
-            self.batch_buf = grown;
+        let stride = encoded_record_len(prefix.len().saturating_add(payload.len()));
+        if self.batch_pos.saturating_add(stride) > self.batch_buf.len() {
+            self.grow_batch_buf(stride);
         }
 
         let rel_offset = self.batch_pos;
-        let written = encode_record_parts_into(
-            &mut self.batch_buf[rel_offset..],
-            meta,
-            effective_lsn,
-            prefix,
-            payload,
-        );
+        let written = match self.batch_buf.get_mut(rel_offset..) {
+            Some(dst) => encode_record_parts_into(dst, meta, effective_lsn, prefix, payload),
+            None => 0,
+        };
         debug_assert_eq!(written, stride);
         self.batch_pos += written;
 
@@ -75,6 +66,21 @@ impl<E: StorageEnv> CoreWal<E> {
         }
 
         effective_lsn
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_batch_buf(&mut self, stride: usize) {
+        let needed = align_up(self.batch_pos.saturating_add(stride), SECTOR_SIZE);
+        let new_cap = needed.max(self.batch_buf.len().saturating_mul(2));
+        let mut grown = AlignedBuf::new_zeroed(new_cap, SECTOR_SIZE);
+        if let (Some(dst), Some(src)) = (
+            grown.get_mut(..self.batch_pos),
+            self.batch_buf.get(..self.batch_pos),
+        ) {
+            dst.copy_from_slice(src);
+        }
+        self.batch_buf = grown;
     }
 
     pub fn discard_pending(&mut self) {
@@ -148,7 +154,7 @@ impl<E: StorageEnv> CoreWal<E> {
                 .tablet_index
                 .entry(entry.tablet_id)
                 .or_default()
-                .insert(entry.tablet_lsn, loc);
+                .upsert(entry.tablet_lsn, loc);
             if let Some(old_loc) = prev {
                 decrement_live(
                     &mut self.active_segment,
@@ -185,25 +191,17 @@ impl<E: StorageEnv> CoreWal<E> {
                 *entry = ckpt_lsn;
             }
             let effective_ckpt = *entry;
-            if let Some(map) = self.tablet_index.get_mut(&tablet_id) {
-                let keep = if effective_ckpt.0 == u64::MAX {
-                    BTreeMap::new()
-                } else {
-                    map.split_off(&Lsn(effective_ckpt.0 + 1))
-                };
-                let pruned = std::mem::replace(map, keep);
-                let is_empty = map.is_empty();
-                for (_, loc) in pruned {
-                    decrement_live(
-                        &mut self.active_segment,
-                        &mut self.sealed_segments,
-                        loc.segment_id,
-                        loc.len as u64,
-                    );
-                }
-                if is_empty {
-                    self.tablet_index.remove(&tablet_id);
-                }
+            let mut became_empty = false;
+            if let Some(index) = self.tablet_index.get_mut(&tablet_id) {
+                index.prune_up_to(
+                    effective_ckpt,
+                    &mut self.active_segment,
+                    &mut self.sealed_segments,
+                );
+                became_empty = index.is_empty();
+            }
+            if became_empty {
+                self.tablet_index.remove(&tablet_id);
             }
         }
 
@@ -221,10 +219,10 @@ impl<E: StorageEnv> CoreWal<E> {
         let mut reclaimed = 0usize;
         for seg_id in candidates {
             let mut survivors: Vec<WalLocation> = Vec::new();
-            for map in self.tablet_index.values() {
-                for &loc in map.values() {
-                    if loc.segment_id == seg_id {
-                        survivors.push(loc);
+            for index in self.tablet_index.values() {
+                for entry in index.iter() {
+                    if entry.segment_id == seg_id {
+                        survivors.push(entry.location());
                     }
                 }
             }
@@ -301,12 +299,16 @@ impl<E: StorageEnv> CoreWal<E> {
         Ok(PreallocSegment { id, file_id, path })
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn preallocate_next_segment(&mut self) -> Result<()> {
         let pre = self.acquire_or_create_segment()?;
         self.next_prealloc_segment = Some(pre);
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
     fn rollover_segment(&mut self) -> Result<()> {
         if self.has_unsynced_active {
             self.env.fdatasync(self.active_segment.file_id)?;

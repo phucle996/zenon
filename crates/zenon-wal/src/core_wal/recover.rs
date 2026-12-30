@@ -8,8 +8,8 @@ use crate::format::{
 };
 
 use super::{
-    ActiveSegment, CoreWal, MAX_RECYCLED_SLOTS, READ_WINDOW_SIZE, SealedSegment, WalConfig,
-    WalLocation, segment_path,
+    ActiveSegment, CoreWal, MAX_RECYCLED_SLOTS, READ_WINDOW_SIZE, SealedSegment, TabletIndex,
+    WalConfig, WalLocation, segment_path,
 };
 
 struct ScannedSegment {
@@ -23,6 +23,8 @@ struct ScannedSegment {
 }
 
 impl<E: StorageEnv> CoreWal<E> {
+    #[cold]
+    #[inline(never)]
     pub fn recover(
         mut env: E,
         dir: impl Into<PathBuf>,
@@ -134,7 +136,7 @@ impl<E: StorageEnv> CoreWal<E> {
 
         let mut recovered_records: Vec<WalRecord> = Vec::new();
         let mut record_pos: BTreeMap<(TabletId, Lsn), usize> = BTreeMap::new();
-        let mut tablet_index: BTreeMap<TabletId, BTreeMap<Lsn, WalLocation>> = BTreeMap::new();
+        let mut tablet_index: BTreeMap<TabletId, TabletIndex> = BTreeMap::new();
         let mut scanned: BTreeMap<u64, ScannedSegment> = BTreeMap::new();
         let mut last_batch_seq = 0u64;
         let mut max_lsn = 0u64;
@@ -233,7 +235,7 @@ impl<E: StorageEnv> CoreWal<E> {
                             let prev = tablet_index
                                 .entry(rec.tablet_id)
                                 .or_default()
-                                .insert(rec.tablet_lsn, loc);
+                                .upsert(rec.tablet_lsn, loc);
                             if let Some(old_loc) = prev {
                                 if old_loc.segment_id == seg_id {
                                     seg.live_bytes =
@@ -270,16 +272,13 @@ impl<E: StorageEnv> CoreWal<E> {
         }
 
         let mut ordered: Vec<ScannedSegment> = scanned.into_values().collect();
-        while let Some(last) = ordered.last() {
-            if last.valid_end_offset == 0 {
-                let empty = ordered.pop().unwrap();
+        while ordered.last().is_some_and(|s| s.valid_end_offset == 0) {
+            if let Some(empty) = ordered.pop() {
                 if !empty.had_torn_tail {
                     clean_empty.push(empty.path);
                 } else {
                     env.unlink(&empty.path)?;
                 }
-            } else {
-                break;
             }
         }
 
@@ -423,21 +422,11 @@ fn read_more<E: StorageEnv>(
 }
 
 fn parse_segment_id(name: &str) -> Option<u64> {
-    if let Some(hex) = name
+    let hex = name
         .strip_prefix("wal-")
-        .and_then(|s| s.strip_suffix(".seg"))
-    {
-        if hex.len() != 16 {
-            return None;
-        }
-        return u64::from_str_radix(hex, 16).ok();
+        .and_then(|s| s.strip_suffix(".seg"))?;
+    if hex.len() != 16 {
+        return None;
     }
-    if let Some(slot_str) = name
-        .strip_prefix("wal_slot_")
-        .and_then(|s| s.strip_suffix(".seg"))
-        && slot_str.parse::<u32>().is_ok()
-    {
-        return Some(0);
-    }
-    None
+    u64::from_str_radix(hex, 16).ok()
 }

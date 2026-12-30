@@ -9,6 +9,16 @@ pub const RECORD_HEADER_SIZE: usize = 48;
 pub const RECORD_ALIGN: usize = 8;
 pub const BATCH_HEADER_SIZE: usize = 40;
 
+pub type TxDurabilityBits = u8;
+pub const TX_FLAG_DURABLE: TxDurabilityBits = 1 << 0;
+pub const TX_FLAG_ABORTED: TxDurabilityBits = 1 << 1;
+
+#[cold]
+#[inline(never)]
+fn err_corrupt(msg: &'static str) -> ZenonError {
+    ZenonError::Corruption(msg.into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum WalRecordKind {
@@ -27,7 +37,7 @@ pub enum WalRecordKind {
 
 impl WalRecordKind {
     #[inline]
-    pub fn from_u8(v: u8) -> Option<Self> {
+    pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Put),
             2 => Some(Self::Delete),
@@ -153,50 +163,53 @@ pub fn encode_record_into(dst: &mut [u8], rec: &WalRecord, effective_lsn: Lsn) -
 }
 
 pub fn decode_record(src: &[u8]) -> Result<(WalRecord, usize)> {
-    if src.len() < RECORD_HEADER_SIZE {
-        return Err(ZenonError::Corruption("truncated wal record header".into()));
-    }
-    let magic = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-    if magic != WAL_RECORD_MAGIC {
-        return Err(ZenonError::Corruption("invalid wal record magic".into()));
-    }
-    let version = src[4];
-    if version != WAL_VERSION {
-        return Err(ZenonError::Corruption(
-            "unsupported wal record version".into(),
-        ));
-    }
-    let Some(kind) = WalRecordKind::from_u8(src[5]) else {
-        return Err(ZenonError::Corruption("invalid wal record kind".into()));
+    let Some(hdr) = src.first_chunk::<RECORD_HEADER_SIZE>() else {
+        return Err(err_corrupt("truncated wal record header"));
     };
-    let reserved = u16::from_le_bytes([src[6], src[7]]);
+    let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if magic != WAL_RECORD_MAGIC {
+        return Err(err_corrupt("invalid wal record magic"));
+    }
+    if hdr[4] != WAL_VERSION {
+        return Err(err_corrupt("unsupported wal record version"));
+    }
+    let Some(kind) = WalRecordKind::from_u8(hdr[5]) else {
+        return Err(err_corrupt("invalid wal record kind"));
+    };
+    let reserved = u16::from_le_bytes([hdr[6], hdr[7]]);
     if reserved != 0 {
-        return Err(ZenonError::Corruption(
-            "non-zero wal record reserved".into(),
-        ));
+        return Err(err_corrupt("non-zero wal record reserved"));
     }
 
-    let tablet_id = TabletId(u64::from_le_bytes(src[8..16].try_into().unwrap()));
-    let raft_term = RaftTerm(u64::from_le_bytes(src[16..24].try_into().unwrap()));
-    let tablet_lsn = Lsn(u64::from_le_bytes(src[24..32].try_into().unwrap()));
-    let tx_id = TxId(u64::from_le_bytes(src[32..40].try_into().unwrap()));
-    let payload_len = u32::from_le_bytes(src[40..44].try_into().unwrap()) as usize;
-    let stored_crc = u32::from_le_bytes(src[44..48].try_into().unwrap());
+    let tablet_id = TabletId(u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]));
+    let raft_term = RaftTerm(u64::from_le_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]));
+    let tablet_lsn = Lsn(u64::from_le_bytes([
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
+    ]));
+    let tx_id = TxId(u64::from_le_bytes([
+        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
+    ]));
+    let payload_len = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
+    let stored_crc = u32::from_le_bytes([hdr[44], hdr[45], hdr[46], hdr[47]]);
 
     let Some(payload_end) = RECORD_HEADER_SIZE.checked_add(payload_len) else {
-        return Err(ZenonError::Corruption("wal record length overflow".into()));
+        return Err(err_corrupt("wal record length overflow"));
     };
     let stride = align_up(payload_end, RECORD_ALIGN);
     if stride > src.len() {
-        return Err(ZenonError::Corruption(
-            "truncated wal record payload".into(),
-        ));
+        return Err(err_corrupt("truncated wal record payload"));
     }
+    let Some(payload) = src.get(RECORD_HEADER_SIZE..payload_end) else {
+        return Err(err_corrupt("truncated wal record payload"));
+    };
 
-    let payload = &src[RECORD_HEADER_SIZE..payload_end];
-    let calc_crc = crc32c_append(crc32c(&src[0..44]), payload);
+    let calc_crc = crc32c_append(crc32c(&hdr[0..44]), payload);
     if calc_crc != stored_crc {
-        return Err(ZenonError::Corruption("wal record crc mismatch".into()));
+        return Err(err_corrupt("wal record crc mismatch"));
     }
 
     Ok((
@@ -219,39 +232,45 @@ pub(crate) fn finalize_batch(
     body_len: usize,
     record_count: u32,
 ) -> usize {
-    let total_unpadded = BATCH_HEADER_SIZE + body_len;
+    let total_unpadded = BATCH_HEADER_SIZE.saturating_add(body_len);
     let total_aligned = align_up(total_unpadded, SECTOR_SIZE);
-    debug_assert!(buf.len() >= total_aligned);
+    let Some(out) = buf.get_mut(..total_aligned) else {
+        return 0;
+    };
+    let Some((hdr, rest)) = out.split_at_mut_checked(BATCH_HEADER_SIZE) else {
+        return 0;
+    };
+    let Some((body, pad)) = rest.split_at_mut_checked(body_len) else {
+        return 0;
+    };
 
-    buf[0..4].copy_from_slice(&WAL_BATCH_MAGIC.to_le_bytes());
-    buf[4..8].copy_from_slice(&(WAL_VERSION as u32).to_le_bytes());
-    buf[8..16].copy_from_slice(&segment_id.to_le_bytes());
-    buf[16..24].copy_from_slice(&batch_seq.to_le_bytes());
-    buf[24..28].copy_from_slice(&(body_len as u32).to_le_bytes());
-    buf[28..32].copy_from_slice(&record_count.to_le_bytes());
+    hdr[0..4].copy_from_slice(&WAL_BATCH_MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&(WAL_VERSION as u32).to_le_bytes());
+    hdr[8..16].copy_from_slice(&segment_id.to_le_bytes());
+    hdr[16..24].copy_from_slice(&batch_seq.to_le_bytes());
+    hdr[24..28].copy_from_slice(&(body_len as u32).to_le_bytes());
+    hdr[28..32].copy_from_slice(&record_count.to_le_bytes());
 
-    let crc = crc32c_append(crc32c(&buf[0..32]), &buf[BATCH_HEADER_SIZE..total_unpadded]);
-    buf[32..36].copy_from_slice(&crc.to_le_bytes());
-    buf[36..40].copy_from_slice(&0u32.to_le_bytes());
+    let crc = crc32c_append(crc32c(&hdr[0..32]), body);
+    hdr[32..36].copy_from_slice(&crc.to_le_bytes());
+    hdr[36..40].copy_from_slice(&0u32.to_le_bytes());
 
-    if total_aligned > total_unpadded {
-        buf[total_unpadded..total_aligned].fill(0);
+    if !pad.is_empty() {
+        pad.fill(0);
     }
     total_aligned
 }
 
 #[inline]
 pub(crate) fn peek_batch_aligned_len(buf: &[u8]) -> Option<usize> {
-    if buf.len() < BATCH_HEADER_SIZE {
-        return None;
-    }
-    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let hdr = buf.first_chunk::<BATCH_HEADER_SIZE>()?;
+    let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     if magic != WAL_BATCH_MAGIC {
         return None;
     }
-    let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    let byte_len = u32::from_le_bytes(buf[24..28].try_into().unwrap());
-    let reserved = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let byte_len = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let reserved = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
     if version != WAL_VERSION as u32 || reserved != 0 || byte_len == 0 {
         return None;
     }
@@ -264,10 +283,10 @@ pub(crate) fn check_batch(
     expected_segment_id: Option<u64>,
     min_seq: u64,
 ) -> BatchCheck {
-    if buf.len() < BATCH_HEADER_SIZE {
+    let Some(hdr) = buf.first_chunk::<BATCH_HEADER_SIZE>() else {
         return BatchCheck::TornTail;
-    }
-    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    };
+    let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     if magic == 0 {
         let check_len = buf.len().min(SECTOR_SIZE);
         if buf[..check_len].iter().all(|&b| b == 0) {
@@ -278,13 +297,17 @@ pub(crate) fn check_batch(
     if magic != WAL_BATCH_MAGIC {
         return BatchCheck::TornTail;
     }
-    let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    let segment_id = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-    let batch_seq = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-    let byte_len = u32::from_le_bytes(buf[24..28].try_into().unwrap());
-    let record_count = u32::from_le_bytes(buf[28..32].try_into().unwrap());
-    let stored_crc = u32::from_le_bytes(buf[32..36].try_into().unwrap());
-    let reserved = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let segment_id = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
+    let batch_seq = u64::from_le_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]);
+    let byte_len = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let record_count = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+    let stored_crc = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
+    let reserved = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
 
     if version != WAL_VERSION as u32 || reserved != 0 || record_count == 0 || byte_len == 0 {
         return BatchCheck::TornTail;
@@ -303,8 +326,11 @@ pub(crate) fn check_batch(
     if total_aligned_len > buf.len() {
         return BatchCheck::TornTail;
     }
+    let Some(body) = buf.get(BATCH_HEADER_SIZE..body_end) else {
+        return BatchCheck::TornTail;
+    };
 
-    let calc_crc = crc32c_append(crc32c(&buf[0..32]), &buf[BATCH_HEADER_SIZE..body_end]);
+    let calc_crc = crc32c_append(crc32c(&hdr[0..32]), body);
     if calc_crc != stored_crc {
         return BatchCheck::TornTail;
     }

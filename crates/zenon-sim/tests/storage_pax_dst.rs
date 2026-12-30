@@ -4,16 +4,16 @@ use std::sync::Arc;
 use std::thread;
 
 use zenon_core::{
-    ColDef, ColType, CoreClock, CoreId, DbId, Lsn, SECTOR_SIZE, TableId, TableSchema, TabletId,
-    TenantId, TxId, Value, ZenonError, configure_logistics_thread, encode_key_into,
+    ColDef, ColType, CoreClock, CoreId, DbId, Lsn, RaftTerm, SECTOR_SIZE, TableId, TableSchema,
+    TabletId, TenantId, TxId, Value, ZenonError, configure_logistics_thread, encode_key_into,
     encode_tuple_into,
 };
 use zenon_server::{LaneBinding, LogisticsTask, create_lane_pair};
-use zenon_sim::SimRng;
+use zenon_sim::{SimRng, SimulatedEnv};
 use zenon_storage::{
     ColdDeltaOverlay, ColdPaxTablet, HotSealRow, PaxDiskStore, RowVersionMeta, Snapshot, TableStore,
 };
-use zenon_wal::RingSlotPool;
+use zenon_wal::{CoreWal, WalConfig, WalRecord, WalRecordKind};
 
 struct TempDirGuard(PathBuf);
 
@@ -243,7 +243,17 @@ fn pax_checkpoint_dst() {
         let mut wal_log: Vec<WalOp> = Vec::new();
         let mut cur_lsn = 0u64;
         let mut cur_tx = 1u64;
-        let mut ring_pool = RingSlotPool::new(8).unwrap();
+        let wal_cfg = WalConfig {
+            segment_size: (SECTOR_SIZE as u64) * 2,
+            batch_buf_size: SECTOR_SIZE * 2,
+            gc_live_ratio_threshold: 0.5,
+        };
+        let mut core_wal = CoreWal::open(
+            SimulatedEnv::new(seed ^ 0x5A08_AA11),
+            PathBuf::from(format!("/sim/pax_wal_{seed}")),
+            wal_cfg,
+        )
+        .unwrap();
 
         for gen_step in 1..=6u64 {
             let pre_ops = 4 + rng.range(6);
@@ -265,13 +275,18 @@ fn pax_checkpoint_dst() {
                     kind,
                 };
                 apply_op(&mut live_store, &op);
+                let wal_rec = WalRecord {
+                    kind: WalRecordKind::Put,
+                    tablet_id,
+                    raft_term: RaftTerm(1),
+                    tablet_lsn: Lsn(cur_lsn),
+                    tx_id: TxId(cur_tx),
+                    payload: vec![(cur_lsn & 0xFF) as u8; 512],
+                };
+                core_wal.append_record(&wal_rec);
                 wal_log.push(op);
-                ring_pool.record_active_progress(cur_lsn as u32, cur_lsn);
             }
-
-            if gen_step < 6 {
-                let _ = ring_pool.acquire_next_slot();
-            }
+            core_wal.flush_group_commit(true).unwrap();
 
             let prev_manifest = disk.active_manifest().clone();
             let prev_pax_backup: Vec<(u64, Vec<u8>)> = prev_manifest
@@ -301,15 +316,8 @@ fn pax_checkpoint_dst() {
             }
             total_checkpoints += 1;
 
-            let reclaimed = ring_pool.reclaim_checkpointed(ckpt_lsn.0);
-            for slot_idx in 0..ring_pool.num_slots() {
-                let st = ring_pool.slot_state(slot_idx);
-                let is_free = (ring_pool.free_mask() & (1u64 << slot_idx)) != 0;
-                if is_free && st.max_lsn > 0 {
-                    assert!(st.max_lsn <= ckpt_lsn.0);
-                    assert_ne!(slot_idx, ring_pool.active_slot());
-                }
-            }
+            let reclaimed = core_wal.gc_before(&[(tablet_id, ckpt_lsn)]).unwrap();
+            assert!(core_wal.get_location(tablet_id, ckpt_lsn).is_none());
             total_wal_slots_reclaimed += reclaimed;
 
             let tail_ops = 2 + rng.range(5);
@@ -331,9 +339,18 @@ fn pax_checkpoint_dst() {
                     kind,
                 };
                 apply_op(&mut live_store, &op);
+                let wal_rec = WalRecord {
+                    kind: WalRecordKind::Put,
+                    tablet_id,
+                    raft_term: RaftTerm(1),
+                    tablet_lsn: Lsn(cur_lsn),
+                    tx_id: TxId(cur_tx),
+                    payload: vec![(cur_lsn & 0xFF) as u8; 512],
+                };
+                core_wal.append_record(&wal_rec);
                 wal_log.push(op);
-                ring_pool.record_active_progress(cur_lsn as u32, cur_lsn);
             }
+            core_wal.flush_group_commit(true).unwrap();
 
             let oracle = rebuild_full_wal(&schema, &wal_log);
             let final_read_ts = TxId(cur_tx + 10);

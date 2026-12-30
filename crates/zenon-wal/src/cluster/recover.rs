@@ -3,9 +3,9 @@ use std::path::Path;
 
 use zenon_core::{Result, StorageEnv, TxId, ZenonError};
 
-use crate::wal::{CoreWal, WalConfig};
+use crate::core_wal::{CoreWal, WalConfig};
 
-use super::cluster::{
+use super::{
     PART_WAL_TAG_COMMIT, PART_WAL_TAG_PREPARE, PART_WAL_TAG_SINGLE, PartitionedWalCluster,
     RecoveredPartitionedRecord, decode_envelope, shard_dir,
 };

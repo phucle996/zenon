@@ -5,8 +5,7 @@ use zenon_sim::SimulatedEnv;
 
 use crate::{LinuxKernelEnv, WalConfig};
 
-use super::cluster::{PartitionedWalCluster, ShardWriteItem};
-use super::cluster_recover::recover_partitioned_hlc;
+use super::{PartitionedWalCluster, ShardWriteItem, recover_partitioned_hlc};
 
 fn test_cfg() -> WalConfig {
     WalConfig {
@@ -16,8 +15,9 @@ fn test_cfg() -> WalConfig {
     }
 }
 
+/// Verifies parallel multi-shard commit, 2PC atomic commit/abort, and deterministic HLC recovery across power loss.
 #[test]
-fn partitioned_wal_parallel_commit_and_hlc_recovery() {
+fn partitioned_hlc_recovery() {
     let dir = PathBuf::from("/sim/partitioned_wal_4core");
     let cfg = test_cfg();
     let num_cores = 4usize;
@@ -148,8 +148,9 @@ fn partitioned_wal_parallel_commit_and_hlc_recovery() {
     assert!(recovered.iter().all(|r| r.tx_id != TxId(200)));
 }
 
+/// Verifies N-core parallel WAL batch commit and HLC-ordered recovery on real Linux direct I/O.
 #[test]
-fn partitioned_wal_linux_kernel_parallel_batch() {
+fn partitioned_linux_batch() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/test_partitioned_wal_linux");
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,13 +1,21 @@
+mod recover;
+mod worker_pool;
+
+#[cfg(test)]
+mod tests;
+
 use std::path::{Path, PathBuf};
 
 use zenon_core::{
     Lsn, RaftTerm, Result, StorageEnv, TableId, TabletId, TxId, ZenonError, route_core_by_bytes,
 };
 
+use crate::core_wal::{CoreWal, WalConfig};
 use crate::format::{WalRecordKind, WalRecordMeta};
-use crate::wal::{CoreWal, WalConfig};
 
-use super::worker_pool::{DispatchGuard, RawJob, ShardWorkerPool};
+pub use recover::recover_partitioned_hlc;
+
+use worker_pool::{DispatchGuard, RawJob, ShardWorkerPool};
 
 pub const PART_WAL_ENV_MAGIC: u32 = 0x5A50_5731;
 pub const PART_WAL_TAG_SINGLE: u8 = 1;
@@ -153,15 +161,15 @@ pub(super) fn shard_dir(base_dir: &Path, core_idx: usize) -> PathBuf {
 }
 
 pub(super) fn decode_envelope(raw: &[u8]) -> Option<DecodedEnvelope<'_>> {
-    if raw.len() < PART_WAL_ENV_HDR_SIZE {
+    let hdr = raw.first_chunk::<PART_WAL_ENV_HDR_SIZE>()?;
+    let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if magic != PART_WAL_ENV_MAGIC || hdr[5] != 0 {
         return None;
     }
-    let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    if magic != PART_WAL_ENV_MAGIC || raw[5] != 0 {
-        return None;
-    }
-    let tag = raw[4];
-    let hlc_ts = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    let tag = hdr[4];
+    let hlc_ts = u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ]);
     Some(DecodedEnvelope {
         tag,
         hlc_ts,
@@ -175,7 +183,10 @@ pub struct PartitionedWalCluster<E: StorageEnv> {
     total_barriers: u64,
     next_hlc: u64,
     workers: Option<ShardWorkerPool>,
-    scratch_buckets: Vec<Vec<usize>>,
+    scratch_counts: Vec<usize>,
+    scratch_offsets: Vec<usize>,
+    scratch_cursors: Vec<usize>,
+    scratch_indices: Vec<usize>,
     scratch_touched: Vec<usize>,
     scratch_hlcs: Vec<u64>,
     scratch_lsns: Vec<Lsn>,
@@ -190,7 +201,10 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
             total_barriers: 0,
             next_hlc,
             workers: None,
-            scratch_buckets: vec![Vec::new(); num_cores],
+            scratch_counts: vec![0usize; num_cores],
+            scratch_offsets: vec![0usize; num_cores + 1],
+            scratch_cursors: vec![0usize; num_cores],
+            scratch_indices: Vec::new(),
             scratch_touched: Vec::with_capacity(num_cores),
             scratch_hlcs: Vec::new(),
             scratch_lsns: Vec::new(),
@@ -280,14 +294,12 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
 
     fn scatter_items(&mut self, items: &[ShardWriteItem], collect_hlcs: bool) -> Result<()> {
         let num_cores = self.shards.len();
-        for bucket in &mut self.scratch_buckets {
-            bucket.clear();
-        }
+        self.scratch_counts.fill(0);
         self.scratch_touched.clear();
         if collect_hlcs {
             self.scratch_hlcs.clear();
         }
-        for (idx, item) in items.iter().enumerate() {
+        for item in items {
             if item.core_idx >= num_cores {
                 return Err(ZenonError::InvalidArg(format!(
                     "core_idx {} out of bounds for {num_cores} cores",
@@ -298,12 +310,28 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
                 let hlc = self.resolve_hlc(item.hlc_ts);
                 self.scratch_hlcs.push(hlc);
             }
-            self.scratch_buckets[item.core_idx].push(idx);
+            self.scratch_counts[item.core_idx] += 1;
         }
+
+        let mut offset = 0usize;
         for core_idx in 0..num_cores {
-            if !self.scratch_buckets[core_idx].is_empty() {
+            self.scratch_offsets[core_idx] = offset;
+            self.scratch_cursors[core_idx] = offset;
+            let count = self.scratch_counts[core_idx];
+            if count > 0 {
                 self.scratch_touched.push(core_idx);
+                offset += count;
             }
+        }
+        self.scratch_offsets[num_cores] = offset;
+
+        if self.scratch_indices.len() < items.len() {
+            self.scratch_indices.resize(items.len(), 0);
+        }
+        for (idx, item) in items.iter().enumerate() {
+            let pos = self.scratch_cursors[item.core_idx];
+            self.scratch_indices[pos] = idx;
+            self.scratch_cursors[item.core_idx] = pos + 1;
         }
         Ok(())
     }
@@ -318,10 +346,15 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
         E: Send,
     {
         let touched_shards = self.scratch_touched.len();
+        if touched_shards == 0 {
+            return Ok(());
+        }
         if touched_shards == 1 {
             let core_idx = self.scratch_touched[0];
             let shard = &mut self.shards[core_idx];
-            let bucket = &self.scratch_buckets[core_idx];
+            let start = self.scratch_offsets[core_idx];
+            let end = self.scratch_offsets[core_idx + 1];
+            let bucket = &self.scratch_indices[start..end];
             for &idx in bucket {
                 let item = &items[idx];
                 let (rec_tx, rec_hlc) = if spec.use_hlcs {
@@ -358,7 +391,7 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
 
         let mut total_lsn_slots = 0usize;
         for &core_idx in &self.scratch_touched {
-            let len = self.scratch_buckets[core_idx].len();
+            let len = self.scratch_offsets[core_idx + 1] - self.scratch_offsets[core_idx];
             total_lsn_slots += ((len + 7) & !7).max(8);
         }
         if self.scratch_lsns.len() < total_lsn_slots {
@@ -373,7 +406,9 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
             std::ptr::null()
         };
         let items_ptr = items.as_ptr();
-        let pool = self.workers.as_ref().expect("wal worker pool initialized");
+        let Some(pool) = self.workers.as_ref() else {
+            return Ok(());
+        };
 
         let mut inline_tasks: [ShardTask<E>; INLINE_SHARD_TASKS];
         let mut overflow_tasks: Vec<ShardTask<E>>;
@@ -387,7 +422,9 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
 
         let mut lsn_offset = 0usize;
         for (task, &core_idx) in tasks.iter_mut().zip(self.scratch_touched.iter()) {
-            let bucket = &self.scratch_buckets[core_idx];
+            let start = self.scratch_offsets[core_idx];
+            let end = self.scratch_offsets[core_idx + 1];
+            let bucket = &self.scratch_indices[start..end];
             let len = bucket.len();
             // SAFETY: core_idx values in scratch_touched are strictly distinct and
             // < self.shards.len(); lsn_offset advances by padded stride >= len within
@@ -408,8 +445,7 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
             lsn_offset += ((len + 7) & !7).max(8);
         }
 
-        {
-            let (first_task, rest_tasks) = tasks.split_first_mut().expect("touched_shards >= 2");
+        if let Some((first_task, rest_tasks)) = tasks.split_first_mut() {
             let mut guard = DispatchGuard {
                 pool,
                 dispatched: 0,
@@ -443,7 +479,9 @@ impl<E: StorageEnv> PartitionedWalCluster<E> {
                         self.commits_per_shard[core_idx] += len as u64;
                     }
                     self.total_barriers += 1;
-                    let bucket = &self.scratch_buckets[core_idx];
+                    let start = self.scratch_offsets[core_idx];
+                    let end = self.scratch_offsets[core_idx + 1];
+                    let bucket = &self.scratch_indices[start..end];
                     let lsns = &self.scratch_lsns[read_offset..read_offset + len];
                     for (&idx, &lsn) in bucket.iter().zip(lsns.iter()) {
                         results[idx] = (core_idx, lsn);
